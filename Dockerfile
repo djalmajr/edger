@@ -18,7 +18,7 @@ RUN bun install --frozen-lockfile && bun run build
 
 # Pin Deno: the bundle cache key includes `deno --version`, so a new version
 # rebuilds every worker version's bundle on first boot.
-FROM denoland/deno:debian-2.9.8
+FROM denoland/deno:debian-2.9.9
 
 LABEL org.opencontainers.image.source="https://github.com/djalmajr/edger" \
       org.opencontainers.image.licenses="O'Saasy-1.0"
