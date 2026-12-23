@@ -37,7 +37,9 @@ use crate::deploy::{
 use crate::manifest_loader::{
     clear_persisted_routing_policy, manifest_yaml_options, persist_routing_policy,
 };
-use crate::manifest_loader::{persist_default_version, persist_worker_enabled};
+use crate::manifest_loader::{
+    persist_default_version, persist_version_retirement, persist_worker_enabled_with_changes,
+};
 use crate::operational_log::log_operational_error;
 use crate::pipeline::{OrchestratorState, ADMIN_CONTROL_AUTH_HEADER, ADMIN_WORKER_VERSION_HEADER};
 use crate::routing_policy::parse_routing_policy;
@@ -1145,6 +1147,118 @@ fn prewarm_event_input(
     }
 }
 
+/// (EDG-98) What the retention did after a default change: the versions
+/// turned off (sorted by semver) and the error code when it failed.
+#[derive(Debug, Default)]
+struct VersionRetirement {
+    retired: Vec<String>,
+    error: Option<String>,
+}
+
+/// (EDG-98) The default version of `name` moved from `previous` to `current`:
+/// keep only those two enabled. A failure never fails the promote or the
+/// install that called it; it lands in the log, in a `warn` operational event
+/// and in the response. The live processes of the retired versions are
+/// drained in the background, after every mutation slot was released.
+fn retire_superseded_versions(
+    state: &OrchestratorState,
+    name: &str,
+    current: &str,
+    previous: Option<&str>,
+) -> VersionRetirement {
+    if !state.server.auto_disable_old_versions() {
+        return VersionRetirement::default();
+    }
+    let events = state.server.operational_events();
+    match persist_version_retirement(&state.index, name, current, previous) {
+        Ok(workers) => {
+            for worker in &workers {
+                events.record(version_retired_event_input(
+                    name,
+                    &worker.version,
+                    crate::observability::OperationalEventLevel::Info,
+                    "completed",
+                    None,
+                    format!("version disabled: {current} is the new default"),
+                ));
+            }
+            let retired: Vec<String> = workers.into_iter().map(|worker| worker.version).collect();
+            if !retired.is_empty() {
+                let state = state.clone();
+                let name = name.to_string();
+                let versions = retired.clone();
+                tokio::spawn(async move {
+                    for version in versions {
+                        state.pool.recycle_worker(&name, Some(&version)).await;
+                        // An enable may have won while the version drained;
+                        // restore its floor only if it is enabled now.
+                        schedule_min_process_prewarm(&state, &name, &version);
+                    }
+                });
+            }
+            VersionRetirement {
+                retired,
+                error: None,
+            }
+        }
+        Err(error) => {
+            tracing::warn!(
+                worker = %name,
+                version = %current,
+                error = %error,
+                "failed to disable the older versions after a default change"
+            );
+            events.record(version_retired_event_input(
+                name,
+                current,
+                crate::observability::OperationalEventLevel::Warn,
+                "failed",
+                Some(error.code.clone()),
+                format!("failed to disable the versions older than the new default: {error}"),
+            ));
+            VersionRetirement {
+                retired: Vec::new(),
+                error: Some(error.code),
+            }
+        }
+    }
+}
+
+/// (EDG-98) Operational event of the retention, in the same envelope as
+/// `prewarm_event_input`. On success `version` is the retired version; on
+/// failure it is the new default whose retention failed.
+fn version_retired_event_input(
+    name: &str,
+    version: &str,
+    level: crate::observability::OperationalEventLevel,
+    outcome: &str,
+    code: Option<String>,
+    message: String,
+) -> crate::observability::OperationalEventInput {
+    crate::observability::OperationalEventInput {
+        source: crate::observability::OperationalEventSource::Orchestrator,
+        kind: "worker.version_retired".into(),
+        level,
+        namespace: edger_core::parse_namespaced_name(name).0,
+        worker: Some(name.into()),
+        version: Some(version.into()),
+        process_id: None,
+        request_id: None,
+        trace_id: None,
+        outcome: Some(outcome.into()),
+        status: None,
+        duration_ms: None,
+        timeout_ms: None,
+        code,
+        message: Some(message),
+        truncated: None,
+        dropped_count: None,
+        method: None,
+        path: None,
+        content_type: None,
+    }
+}
+
 async fn install_worker(
     State(state): State<OrchestratorState>,
     headers: HeaderMap,
@@ -1227,6 +1341,7 @@ async fn install_worker(
         } else {
             transaction.installed.health = "not_configured".into();
         }
+        let mut previous_default = None;
         if state.index.cpanel_version_is_older_than_active(
             &transaction.installed.name,
             &transaction.installed.version,
@@ -1238,15 +1353,18 @@ async fn install_worker(
             // EDG-21: the activation is persisted (marker inside the version
             // dir) before the in-memory flag moves; the slot the install
             // transaction already holds is passed so it is not re-claimed.
-            if let Err(error) = persist_worker_enabled(
+            match persist_worker_enabled_with_changes(
                 &state.index,
                 &transaction.installed.name,
                 Some(&transaction.installed.version),
                 true,
                 Some(transaction.mutation_slot()),
             ) {
-                rollback_failed_install(&state, &transaction).await?;
-                return Err(error);
+                Ok(plan) => previous_default = plan.default_before,
+                Err(error) => {
+                    rollback_failed_install(&state, &transaction).await?;
+                    return Err(error);
+                }
             }
             transaction.installed.activation = "active".into();
         }
@@ -1273,7 +1391,16 @@ async fn install_worker(
             &transaction.installed.version,
         )
         .into();
-        let installed = commit_install(transaction)?;
+        let mut installed = commit_install(transaction)?;
+        // The commit released the slot of the installed version.
+        let retirement = retire_superseded_versions(
+            &state,
+            &installed.name,
+            &installed.version,
+            previous_default.as_deref(),
+        );
+        installed.retired = retirement.retired;
+        installed.retire_error = retirement.error;
         Ok((installed, replaced_existing))
     }
     .await;
@@ -1390,18 +1517,30 @@ async fn promote_worker(
                 ),
             )
         })?;
-        let worker = persist_default_version(&state.index, &name, &version)?;
+        let promoted = persist_default_version(&state.index, &name, &version)?;
+        let worker = promoted.info;
         // (EDG-12) prewarm the promoted version's min-processes floor in the
         // background; the response never waits for it.
         let prewarm = schedule_min_process_prewarm(&state, &worker.name, &worker.version);
-        Ok(json!({
+        let retirement = retire_superseded_versions(
+            &state,
+            &worker.name,
+            &worker.version,
+            promoted.previous_default.as_deref(),
+        );
+        let mut body = json!({
             "name": worker.name,
             "version": worker.version,
             "defaultVersion": worker.version,
             "eligibleVersions": eligible,
             "status": "promoted",
             "prewarm": prewarm,
-        }))
+            "retired": retirement.retired,
+        });
+        if let Some(code) = retirement.error {
+            body["retireError"] = json!(code);
+        }
+        Ok(body)
     }
     .await;
     match result {
@@ -2777,13 +2916,7 @@ async fn worker_mutation(
         // in-memory flag moves; a failed persist leaves memory unchanged and
         // errors here. MCP `enable_worker`/`disable_worker` reach the same
         // route, so they persist through this path too.
-        crate::manifest_loader::persist_worker_enabled_with_changes(
-            &state.index,
-            &name,
-            version.as_deref(),
-            enabled,
-            None,
-        )
+        persist_worker_enabled_with_changes(&state.index, &name, version.as_deref(), enabled, None)
     }) {
         Ok(plan) => {
             let worker = plan.info;
@@ -6063,5 +6196,193 @@ mod upload_rollback_tests {
             text.contains("files upload rollback incomplete; backup dir kept"),
             "{text}"
         );
+    }
+}
+
+#[cfg(test)]
+mod version_retention_tests {
+    use super::*;
+    use crate::manifest_index_stub::ManifestIndex;
+
+    struct StubFactory;
+
+    impl edger_worker::IsolateFactory for StubFactory {
+        fn create_isolate(&self, _worker: &edger_core::WorkerRef) -> Box<dyn edger_core::Isolate> {
+            Box::new(edger_isolation::MockIsolate::new())
+        }
+    }
+
+    fn state(root: &std::path::Path, versions: &[&str]) -> OrchestratorState {
+        for version in versions {
+            let dir = root.join(format!("hello@{version}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("manifest.yaml"),
+                format!("name: hello\nversion: \"{version}\"\nentrypoint: index.ts\nkind: fetch\n"),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("index.ts"),
+                "Deno.serve(() => new Response('ok'));",
+            )
+            .unwrap();
+        }
+        let pool = edger_worker::WorkerPool::with_factory(
+            edger_worker::PoolConfig::default(),
+            std::sync::Arc::new(StubFactory),
+        );
+        let server = crate::ServerState::new_unready();
+        server.mark_ready(pool.clone());
+        OrchestratorState {
+            server,
+            pool,
+            index: crate::load_manifests_from_dirs(&[root.to_path_buf()]).unwrap(),
+            auth: crate::ControlAuth::with_static_key("test-root"),
+        }
+    }
+
+    /// The route handler itself: it takes the state by value, so the
+    /// per-instance hook of the index reaches the retention pass.
+    async fn promote(state: OrchestratorState, version: &str) -> serde_json::Value {
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", "Bearer test-root".parse().unwrap());
+        let response = promote_worker(
+            State(state),
+            headers,
+            Path("hello".into()),
+            Query(WorkerVersionQuery {
+                version: Some(version.into()),
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    fn enabled(index: &ManifestIndex) -> Vec<String> {
+        let mut versions: Vec<String> = index
+            .worker_refs()
+            .into_iter()
+            .filter(|worker| worker.config.enabled)
+            .map(|worker| worker.version)
+            .collect();
+        versions.sort();
+        versions
+    }
+
+    fn reload(root: &std::path::Path) -> ManifestIndex {
+        crate::load_manifests_from_dirs(&[root.to_path_buf()]).unwrap()
+    }
+
+    const VERSIONS: [&str; 4] = ["1.0.0", "2.0.0", "3.0.0", "4.0.0"];
+
+    // [E5] Promote 3.0.0 (previous 4.0.0) and, before its retention holds the
+    // slots, a full promote of 1.0.0 lands: 1.0.0 is exactly a version the
+    // first operation would turn off.
+    #[tokio::test]
+    async fn a_promote_that_wins_before_the_slots_keeps_its_default() {
+        let _plane = crate::deploy::TEST_MUTATION_PLANE_LOCK.lock().await;
+        let root = tempfile::tempdir().unwrap();
+        let state = state(root.path(), &VERSIONS);
+        let index = state.index.clone();
+        state
+            .index
+            .set_retirement_before_claim_for_test(Box::new(|index: &ManifestIndex| {
+                persist_default_version(index, "hello", "1.0.0").unwrap();
+            }));
+        let json = promote(state, "3.0.0").await;
+        assert_eq!(json["retired"], json!([]));
+        assert!(json.get("retireError").is_none(), "{json}");
+        assert_eq!(enabled(&index), VERSIONS);
+        assert_eq!(index.default_version("hello").as_deref(), Some("1.0.0"));
+        let reloaded = reload(root.path());
+        assert_eq!(reloaded.default_version("hello").as_deref(), Some("1.0.0"));
+        assert_eq!(enabled(&reloaded), VERSIONS);
+    }
+
+    // [E5] [E6] The default moves after the markers were written, by a path
+    // that took no slot (a new version indexed meanwhile, a rescan): the
+    // re-plan under the write lock refuses and the markers go back.
+    #[tokio::test]
+    async fn a_default_that_moves_after_the_markers_rolls_them_back() {
+        let _plane = crate::deploy::TEST_MUTATION_PLANE_LOCK.lock().await;
+        let root = tempfile::tempdir().unwrap();
+        let state = state(root.path(), &VERSIONS);
+        let index = state.index.clone();
+        let marker = root.path().join("hello@1.0.0/.edger-enabled");
+        let probe = marker.clone();
+        state
+            .index
+            .set_persist_worker_enabled_before_apply_for_test(Some(Box::new(
+                move |index: &ManifestIndex| {
+                    assert!(probe.exists(), "the markers are on disk at this point");
+                    index.promote_worker("hello", "1.0.0").unwrap();
+                },
+            )));
+        let json = promote(state, "3.0.0").await;
+        assert_eq!(json["retired"], json!([]));
+        assert_eq!(json["retireError"], "DEPLOY_IN_PROGRESS");
+        assert_eq!(enabled(&index), VERSIONS);
+        assert!(!marker.exists());
+        assert!(!root.path().join("hello@2.0.0/.edger-enabled").exists());
+    }
+
+    // [shared] Another operation holds the slot of ONE version, not even one
+    // that would be turned off: the retention gives up whole and says so.
+    #[tokio::test]
+    async fn a_busy_version_fails_the_retention_and_not_the_promote() {
+        let _plane = crate::deploy::TEST_MUTATION_PLANE_LOCK.lock().await;
+        for busy in ["1.0.0", "4.0.0"] {
+            let root = tempfile::tempdir().unwrap();
+            let state = state(root.path(), &VERSIONS);
+            let index = state.index.clone();
+            let slot =
+                crate::deploy::claim_worker_mutation_slot(root.path(), "hello", busy).unwrap();
+            let json = promote(state, "3.0.0").await;
+            drop(slot);
+            assert_eq!(json["status"], "promoted");
+            assert_eq!(json["retired"], json!([]));
+            assert_eq!(json["retireError"], "DEPLOY_IN_PROGRESS", "{busy}");
+            assert_eq!(enabled(&index), VERSIONS);
+            assert_eq!(index.default_version("hello").as_deref(), Some("3.0.0"));
+        }
+    }
+
+    // [E5] The slots of every version are held while the markers and memory
+    // move, and none of them survives the pass. An operation that is not the
+    // default disputes no slot at all.
+    #[tokio::test]
+    async fn every_slot_is_held_during_the_pass_and_released_after_it() {
+        let _plane = crate::deploy::TEST_MUTATION_PLANE_LOCK.lock().await;
+        let root = tempfile::tempdir().unwrap();
+        let state = state(root.path(), &VERSIONS);
+        let index = state.index.clone();
+        let base = root.path().to_path_buf();
+        state
+            .index
+            .set_persist_worker_enabled_before_apply_for_test(Some(Box::new(
+                move |_: &ManifestIndex| {
+                    for version in VERSIONS {
+                        let error =
+                            crate::deploy::claim_worker_mutation_slot(&base, "hello", version)
+                                .unwrap_err();
+                        assert_eq!(error.code, "DEPLOY_IN_PROGRESS", "{version}");
+                    }
+                },
+            )));
+        let json = promote(state, "3.0.0").await;
+        assert_eq!(json["retired"], json!(["1.0.0", "2.0.0"]));
+        let slots: Vec<_> = VERSIONS
+            .iter()
+            .map(|version| {
+                crate::deploy::claim_worker_mutation_slot(root.path(), "hello", version).unwrap()
+            })
+            .collect();
+        let retired = persist_version_retirement(&index, "hello", "4.0.0", Some("3.0.0")).unwrap();
+        assert!(retired.is_empty());
+        drop(slots);
     }
 }

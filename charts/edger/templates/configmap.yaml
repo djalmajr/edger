@@ -31,6 +31,8 @@ data:
   EDGER_COMPRESSION: {{ if .Values.compression.enabled }}"on"{{ else }}"off"{{ end }}
   EDGER_COMPRESSION_MIN_BYTES: {{ .Values.compression.minBytes | quote }}
   EDGER_COMPRESSION_LEVEL: {{ .Values.compression.level | quote }}
+  # Version retention on a default change (EDG-98): on/off, on by default.
+  EDGER_AUTO_DISABLE_OLD_VERSIONS: {{ if .Values.autoDisableOldVersions }}"on"{{ else }}"off"{{ end }}
   {{- if .Values.tenantRouting.enabled }}
   # O token do API client Tenancit vem do Secret montado no Deployment
   # (EDGER_TENANCIT_TOKEN_FILE); apenas a URL do endpoint entra aqui.

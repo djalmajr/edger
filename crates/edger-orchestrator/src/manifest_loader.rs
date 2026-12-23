@@ -166,11 +166,19 @@ struct PersistedDefaultVersion {
     version: String,
 }
 
+/// Result of a promote: the promoted version and (EDG-98) the version the
+/// unversioned route resolved to right before it.
+#[derive(Debug)]
+pub(crate) struct PromotedVersion {
+    pub(crate) info: AdminWorkerInfo,
+    pub(crate) previous_default: Option<String>,
+}
+
 pub(crate) fn persist_default_version(
     index: &ManifestIndex,
     name: &str,
     version: &str,
-) -> Result<AdminWorkerInfo, CoreError> {
+) -> Result<PromotedVersion, CoreError> {
     let candidate = index.validate_promotion(name, version)?;
     let source = PathBuf::from(&candidate.source);
     // Segura o slot da versão (D36) durante a escrita do ponteiro e do
@@ -247,7 +255,125 @@ pub(crate) fn persist_default_version(
     })?;
     sync_directory(directory);
     clear_worker_staged(&source)?;
-    index.promote_worker(name, version)
+    let (info, previous_default) = index.promote_worker(name, version)?;
+    Ok(PromotedVersion {
+        info,
+        previous_default,
+    })
+}
+
+/// (EDG-98) After the public default version of `name` moved from `previous` to
+/// `current`, turn off every other enabled version, durably (the same
+/// `.edger-enabled` marker as the toggle). Returns the versions turned off,
+/// sorted by semver; empty when the default did not change, when there was no
+/// default before, for the cPanel (its mutual disable already covers it) and
+/// when `current` is no longer the resolved default.
+///
+/// The slots of EVERY indexed version are held from the re-check of the
+/// default to the in-memory apply, and are released on return: a promote of
+/// an indexed version cannot interleave, and a change that took no slot is
+/// caught by the re-plan under the write lock. The default pointer is never
+/// touched. Any failure rolls the markers back and leaves memory unchanged.
+/// Call it only after the caller released its own slot.
+pub(crate) fn persist_version_retirement(
+    index: &ManifestIndex,
+    name: &str,
+    current: &str,
+    previous: Option<&str>,
+) -> Result<Vec<edger_core::WorkerRef>, CoreError> {
+    let Some(previous) = previous.filter(|previous| name != "cpanel" && *previous != current)
+    else {
+        return Ok(Vec::new());
+    };
+    // Nothing to decide for an operation that did not become the default (a
+    // staged or older install, an internal draft): do not dispute the slots for it.
+    if index.public_default_version(name).as_deref() != Some(current) {
+        return Ok(Vec::new());
+    }
+    #[cfg(test)]
+    if let Some(hook) = index.take_retirement_before_claim_hook() {
+        hook(index);
+    }
+    let _slots = claim_all_version_slots(index, name, None)?;
+    let Some(plan) = index.plan_version_retirement(name, current, previous)? else {
+        return Ok(Vec::new());
+    };
+    let mut written = Vec::new();
+    let disk_result = write_enabled_changes(name, &plan.changes, &mut written);
+    #[cfg(test)]
+    run_persist_worker_enabled_before_apply_for_test(index);
+    let result =
+        disk_result.and_then(|()| index.apply_version_retirement(name, current, previous, &plan));
+    if let Err(error) = result {
+        roll_back_enabled_changes(name, &written);
+        return Err(error);
+    }
+    Ok(plan.retired)
+}
+
+/// One mutation slot per indexed version of `name`, in stable order,
+/// skipping the slot the caller already holds.
+fn claim_all_version_slots(
+    index: &ManifestIndex,
+    name: &str,
+    held_slot: Option<&crate::deploy::WorkerMutationSlot>,
+) -> Result<Vec<crate::deploy::WorkerMutationSlot>, CoreError> {
+    let versions = index.worker_version_dirs(name)?;
+    let mut slots = Vec::with_capacity(versions.len());
+    for (version, dir) in &versions {
+        let root = dir
+            .parent()
+            .ok_or_else(|| CoreError::new("DEPLOY_INTERNAL", "worker directory has no parent"))?;
+        if held_slot.is_some_and(|held| held.covers(root, name, version)) {
+            continue;
+        }
+        slots.push(claim_worker_mutation_slot(root, name, version)?);
+    }
+    Ok(slots)
+}
+
+/// Publish the marker of each change in order; `written` keeps what was
+/// published, for the rollback.
+fn write_enabled_changes<'a>(
+    name: &str,
+    changes: &'a [crate::manifest_index_stub::WorkerEnabledChange],
+    written: &mut Vec<&'a crate::manifest_index_stub::WorkerEnabledChange>,
+) -> Result<(), CoreError> {
+    for change in changes {
+        if !change.dir.exists() {
+            tracing::warn!(
+                worker = %name,
+                version = %change.version,
+                "skipping enabled toggle persistence: the version directory is missing"
+            );
+            continue;
+        }
+        crate::deploy::write_enabled_marker(&change.dir, change.enabled)?;
+        written.push(change);
+    }
+    Ok(())
+}
+
+/// Roll the markers back to exactly what was on disk before the operation
+/// (reverse order).
+fn roll_back_enabled_changes(
+    name: &str,
+    written: &[&crate::manifest_index_stub::WorkerEnabledChange],
+) {
+    for change in written.iter().rev() {
+        let rollback = match change.prior {
+            Some(prior) => crate::deploy::write_enabled_marker(&change.dir, prior),
+            None => crate::deploy::remove_enabled_marker(&change.dir),
+        };
+        if let Err(rollback_error) = rollback {
+            tracing::error!(
+                worker = %name,
+                version = %change.version,
+                error = %rollback_error,
+                "failed to roll back the enabled toggle marker"
+            );
+        }
+    }
 }
 
 /// EDG-21: shared persistence for the enable/disable mutation (Admin API
@@ -278,7 +404,9 @@ pub(crate) fn persist_default_version(
 /// gone from disk (a fixture without a real dir, or a removal finishing in
 /// parallel) cannot carry a marker: the toggle stays in memory only and is
 /// logged at `warn`, while a real I/O failure on an existing dir fails the
-/// operation.
+/// operation. Production callers need the applied change set and use
+/// [`persist_worker_enabled_with_changes`]; this shorthand serves the tests.
+#[cfg(test)]
 pub(crate) fn persist_worker_enabled(
     index: &ManifestIndex,
     name: &str,
@@ -303,17 +431,7 @@ pub(crate) fn persist_worker_enabled_with_changes(
     // stale snapshot must never decide the claim set, the state export must
     // not capture a marker mid-write, and an install or delete of any
     // version of this worker must not interleave with the marker swap.
-    let versions = index.worker_version_dirs(name)?;
-    let mut slots: Vec<crate::deploy::WorkerMutationSlot> = Vec::with_capacity(versions.len());
-    for (version, dir) in &versions {
-        let root = dir
-            .parent()
-            .ok_or_else(|| CoreError::new("DEPLOY_INTERNAL", "worker directory has no parent"))?;
-        if held_slot.is_some_and(|held| held.covers(root, name, version)) {
-            continue;
-        }
-        slots.push(claim_worker_mutation_slot(root, name, version)?);
-    }
+    let _slots = claim_all_version_slots(index, name, held_slot)?;
     // Snapshot for the disk half (read lock, released before the writes).
     let plan = index.plan_worker_enabled(name, version, enabled)?;
     let mut ordered = plan.changes.clone();
@@ -325,18 +443,7 @@ pub(crate) fn persist_worker_enabled_with_changes(
     // not moved yet.
     let mut cleared_pointer: Option<(PathBuf, Vec<u8>)> = None;
     let disk_result: Result<(), CoreError> = (|| {
-        for change in &ordered {
-            if !change.dir.exists() {
-                tracing::warn!(
-                    worker = %name,
-                    version = %change.version,
-                    "skipping enabled toggle persistence: the version directory is missing"
-                );
-                continue;
-            }
-            crate::deploy::write_enabled_marker(&change.dir, change.enabled)?;
-            written.push(change);
-        }
+        write_enabled_changes(name, &ordered, &mut written)?;
         if plan.removes_default {
             let path = default_version_path(index, &plan.name, &plan.target_dir)?;
             let previous = match fs::read(&path) {
@@ -385,23 +492,9 @@ pub(crate) fn persist_worker_enabled_with_changes(
         Err(error) => Err(error),
     };
     if let Err(error) = &result {
-        // Roll the markers back to exactly what was on disk before the
-        // operation (reverse order) and restore a cleared pointer; memory
-        // was not touched, so this restores full parity.
-        for change in written.iter().rev() {
-            let rollback = match change.prior {
-                Some(prior) => crate::deploy::write_enabled_marker(&change.dir, prior),
-                None => crate::deploy::remove_enabled_marker(&change.dir),
-            };
-            if let Err(rollback_error) = rollback {
-                tracing::error!(
-                    worker = %name,
-                    version = %change.version,
-                    error = %rollback_error,
-                    "failed to roll back the enabled toggle marker"
-                );
-            }
-        }
+        // Memory was not touched, so rolling the markers back and restoring
+        // a cleared pointer brings full parity.
+        roll_back_enabled_changes(name, &written);
         if let Some((path, previous)) = &cleared_pointer {
             restore_persisted_default_version(path, previous);
         }
@@ -1429,7 +1522,9 @@ mod tests {
         )
         .unwrap();
 
-        let promoted = persist_default_version(&index, "webide", "1.0.0").unwrap();
+        let promoted = persist_default_version(&index, "webide", "1.0.0")
+            .unwrap()
+            .info;
         assert_eq!(promoted.name, "webide");
         assert_eq!(promoted.version, "1.0.0");
 

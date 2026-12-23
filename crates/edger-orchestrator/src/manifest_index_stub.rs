@@ -59,6 +59,55 @@ pub struct WorkerEnabledPlan {
     pub changes: Vec<WorkerEnabledChange>,
     /// The default-version pointer of `name` is dropped by the operation.
     pub removes_default: bool,
+    /// (EDG-98) The version the public unversioned route served right before
+    /// the operation (`None` when nothing resolved).
+    pub default_before: Option<String>,
+}
+
+/// (EDG-98) One indexed version as seen by the retention rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RetentionCandidate<'a> {
+    pub version: &'a str,
+    pub enabled: bool,
+    pub staged: bool,
+    /// `visibility: internal`: a draft that is never the default.
+    pub internal: bool,
+    /// The version carries weight in the routing policy of the app.
+    pub weighted: bool,
+}
+
+/// (EDG-98) The versions a default change `previous -> current` turns off:
+/// every enabled version except the new default, the previous default, the
+/// staged ones, the internal drafts (they are never the default, so no
+/// release replaces them) and the ones that carry weight in the routing
+/// policy. Pure;
+/// sorted by semver (versions that do not parse come first, by text).
+pub fn versions_to_retire(
+    candidates: &[RetentionCandidate<'_>],
+    current: &str,
+    previous: &str,
+) -> Vec<String> {
+    let mut retired: Vec<&str> = candidates
+        .iter()
+        .filter(|candidate| candidate.enabled)
+        .filter(|candidate| !candidate.staged && !candidate.internal && !candidate.weighted)
+        .map(|candidate| candidate.version)
+        .filter(|version| *version != current && *version != previous)
+        .collect();
+    retired.sort_by_cached_key(|version| (semver::Version::parse(version).ok(), *version));
+    retired.into_iter().map(str::to_owned).collect()
+}
+
+/// (EDG-98) The effect of a retention pass, computed without mutating.
+/// `changes` also carries `enabled: true` for a version that stays enabled
+/// in memory while its marker says `enabled=false` (a promote turns a
+/// disabled version on in memory only, and the pointer that kept it alive
+/// across restarts has just moved away).
+#[derive(Clone, Debug)]
+pub(crate) struct VersionRetirementPlan {
+    pub(crate) changes: Vec<WorkerEnabledChange>,
+    /// The versions turned off, sorted by semver.
+    pub(crate) retired: Vec<WorkerRef>,
 }
 
 /// Two enable/disable plans move the same flags the same way (the disk
@@ -100,6 +149,10 @@ pub struct ManifestIndex {
     /// apply never see each other's hook; clones carry an empty hook.
     #[cfg(test)]
     persist_enabled_apply_hook: std::sync::Mutex<Option<PersistApplyHook>>,
+    /// (EDG-98 test hook) one-shot callback run by the retention pass right
+    /// before it claims the mutation slots; same per-instance rule as above.
+    #[cfg(test)]
+    retirement_claim_hook: std::sync::Mutex<Option<PersistApplyHook>>,
 }
 
 impl Clone for ManifestIndex {
@@ -108,6 +161,8 @@ impl Clone for ManifestIndex {
             inner: self.inner.clone(),
             #[cfg(test)]
             persist_enabled_apply_hook: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            retirement_claim_hook: std::sync::Mutex::new(None),
         }
     }
 }
@@ -124,6 +179,8 @@ impl Default for ManifestIndex {
             inner: Arc::new(RwLock::new(ManifestIndexState::default())),
             #[cfg(test)]
             persist_enabled_apply_hook: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            retirement_claim_hook: std::sync::Mutex::new(None),
         }
     }
 }
@@ -143,6 +200,22 @@ impl ManifestIndex {
     #[cfg(test)]
     pub(crate) fn take_persist_worker_enabled_before_apply_hook(&self) -> Option<PersistApplyHook> {
         self.persist_enabled_apply_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_retirement_before_claim_for_test(&self, hook: PersistApplyHook) {
+        *self
+            .retirement_claim_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(hook);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_retirement_before_claim_hook(&self) -> Option<PersistApplyHook> {
+        self.retirement_claim_hook
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take()
@@ -423,6 +496,12 @@ impl ManifestIndex {
             .and_then(|state| resolve_version_locked(&state, name, None).ok())
     }
 
+    /// (EDG-98) The version the public unversioned route serves right now.
+    pub(crate) fn public_default_version(&self, name: &str) -> Option<String> {
+        let state = self.inner.read().ok()?;
+        public_default_locked(&state, name).ok()
+    }
+
     pub fn resolve_public_worker(
         &self,
         name: &str,
@@ -470,22 +549,7 @@ impl ManifestIndex {
                     err
                 }
             })?,
-            None => state
-                .default_versions
-                .get(name)
-                .filter(|version| {
-                    enabled
-                        .iter()
-                        .any(|entry| entry.worker.version == version.as_str())
-                })
-                .cloned()
-                .unwrap_or(resolve_semver(
-                    enabled
-                        .iter()
-                        .map(|entry| entry.worker.version.as_str())
-                        .collect(),
-                    None,
-                )?),
+            None => public_default_locked(&state, name)?,
         };
         enabled
             .iter()
@@ -593,20 +657,12 @@ impl ManifestIndex {
 
     pub fn homepage(&self) -> Option<WorkerRef> {
         let state = self.inner.read().ok()?;
-        state
-            .homepage
-            .as_ref()
-            .filter(|worker| state.worker_ref_is_enabled(worker))
-            .cloned()
+        state.root_worker(state.homepage.as_ref()?)
     }
 
     pub fn shell(&self) -> Option<WorkerRef> {
         let state = self.inner.read().ok()?;
-        state
-            .shell
-            .as_ref()
-            .filter(|worker| state.worker_ref_is_enabled(worker))
-            .cloned()
+        state.root_worker(state.shell.as_ref()?)
     }
 
     pub fn admin_workers(&self) -> Vec<AdminWorkerInfo> {
@@ -1031,7 +1087,113 @@ impl ManifestIndex {
             info: admin_worker_info(&info),
             changes,
             removes_default,
+            default_before: public_default_locked(state, name).ok(),
         })
+    }
+
+    /// (EDG-98) Read-only plan of the retention pass for the default change
+    /// `previous -> current`. `Ok(None)` when `current` is no longer the
+    /// resolved default: a later change owns the decision.
+    pub(crate) fn plan_version_retirement(
+        &self,
+        name: &str,
+        current: &str,
+        previous: &str,
+    ) -> Result<Option<VersionRetirementPlan>, CoreError> {
+        let state = self.inner.read().map_err(|_| lock_err())?;
+        Self::version_retirement_plan_locked(&state, name, current, previous)
+    }
+
+    /// (EDG-98) In-memory half of the retention pass: re-plan under the
+    /// write lock and apply only when the fresh plan still turns off the
+    /// versions the disk half was written for. A mismatch answers
+    /// `DEPLOY_IN_PROGRESS` so the caller rolls the markers back.
+    pub(crate) fn apply_version_retirement(
+        &self,
+        name: &str,
+        current: &str,
+        previous: &str,
+        expected: &VersionRetirementPlan,
+    ) -> Result<(), CoreError> {
+        let mut state = self.inner.write().map_err(|_| lock_err())?;
+        let versions = |plan: &VersionRetirementPlan| -> Vec<String> {
+            plan.retired
+                .iter()
+                .map(|worker| worker.version.clone())
+                .collect()
+        };
+        let fresh = Self::version_retirement_plan_locked(&state, name, current, previous)?;
+        let Some(fresh) = fresh.filter(|fresh| versions(fresh) == versions(expected)) else {
+            return Err(CoreError::new(
+                "DEPLOY_IN_PROGRESS",
+                format!("the version retention of {name} raced with a concurrent mutation"),
+            ));
+        };
+        for entry in state.entries.get_mut(name).into_iter().flatten() {
+            if fresh
+                .retired
+                .iter()
+                .any(|worker| worker.version == entry.worker.version)
+            {
+                entry.worker.config.enabled = false;
+            }
+        }
+        Ok(())
+    }
+
+    fn version_retirement_plan_locked(
+        state: &ManifestIndexState,
+        name: &str,
+        current: &str,
+        previous: &str,
+    ) -> Result<Option<VersionRetirementPlan>, CoreError> {
+        if public_default_locked(state, name).ok().as_deref() != Some(current) {
+            return Ok(None);
+        }
+        let bucket = state.entries.get(name).map(Vec::as_slice).unwrap_or(&[]);
+        let policy = state.routing_policies.get(name);
+        let weighted: HashSet<&str> = policy
+            .iter()
+            .filter_map(|policy| policy.traffic.as_ref())
+            .flat_map(|traffic| &traffic.versions)
+            .map(|version| version.version.as_str())
+            .collect();
+        let candidates: Vec<RetentionCandidate<'_>> = bucket
+            .iter()
+            .map(|entry| RetentionCandidate {
+                version: &entry.worker.version,
+                enabled: entry.worker.config.enabled,
+                staged: entry.staged,
+                internal: entry.worker.config.visibility == WorkerVisibility::Internal,
+                weighted: weighted.contains(entry.worker.version.as_str()),
+            })
+            .collect();
+        let retired: Vec<WorkerRef> = versions_to_retire(&candidates, current, previous)
+            .iter()
+            .filter_map(|version| {
+                bucket
+                    .iter()
+                    .find(|entry| &entry.worker.version == version)
+                    .map(|entry| entry.worker.clone())
+            })
+            .collect();
+        let mut changes = Vec::new();
+        for entry in bucket.iter().filter(|entry| entry.worker.config.enabled) {
+            let retire = retired
+                .iter()
+                .any(|worker| worker.version == entry.worker.version);
+            let prior = crate::deploy::read_enabled_override(&entry.worker.dir)?;
+            if retire || prior == Some(false) {
+                changes.push(WorkerEnabledChange {
+                    version: entry.worker.version.clone(),
+                    dir: entry.worker.dir.clone(),
+                    enabled: !retire,
+                    prior,
+                });
+            }
+        }
+        changes.sort_by(|left, right| left.version.cmp(&right.version));
+        Ok(Some(VersionRetirementPlan { changes, retired }))
     }
 
     pub fn validate_promotion(
@@ -1049,12 +1211,13 @@ impl ManifestIndex {
     }
 
     /// Select the public version served by an unversioned worker route after
-    /// its durable staged marker has been cleared.
+    /// its durable staged marker has been cleared. Also returns the version
+    /// that route resolved to right before, read under the same write lock.
     pub(crate) fn promote_worker(
         &self,
         name: &str,
         version: &str,
-    ) -> Result<AdminWorkerInfo, CoreError> {
+    ) -> Result<(AdminWorkerInfo, Option<String>), CoreError> {
         self.set_default_version(name, version, true)
     }
 
@@ -1065,6 +1228,7 @@ impl ManifestIndex {
         version: &str,
     ) -> Result<AdminWorkerInfo, CoreError> {
         self.set_default_version(name, version, false)
+            .map(|(info, _)| info)
     }
 
     fn set_default_version(
@@ -1072,8 +1236,9 @@ impl ManifestIndex {
         name: &str,
         version: &str,
         clear_staged: bool,
-    ) -> Result<AdminWorkerInfo, CoreError> {
+    ) -> Result<(AdminWorkerInfo, Option<String>), CoreError> {
         let mut state = self.inner.write().map_err(|_| lock_err())?;
+        let previous_default = public_default_locked(&state, name).ok();
         let (info, activated_entry) = {
             let bucket = state
                 .entries
@@ -1106,7 +1271,7 @@ impl ManifestIndex {
         state
             .default_versions
             .insert(name.to_string(), version.to_string());
-        Ok(info)
+        Ok((info, previous_default))
     }
 
     pub fn default_version(&self, name: &str) -> Option<String> {
@@ -1428,6 +1593,24 @@ impl ManifestIndexState {
         })
     }
 
+    /// The registered root worker (`base: /`) while its version is enabled.
+    /// (EDG-98) The registration follows the last inserted version, which
+    /// the retention may have turned off (or which loads disabled after a
+    /// restart): then the public default of the same app answers, as long
+    /// as it declares the root base too.
+    fn root_worker(&self, registered: &WorkerRef) -> Option<WorkerRef> {
+        if self.worker_ref_is_enabled(registered) {
+            return Some(registered.clone());
+        }
+        let served = public_default_locked(self, &registered.name).ok()?;
+        self.entries
+            .get(&registered.name)?
+            .iter()
+            .find(|entry| entry.worker.version == served)
+            .filter(|entry| entry.plugin_base.as_deref() == Some("/"))
+            .map(|entry| entry.worker.clone())
+    }
+
     fn worker_ref_is_enabled(&self, worker: &WorkerRef) -> bool {
         self.entries.get(&worker.name).is_some_and(|entries| {
             entries.iter().any(|entry| {
@@ -1644,6 +1827,34 @@ fn check_routing_policy_eligibility(
         }
     }
     Ok(())
+}
+
+/// The version the public unversioned route serves: among the enabled,
+/// public, non-staged versions, the promoted default when it is one of them,
+/// otherwise the highest semver. An internal draft never counts, whatever
+/// its semver. `resolve_public_worker` and the retention (EDG-98) share it.
+fn public_default_locked(state: &ManifestIndexState, name: &str) -> Result<String, CoreError> {
+    let versions: Vec<&str> = state
+        .entries
+        .get(name)
+        .into_iter()
+        .flatten()
+        .filter(|entry| {
+            entry.worker.config.enabled
+                && !entry.staged
+                && entry.worker.config.visibility == WorkerVisibility::Public
+        })
+        .map(|entry| entry.worker.version.as_str())
+        .collect();
+    let promoted = state
+        .default_versions
+        .get(name)
+        .filter(|version| versions.contains(&version.as_str()))
+        .cloned();
+    // Resolved even with a pointer: a version that does not parse fails the
+    // route either way.
+    let highest = resolve_semver(versions, None)?;
+    Ok(promoted.unwrap_or(highest))
 }
 
 /// The version rule of `resolve_worker(name, version)` reduced to the

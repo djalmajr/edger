@@ -71,7 +71,9 @@ pub use egress_guard::{
 pub use egress_wasm_bridge::{
     assemble_wasm_isolate, assemble_wasm_isolate_with_database, EgressWasmBridge,
 };
-pub use manifest_index_stub::{ManifestEntry, ManifestIndex};
+pub use manifest_index_stub::{
+    versions_to_retire, ManifestEntry, ManifestIndex, RetentionCandidate,
+};
 pub use manifest_loader::{
     clear_persisted_routing_policy, load_manifests_from_dirs, load_manifests_from_roots,
     parse_runtime_worker_dirs, persist_routing_policy,

@@ -266,6 +266,35 @@ session data) can leak the secret by size — mitigate with `Cache-Control:
 no-transform` on those routes, per-request masked tokens, or
 `EDGER_COMPRESSION=off`.
 
+## Version retention
+
+Every enabled version of an app can keep processes alive, so old releases
+would pile up. With `autoDisableOldVersions: true` (the default, mapped to
+`EDGER_AUTO_DISABLE_OLD_VERSIONS=on`), a change of the default version — a
+promote, or an install that becomes the default — leaves enabled only the new
+default and the version that was the default right before it. The other
+enabled versions are disabled the same way as the manual toggle: the choice
+survives a restart, their processes drain in the background, and no file is
+deleted.
+
+- Never disabled by this rule: staged versions, internal drafts
+  (`visibility: internal`), versions with weight in the app's routing policy,
+  and the cPanel (it has its own rule). Installing an internal draft is not a
+  default change.
+- A URL pinned to a disabled version (`/<name>@<version>/`) stops answering.
+  To go back to a disabled version, enable it first and then promote it.
+- The promote and install responses list the disabled versions in `retired`.
+  If the step fails, the promote or install still succeeds, nothing is
+  disabled, and the response carries `retireError` with the error code; the
+  next default change tries again.
+- Each disabled version records a `worker.version_retired` operational event
+  (`info`); a failure records one `warn` event with `outcome: failed`.
+- The rule runs only on a default change, never at boot or on a rescan, so an
+  upgrade alone disables nothing.
+
+Set `autoDisableOldVersions: false` to keep every version enabled. An invalid
+value of the variable logs a warning and falls back to `on`.
+
 ## SSE, WASM guests and the managed database
 
 These features are implemented in PR #179 (EDG-52 to EDG-56) and not yet

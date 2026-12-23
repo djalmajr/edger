@@ -24,6 +24,9 @@ if grep -E 'EDGER_SQLD_|EDGER_SSE_|EDGER_HTTP_DRAIN_MS' "$tmp/default.yaml"; the
   exit 1
 fi
 require 'terminationGracePeriodSeconds: 45' "$tmp/default.yaml"
+require 'EDGER_AUTO_DISABLE_OLD_VERSIONS: "on"' "$tmp/default.yaml"
+render --set autoDisableOldVersions=false >"$tmp/keep-versions.yaml"
+require 'EDGER_AUTO_DISABLE_OLD_VERSIONS: "off"' "$tmp/keep-versions.yaml"
 cat >"$tmp/managed.yaml" <<'YAML'
 appSecrets:
   enabled: true

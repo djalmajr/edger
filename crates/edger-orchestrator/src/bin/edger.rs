@@ -26,6 +26,9 @@
 //! - `EDGER_COMPRESSION_MIN_BYTES` — minimum compressible body size (default 1024)
 //! - `EDGER_COMPRESSION_LEVEL` — `default` (default) | `fastest` | `best` | integer
 //!   (`best` is brotli quality 11 — expensive for dynamic/streaming bodies)
+//! - `EDGER_AUTO_DISABLE_OLD_VERSIONS` — `on` (default) | `off`: when the
+//!   default version of an app changes, keep enabled only the new default and
+//!   the previous one (EDG-98)
 //! - `EDGER_APP_SECRETS_DB` — SQLite do cofre de segredos de app (EDG-38;
 //!   default `<primeiro diretório de workers>/.edger/app-secrets.db`) — o
 //!   valor dos segredos fica cifrado (ChaCha20-Poly1305) com a chave mestra
@@ -358,6 +361,7 @@ async fn main() -> anyhow::Result<()> {
     // EDG-6: data-plane compression settings are read once at boot and
     // mounted by `build_pipeline` (the first `set_compression_config` wins).
     server.set_compression_config(compression_config_from_env());
+    server.set_auto_disable_old_versions(auto_disable_old_versions_from_env());
     if opt_in_flag("EDGER_TENANT_ROUTING_ENABLED")? {
         configure_tenant_identity(&server)?;
         server.enable_tenant_routing();
@@ -770,6 +774,26 @@ fn compression_config_from_env() -> CompressionConfig {
         }
     }
     config
+}
+
+/// Read `EDGER_AUTO_DISABLE_OLD_VERSIONS` (EDG-98): `on` (default) or `off`,
+/// case-insensitive. An invalid value logs a `warn` and keeps the default.
+fn auto_disable_old_versions_from_env() -> bool {
+    let Ok(raw) = std::env::var("EDGER_AUTO_DISABLE_OLD_VERSIONS") else {
+        return true;
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "on" => true,
+        "off" => false,
+        _ => {
+            tracing::warn!(
+                var = "EDGER_AUTO_DISABLE_OLD_VERSIONS",
+                value = %raw,
+                "invalid value (expected on or off); using the default (on)"
+            );
+            true
+        }
+    }
 }
 
 fn start_console_capture(server: &ServerState) -> Option<ConsoleLogSender> {
@@ -1213,6 +1237,27 @@ mod tests {
             }
         );
         clear_compression_envs();
+    }
+
+    // --- EDG-98: version retention env reading ------------------------------
+
+    #[test]
+    fn auto_disable_old_versions_env_defaults_on_and_off_disables() {
+        const VAR: &str = "EDGER_AUTO_DISABLE_OLD_VERSIONS";
+        let _guard = env_lock().lock().unwrap();
+        std::env::remove_var(VAR);
+        assert!(auto_disable_old_versions_from_env());
+        for (raw, expected) in [
+            ("off", false),
+            (" OFF ", false),
+            ("on", true),
+            ("false", true),
+            ("", true),
+        ] {
+            std::env::set_var(VAR, raw);
+            assert_eq!(auto_disable_old_versions_from_env(), expected, "{raw:?}");
+        }
+        std::env::remove_var(VAR);
     }
 
     // --- P1: open mode + senha como credencial (wire_console_open_mode) ---

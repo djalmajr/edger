@@ -1170,7 +1170,10 @@ declare o host. Versões do mesmo nome podem repetir o host; outro nome que
 declare um host já reivindicado recebe `409` `COLLISION` na instalação. Com
 isso, o deploy de uma nova versão é instalá-la com `staged=true`, testá-la em
 `/<nome>@<versão>/` e fazer o `promote`; o rollback é o `promote` da versão
-anterior.
+anterior. Quando a versão padrão muda, o EdgeR deixa habilitadas só a nova e a
+que era a padrão logo antes, e desabilita as demais
+(`EDGER_AUTO_DISABLE_OLD_VERSIONS`, ligada por padrão). Para voltar mais de uma
+versão, habilite a versão desejada antes do `promote`.
 +
 [source,yaml]
 ----
