@@ -2,7 +2,7 @@
 
 use crate::execution::{normalize_fullstack_adapter, ExecutionKind, WASM_FULLSTACK_ADAPTER};
 use crate::manifest::{
-    DenoCacheMode, DurationValue, EgressManifest, SseManifest, WorkerHealthCheckMode,
+    DenoCacheMode, DurationValue, EgressManifest, LogPathMode, SseManifest, WorkerHealthCheckMode,
     WorkerIsolation, WorkerManifest, WorkerVisibility,
 };
 
@@ -11,6 +11,8 @@ use crate::manifest::{
 pub struct WorkerConfig {
     pub enabled: bool,
     pub visibility: WorkerVisibility,
+    /// How dispatch telemetry records the request path (EDG-96).
+    pub log_path: LogPathMode,
     /// Host aliases this version declares for vhost routing (EDG-27),
     /// filtered to the entries the vhost normalization would keep. A worker
     /// whose list holds no routable alias behaves like one without `hosts`.
@@ -765,6 +767,7 @@ pub fn parse_worker_config(manifest: &WorkerManifest) -> WorkerConfig {
     WorkerConfig {
         enabled: manifest.enabled.unwrap_or(true),
         visibility: manifest.visibility,
+        log_path: manifest.log_path,
         hosts: declared_host_aliases(manifest),
         name_route: manifest.name_route,
         worker_dir: None,

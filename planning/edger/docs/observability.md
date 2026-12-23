@@ -38,6 +38,8 @@ Definir uma fronteira local-first para métricas, eventos, erros, console logs e
 
 Campos allowlisted: ID monotônico, timestamp, source, kind, level, identidade, outcome, status, duration, request/trace ID e mensagem sanitizada opcional. Headers arbitrários, bodies, env, secrets, cookies e paths de filesystem são proibidos.
 
+O evento `dispatch` e a linha `edger.dispatch` do log também levam o caminho da requisição, sem a query. Um app cujo caminho carrega segredo (link com token) declara `logPath: redacted` no manifesto (alias `log_path`; o padrão é `full`), e a versão que atendeu a requisição passa a gravar `[redacted]` no lugar do caminho (EDG-96). Método, status, código, mensagem, duração, content-type e console do app não mudam; se o próprio app escrever o caminho no console ou na mensagem de erro, ele continua visível. Há dois limites: com `EDGER_LOG` em `debug` para `edger_orchestrator` ou `tower_http`, o caminho ainda aparece (escolha do operador), e o log de acesso do proxy à frente do EdgeR é outro lugar, que este campo não alcança.
+
 ### Limites
 
 - Store, captura de console, SSE e exporter usam filas bounded.

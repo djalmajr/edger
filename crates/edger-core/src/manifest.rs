@@ -24,6 +24,18 @@ pub enum WorkerVisibility {
     Internal,
 }
 
+/// How dispatch telemetry records the request path of a worker (EDG-96).
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum LogPathMode {
+    /// Record the worker-relative path without its query string.
+    #[default]
+    Full,
+    /// Record a fixed marker instead of the path, for apps whose paths carry
+    /// secrets (links with a token).
+    Redacted,
+}
+
 /// Deno module-cache isolation mode for persistent JS/TS workers.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
@@ -226,6 +238,9 @@ pub struct WorkerManifest {
     pub enabled: Option<bool>,
     #[serde(default)]
     pub visibility: WorkerVisibility,
+    /// Request path in dispatch telemetry (EDG-96): `full` or `redacted`.
+    #[serde(default, alias = "log_path")]
+    pub log_path: LogPathMode,
     pub entrypoint: Option<String>,
     /// Command run once per deployed version before the worker serves (migrations, etc.).
     pub release: Option<String>,
