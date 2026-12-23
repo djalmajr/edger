@@ -152,11 +152,11 @@ once.
 - **Older versions are disabled automatically.** When the default changes (a
   promote, or an install that becomes the default), only the new default and
   the version that was the default right before stay enabled. The others are
-  disabled, not deleted, and their pinned URLs `/<name>@<version>/` stop
-  answering. The response lists them in `retired`; `retireError` means the
+  disabled, not deleted: their pinned URLs `/<name>@<version>/` stop
+  answering, and so does a `base:` path that only a disabled version declares. The response lists them in `retired`; `retireError` means the
   step failed and nothing was disabled, while the promote or install stands.
-  Staged versions, internal drafts and versions with weight in the routing
-  policy are kept.
+  Staged versions, internal drafts, versions bundled in the image and versions
+  with weight in the routing policy are kept.
   The operator can turn this off with `EDGER_AUTO_DISABLE_OLD_VERSIONS=off`.
 - **Rollback.** The previous default is still enabled: promote it. For an
   older, disabled version, first

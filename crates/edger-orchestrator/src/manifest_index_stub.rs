@@ -72,6 +72,9 @@ pub struct RetentionCandidate<'a> {
     pub staged: bool,
     /// `visibility: internal`: a draft that is never the default.
     pub internal: bool,
+    /// Shipped in the image (`CoreBundled`): its directory is read-only there,
+    /// so it carries no marker.
+    pub bundled: bool,
     /// The version carries weight in the routing policy of the app.
     pub weighted: bool,
 }
@@ -79,9 +82,9 @@ pub struct RetentionCandidate<'a> {
 /// (EDG-98) The versions a default change `previous -> current` turns off:
 /// every enabled version except the new default, the previous default, the
 /// staged ones, the internal drafts (they are never the default, so no
-/// release replaces them) and the ones that carry weight in the routing
-/// policy. Pure;
-/// sorted by semver (versions that do not parse come first, by text).
+/// release replaces them), the bundled ones (read-only in the image) and the
+/// ones that carry weight in the routing policy. Pure; sorted by semver
+/// (versions that do not parse come first, by text).
 pub fn versions_to_retire(
     candidates: &[RetentionCandidate<'_>],
     current: &str,
@@ -90,7 +93,8 @@ pub fn versions_to_retire(
     let mut retired: Vec<&str> = candidates
         .iter()
         .filter(|candidate| candidate.enabled)
-        .filter(|candidate| !candidate.staged && !candidate.internal && !candidate.weighted)
+        .filter(|candidate| !candidate.staged && !candidate.internal)
+        .filter(|candidate| !candidate.bundled && !candidate.weighted)
         .map(|candidate| candidate.version)
         .filter(|version| *version != current && *version != previous)
         .collect();
@@ -1165,6 +1169,7 @@ impl ManifestIndex {
                 enabled: entry.worker.config.enabled,
                 staged: entry.staged,
                 internal: entry.worker.config.visibility == WorkerVisibility::Internal,
+                bundled: entry.origin == WorkerOrigin::CoreBundled,
                 weighted: weighted.contains(entry.worker.version.as_str()),
             })
             .collect();
@@ -1178,7 +1183,10 @@ impl ManifestIndex {
             })
             .collect();
         let mut changes = Vec::new();
-        for entry in bucket.iter().filter(|entry| entry.worker.config.enabled) {
+        // A bundled version gets no marker at all, not even the correction.
+        for entry in bucket.iter().filter(|entry| {
+            entry.worker.config.enabled && entry.origin != WorkerOrigin::CoreBundled
+        }) {
             let retire = retired
                 .iter()
                 .any(|worker| worker.version == entry.worker.version);
