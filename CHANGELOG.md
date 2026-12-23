@@ -4,7 +4,7 @@ All notable changes to EdgeR will be documented here.
 
 ## [Unreleased]
 
-- Manifest `logPath: full | redacted` (alias `log_path`, default `full`): with `redacted`, the `dispatch` operational event and the dispatch log line of that worker version record `[redacted]` instead of the request path, for apps whose links carry a token; method, status, error code and message, duration, content-type and the app console are unchanged. Limits: with `EDGER_LOG` at `debug` for `edger_orchestrator` or `tower_http` the path still appears (operator choice), and the access log of the proxy in front of EdgeR is a separate place (EDG-96).
+- Manifest `logPath: full | redacted` (alias `log_path`, default `full`): with `redacted`, the `dispatch` operational event and the dispatch log line of that worker version record `[redacted]` instead of the request path, for apps whose links carry a token; method, status, error code and message, duration, content-type and the app console are unchanged. Limits: with `EDGER_LOG` at `debug` for `edger_orchestrator` or `tower_http` the path still appears (operator choice), the access log of the proxy in front of EdgeR is a separate place, and the cron log lines keep the job path declared in `cron[]` (EDG-96).
 
 - WASM isolates share one process Engine and an eight-module SHA-256 LRU cache, so ephemeral (`ttl: 0`) workers reuse resident compilations while import policy, HTTP grants, secrets, env and guest state remain per execution.
 
