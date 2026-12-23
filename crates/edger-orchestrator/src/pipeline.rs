@@ -9,7 +9,7 @@ use axum::response::IntoResponse;
 use axum::routing::{any, get};
 use axum::{Json, Router};
 use edger_core::{
-    effective_max_body_size_bytes_usize, ApiKeyPrincipal, CoreError, ExecutionKind,
+    effective_max_body_size_bytes_usize, ApiKeyPrincipal, CoreError, ExecutionKind, LogPathMode,
     SerializedRequest, SerializedResponse, WorkerRef, WorkerResponse, INTERNAL_REQUEST_HEADER,
 };
 use edger_worker::{CompletedResponse, WorkerError, WorkerPool};
@@ -995,6 +995,13 @@ async fn dispatch_worker(
     // captured BEFORE the vhost absolutization (EDG-33) so the logged path
     // stays worker-relative.
     let dispatch_path = serialized.uri.split('?').next().unwrap_or("").to_string();
+    // (EDG-96) The only path the dispatch telemetry may record. The mode
+    // comes from the version that serves this request; `dispatch_path` stays
+    // the real value because it also selects the SSE mode.
+    let logged_path = match worker.config.log_path {
+        LogPathMode::Full => dispatch_path.as_str(),
+        LogPathMode::Redacted => crate::operational_log::REDACTED_PATH,
+    };
     // (EDG-33) A request that arrived on the worker's own host (vhost
     // routing) crosses the isolate boundary with the REAL origin: the
     // routed authority — exactly as it arrived, with the port when the
@@ -1073,7 +1080,7 @@ async fn dispatch_worker(
                     dropped_count: None,
                     // (EDG-9) request facts only — never header values.
                     method: Some(request_method.clone()),
-                    path: Some(dispatch_path.clone()),
+                    path: Some(logged_path.to_string()),
                     content_type: None,
                 });
             crate::operational_log::log_dispatch_event(
@@ -1082,7 +1089,7 @@ async fn dispatch_worker(
                 &worker.version,
                 worker.namespace.as_deref().unwrap_or(""),
                 &request_method,
-                &dispatch_path,
+                logged_path,
                 None,
                 &err.code,
                 started.elapsed().as_millis() as u64,
@@ -1163,7 +1170,7 @@ async fn dispatch_worker(
             dropped_count: None,
             // (EDG-9) request facts + response content-type only.
             method: Some(request_method.clone()),
-            path: Some(dispatch_path.clone()),
+            path: Some(logged_path.to_string()),
             content_type: content_type.clone(),
         });
 
@@ -1173,7 +1180,7 @@ async fn dispatch_worker(
         &worker.version,
         worker.namespace.as_deref().unwrap_or(""),
         &request_method,
-        &dispatch_path,
+        logged_path,
         content_type.as_deref(),
         "ok",
         duration_ms,

@@ -43,7 +43,7 @@ pub use error::{CoreError, IsolationError};
 pub use execution::{normalize_fullstack_adapter, ExecutionKind, SUPPORTED_FULLSTACK_ADAPTERS};
 pub use isolate::{Isolate, TerminationOutcome, TerminationReport};
 pub use manifest::{
-    CronJob, DenoCacheMode, DurationValue, EgressManifest, WorkerHealthCheck,
+    CronJob, DenoCacheMode, DurationValue, EgressManifest, LogPathMode, WorkerHealthCheck,
     WorkerHealthCheckMode, WorkerIsolation, WorkerManifest, WorkerVisibility, WorkerWarmup,
 };
 pub use principal::{
