@@ -215,23 +215,30 @@ async fn wait_live(state: &OrchestratorState, name: &str, expected: &[&str]) {
     assert_eq!(live(state, name), expected);
 }
 
-// Every bucket of up to 4 versions, every combination of enabled, staged,
-// weighted and internal, every (current, previous) pair.
+// Every bucket of up to 4 versions, each one on or off and with no protection,
+// with exactly one of them or with all, for every (current, previous) pair.
 #[test]
 fn the_retired_set_keeps_the_two_defaults_and_the_protected_versions() {
     const VERSIONS: [&str; 4] = ["1.9.0", "1.10.0", "2.0.0-rc.1", "2.0.0"];
+    const ALL: usize = 5;
+    const STATES: usize = 2 * (ALL + 1);
     let mut cases = 0u32;
     for count in 1..=VERSIONS.len() {
-        for bits in 0u32..(1 << (4 * count)) {
+        for combination in 0..STATES.pow(count as u32) {
             // Reversed: the output order must not come from the input order.
             let candidates: Vec<RetentionCandidate<'_>> = (0..count)
                 .rev()
-                .map(|slot| RetentionCandidate {
-                    version: VERSIONS[slot],
-                    enabled: bits >> (4 * slot) & 1 == 1,
-                    staged: bits >> (4 * slot + 1) & 1 == 1,
-                    weighted: bits >> (4 * slot + 2) & 1 == 1,
-                    internal: bits >> (4 * slot + 3) & 1 == 1,
+                .map(|slot| {
+                    let state = combination / STATES.pow(slot as u32) % STATES;
+                    let protection = state / 2;
+                    RetentionCandidate {
+                        version: VERSIONS[slot],
+                        enabled: state % 2 == 1,
+                        staged: protection == 1 || protection == ALL,
+                        weighted: protection == 2 || protection == ALL,
+                        internal: protection == 3 || protection == ALL,
+                        bundled: protection == 4 || protection == ALL,
+                    }
                 })
                 .collect();
             for current in &VERSIONS[..count] {
@@ -243,7 +250,11 @@ fn the_retired_set_keeps_the_two_defaults_and_the_protected_versions() {
                         let leaves = retired.iter().any(|version| version == candidate.version);
                         if candidate.version == *current || candidate.version == *previous {
                             assert!(!leaves, "a default left: {}", context());
-                        } else if candidate.staged || candidate.weighted || candidate.internal {
+                        } else if candidate.staged
+                            || candidate.weighted
+                            || candidate.internal
+                            || candidate.bundled
+                        {
                             assert!(!leaves, "a protected version left: {}", context());
                         } else {
                             assert_eq!(leaves, candidate.enabled, "{}", context());
@@ -263,7 +274,7 @@ fn the_retired_set_keeps_the_two_defaults_and_the_protected_versions() {
             }
         }
     }
-    assert_eq!(cases, 16 + 4 * 256 + 9 * 4096 + 16 * 65536);
+    assert_eq!(cases, 12 + 4 * 144 + 9 * 1728 + 16 * 20736);
 }
 
 // [E1] [E7] [E8] [identity]
@@ -561,6 +572,88 @@ async fn the_cpanel_is_left_to_its_own_rule() {
     assert!(retired_events(&state).is_empty());
 }
 
+/// The core app of the image: `1.0.0` bundled, later versions in the overlay.
+fn bundled_webide(root: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+    let (bundled, overlay) = (root.join("bundled"), root.join("overlay"));
+    write_version(&bundled, "webide", "1.0.0", "");
+    fs::create_dir_all(&overlay).unwrap();
+    (bundled, overlay)
+}
+
+// The bundled version is read-only in the image: it stays enabled and gets no
+// marker, and the versions of the overlay follow the rule around it, whether
+// it is neither default, the default, or the previous one.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_read_only_bundled_version_is_kept_and_does_not_fail_the_retention() {
+    use std::os::unix::fs::PermissionsExt;
+    struct Restore(std::path::PathBuf);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+        }
+    }
+    let root = tempfile::tempdir().unwrap();
+    let (bundled, overlay) = bundled_webide(root.path());
+    let shipped = dir_of(&bundled, "webide", "1.0.0");
+    let _restore = Restore(shipped.clone());
+    fs::set_permissions(&shipped, fs::Permissions::from_mode(0o555)).unwrap();
+    let load =
+        || load_manifests_from_roots(std::slice::from_ref(&bundled), Some(&overlay), &[]).unwrap();
+    let (state, app) = state_with(load(), None);
+
+    let installs: [(&str, Value, &[&str]); 3] = [
+        ("2.0.0", json!([]), &["1.0.0", "2.0.0"]),
+        ("3.0.0", json!([]), &["1.0.0", "2.0.0", "3.0.0"]),
+        ("4.0.0", json!(["2.0.0"]), &["1.0.0", "3.0.0", "4.0.0"]),
+    ];
+    for (version, retired, expected) in installs {
+        let json = install(&app, "webide", version, "").await;
+        assert_eq!(json["retired"], retired, "{version}");
+        assert!(json.get("retireError").is_none(), "{json}");
+        assert_eq!(enabled(&state.index, "webide"), set(expected));
+    }
+    // The bundled version as the default, then as the previous default.
+    let promotes: [(&str, Value, &[&str]); 2] = [
+        ("1.0.0", json!(["3.0.0"]), &["1.0.0", "4.0.0"]),
+        ("3.0.0", json!(["4.0.0"]), &["1.0.0", "3.0.0"]),
+    ];
+    for (version, retired, expected) in promotes {
+        let json = promote(&app, "webide", version).await;
+        assert_eq!(json["retired"], retired, "{version}");
+        assert!(json.get("retireError").is_none(), "{json}");
+        assert_eq!(enabled(&state.index, "webide"), set(expected));
+    }
+    assert_eq!(marker(&bundled, "webide", "1.0.0"), None);
+    assert_eq!(enabled(&load(), "webide"), set(&["1.0.0", "3.0.0"]));
+}
+
+// The retention writes nothing in a bundled version, not even the correction
+// of a marker that contradicts the promoted state.
+#[tokio::test]
+async fn the_marker_of_a_bundled_version_is_never_rewritten() {
+    let root = tempfile::tempdir().unwrap();
+    let (bundled, overlay) = bundled_webide(root.path());
+    fs::write(
+        dir_of(&bundled, "webide", "1.0.0").join(".edger-enabled"),
+        "enabled=false\n",
+    )
+    .unwrap();
+    for version in ["2.0.0", "3.0.0"] {
+        write_version(&overlay, "webide", version, "");
+    }
+    let index =
+        load_manifests_from_roots(std::slice::from_ref(&bundled), Some(&overlay), &[]).unwrap();
+    let (state, app) = state_with(index, None);
+    let json = promote(&app, "webide", "1.0.0").await;
+    assert_eq!(json["retired"], json!(["2.0.0"]));
+    assert_eq!(enabled(&state.index, "webide"), set(&["1.0.0", "3.0.0"]));
+    assert_eq!(
+        marker(&bundled, "webide", "1.0.0").as_deref(),
+        Some("enabled=false\n")
+    );
+}
+
 // [E6] A marker that cannot be written: everything goes back, the promote
 // stands, and the failure is visible.
 #[cfg(unix)]
@@ -747,5 +840,22 @@ async fn a_root_app_keeps_its_homepage_when_the_registered_version_is_disabled()
     for index in [state.index.clone(), load(root.path())] {
         assert_eq!(index.homepage().unwrap().version, "2.0.0");
         assert_eq!(index.shell().unwrap().version, "2.0.0");
+    }
+}
+
+// Only a version that declares `base: /` may answer `/`: when the retention
+// disables the one that did, the current default does not inherit the root.
+#[tokio::test]
+async fn the_homepage_does_not_fall_to_a_version_without_the_root_base() {
+    let root = tempfile::tempdir().unwrap();
+    write_version(root.path(), "home", "1.0.0", "base: /\n");
+    let (state, app) = app_with(root.path(), "home", &["2.0.0", "3.0.0"]);
+    // Control: while it is enabled, 1.0.0 answers the root.
+    assert_eq!(state.index.homepage().unwrap().version, "1.0.0");
+    let json = promote(&app, "home", "2.0.0").await;
+    assert_eq!(json["retired"], json!(["1.0.0"]));
+    for index in [state.index.clone(), load(root.path())] {
+        assert!(index.homepage().is_none());
+        assert!(index.shell().is_none());
     }
 }

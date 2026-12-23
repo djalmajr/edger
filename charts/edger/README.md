@@ -278,10 +278,11 @@ survives a restart, their processes drain in the background, and no file is
 deleted.
 
 - Never disabled by this rule: staged versions, internal drafts
-  (`visibility: internal`), versions with weight in the app's routing policy,
-  and the cPanel (it has its own rule). Installing an internal draft is not a
+  (`visibility: internal`), versions bundled in the image, versions with
+  weight in the app's routing policy, and the cPanel (it has its own rule). Installing an internal draft is not a
   default change.
-- A URL pinned to a disabled version (`/<name>@<version>/`) stops answering.
+- A URL pinned to a disabled version (`/<name>@<version>/`) stops answering,
+  and so does a `base:` path that only a disabled version declares.
   To go back to a disabled version, enable it first and then promote it.
 - The promote and install responses list the disabled versions in `retired`.
   If the step fails, the promote or install still succeeds, nothing is

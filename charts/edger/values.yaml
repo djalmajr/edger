@@ -124,8 +124,9 @@ compression:
 # When the default version of an app changes (promote, or an install that
 # becomes the default), keep enabled only the new default and the previous
 # one; the older versions are disabled (never deleted) and release their
-# processes. Staged versions, internal drafts, versions with weight in the
-# routing policy and the cPanel are left alone. false keeps every version enabled.
+# processes. Staged versions, internal drafts, versions bundled in the image,
+# versions with weight in the routing policy and the cPanel are left alone.
+# A `base:` path that only a disabled version declares stops answering. false keeps every version enabled.
 autoDisableOldVersions: true
 
 otel:
