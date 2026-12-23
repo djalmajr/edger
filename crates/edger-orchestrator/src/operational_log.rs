@@ -3,6 +3,10 @@
 use axum::http::StatusCode;
 use edger_core::CoreError;
 
+/// Recorded instead of the request path when the worker manifest declares
+/// `logPath: redacted` (EDG-96).
+pub const REDACTED_PATH: &str = "[redacted]";
+
 pub fn log_operational_error(
     surface: &str,
     request_id: Option<&str>,
