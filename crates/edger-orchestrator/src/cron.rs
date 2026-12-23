@@ -1530,11 +1530,8 @@ async fn dispatch_cron_request(
         .map_err(|err| CoreError::new("CRON_REQUEST_INVALID", err.to_string()))?;
 
     let started = tokio::time::Instant::now();
-    let response = app
-        .clone()
-        .oneshot(request)
-        .await
-        .map_err(|err| CoreError::new("CRON_DISPATCH_ERROR", err.to_string()))?;
+    // The router is infallible: a failed dispatch is a response status.
+    let Ok(response) = app.clone().oneshot(request).await;
     let duration_ms = started.elapsed().as_millis() as u64;
 
     tracing::info!(
