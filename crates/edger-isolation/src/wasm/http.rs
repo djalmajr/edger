@@ -479,7 +479,7 @@ mod tests {
 
     /// One fresh engine, a simple linker that wraps the REAL `fetch_http`
     /// (capturing the deadline) and a `Store<()>`: the local engine/store
-    /// never touch the handler's global admission semaphore. (wasmtime 49:
+    /// never touch the handler's global admission semaphore. (wasmtime 50:
     /// async support is unconditional — the old `async_support(true)`
     /// Config flag is a deprecated no-op here — and a module with an async
     /// host import instantiates only through `instantiate_async`.)
