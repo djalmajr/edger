@@ -4,23 +4,16 @@ All notable changes to EdgeR will be documented here.
 
 ## [Unreleased]
 
-- `wasmtime` and `wasmtime-wasi` 49.0.5 -> 50.0.5, `serde_json` 1.0.157, `url` 2.5.9, `rustix` 1.1.6 and `zip` 9.0.5 for the RustSec advisories published between October and December 2026 (the 49 line got no fix for the December ones); `serde` 1.0.230 and `pin-project-lite` 0.2.19 replace yanked releases. `chrono` is unmaintained with no safe upgrade (RUSTSEC-2026-0543): the exception is recorded in `deny.toml` until it is replaced (EDG-99, EDG-100).
-
-- When the default version of an app changes (promote, or an install that becomes the default), EdgeR now keeps enabled only the new default and the version that was the default right before; the other enabled versions are disabled durably and release their processes. **On by default**: a URL pinned to a disabled version (`/<name>@<version>/`) stops answering until that version is enabled again. Staged versions, internal drafts, versions with weight in the routing policy and the cPanel are never disabled by this rule, no file is deleted, and it does not run at boot or on a rescan. The promote and install responses gain `retired` (and `retireError` when the step fails, without failing the operation), with a `worker.version_retired` operational event. `EDGER_AUTO_DISABLE_OLD_VERSIONS=off` (chart `autoDisableOldVersions: false`) turns it off. An app with `base: /` whose registered version is disabled now answers `/` with its public default version (EDG-98).
-
-- When the default version of an app changes (promote, or an install that becomes the default), EdgeR now keeps enabled only the new default and the version that was the default right before; the other enabled versions are disabled durably and release their processes. **On by default**: a URL pinned to a disabled version (`/<name>@<version>/`) and a `base:` path that only a disabled version declares stop answering until that version is enabled again. Staged versions, internal drafts, versions bundled in the image, versions with weight in the routing policy and the cPanel are never disabled by this rule, no file is deleted, and it does not run at boot or on a rescan. The promote and install responses gain `retired` (and `retireError` when the step fails, without failing the operation), with a `worker.version_retired` operational event. `EDGER_AUTO_DISABLE_OLD_VERSIONS=off` (chart `autoDisableOldVersions: false`) turns it off. An app with `base: /` whose registered version is disabled now answers `/` with its public default version (EDG-98).
-
-- Manifest `logPath: full | redacted` (alias `log_path`, default `full`): with `redacted`, the `dispatch` operational event and the dispatch log line of that worker version record `[redacted]` instead of the request path, for apps whose links carry a token; method, status, error code and message, duration, content-type and the app console are unchanged. Limits: with `EDGER_LOG` at `debug` for `edger_orchestrator` or `tower_http` the path still appears (operator choice), and the access log of the proxy in front of EdgeR is a separate place (EDG-96).
-
-- Manifest `logPath: full | redacted` (alias `log_path`, default `full`): with `redacted`, the `dispatch` operational event and the dispatch log line of that worker version record `[redacted]` instead of the request path, for apps whose links carry a token; method, status, error code and message, duration, content-type and the app console are unchanged. Limits: with `EDGER_LOG` at `debug` for `edger_orchestrator` or `tower_http` the path still appears (operator choice), the access log of the proxy in front of EdgeR is a separate place, and the cron log lines keep the job path declared in `cron[]` (EDG-96).
-
 - WASM isolates share one process Engine and an eight-module SHA-256 LRU cache, so ephemeral (`ttl: 0`) workers reuse resident compilations while import policy, HTTP grants, secrets, env and guest state remain per execution.
 
 - Managed database backups use HTTP/1.0 with a bounded lexical completion check and aggregate SQLD fragments into byte-bounded 1 MiB messages and use `max(256 MiB, 4 × app quota)` from the ledger; size and deadline failures return static `SQLD_BACKUP_TOO_LARGE` (507) and `SQLD_BACKUP_TIMEOUT` (504). Failures before publication preserve prior copies; a deadline observed after successful `finish()` can return timeout after publishing the complete copy and running retention. Existing cancellation, deadlines, atomic publication and retention remain.
 
 - The emergency `EDGER_JS_RUNTIME=bridge` fallback refuses workers declaring `sse:` before guest execution with `SSE_RUNTIME_UNSUPPORTED` (HTTP 500 `WORKER_ERROR`), without subscribing, publishing or changing the broker; workers without `sse:`, persistent Deno and WASM are unchanged.
 
-Toward 0.3.2. Release candidates: `v0.3.2-rc.32` (disable releases worker
+Toward 0.3.2. Release candidates: `v0.3.2-rc.33` (dependency security
+updates with `wasmtime` 50.0.5, version retention on a default change, on
+by default, and per-app request path redaction in the log);
+`v0.3.2-rc.32` (disable releases worker
 processes and respects live enabled state, bundled SQLite 3.54.1 security
 patch); `v0.3.2-rc.31` (Go/WASM HTTP runtime and
 WASM fullstack, managed SQLD database per app with fast quota-bound
@@ -1055,6 +1048,16 @@ zero-downtime host switch, 21/21 probes 200 across four promotes).
   `OTEL_*` variables. Upstream change kept: the OTLP exporters now retry a
   failed export up to 3 times with backoff (off the request path, in the
   batch processor).
+
+## [0.3.2-rc.33]
+
+- `wasmtime` and `wasmtime-wasi` 49.0.5 -> 50.0.5, `serde_json` 1.0.157, `url` 2.5.9, `rustix` 1.1.6 and `zip` 9.0.5 for the RustSec advisories published between October and December 2026 (the 49 line got no fix for the December ones); `serde` 1.0.230 and `pin-project-lite` 0.2.19 replace yanked releases. `chrono` is unmaintained with no safe upgrade (RUSTSEC-2026-0543): the exception is recorded in `deny.toml` until it is replaced (EDG-99, EDG-100).
+
+- When the default version of an app changes (promote, or an install that becomes the default), EdgeR now keeps enabled only the new default and the version that was the default right before; the other enabled versions are disabled durably and release their processes. **On by default**: a URL pinned to a disabled version (`/<name>@<version>/`) and a `base:` path that only a disabled version declares stop answering until that version is enabled again. Staged versions, internal drafts, versions bundled in the image, versions with weight in the routing policy and the cPanel are never disabled by this rule, no file is deleted, and it does not run at boot or on a rescan. The promote and install responses gain `retired` (and `retireError` when the step fails, without failing the operation), with a `worker.version_retired` operational event. `EDGER_AUTO_DISABLE_OLD_VERSIONS=off` (chart `autoDisableOldVersions: false`) turns it off. An app with `base: /` whose registered version is disabled now answers `/` with its public default version (EDG-98).
+
+- Manifest `logPath: full | redacted` (alias `log_path`, default `full`): with `redacted`, the `dispatch` operational event and the dispatch log line of that worker version record `[redacted]` instead of the request path, for apps whose links carry a token; method, status, error code and message, duration, content-type and the app console are unchanged. Limits: with `EDGER_LOG` at `debug` for `edger_orchestrator` or `tower_http` the path still appears (operator choice), the access log of the proxy in front of EdgeR is a separate place, and the cron log lines keep the job path declared in `cron[]` (EDG-96).
+
+- Production `sqld` manifest: `LIBSQL_DISABLE_METRICS=true` and a 2 GiB memory limit. Without a reader of its `/metrics`, sqld v0.24.32 keeps every statement sample in memory (EDG-97).
 
 ## [0.3.2-rc.32]
 
