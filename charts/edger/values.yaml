@@ -121,6 +121,13 @@ compression:
   minBytes: 1024
   level: default
 
+# When the default version of an app changes (promote, or an install that
+# becomes the default), keep enabled only the new default and the previous
+# one; the older versions are disabled (never deleted) and release their
+# processes. Staged versions, internal drafts, versions with weight in the
+# routing policy and the cPanel are left alone. false keeps every version enabled.
+autoDisableOldVersions: true
+
 otel:
   enabled: false
   endpoint: ""

@@ -47,6 +47,13 @@ questions:
     show_if: "userWorkers.persistence.enabled=true&&userWorkers.persistence.existingClaim="
     group: Runtime
 
+  - variable: autoDisableOldVersions
+    label: Disable Old Versions Automatically
+    description: When the default version of an app changes, keep only the new default and the previous one enabled. Older versions are disabled, never deleted, and release their processes.
+    type: boolean
+    default: true
+    group: Runtime
+
   - variable: cron.enabled
     label: Enable Cron Jobs
     description: Enables manifest cron[] jobs through EDGER_CRON_ENABLED.

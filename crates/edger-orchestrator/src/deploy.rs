@@ -539,6 +539,12 @@ pub struct InstalledWorker {
     pub default_version: String,
     pub revision: String,
     pub staged: bool,
+    /// (EDG-98) The versions this install turned off because the default
+    /// changed, sorted by semver.
+    pub retired: Vec<String>,
+    /// (EDG-98) Error code when that retention failed (the install stands).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retire_error: Option<String>,
 }
 
 #[derive(Debug)]
@@ -921,6 +927,8 @@ pub fn install_worker_from_zip(
             default_version: String::new(),
             revision,
             staged,
+            retired: Vec::new(),
+            retire_error: None,
         },
         replacement,
         _slot: slot,

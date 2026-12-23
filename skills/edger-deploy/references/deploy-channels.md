@@ -48,13 +48,14 @@ curl -sS -X POST "$EDGER_URL/api/admin/workers/install" \
   `force`).
 - **Responses:** `201` for a new version, `200` for a replacement. The JSON
   body carries `name`, `version`, `url` (`/my-spa`), `kind`, `origin`,
-  `revision` (save it for a later `force`) and `staged`.
+  `revision` (save it for a later `force`), `staged` and `retired` (the older
+  versions this install disabled, see "Versions, staged and promote").
 
 With `hosts:` in the manifest, the domain follows the version the name serves,
 so a new release goes in without taking the domain offline: install it with
 `staged=true`, test it under `/<name>@<version>/`, then `promote` it — the
 host switches to the promoted version. Rollback is promoting the previous
-version.
+version, which stays enabled; to go back further, enable that version first.
 
 ## MCP HTTP (`$EDGER_URL/api/mcp`)
 
@@ -148,6 +149,20 @@ once.
 - **Promote.** `POST $EDGER_URL/api/admin/workers/<name>/promote?version=X`
   (MCP: `edger.promote_worker` with `name` and `version`). Only existing
   public versions are eligible.
+- **Older versions are disabled automatically.** When the default changes (a
+  promote, or an install that becomes the default), only the new default and
+  the version that was the default right before stay enabled. The others are
+  disabled, not deleted, and their pinned URLs `/<name>@<version>/` stop
+  answering. The response lists them in `retired`; `retireError` means the
+  step failed and nothing was disabled, while the promote or install stands.
+  Staged versions, internal drafts and versions with weight in the routing
+  policy are kept.
+  The operator can turn this off with `EDGER_AUTO_DISABLE_OLD_VERSIONS=off`.
+- **Rollback.** The previous default is still enabled: promote it. For an
+  older, disabled version, first
+  `POST $EDGER_URL/api/admin/workers/<name>/enable?version=X`
+  (`workers:toggle`; MCP: `edger.enable_worker`), check
+  `/<name>@X/`, then promote it.
 - **What answers `/<name>/` (unversioned URL):** the promoted version, if it
   is still an enabled public non-staged version; otherwise the highest semver
   among enabled public non-staged versions (the literal `latest` wins only

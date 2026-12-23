@@ -64,6 +64,8 @@ struct ServerStateInner {
     /// Data-plane compression settings (EDG-6). Set once before
     /// `build_pipeline` (first call wins); read at pipeline assembly.
     compression_config: std::sync::OnceLock<CompressionConfig>,
+    /// (EDG-98) Turn off older versions when the default changes.
+    auto_disable_old_versions: std::sync::OnceLock<bool>,
     /// Compression byte counters (EDG-6): shared by the pipeline layers and
     /// rendered by `/metrics`.
     compression_metrics: CompressionMetrics,
@@ -113,6 +115,7 @@ impl ServerState {
                 http_metrics: HttpMetrics::default(),
                 tenant_routing_metrics: TenantRoutingMetrics::default(),
                 compression_config: std::sync::OnceLock::new(),
+                auto_disable_old_versions: std::sync::OnceLock::new(),
                 compression_metrics: CompressionMetrics::default(),
                 operational_events: crate::observability::OperationalStore::default(),
                 worker_errors: crate::worker_errors::WorkerErrorLog::default(),
@@ -306,6 +309,21 @@ impl ServerState {
             .get()
             .copied()
             .unwrap_or_default()
+    }
+
+    /// (EDG-98) Set whether a default-version change turns off the older
+    /// versions of the app. Set once at boot; the first call wins.
+    pub fn set_auto_disable_old_versions(&self, enabled: bool) {
+        let _ = self.inner.auto_disable_old_versions.set(enabled);
+    }
+
+    /// (EDG-98) On unless `set_auto_disable_old_versions(false)` was called.
+    pub fn auto_disable_old_versions(&self) -> bool {
+        self.inner
+            .auto_disable_old_versions
+            .get()
+            .copied()
+            .unwrap_or(true)
     }
 
     pub fn compression_metrics(&self) -> CompressionMetrics {

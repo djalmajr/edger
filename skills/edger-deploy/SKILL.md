@@ -52,6 +52,11 @@ behind a prefix-stripping proxy it ends with that prefix, for example
 6. **Update.** Public versions are immutable: bump `version`, repackage,
    install the new version. Zero-downtime: install with `staged=true`, then
    `POST $EDGER_URL/api/admin/workers/<name>/promote?version=<new>`.
+   A default change leaves enabled only the new default and the previous one
+   (`retired` in the response lists what was disabled). To go back to a
+   disabled version, enable it first:
+   `POST $EDGER_URL/api/admin/workers/<name>/enable?version=<old>`, then
+   promote it.
 
 ## JS/TS worker entrypoints
 
