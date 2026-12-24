@@ -604,6 +604,10 @@ impl tracing::field::Visit for FieldCapture {
     }
 }
 
+/// Tests that start without the root key log the same warning to the shared
+/// sink, so they take turns.
+static NO_ROOT_KEY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Install the capture subscriber once per process and hand out the shared
 /// buffer. Every test filters on its own worker name / request id, so the
 /// shared buffer is safe.
@@ -1314,6 +1318,7 @@ async fn dispatch_log_reports_unresolved_version_when_the_worker_is_gone() {
 /// internal header) and the missing-root-key warning fires exactly once.
 #[tokio::test]
 async fn no_root_key_dispatches_without_auth_headers_and_warns_once() {
+    let _turn = NO_ROOT_KEY.lock().await;
     tokio::time::pause();
     let sink = capture_sink();
     let root = tempfile::tempdir().unwrap();
@@ -2832,6 +2837,7 @@ async fn admin_cron_jobs(app: &Router, root_key: &str) -> (StatusCode, serde_jso
 /// dispatch — started AND with the root Bearer configured.
 #[tokio::test]
 async fn missing_root_reports_disabled() {
+    let _turn = NO_ROOT_KEY.lock().await;
     tokio::time::pause();
     let root = tempfile::tempdir().unwrap();
     let mut index = ManifestIndex::new();
