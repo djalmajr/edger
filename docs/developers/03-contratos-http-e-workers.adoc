@@ -299,6 +299,9 @@ worker fora do escopo da key responde `404` com `NOT_FOUND`.
   versão de origem `user` aceita, pública ou interna; core responde `403`.
   Uma entrada na raiz do zip com o nome do marcador `.edger-enabled` (ou dos
   seus temporários) é ignorada — o toggle é estado do operador (EDG-21).
+  Na raiz da versão, o manifesto enviado precisa manter o `name` e a
+  `version` do app (`400 MANIFEST_IDENTITY_CHANGED`) e não pode declarar host
+  de outro app (`409 COLLISION`), também para a root key (EDG-107).
   Responde a listagem atualizada e a nova `revision`; o worker é reciclado
   antes da resposta. Permission `files:write`.
 
@@ -312,7 +315,11 @@ worker fora do escopo da key responde `404` com `NOT_FOUND`.
   path: raiz (`.`), o arquivo reservado `.edger-revision` e o marcador
   reservado `.edger-enabled` (EDG-21) são recusados,
   `..` ou saída da pasta responde `FORBIDDEN` no item e path inexistente
-  responde `NOT_FOUND`; symlink é removido como link, nunca o destino. A
+  responde `NOT_FOUND`; symlink é removido como link, nunca o destino. Se o
+  estado final da chamada mudar o `name` ou a `version` do app, cada path que
+  leva `manifest.yaml`, `manifest.yml` ou `package.json` responde
+  `MANIFEST_IDENTITY_CHANGED` e fica no lugar, em qualquer ordem e também para a
+  root key; os demais seguem o contrato (EDG-107). A
   revisão avança e o worker é reciclado só quando pelo menos um item foi
   apagado. Permission `files:delete`.
 

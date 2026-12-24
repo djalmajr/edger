@@ -267,6 +267,45 @@ As regras moram em `claimable_host_aliases` e `claimable_base`, no
 `ManifestIndex`: todo caminho que indexa um manifesto obtém delas os hosts e a
 `base` da versão. A proteção não depende do ingress.
 
+==== Apps do core e identidade do app
+
+Só root altera `cpanel` e `webide`. Install (também staged e draft), upload e
+exclusão de arquivos, promote, enable, disable, delete, recycle, segredos, banco
+gerenciado e política de roteamento respondem `403` `CORE_REQUIRES_ROOT` a
+qualquer outra credencial, por HTTP e por MCP, antes de gravar. Isso inclui a key
+com todas as permissões e o usuário do console com papel `admin`. Ler, invocar e
+rodar o health check continuam dependendo só das permissions. O rescan também:
+ele não recebe nome de app e apenas relê o que já está no disco.
+
+A regra é `require_core_root`. A camada `guard_core_apps`, no router do Admin
+API, aplica essa regra a toda rota de escrita com o app em `{name}`, antes do
+handler. O install, que só conhece o nome depois de abrir o pacote, e a política
+de roteamento, que o recebe na query, chamam a mesma função.
+
+O upload de arquivos na raiz da versão não troca a identidade do app:
+
+* O `name` e a `version` precisam continuar iguais aos indexados, senão a
+  resposta é `400` `MANIFEST_IDENTITY_CHANGED`. A comparação completa o manifesto
+  como a carga faz: `package.json`, nome do diretório e versão `latest`. O
+  `package.json` só conta onde a carga o usa.
+* Todo manifesto do ZIP é verificado, inclusive o `manifest.yml` ao lado de um
+  `manifest.yaml`.
+* Host registrado por outro app responde `409` `COLLISION`, como no install.
+* A recusa vale também para a root key e acontece antes de qualquer escrita na
+  versão. O manifesto que não interpreta é gravado e recusado pela próxima carga.
+
+* A exclusão de arquivos é julgada pelo estado que a chamada inteira deixa. Se
+  ele mudar o nome ou a versão, os arquivos de identidade ficam no lugar, com
+  `MANIFEST_IDENTITY_CHANGED` por path, e os demais são apagados.
+* O install compara o nome com o que a próxima carga daria ao pacote no diretório
+  de destino. O pacote sem `name` que passaria a usar o nome do diretório é
+  recusado antes de ser movido.
+
+O upload, a exclusão e o install usam a mesma função de identidade da carga. As
+checagens rodam na própria chamada, com o slot de mutação da versão. Uma edição
+feita direto no disco não passa por elas, e o host é comparado com os que estão
+indexados naquele momento.
+
 ==== Isolamento JS/TS
 
 O runtime JS/TS padrão usa um processo Deno persistente por worker, com módulo

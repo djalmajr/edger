@@ -15,11 +15,12 @@ use edger_core::{
 use edger_worker::{WorkerError, WorkerPool};
 use serde::Serialize;
 
-use crate::manifest_index_stub::ManifestIndex;
+use crate::manifest_index_stub::{is_core_app, require_core_root, ManifestIndex};
 use crate::manifest_loader::{
     clear_persisted_default_version, load_worker_manifest_with_name_fallback,
-    read_persisted_routing_policies, reload_persisted_default_versions_except,
-    reload_routing_policies_for_rescan, scan_worker_manifests,
+    read_persisted_routing_policies, refuse_unstable_identity,
+    reload_persisted_default_versions_except, reload_routing_policies_for_rescan,
+    scan_worker_manifests,
 };
 use crate::observability::{
     OperationalEventInput, OperationalEventLevel, OperationalEventSource, OperationalStore,
@@ -623,13 +624,15 @@ pub fn install_worker_from_zip(
         .is_some_and(|release| !release.trim().is_empty());
     // EDG-103: same reason to read it here; it is only raised below, after the
     // key scope.
-    let inspected_origin = if is_core_name(&inspected_manifest.name) {
+    let inspected_origin = if is_core_app(&inspected_manifest.name) {
         WorkerOrigin::CoreOverlay
     } else {
         WorkerOrigin::User
     };
     let reserved_claims_check = index.refuse_reserved_claims(&inspected_manifest, inspected_origin);
     let inspected_worker = create_worker_ref(inspected_package_dir, inspected_manifest)?;
+    // EDG-107: before the key scope, so a core app always gets this answer.
+    require_core_root(principal, &inspected_worker.name)?;
     // Escopo por worker da key, ANTES de qualquer efeito no root de install:
     // o nome definitivo só existe depois de inspecionar o manifest do ZIP.
     if !edger_core::principal_can_access_worker(principal, &inspected_worker.name) {
@@ -653,7 +656,7 @@ pub fn install_worker_from_zip(
     // root and staged installs included, and before any write to the install
     // root.
     reserved_claims_check?;
-    let core = is_core_name(&inspected_worker.name);
+    let core = is_core_app(&inspected_worker.name);
     let root = install_root(index, core)?;
     let staging = tempfile::Builder::new()
         .prefix(".edger-install-")
@@ -853,6 +856,7 @@ pub fn install_worker_from_zip(
                 "replacement target is outside the configured worker root",
             ));
         }
+        refuse_unstable_identity(&package_dir, &target, &worker.name, &worker.version)?;
         let mut previous_manifest =
             load_worker_manifest_with_name_fallback(&target, Some(&worker.name))?;
         previous_manifest.enabled = Some(existing.config.enabled);
@@ -897,6 +901,7 @@ pub fn install_worker_from_zip(
         target
     } else {
         let target = target_dir(&root, &worker.name, &worker.version)?;
+        refuse_unstable_identity(&package_dir, &target, &worker.name, &worker.version)?;
         fs::rename(&package_dir, &target)
             .map_err(|err| deploy_io(format!("failed to move package into place: {err}")))?;
         // EDG-21: mesmo motivo do ramo de replace acima — o marcador do
@@ -1871,10 +1876,6 @@ fn install_root(index: &ManifestIndex, core: bool) -> Result<PathBuf, CoreError>
         .map_err(|err| deploy_io(format!("worker root unavailable: {err}")))?;
     root.canonicalize()
         .map_err(|err| deploy_io(format!("worker root unavailable: {err}")))
-}
-
-fn is_core_name(name: &str) -> bool {
-    matches!(name, "cpanel" | "webide")
 }
 
 pub(crate) fn extract_zip(

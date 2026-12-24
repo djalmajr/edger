@@ -71,6 +71,21 @@ export function can(principal: Principal, permission: string): boolean {
   return permissions.includes("*") || permissions.includes(permission);
 }
 
+export const CORE_APP_NAMES: ReadonlySet<string> = new Set(["cpanel", "webide"]);
+
+// Mirror of the server rule for the apps that ship with EdgeR: only root
+// changes them, whatever the permissions or the role of the principal.
+export function canChangeApp(
+  principal: Principal,
+  permission: string,
+  name: string,
+): boolean {
+  return (
+    can(principal, permission) &&
+    (principal.isRoot === true || !CORE_APP_NAMES.has(name))
+  );
+}
+
 export function canManageKeys(principal: Principal): boolean {
   return can(principal, "keys:manage");
 }

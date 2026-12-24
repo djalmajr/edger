@@ -81,6 +81,9 @@ A JS/TS worker directory needs `index.{ts,js,mjs}` compatible with one of:
 | 404 | `NOT_FOUND` | Unknown name/version, or delete/promote/enable/disable on a worker the key's scope hides | Check `GET $EDGER_URL/api/admin/workers`; out-of-scope workers 404 (hidden) on those operations, not 403 |
 | 403 | `FORBIDDEN` | Key lacks the permission, or install of a worker outside the key's `workers` / `namespaces` scope | Grant the matching permission — `workers:install`, `workers:promote`, `workers:toggle` (enable/disable), `workers:delete`, or `files:read` / `files:write` / `files:delete` for the file routes — or use a key whose scope covers the worker name |
 | 403 | `HOST_RESERVED` | `hosts:` in the manifest lists a host the operator reserved (`EDGER_RESERVED_HOSTS`); the root key is refused too | Remove that host from `hosts:`, or ask the operator which host the app should use |
+| 403 | `CORE_REQUIRES_ROOT` | Any write on `cpanel` or `webide` with a credential that is not root (an `admin` console user included) | Use another app name; only the operator, with the root credential, publishes the core apps |
+| 400 | `MANIFEST_IDENTITY_CHANGED` | A files upload whose manifest (or the `package.json` that completes it) changes the `name` or the `version`; also per path in the 200 body of a files delete, and on install of a package without `name` that would load under the directory name | Keep both as installed and declare them in `manifest.yaml`; to publish another version, install a new package |
+| 409 | `COLLISION` on a files upload | `hosts:` in the uploaded manifest lists a host of another app | Remove that host from `hosts:` |
 | 401 | `UNAUTHORIZED` | Missing or invalid credential | Send `Authorization: Bearer $EDGER_API_KEY` |
 
 ## SPA blank page or wrong asset paths behind a prefix?

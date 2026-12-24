@@ -1525,22 +1525,198 @@ fn complete_manifest(
     name_fallback: Option<&str>,
 ) -> Result<WorkerManifest, CoreError> {
     let package = read_package_json(worker_dir)?;
-    if manifest.name.is_empty() {
-        manifest.name = package
-            .as_ref()
-            .and_then(|package| package.name.clone())
-            .or_else(|| name_fallback.map(str::to_owned))
-            .unwrap_or_else(|| dir_name(worker_dir));
-    }
-    if manifest.version.is_none() {
-        manifest.version = package.as_ref().and_then(|package| package.version.clone());
-    }
+    complete_identity(worker_dir, &mut manifest, package.as_ref(), name_fallback);
     if manifest.entrypoint.is_none() {
         manifest.entrypoint = package
             .and_then(|package| package.module.or(package.main))
             .or_else(|| infer_entrypoint(worker_dir));
     }
     Ok(manifest)
+}
+
+/// The name and the version a manifest leaves out come from `package.json`;
+/// a name found in neither is `name_fallback` or the directory name.
+fn complete_identity(
+    worker_dir: &Path,
+    manifest: &mut WorkerManifest,
+    package: Option<&PackageJson>,
+    name_fallback: Option<&str>,
+) {
+    if manifest.name.is_empty() {
+        manifest.name = package
+            .and_then(|package| package.name.clone())
+            .or_else(|| name_fallback.map(str::to_owned))
+            .unwrap_or_else(|| dir_name(worker_dir));
+    }
+    if manifest.version.is_none() {
+        manifest.version = package.and_then(|package| package.version.clone());
+    }
+}
+
+/// (EDG-107) Refuse a files upload to the version root that would make the
+/// next load give the directory another name or version than the indexed one.
+/// `staging` holds the extracted upload, `uploaded` every root manifest of it
+/// that parses.
+///
+/// Every uploaded manifest is checked, not only the one the loader picks
+/// first: the other one takes over when the first is deleted. An uploaded
+/// `package.json` is checked where the loader uses it, that is, for what the
+/// manifest in effect leaves out. What does not parse is left for the index
+/// load, which refuses it.
+pub(crate) fn refuse_identity_change(
+    worker_dir: &Path,
+    staging: &Path,
+    mut uploaded: Vec<WorkerManifest>,
+    name: &str,
+    version: &str,
+) -> Result<(), CoreError> {
+    let package_uploaded = staging.join("package.json").is_file();
+    if package_uploaded {
+        let in_effect = MANIFEST_CANDIDATES
+            .iter()
+            .flat_map(|candidate| [staging.join(candidate), worker_dir.join(candidate)])
+            .find(|path| path.is_file());
+        match in_effect {
+            // Already in `uploaded`, or it does not parse.
+            Some(path) if path.starts_with(staging) => {}
+            Some(path) => uploaded.extend(fs::read_to_string(path).ok().and_then(|text| {
+                serde_saphyr::from_str_with_options(&text, manifest_yaml_options()).ok()
+            })),
+            None => uploaded.push(WorkerManifest::default()),
+        }
+    }
+    let package = read_package_json(if package_uploaded {
+        staging
+    } else {
+        worker_dir
+    });
+    for mut manifest in uploaded {
+        match &package {
+            Ok(package) => {
+                complete_identity(worker_dir, &mut manifest, package.as_ref(), None);
+            }
+            // The load fails on this package.json; only what the manifest
+            // itself declares can be compared.
+            Err(_) => {
+                if manifest.name.is_empty() {
+                    manifest.name = name.to_owned();
+                }
+                manifest.version.get_or_insert_with(|| version.to_owned());
+            }
+        }
+        refuse_other_identity(&identity_of(worker_dir, manifest), name, version)?;
+    }
+    Ok(())
+}
+
+/// The name and the version the index gives a completed manifest. Built from
+/// the identity alone, so that another invalid field does not hide it.
+fn identity_of(worker_dir: &Path, manifest: WorkerManifest) -> (String, String) {
+    let identity = WorkerManifest {
+        name: manifest.name.clone(),
+        version: manifest.version,
+        ..Default::default()
+    };
+    edger_core::create_worker_ref(worker_dir.to_path_buf(), identity)
+        .map(|worker| (worker.name, worker.version))
+        .unwrap_or_else(|_| (manifest.name, String::new()))
+}
+
+fn refuse_other_identity(
+    loaded: &(String, String),
+    name: &str,
+    version: &str,
+) -> Result<(), CoreError> {
+    if (loaded.0.as_str(), loaded.1.as_str()) == (name, version) {
+        return Ok(());
+    }
+    Err(CoreError::new(
+        "MANIFEST_IDENTITY_CHANGED",
+        format!(
+            "the files would change the name or the version of {name}@{version} (it would load as {:?}, version {:?}); install a new package instead",
+            loaded.0, loaded.1
+        ),
+    ))
+}
+
+/// The files the load takes the identity of a directory from.
+fn identity_files(files: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+    MANIFEST_CANDIDATES
+        .iter()
+        .chain(&["package.json"])
+        .map(|name| files.join(name))
+}
+
+/// The identity the load would give `files` placed at `worker_dir`, without
+/// the files `removed` answers for. `None` when they do not parse, which the
+/// load refuses.
+fn loaded_identity(
+    files: &Path,
+    worker_dir: &Path,
+    removed: impl Fn(&Path) -> bool,
+) -> Option<(String, String)> {
+    let present = |name: &str| {
+        let path = files.join(name);
+        (path.is_file() && !removed(&path)).then_some(path)
+    };
+    let mut manifest = match MANIFEST_CANDIDATES.iter().find_map(|name| present(name)) {
+        Some(path) => {
+            let text = fs::read_to_string(path).ok()?;
+            serde_saphyr::from_str_with_options(&text, manifest_yaml_options()).ok()?
+        }
+        None => WorkerManifest::default(),
+    };
+    let package = match present("package.json") {
+        Some(_) => read_package_json(files).ok()?,
+        None => None,
+    };
+    complete_identity(worker_dir, &mut manifest, package.as_ref(), None);
+    Some(identity_of(worker_dir, manifest))
+}
+
+/// (EDG-107) Refuse a package that the next load would not name as the
+/// install does, once it is moved to `target`.
+pub(crate) fn refuse_unstable_identity(
+    package_dir: &Path,
+    target: &Path,
+    name: &str,
+    version: &str,
+) -> Result<(), CoreError> {
+    match loaded_identity(package_dir, target, |_| false) {
+        Some(loaded) => refuse_other_identity(&loaded, name, version),
+        None => Ok(()),
+    }
+}
+
+/// (EDG-107) Judge a files delete by the state it leaves: when removing all of
+/// `targets` would make the next load give the directory another name or
+/// version, returns the error for the targets that hold a file of the identity
+/// (`holds_identity`). `files` is the canonical version directory and
+/// `worker_dir` the indexed path of it, whose name is the last fallback.
+pub(crate) fn identity_removal_error(
+    files: &Path,
+    worker_dir: &Path,
+    targets: &[PathBuf],
+    name: &str,
+    version: &str,
+) -> Option<CoreError> {
+    let removed = |path: &Path| targets.iter().any(|target| removes(target, path));
+    let after = loaded_identity(files, worker_dir, removed)?;
+    if loaded_identity(files, worker_dir, |_| false).as_ref() == Some(&after) {
+        return None;
+    }
+    refuse_other_identity(&after, name, version).err()
+}
+
+/// Whether removing `target` removes a file the identity comes from.
+pub(crate) fn holds_identity(files: &Path, target: &Path) -> bool {
+    identity_files(files).any(|path| path.is_file() && removes(target, &path))
+}
+
+/// `target` is `path`, a directory above it, or what the link `path` points at.
+fn removes(target: &Path, path: &Path) -> bool {
+    path.starts_with(target)
+        || fs::canonicalize(path).is_ok_and(|resolved| resolved.starts_with(target))
 }
 
 fn load_package_json_manifest(

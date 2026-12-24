@@ -37,7 +37,8 @@ for a deploy and are documented in
 
 - **Reserved names.** `cpanel` and `webide` are core apps: a user worker with
   those names, or with a `base:` at or below `/cpanel` or `/webide`, is
-  rejected with `CORE_NAME_RESERVED`.
+  rejected with `CORE_NAME_RESERVED`. A package with one of those names is a
+  version of the core app, and only root installs it (`CORE_REQUIRES_ROOT`).
 - **Reserved paths.** `/health` and `/ready` (exact), `/api` and `/api/*`, and
   `/.well-known*` are runtime routes on hosts without an owner. A worker named
   `api` or `health` is installed but unreachable at those paths on such hosts.

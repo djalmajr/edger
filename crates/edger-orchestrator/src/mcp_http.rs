@@ -674,7 +674,7 @@ async fn admin_dispatch(
         .body(body.unwrap_or_else(Body::empty))
         .map_err(|err| ToolError::bad_request(format!("invalid tool request: {err}")))?;
 
-    let router = admin_api::router().with_state(state.clone());
+    let router = admin_api::router(state.clone()).with_state(state.clone());
     router.oneshot(request).await.map_err(|_| ToolError {
         message: "admin dispatch failed".into(),
         status: Some(StatusCode::INTERNAL_SERVER_ERROR),

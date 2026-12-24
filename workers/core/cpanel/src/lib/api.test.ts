@@ -4,6 +4,7 @@ import {
   adminLogout,
   ApiError,
   can,
+  canChangeApp,
   changeMyPassword,
   clearSession,
   compareSemver,
@@ -112,6 +113,22 @@ describe("can", () => {
     expect(can({ permissions }, "files:write")).toBe(false);
     expect(can({ permissions: [] }, "files:read")).toBe(false);
     expect(can({}, "files:read")).toBe(false);
+  });
+});
+
+describe("canChangeApp", () => {
+  const admin = { permissions: ["*"], role: "admin" };
+  it("keeps the core apps to root", () => {
+    for (const name of ["cpanel", "webide"]) {
+      expect(canChangeApp(admin, "workers:toggle", name)).toBe(false);
+      expect(canChangeApp({ isRoot: true }, "workers:toggle", name)).toBe(true);
+    }
+  });
+  it("follows the permission for every other app", () => {
+    expect(canChangeApp(admin, "workers:toggle", "cpanel-x")).toBe(true);
+    expect(canChangeApp({ permissions: [] }, "workers:toggle", "site")).toBe(
+      false,
+    );
   });
 });
 

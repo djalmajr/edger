@@ -911,12 +911,12 @@ fn a_directory_that_cannot_be_loaded_is_left_out_of_the_boot() {
     assert_eq!(error.code, "VALIDATION_ERROR");
 }
 
-// [A5] [hostile] A files upload can rewrite the manifest of an app with a name
-// the next index load refuses. Only that app is left out, and it does not take
-// the place of the app whose `name@version` it copied, although its directory
-// comes first in path order.
+// [A5] [hostile] The manifest of an app on disk has a name the next index load
+// refuses (a files upload no longer writes one, EDG-107). Only that app is left
+// out, and it does not take the place of the app whose `name@version` it
+// copied, although its directory comes first in path order.
 #[tokio::test]
-async fn an_uploaded_manifest_with_a_refused_identity_leaves_out_only_its_app() {
+async fn an_edited_manifest_with_a_refused_identity_leaves_out_only_its_app() {
     // The first install of an app uses `<name>`, the next ones
     // `<name>@<version>`.
     for (name, code, victim_dir) in [
@@ -934,35 +934,11 @@ async fn an_uploaded_manifest_with_a_refused_identity_leaves_out_only_its_app() 
             &victim,
         )
         .unwrap();
-        let running = boot(root.path()).await;
-
-        let mut package = std::io::Cursor::new(Vec::new());
-        let mut writer = zip::ZipWriter::new(&mut package);
-        writer
-            .start_file("manifest.yaml", zip::write::SimpleFileOptions::default())
-            .unwrap();
-        std::io::Write::write_all(
-            &mut writer,
-            format!("name: {name}\nversion: 1.0.0\nentrypoint: index.ts\nkind: fetch\n").as_bytes(),
+        fs::write(
+            edited.join("manifest.yaml"),
+            format!("name: {name}\nversion: 1.0.0\nentrypoint: index.ts\nkind: fetch\n"),
         )
         .unwrap();
-        writer.finish().unwrap();
-        let response = running
-            .app
-            .clone()
-            .oneshot(
-                Request::post("/api/admin/workers/aaa/files?version=1.0.0")
-                    .header("authorization", format!("Bearer {ROOT_KEY}"))
-                    .header("content-type", "application/zip")
-                    .body(Body::from(package.into_inner()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK, "{name}");
-        assert!(fs::read_to_string(edited.join("manifest.yaml"))
-            .unwrap()
-            .contains(name));
 
         let roots = [root.path().to_path_buf()];
         let strict = load_manifests_from_roots(&[], None, &roots).unwrap_err();
