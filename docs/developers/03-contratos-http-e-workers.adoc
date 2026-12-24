@@ -301,7 +301,9 @@ worker fora do escopo da key responde `404` com `NOT_FOUND`.
   seus temporários) é ignorada — o toggle é estado do operador (EDG-21).
   Na raiz da versão, o manifesto enviado precisa manter o `name` e a
   `version` do app (`400 MANIFEST_IDENTITY_CHANGED`) e não pode declarar host
-  de outro app (`409 COLLISION`), também para a root key (EDG-107).
+  de outro app (`409 COLLISION`), também para a root key (EDG-107). O upload que
+  deixaria `manifest.yaml` e `manifest.yml` juntos responde
+  `400 DEPLOY_INVALID_PACKAGE` (EDG-109).
   Responde a listagem atualizada e a nova `revision`; o worker é reciclado
   antes da resposta. Permission `files:write`.
 
@@ -319,7 +321,9 @@ worker fora do escopo da key responde `404` com `NOT_FOUND`.
   estado final da chamada mudar o `name` ou a `version` do app, cada path que
   leva `manifest.yaml`, `manifest.yml` ou `package.json` responde
   `MANIFEST_IDENTITY_CHANGED` e fica no lugar, em qualquer ordem e também para a
-  root key; os demais seguem o contrato (EDG-107). A
+  root key; os demais seguem o contrato (EDG-107). O mesmo vale, com o código da
+  regra, quando o manifesto que passaria a valer declara o que o app não pode
+  declarar (EDG-109). A
   revisão avança e o worker é reciclado só quando pelo menos um item foi
   apagado. Permission `files:delete`.
 

@@ -36,10 +36,10 @@ use crate::deploy::{
     install_worker_from_zip, rollback_install, run_worker_release_with_events,
     MAX_DEPLOY_PACKAGE_BYTES,
 };
-use crate::manifest_index_stub::{is_core_app, require_core_root};
+use crate::manifest_index_stub::{is_core_app, require_core_root, ManifestOwner};
 use crate::manifest_loader::{
-    clear_persisted_routing_policy, holds_identity, identity_removal_error, manifest_yaml_options,
-    persist_routing_policy, refuse_identity_change,
+    clear_persisted_routing_policy, holds_identity, is_root_manifest_name, manifest_yaml_options,
+    persist_routing_policy, refuse_upload_claims, removal_error,
 };
 use crate::manifest_loader::{
     persist_default_version, persist_version_retirement, persist_worker_enabled_with_changes,
@@ -3201,15 +3201,6 @@ fn resolve_within(base: &std::path::Path, sub_path: &str) -> Result<std::path::P
 // manifest.
 const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 
-/// EDG-24 (G2/G3): the version-root manifest names, compared by Unicode
-/// case folding (see `deploy::fold_reserved_name`) — on case-insensitive
-/// filesystems `MANIFEST.YAML` and the long-s alias `manife\u{17F}t.yaml`
-/// ARE the version-root manifest.
-fn is_root_manifest_name(name: &str) -> bool {
-    let folded = crate::deploy::fold_reserved_name(name);
-    folded == "manifest.yaml" || folded == "manifest.yml"
-}
-
 /// EDG-24 (emenda 3): the extra defense for non-root uploads. A root entry
 /// whose FOLDED name is a manifest name but whose original name is not
 /// exactly `manifest.yaml`/`manifest.yml` in ASCII (a Unicode alias such as
@@ -3245,17 +3236,6 @@ fn uploaded_zip_has_unicode_manifest_alias(zip_bytes: &[u8]) -> Result<bool, Cor
         }
     }
     Ok(false)
-}
-
-fn uploaded_manifest_declares_release(zip_bytes: &[u8]) -> Result<bool, CoreError> {
-    // F2: any candidate counts — the refusal never clears, whatever comes
-    // after in the archive.
-    Ok(uploaded_root_manifests(zip_bytes)?.iter().any(|manifest| {
-        manifest
-            .release
-            .as_deref()
-            .is_some_and(|release| !release.trim().is_empty())
-    }))
 }
 
 /// Every version-root manifest of an uploaded zip that parses, read under the
@@ -3331,6 +3311,19 @@ fn uploaded_root_manifests(zip_bytes: &[u8]) -> Result<Vec<WorkerManifest>, Core
     Ok(manifests)
 }
 
+fn files_owner<'a>(
+    principal: &'a ApiKeyPrincipal,
+    worker: &'a AdminWorkerInfo,
+) -> ManifestOwner<'a> {
+    ManifestOwner {
+        principal,
+        origin: worker.origin,
+        name: &worker.name,
+        version: &worker.version,
+        advice: "install a new package instead",
+    }
+}
+
 fn write_worker_files(
     state: &OrchestratorState,
     principal: &ApiKeyPrincipal,
@@ -3375,10 +3368,6 @@ fn write_worker_files(
     // link segment by the split, EDG-40, so nothing else reaches base) get
     // the root guards. A path with a missing segment is never the root.
     let at_version_root = existing.as_os_str().is_empty() && missing.as_os_str().is_empty();
-    // EDG-24: the `release` command runs outside the Deno sandbox — only
-    // root may declare it, so a non-root upload that writes the version-
-    // root manifest with a non-empty `release` is refused before any file
-    // is written.
     if !principal.is_root && at_version_root {
         // EDG-24 (emenda 3): a Unicode alias of the manifest name is
         // refused on its own — even without `release` — so it is never
@@ -3389,13 +3378,11 @@ fn write_worker_files(
                 "only root may declare a release command",
             ));
         }
-        if uploaded_manifest_declares_release(zip_bytes)? {
-            return Err(CoreError::new(
-                "RELEASE_REQUIRES_ROOT",
-                "only root may declare a release command",
-            ));
-        }
     }
+    // Read under the manifest limits before the archive is extracted.
+    let manifests = at_version_root
+        .then(|| uploaded_root_manifests(zip_bytes))
+        .transpose()?;
     // EDG-21/EDG-24: uma extração na raiz da versão (por qualquer grafia)
     // nunca escreve os marcadores reservados (estado de operador/EdgeR) —
     // um upload não pode substituí-los; em subcaminhos o nome é arquivo
@@ -3405,29 +3392,16 @@ fn write_worker_files(
     // (mesmo filesystem, para o rename); uma recusa aqui só apaga o staging.
     let staging = upload_temp_dir(mutation_root)?;
     let entries = extract_zip_entries(zip_bytes, staging.path(), at_version_root)?;
-    if at_version_root {
-        let manifests = uploaded_root_manifests(zip_bytes)?;
-        // EDG-107: the name and the version of an installed app come only
-        // from an install, whoever sends the upload.
-        refuse_identity_change(
+    // EDG-24/EDG-103/EDG-109: before any write to the version, whoever sends the
+    // upload.
+    if let Some(manifests) = manifests {
+        refuse_upload_claims(
+            &state.index,
+            &files_owner(principal, &worker),
             std::path::Path::new(&worker.source),
             staging.path(),
-            manifests.clone(),
-            &worker.name,
-            &worker.version,
+            &manifests,
         )?;
-        for manifest in &manifests {
-            // EDG-103: a version-root manifest that claims a console path or
-            // a reserved host is refused before any write, whoever sends it.
-            // A manifest that lands some other way loses the claim at the
-            // next index load.
-            state
-                .index
-                .refuse_reserved_claims(manifest, worker.origin)?;
-            state
-                .index
-                .refuse_hosts_of_other_apps(&worker.name, manifest)?;
-        }
     }
     // Fase 2: as entradas vão para a versão na ordem do zip, com rollback.
     let backup = upload_temp_dir(mutation_root)?;
@@ -4283,24 +4257,24 @@ fn delete_worker_file_paths(
                 .filter(|target| *target != base)
         })
         .collect();
-    let identity_error = identity_removal_error(
+    let claims_error = removal_error(
+        &state.index,
+        &files_owner(principal, &worker),
         &base,
         std::path::Path::new(&worker.source),
         &targets.iter().flatten().cloned().collect::<Vec<_>>(),
-        &worker.name,
-        &worker.version,
     );
     let refused: Vec<bool> = targets
         .iter()
         .map(|target| {
-            identity_error.is_some()
+            claims_error.is_some()
                 && target
                     .as_ref()
                     .is_some_and(|target| holds_identity(&base, target))
         })
         .collect();
     for (path, refused) in requested.paths.iter().zip(refused) {
-        let removal = match &identity_error {
+        let removal = match &claims_error {
             Some(error) if refused => Err(error.clone()),
             _ => delete_within(&base, path.trim_matches('/')),
         };
@@ -5090,9 +5064,15 @@ mod api_key_auth_tests {
 #[cfg(test)]
 mod upload_release_gate_tests {
     use super::is_root_manifest_name;
-    use super::uploaded_manifest_declares_release;
     use super::uploaded_zip_has_unicode_manifest_alias;
+    use crate::manifest_index_stub::declares_release;
     use std::io::Write;
+
+    fn uploaded_manifest_declares_release(bytes: &[u8]) -> Result<bool, edger_core::CoreError> {
+        Ok(super::uploaded_root_manifests(bytes)?
+            .iter()
+            .any(declares_release))
+    }
 
     fn zip(files: &[(&str, &str)]) -> Vec<u8> {
         let mut cursor = std::io::Cursor::new(Vec::new());

@@ -8,7 +8,9 @@ tipos.
 ==== WorkerManifest
 
 `WorkerManifest` representa o arquivo humano `manifest.yaml` /
-`manifest.yml`. Quando não há manifest, o loader tenta `package.json` e depois
+`manifest.yml`. A raiz da versão tem um só: o install e o upload que deixariam
+os dois respondem `400` `DEPLOY_INVALID_PACKAGE`, e a versão que já está no disco
+com os dois carrega o `manifest.yaml`. Quando não há manifest, o loader tenta `package.json` e depois
 entrypoints convencionais na ordem `index.html`, `index.ts`, `index.js`,
 `index.mjs`, `index.wasm`, `index.wat`.
 

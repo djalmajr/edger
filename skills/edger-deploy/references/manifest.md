@@ -1,7 +1,8 @@
 # manifest.yaml reference
 
 `manifest.yaml` (or `manifest.yml`) at the root of the worker directory or zip.
-When no manifest file exists, the loader falls back to `package.json`, then to
+Keep only one of them: a package or a files upload that leaves both at the root
+is refused with `DEPLOY_INVALID_PACKAGE`. When no manifest file exists, the loader falls back to `package.json`, then to
 the conventional entrypoints `index.html`, `index.ts`, `index.js`,
 `index.mjs`, `index.wasm`, `index.wat`.
 
@@ -46,7 +47,12 @@ for a deploy and are documented in
 - **Name fallback order.** `name` in the manifest, then `name` in
   `package.json`, then the `x-edger-package-name` header, then the
   top-level folder of the zip. If none yields a name, install fails with
-  `DEPLOY_INVALID_PACKAGE`.
+  `DEPLOY_INVALID_PACKAGE`. Declare `name` in one of the two files: the header
+  and the folder only name the install, and the next start uses the name of the
+  directory on disk. When the two differ, the install is refused with
+  `MANIFEST_IDENTITY_CHANGED`. That happens from the second version on (its
+  directory is `<name>@<version>`) and when the folder name has characters that
+  the disk name replaces (`My App` becomes `My-App`).
 - **Version fallback.** `version` in the manifest, then `version` in
   `package.json`, then the literal `latest`.
 - **Disk sanitization.** The on-disk name keeps only `[A-Za-z0-9._-]`

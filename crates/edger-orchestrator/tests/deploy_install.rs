@@ -1889,9 +1889,12 @@ async fn release_only_in_the_second_uploaded_manifest_is_refused() {
             clean
         );
         assert!(!dir.join("manifest.yml").exists());
-        // Control: the same upload without `release` goes through.
-        let (status, _, text) = upload(clean).await;
-        assert_eq!(status, StatusCode::OK, "unexpected body: {text}");
+        // Control: without `release`, what is left to refuse is the second
+        // manifest itself (EDG-109).
+        let (status, denied, text) = upload(clean).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "unexpected body: {text}");
+        assert_eq!(denied["code"], "DEPLOY_INVALID_PACKAGE");
+        assert!(!dir.join("manifest.yml").exists());
     }
 }
 

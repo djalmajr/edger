@@ -314,7 +314,7 @@ impl ManifestIndex {
     /// anything; whatever is already on disk is indexed without the claim
     /// instead (`claimable_base`, `claimable_host_aliases`). An alias that
     /// does not normalize is left for the index validation.
-    pub(crate) fn refuse_reserved_claims(
+    fn refuse_reserved_claims(
         &self,
         manifest: &WorkerManifest,
         origin: WorkerOrigin,
@@ -343,10 +343,34 @@ impl ManifestIndex {
         }
     }
 
+    /// (EDG-109) The single rule for what a version-root manifest may claim:
+    /// the identity of the app it belongs to, no console path and no reserved
+    /// host, no host of another app, and a `release` command only from root.
+    /// Install, files upload and files delete apply it to every manifest they
+    /// bring or put in effect. `identity` is the one the load would give it.
+    pub(crate) fn refuse_manifest_claims(
+        &self,
+        owner: &ManifestOwner,
+        manifest: &WorkerManifest,
+        identity: &(String, String),
+    ) -> Result<(), CoreError> {
+        // EDG-24: the command runs outside the Deno sandbox, as a subprocess
+        // of the EdgeR process.
+        if declares_release(manifest) && !owner.principal.is_root {
+            return Err(CoreError::new(
+                "RELEASE_REQUIRES_ROOT",
+                "only root may declare a release command",
+            ));
+        }
+        owner.refuse_other_identity(identity)?;
+        self.refuse_reserved_claims(manifest, owner.origin)?;
+        self.refuse_hosts_of_other_apps(owner.name, manifest)
+    }
+
     /// (EDG-107) Refuse a manifest of the app `name` that declares a host
     /// registered by another app, with the rule of the index insertion. An
     /// alias that does not normalize is left for the index validation.
-    pub(crate) fn refuse_hosts_of_other_apps(
+    fn refuse_hosts_of_other_apps(
         &self,
         name: &str,
         manifest: &WorkerManifest,
@@ -1965,6 +1989,41 @@ fn routing_unavailable() -> CoreError {
 #[cfg(test)]
 fn poison_manifest_index_lock(index: &ManifestIndex) {
     index.poison_lock_for_test();
+}
+
+/// The app a version directory belongs to, and who changes its files.
+pub(crate) struct ManifestOwner<'a> {
+    pub(crate) principal: &'a ApiKeyPrincipal,
+    pub(crate) origin: WorkerOrigin,
+    pub(crate) name: &'a str,
+    pub(crate) version: &'a str,
+    /// What to do when the identity would change; ends the message.
+    pub(crate) advice: &'static str,
+}
+
+impl ManifestOwner<'_> {
+    pub(crate) fn refuse_other_identity(
+        &self,
+        (name, version): &(String, String),
+    ) -> Result<(), CoreError> {
+        if (name.as_str(), version.as_str()) == (self.name, self.version) {
+            return Ok(());
+        }
+        Err(CoreError::new(
+            "MANIFEST_IDENTITY_CHANGED",
+            format!(
+                "the files would not keep the name and the version of {}@{} (it would load as {name:?}, version {version:?}); {}",
+                self.name, self.version, self.advice
+            ),
+        ))
+    }
+}
+
+pub(crate) fn declares_release(manifest: &WorkerManifest) -> bool {
+    manifest
+        .release
+        .as_deref()
+        .is_some_and(|release| !release.trim().is_empty())
 }
 
 /// The apps that ship with EdgeR.
