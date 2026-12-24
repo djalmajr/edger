@@ -357,7 +357,8 @@ mod bridge {
     use super::*;
     use edger_isolation::deno::DenoCliRunner;
 
-    /// The fake executable answers the bridge protocol and leaves a mark.
+    /// The fake executable leaves a mark, reads the request to the end (the
+    /// bridge writes it to a pipe) and answers the bridge protocol.
     #[test]
     fn the_bridge_starts_no_process() {
         let lab = lab();
@@ -366,7 +367,7 @@ mod bridge {
         fs::write(
             &fake,
             format!(
-                "#!/bin/sh\necho x >> '{}'\nprintf '__EDGER_RESPONSE__{{\"status\":200,\"headers\":[],\"body\":null}}\\n'\n",
+                "#!/bin/sh\necho x >> '{}'\ncat > /dev/null\nprintf '__EDGER_RESPONSE__{{\"status\":200,\"headers\":[],\"body\":null}}\\n'\n",
                 mark.display()
             ),
         )

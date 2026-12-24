@@ -365,7 +365,9 @@ Pendências:
 
 Uma versão de app só inicia se todo link simbólico da própria pasta terminar
 dentro dela (EDG-106). O app não consegue criar links; um link para fora só
-chega por quem escreve no volume, por exemplo em uma restauração.
+chega por quem escreve no volume, por exemplo em uma restauração, ou pelo
+comando `release`, que só a root instala. Um `release` que cria esse link deixa o
+app sem iniciar e o próximo rescan recusado até o link sair.
 
 * Antes de cada processo Deno novo (persistente ou bridge) e antes de carregar
   um módulo WASM, o EdgeR percorre a pasta inteira, sem pular nenhum nome, fora

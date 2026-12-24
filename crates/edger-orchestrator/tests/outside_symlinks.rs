@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::body::Body;
-use edger_core::{ExecutionKind, Isolate, WorkerRef};
+use edger_core::{ExecutionKind, Isolate, SerializedRequest, WorkerRef};
 use edger_isolation::{DenoFacade, DenoIsolate, DenoProcessIsolate, WasmIsolate};
 use edger_orchestrator::manifest_loader::load_manifests_at_boot;
 use edger_orchestrator::{
@@ -249,9 +249,39 @@ async fn a_link_planted_after_the_load_stops_the_next_start() {
         .into_iter()
         .find(|worker| worker.name == "warm")
         .unwrap();
-    let error = served.pool.prewarm_worker(&worker).await.unwrap_err();
-    assert!(error.to_string().contains(CODE), "{error}");
-    assert!(error.to_string().contains("warm@1.0.0"), "{error}");
+    let prewarm = served.pool.prewarm_worker(&worker).await.unwrap_err();
+    // So do the dispatch of the health check and the one of the SSE routes.
+    let worker = served.index.resolve_worker("module", None).unwrap();
+    let health = served
+        .pool
+        .fetch_worker(&worker, plain_get(), None)
+        .await
+        .unwrap_err();
+    let sse = served
+        .pool
+        .fetch_worker_completed(&worker, plain_get(), None, 1024)
+        .await
+        .err()
+        .unwrap();
+    for (error, identity) in [
+        (prewarm, "warm@1.0.0"),
+        (health, "module@1.0.0"),
+        (sse, "module@1.0.0"),
+    ] {
+        assert!(error.to_string().contains(CODE), "{error}");
+        assert!(error.to_string().contains(identity), "{error}");
+    }
+}
+
+fn plain_get() -> SerializedRequest {
+    SerializedRequest {
+        method: "GET".into(),
+        uri: "/".into(),
+        headers: Vec::new(),
+        body: None,
+        request_id: "outside-links".into(),
+        base_href: None,
+    }
 }
 
 // [E2] The boot leaves the version out and loads the others; a strict load and

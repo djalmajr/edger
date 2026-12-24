@@ -770,11 +770,17 @@ fn relative_existing_worker_cache_resolves_symlink_before_parent() {
     let fx = Fixture::new();
     let external = fx.root.path().join("external");
     fs::create_dir_all(external.join("target")).unwrap();
-    symlink(
-        external.join("target"),
-        fx.root.path().join("workers/app/link"),
+    // A bundled core app: a user app with a link that leaves its directory is
+    // left out of the boot (EDG-106), so its cache is never readable.
+    let core = fx.root.path().join("core/webide");
+    fs::create_dir(&core).unwrap();
+    fs::write(
+        core.join("manifest.yaml"),
+        "name: webide\nversion: \"1.0.0\"\nkind: static-spa\nentrypoint: index.html\n",
     )
     .unwrap();
+    fs::write(core.join("index.html"), "<html></html>").unwrap();
+    symlink(external.join("target"), core.join("link")).unwrap();
     let key = external.join("cache/admin-key");
     private_admin_key(&key);
     let mut control = fx.command(true);
