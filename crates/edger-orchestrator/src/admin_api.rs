@@ -1,11 +1,13 @@
 //! Admin API routes for operational inventory and root-only controls.
 
 use axum::body::Bytes;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
+use axum::extract::{
+    ConnectInfo, DefaultBodyLimit, MatchedPath, Path, Query, RawPathParams, State,
+};
 use axum::http::header::{
     AUTHORIZATION, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE, RETRY_AFTER,
 };
-use axum::http::{HeaderMap, HeaderValue, Request, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, delete, get, patch, post, put};
@@ -34,8 +36,10 @@ use crate::deploy::{
     install_worker_from_zip, rollback_install, run_worker_release_with_events,
     MAX_DEPLOY_PACKAGE_BYTES,
 };
+use crate::manifest_index_stub::{is_core_app, require_core_root};
 use crate::manifest_loader::{
-    clear_persisted_routing_policy, manifest_yaml_options, persist_routing_policy,
+    clear_persisted_routing_policy, holds_identity, identity_removal_error, manifest_yaml_options,
+    persist_routing_policy, refuse_identity_change,
 };
 use crate::manifest_loader::{
     persist_default_version, persist_version_retirement, persist_worker_enabled_with_changes,
@@ -60,7 +64,7 @@ const MAX_ROUTING_POLICY_BYTES: usize = 16 * 1024;
 /// pequeno e delimitado — payload maior não é decodificado.
 const CONSOLE_BODY_LIMIT: usize = 4 * 1024;
 
-pub fn router() -> Router<OrchestratorState> {
+pub fn router(state: OrchestratorState) -> Router<OrchestratorState> {
     Router::new()
         .route("/api/admin/session", get(session))
         .route("/api/admin/catalog", get(catalog))
@@ -175,6 +179,48 @@ pub fn router() -> Router<OrchestratorState> {
         .route("/api/admin/sessions", get(list_sessions_route))
         .route("/api/admin/sessions/{id}", delete(revoke_session_route))
         .route("/api/admin/settings", get(settings_route))
+        .route_layer(axum::middleware::from_fn_with_state(state, guard_core_apps))
+}
+
+/// Routes that carry an app name and accept a write method without changing
+/// the app: they call it.
+const APP_CALL_ROUTES: [&str; 3] = [
+    "/api/admin/workers/{name}/invoke",
+    "/api/admin/workers/{name}/invoke/{*path}",
+    "/api/admin/workers/{name}/health-check",
+];
+
+/// (EDG-107) Applies `require_core_root` to every write route of this router
+/// with the app in `{name}`, before the handler runs, so a new route is
+/// covered without doing anything. The name is the decoded one the handler
+/// gets.
+async fn guard_core_apps(
+    State(state): State<OrchestratorState>,
+    route: MatchedPath,
+    params: RawPathParams,
+    request: Request<axum::body::Body>,
+    next: axum::middleware::Next,
+) -> Response {
+    let reads = matches!(
+        *request.method(),
+        Method::GET | Method::HEAD | Method::OPTIONS
+    );
+    if !reads && !APP_CALL_ROUTES.contains(&route.as_str()) {
+        let core_app = params
+            .iter()
+            .find(|(param, value)| *param == "name" && is_core_app(value));
+        if let Some((_, name)) = core_app {
+            let headers = request.headers();
+            let allowed = authenticate(&state, headers)
+                .await
+                .and_then(|principal| require_core_root(&principal, name));
+            if let Err(err) = allowed {
+                // The database routes answer `no-store` in every case.
+                return sqld_no_store(admin_error(map_error_status(&err), &err, headers)).await;
+            }
+        }
+    }
+    next.run(request).await
 }
 
 #[derive(Deserialize)]
@@ -203,6 +249,18 @@ async fn get_routing_policy(
     }
 }
 
+/// Routing policies are root-only for every app; a core app keeps its own
+/// error code (EDG-107).
+async fn require_policy_root(
+    state: &OrchestratorState,
+    headers: &HeaderMap,
+    name: &str,
+) -> Result<ApiKeyPrincipal, CoreError> {
+    let principal = authenticate(state, headers).await?;
+    require_core_root(&principal, name)?;
+    require_root_principal(principal)
+}
+
 async fn put_routing_policy(
     State(state): State<OrchestratorState>,
     Query(query): Query<RoutingPolicyQuery>,
@@ -210,7 +268,7 @@ async fn put_routing_policy(
     body: Bytes,
 ) -> Response {
     let result = async {
-        let principal = require_root(&state, &headers).await?;
+        let principal = require_policy_root(&state, &headers, &query.name).await?;
         validate_admin_mutation_security("PUT", &headers, &principal)?;
         let policy = parse_routing_policy(&body)?;
         if policy.name != query.name {
@@ -235,7 +293,7 @@ async fn delete_routing_policy(
     headers: HeaderMap,
 ) -> Response {
     let result = async {
-        let principal = require_root(&state, &headers).await?;
+        let principal = require_policy_root(&state, &headers, &query.name).await?;
         validate_admin_mutation_security("DELETE", &headers, &principal)?;
         clear_persisted_routing_policy(&state.index, &query.name)?;
         Ok::<_, CoreError>(())
@@ -3338,16 +3396,6 @@ fn write_worker_files(
             ));
         }
     }
-    // EDG-103: a version-root manifest that claims a console path or a
-    // reserved host is refused before any write, whoever sends it. A manifest
-    // that lands some other way loses the claim at the next index load.
-    if at_version_root {
-        for manifest in uploaded_root_manifests(zip_bytes)? {
-            state
-                .index
-                .refuse_reserved_claims(&manifest, worker.origin)?;
-        }
-    }
     // EDG-21/EDG-24: uma extração na raiz da versão (por qualquer grafia)
     // nunca escreve os marcadores reservados (estado de operador/EdgeR) —
     // um upload não pode substituí-los; em subcaminhos o nome é arquivo
@@ -3357,6 +3405,30 @@ fn write_worker_files(
     // (mesmo filesystem, para o rename); uma recusa aqui só apaga o staging.
     let staging = upload_temp_dir(mutation_root)?;
     let entries = extract_zip_entries(zip_bytes, staging.path(), at_version_root)?;
+    if at_version_root {
+        let manifests = uploaded_root_manifests(zip_bytes)?;
+        // EDG-107: the name and the version of an installed app come only
+        // from an install, whoever sends the upload.
+        refuse_identity_change(
+            std::path::Path::new(&worker.source),
+            staging.path(),
+            manifests.clone(),
+            &worker.name,
+            &worker.version,
+        )?;
+        for manifest in &manifests {
+            // EDG-103: a version-root manifest that claims a console path or
+            // a reserved host is refused before any write, whoever sends it.
+            // A manifest that lands some other way loses the claim at the
+            // next index load.
+            state
+                .index
+                .refuse_reserved_claims(manifest, worker.origin)?;
+            state
+                .index
+                .refuse_hosts_of_other_apps(&worker.name, manifest)?;
+        }
+    }
     // Fase 2: as entradas vão para a versão na ordem do zip, com rollback.
     let backup = upload_temp_dir(mutation_root)?;
     apply_staged_upload(
@@ -4073,7 +4145,12 @@ struct DeleteWorkerFilesBody {
     paths: Vec<String>,
 }
 
-fn delete_within(base: &std::path::Path, rel: &str) -> Result<(), CoreError> {
+/// The path a delete of `rel` acts on: the canonical parent plus the last
+/// segment, which is never resolved.
+fn resolve_delete_target(
+    base: &std::path::Path,
+    rel: &str,
+) -> Result<std::path::PathBuf, CoreError> {
     if rel.is_empty() || rel == "." {
         return Err(CoreError::new(
             "VALIDATION_ERROR",
@@ -4116,7 +4193,11 @@ fn delete_within(base: &std::path::Path, rel: &str) -> Result<(), CoreError> {
     if parent == *base && crate::deploy::is_release_marker_name(name) {
         return Err(CoreError::new("FORBIDDEN", "reserved file"));
     }
-    let target = parent.join(name);
+    Ok(parent.join(name))
+}
+
+fn delete_within(base: &std::path::Path, rel: &str) -> Result<(), CoreError> {
+    let target = resolve_delete_target(base, rel)?;
     let metadata = match std::fs::symlink_metadata(&target) {
         Ok(metadata) => metadata,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -4132,7 +4213,7 @@ fn delete_within(base: &std::path::Path, rel: &str) -> Result<(), CoreError> {
             ));
         }
     };
-    if name == crate::deploy::REVISION_FILE {
+    if target.file_name() == Some(std::ffi::OsStr::new(crate::deploy::REVISION_FILE)) {
         return Err(CoreError::new("FORBIDDEN", "reserved file"));
     }
     if target == *base {
@@ -4190,9 +4271,40 @@ fn delete_worker_file_paths(
         crate::deploy::claim_worker_mutation_slot(mutation_root, &worker.name, &worker.version)?;
     let mut deleted = Vec::new();
     let mut errors = Vec::new();
-    for path in &requested.paths {
-        let rel = path.trim_matches('/');
-        match delete_within(&base, rel) {
+    // EDG-107: decided before the first removal and by the state the whole
+    // call leaves, so the order of the paths does not matter. The version root
+    // itself is refused by `delete_within`.
+    let targets: Vec<_> = requested
+        .paths
+        .iter()
+        .map(|path| {
+            resolve_delete_target(&base, path.trim_matches('/'))
+                .ok()
+                .filter(|target| *target != base)
+        })
+        .collect();
+    let identity_error = identity_removal_error(
+        &base,
+        std::path::Path::new(&worker.source),
+        &targets.iter().flatten().cloned().collect::<Vec<_>>(),
+        &worker.name,
+        &worker.version,
+    );
+    let refused: Vec<bool> = targets
+        .iter()
+        .map(|target| {
+            identity_error.is_some()
+                && target
+                    .as_ref()
+                    .is_some_and(|target| holds_identity(&base, target))
+        })
+        .collect();
+    for (path, refused) in requested.paths.iter().zip(refused) {
+        let removal = match &identity_error {
+            Some(error) if refused => Err(error.clone()),
+            _ => delete_within(&base, path.trim_matches('/')),
+        };
+        match removal {
             Ok(()) => deleted.push(path.clone()),
             Err(err) => errors.push(json!({
                 "path": path,
@@ -4717,7 +4829,10 @@ async fn require_root(
     state: &OrchestratorState,
     headers: &HeaderMap,
 ) -> Result<ApiKeyPrincipal, CoreError> {
-    let principal = authenticate(state, headers).await?;
+    require_root_principal(authenticate(state, headers).await?)
+}
+
+fn require_root_principal(principal: ApiKeyPrincipal) -> Result<ApiKeyPrincipal, CoreError> {
     if principal.is_root {
         Ok(principal)
     } else {
@@ -4753,6 +4868,7 @@ pub(crate) fn map_error_status(err: &CoreError) -> StatusCode {
         | "DEPLOY_VISIBILITY_IMMUTABLE"
         | "INVALID_SQLD_REQUEST"
         | "CORE_NAME_RESERVED"
+        | "MANIFEST_IDENTITY_CHANGED"
         | "PROMOTE_VERSION_REQUIRED"
         | "PROMOTE_INVALID_VERSION"
         | "PROMOTE_STAGED_MARKER_PRESENT"
@@ -4765,6 +4881,7 @@ pub(crate) fn map_error_status(err: &CoreError) -> StatusCode {
         | "KEY_GRANT_DENIED"
         | "USER_IMMUTABLE"
         | "HOST_RESERVED"
+        | "CORE_REQUIRES_ROOT"
         | "RELEASE_REQUIRES_ROOT" => StatusCode::FORBIDDEN,
         "STATE_EXPORT_IN_PROGRESS" => StatusCode::CONFLICT,
         "CONSOLE_STORE_UNAVAILABLE"

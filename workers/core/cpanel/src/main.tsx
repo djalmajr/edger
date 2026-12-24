@@ -171,6 +171,7 @@ import {
   apiDownload,
   apiJson,
   can,
+  canChangeApp,
   canManageKeys,
   clearSession,
   compareSemver,
@@ -417,7 +418,6 @@ function Workers({
   const canBrowseFiles = can(principal, "files:read");
   const canObserve = can(principal, "observability:read");
   const canPromote = can(principal, "workers:promote");
-  const canToggle = can(principal, "workers:toggle");
   const canDeleteVersion = can(principal, "workers:delete");
   const grouped = new Map<string, Worker[]>();
   data.workers.forEach((worker) =>
@@ -460,6 +460,8 @@ function Workers({
       await onRefresh();
       await queryClient.invalidateQueries({ queryKey: ["cpanel"] });
     },
+    onError: (reason) =>
+      setActionError(reason instanceof Error ? reason.message : String(reason)),
   });
   const promoteMutation = useMutation({
     mutationFn: (worker: Worker) =>
@@ -661,7 +663,11 @@ function Workers({
                         // visible item the "..." trigger disappears entirely.
                         const showObservability = canObserve;
                         const showSetDefault = canPromote && actions.canSetDefault;
-                        const showToggle = canToggle;
+                        const showToggle = canChangeApp(
+                          principal,
+                          "workers:toggle",
+                          worker.name,
+                        );
                         const showDelete = canDeleteVersion && actions.canDelete;
                         const showActionsMenu =
                           showObservability ||

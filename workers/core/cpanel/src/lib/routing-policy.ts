@@ -1,10 +1,11 @@
+import { CORE_APP_NAMES } from "./api";
+
 // Admin `name` is already the manifest name (`app` or `@scope/name`).
 // `namespace` is a separate field (`@scope`) and must not be prefixed again.
 export function appFullName(worker: { name: string }): string {
   return worker.name;
 }
 
-const RESERVED_APP_NAMES = new Set(["cpanel", "webide"]);
 const MAX_TRAFFIC_VERSIONS = 8;
 const MAX_TENANT_SLUG_CHARS = 63;
 const TENANT_SLUG = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
@@ -84,7 +85,7 @@ export function routingPolicyBlock(
   if (versions.length === 0) return "conflict";
   const name = versions[0].name;
   if (versions.some((version) => version.name !== name)) return "conflict";
-  if (RESERVED_APP_NAMES.has(name)) return "core";
+  if (CORE_APP_NAMES.has(name)) return "core";
   if (!versions.some((version) => version.origin === "user")) return "core";
   return "ok";
 }

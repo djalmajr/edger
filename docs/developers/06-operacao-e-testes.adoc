@@ -1421,7 +1421,8 @@ Regras:
 * Workers comuns são instalados no primeiro root de `RUNTIME_WORKER_DIRS`.
   Pacotes chamados `cpanel` ou `webide` são instalados exclusivamente em
   `EDGER_CORE_WORKER_OVERLAY_DIR`; a origem não pode ser declarada pelo
-  manifesto.
+  manifesto. Só root instala ou altera esses dois apps; outra credencial recebe
+  `403` `CORE_REQUIRES_ROOT`.
 * `cpanel` e `webide` são nomes e pathnames reservados. Um worker comum não pode
   sobrescrevê-los.
 * A escrita é atômica (staging + rename). O candidato fica sem roteamento até

@@ -343,6 +343,23 @@ impl ManifestIndex {
         }
     }
 
+    /// (EDG-107) Refuse a manifest of the app `name` that declares a host
+    /// registered by another app, with the rule of the index insertion. An
+    /// alias that does not normalize is left for the index validation.
+    pub(crate) fn refuse_hosts_of_other_apps(
+        &self,
+        name: &str,
+        manifest: &WorkerManifest,
+    ) -> Result<(), CoreError> {
+        let hosts: Vec<String> = manifest
+            .hosts
+            .iter()
+            .filter_map(|host| normalize_host_alias(host).ok().flatten())
+            .collect();
+        let state = self.inner.read().map_err(|_| lock_err())?;
+        refuse_taken_hosts(&state, name, &hosts)
+    }
+
     pub fn with_homepage(self, worker: WorkerRef) -> Self {
         self.inner.write().expect("manifest index lock").homepage = Some(worker);
         self
@@ -384,18 +401,7 @@ impl ManifestIndex {
         // O domínio pertence ao nome do worker: colide apenas se o dono
         // registrado for outro nome. Versões do mesmo nome podem repetir o
         // host desde a instalação, inclusive staged (reserva para o promote).
-        for host in &host_aliases {
-            if state
-                .host_routes
-                .get(host)
-                .is_some_and(|owner| owner.as_str() != worker.name)
-            {
-                return Err(CoreError::new(
-                    "COLLISION",
-                    format!("duplicate host route: {host}"),
-                ));
-            }
-        }
+        refuse_taken_hosts(&state, &worker.name, &host_aliases)?;
 
         let (plugin_base, reserved_base) = claimable_base(&manifest, origin);
         if plugin_base.as_deref() == Some("/") {
@@ -521,18 +527,7 @@ impl ManifestIndex {
                 ),
             ));
         }
-        for host in &host_aliases {
-            if state
-                .host_routes
-                .get(host)
-                .is_some_and(|owner| owner.as_str() != worker.name)
-            {
-                return Err(CoreError::new(
-                    "COLLISION",
-                    format!("duplicate host route: {host}"),
-                ));
-            }
-        }
+        refuse_taken_hosts(&state, &worker.name, &host_aliases)?;
 
         unregister_entry_routes(&mut state, &previous);
         let replacement = ManifestEntry {
@@ -1974,6 +1969,48 @@ fn poison_manifest_index_lock(index: &ManifestIndex) {
 
 /// The apps that ship with EdgeR.
 const CORE_APP_NAMES: [&str; 2] = ["cpanel", "webide"];
+
+pub(crate) fn is_core_app(name: &str) -> bool {
+    CORE_APP_NAMES.contains(&name)
+}
+
+/// (EDG-107) The single rule for changing a core app: only root may, whatever
+/// the permissions, the scope or the role of the caller. The Admin API router
+/// applies it to every write route that carries the app name in the path; the
+/// callers that learn the name later (package install, routing policy query)
+/// call it themselves.
+pub(crate) fn require_core_root(principal: &ApiKeyPrincipal, name: &str) -> Result<(), CoreError> {
+    if principal.is_root || !is_core_app(name) {
+        return Ok(());
+    }
+    // The code is repeated in the message because an MCP tool failure carries
+    // only the status and the message.
+    Err(CoreError::new(
+        "CORE_REQUIRES_ROOT",
+        format!("only root may change a core app (CORE_REQUIRES_ROOT): {name}"),
+    ))
+}
+
+/// A host belongs to the name of the app that registered it: another name may
+/// not declare it. Versions of the same name may repeat it.
+fn refuse_taken_hosts(
+    state: &ManifestIndexState,
+    name: &str,
+    hosts: &[String],
+) -> Result<(), CoreError> {
+    match hosts.iter().find(|host| {
+        state
+            .host_routes
+            .get(*host)
+            .is_some_and(|owner| owner.as_str() != name)
+    }) {
+        Some(host) => Err(CoreError::new(
+            "COLLISION",
+            format!("duplicate host route: {host}"),
+        )),
+        None => Ok(()),
+    }
+}
 
 fn check_routing_policy_eligibility(
     state: &ManifestIndexState,

@@ -125,7 +125,9 @@ Catalog: `workers:read`, `workers:install`, `workers:delete`,
 Keys also carry scopes: `namespaces` (default `["*"]`) and `workers` (exact
 name or suffix glob such as `p-abc*`, default `["*"]`). A non-root key
 outside its scope gets `403 FORBIDDEN` on install and `404 NOT_FOUND` on
-list/delete/promote/enable/disable and the file routes. A deploy key is
+list/delete/promote/enable/disable and the file routes. Writes on the core
+apps `cpanel` and `webide` are root only, whatever the permissions and the
+scope: `403 CORE_REQUIRES_ROOT`. A deploy key is
 created with
 `POST /api/admin/keys` (needs `keys:manage`); the raw `egk_` key is returned
 once.
@@ -138,7 +140,10 @@ once.
   version. File-level edits are the exception: `POST .../files` (upload,
   `files:write`) and `POST .../files/delete` (`files:delete`) mutate files
   of any user version, public included — the version stays the same
-  `name@version`, its revision advances.
+  `name@version`, its revision advances. An upload that changes the `name` or
+  the `version` in the manifest is refused with
+  `400 MANIFEST_IDENTITY_CHANGED`; a delete that would change them keeps the
+  files and reports the same code for those paths.
 - **`force`** replaces an existing **internal** draft version only, and only
   with `x-edger-expected-revision` (REST) / `expectedRevision` (MCP)
   matching the installed revision — the compare-and-swap; a stale revision

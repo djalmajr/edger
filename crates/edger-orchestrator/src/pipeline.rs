@@ -83,7 +83,7 @@ pub fn build_pipeline(state: OrchestratorState) -> Router {
             axum::routing::post(crate::mcp_http::handle)
                 .layer(axum::extract::DefaultBodyLimit::max(96 * 1024 * 1024)),
         )
-        .merge(admin_api::router())
+        .merge(admin_api::router(state.clone()))
         .fallback(any(pipeline_handler))
         // Domínio com dono é inteiro do app (D6): aplicada depois do fallback
         // para que, num Host com dono, toda a requisição vá para o worker

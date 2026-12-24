@@ -327,6 +327,10 @@ In the Rancher form, write them separated by commas.
   on install and on a files upload. A version already on disk is indexed
   without that `base:`, with one `warn` line, and keeps answering on
   `/<name>/`.
+- Only root changes `cpanel` and `webide`: every write on them (install, files,
+  promote, enable, disable, delete, recycle, secrets, database, routing
+  policy) answers `403 CORE_REQUIRES_ROOT` to any other credential, a console
+  user with the `admin` role and a key with every permission included.
 - Names match exactly, ignoring case, port and trailing dot. A subdomain is
   another host. Write an internationalized name in its punycode (`xn--`) form.
 - A malformed entry stops the boot with an error that names it. A misspelled
