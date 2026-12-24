@@ -360,6 +360,26 @@ pub fn cron_metrics_prometheus(metrics: &CronMetrics) -> String {
     out
 }
 
+/// (EDG-115) Whether this instance is the leader, and since when.
+pub fn leadership_metrics_prometheus(leadership: &crate::leadership::Leadership) -> String {
+    let mut out = String::new();
+    push_metric(
+        &mut out,
+        "edger_leader",
+        "gauge",
+        "1 when this instance may change the shared state and runs the cron, 0 otherwise",
+        u64::from(leadership.is_leader()),
+    );
+    push_metric(
+        &mut out,
+        "edger_leader_changed_timestamp_seconds",
+        "gauge",
+        "Unix time of the last leadership change of this instance, or of its start",
+        leadership.changed_at_unix(),
+    );
+    out
+}
+
 pub fn http_metrics_prometheus(metrics: &HttpMetrics) -> String {
     let mut out = String::new();
     out.push_str("# HELP edger_http_requests_total HTTP requests handled by the orchestrator\n");

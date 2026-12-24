@@ -925,7 +925,7 @@ impl JobState {
 
 pub struct CronScheduler {
     shutdown_tx: watch::Sender<bool>,
-    supervisor: Option<JoinHandle<()>>,
+    supervisor: Option<JoinHandle<bool>>,
     /// Cloned before the config is moved into the supervisor: `shutdown`
     /// derives its external wait (grace + abort-wait + margin) from it.
     config: CronSchedulerConfig,
@@ -1009,15 +1009,20 @@ impl CronScheduler {
     /// `SUPERVISOR_SHUTDOWN_MARGIN`; if it still has not stopped, a warning
     /// is emitted and shutdown returns. The counters are left as the
     /// supervisor last published them.
-    pub async fn shutdown(&mut self) {
+    ///
+    /// `true` when every dispatch ended by itself. After an abort the app may
+    /// still be working on the request (EDG-115).
+    pub async fn shutdown(&mut self) -> bool {
         let _ = self.shutdown_tx.send(true);
+        let mut all_ended = true;
         if let Some(mut supervisor) = self.supervisor.take() {
             let limit = self.config.shutdown_grace
                 + self.config.shutdown_abort_wait
                 + SUPERVISOR_SHUTDOWN_MARGIN;
             tokio::select! {
-                _ = &mut supervisor => {}
+                ended = &mut supervisor => all_ended = ended.unwrap_or(false),
                 _ = tokio::time::sleep(limit) => {
+                    all_ended = false;
                     tracing::warn!("cron supervisor did not stop");
                     supervisor.abort();
                     if tokio::time::timeout(SUPERVISOR_SHUTDOWN_MARGIN, supervisor)
@@ -1029,6 +1034,7 @@ impl CronScheduler {
                 }
             }
         }
+        all_ended
     }
 }
 
@@ -1063,7 +1069,7 @@ async fn supervise(
     metrics: CronMetrics,
     mut shutdown_rx: watch::Receiver<bool>,
     ready_tx: oneshot::Sender<()>,
-) {
+) -> bool {
     // Task → supervisor next-run updates (EDG-34): the task owns its send
     // half and the supervisor is the only reader. When every task has
     // ended the channel closes: the branch below then parks (`pending`)
@@ -1172,8 +1178,9 @@ async fn supervise(
     // stragglers and wait for their end — through the `JoinSet` — until the
     // abort-wait deadline; a task that does not yield is reported (`cron
     // shutdown incomplete`) instead of being declared stopped.
-    shutdown_pass(&mut state, &config, &index, &metrics).await;
+    let all_ended = shutdown_pass(&mut state, &config, &index, &metrics).await;
     state.publish_snapshot(&metrics);
+    all_ended
 }
 
 /// Which event woke the supervisor loop.
@@ -1227,12 +1234,13 @@ fn reconcile_pass(
 /// supervisor returns) repeats the abort request on whatever is left. The
 /// `done` channel is NOT used here as proof of completion — it only feeds
 /// the inter-generation exclusion (a successor waits for its predecessors).
+/// Returns whether every task ended without an abort.
 async fn shutdown_pass(
     state: &mut JobState,
     config: &CronSchedulerConfig,
     index: &ManifestIndex,
     metrics: &CronMetrics,
-) {
+) -> bool {
     // One memo for the WHOLE shutdown pass (EDG-34 round 4, F1): the
     // reaping of the signaled generations — potentially thousands of jobs
     // of one worker — resolves each name once, through this single memo.
@@ -1275,6 +1283,7 @@ async fn shutdown_pass(
     // when the task actually ends, so a poll that does not yield to the
     // cancellation keeps its entry (and its counter) here until it
     // finishes.
+    let all_ended = state.jobs.is_empty();
     state.jobs.abort_all();
     let abort_deadline = tokio::time::Instant::now() + config.shutdown_abort_wait;
     while !state.jobs.is_empty() && tokio::time::Instant::now() < abort_deadline {
@@ -1295,6 +1304,7 @@ async fn shutdown_pass(
     if remaining > 0 {
         tracing::warn!(remaining, "cron shutdown incomplete");
     }
+    all_ended
 }
 
 fn scan_desired_jobs(
@@ -1712,6 +1722,7 @@ mod tests {
             let _ = started_tx.send(());
             let _ = release_rx.recv_timeout(Duration::from_secs(10));
             let _ = completed_tx.send(());
+            true
         });
         started_rx.await.unwrap();
         let (shutdown_tx, _shutdown_rx) = watch::channel(false);

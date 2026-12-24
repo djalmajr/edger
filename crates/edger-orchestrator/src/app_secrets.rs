@@ -17,6 +17,7 @@
 //! O valor de um segredo nunca aparece em resposta, log ou evento
 //! operacional — apenas o nome e os metadados.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -101,6 +102,9 @@ pub struct AppSecretMeta {
 /// ciphertext); a cifra vive no [`AppSecretVault`].
 /// Ponto cifrado do banco: (nonce, ciphertext).
 type EncryptedSecret = (Vec<u8>, Vec<u8>);
+
+/// See [`AppSecretsStore::write_marks`].
+pub(crate) type SecretMarks = HashMap<String, HashMap<String, Vec<u8>>>;
 
 pub struct AppSecretsStore {
     conn: Mutex<Connection>,
@@ -317,6 +321,25 @@ impl AppSecretsStore {
             )
             .map_err(db_err)?;
         Ok(removed > 0)
+    }
+
+    /// (EDG-115) The nonce of every secret, by worker and name. Each write draws
+    /// a new one, so it tells two writes apart even within the same second, and
+    /// it says nothing about the value.
+    pub(crate) fn write_marks(&self) -> Result<SecretMarks, CoreError> {
+        let conn = self.conn.lock().map_err(|_| lock_err())?;
+        let mut stmt = conn
+            .prepare("SELECT worker, name, nonce FROM app_secrets")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .map_err(db_err)?;
+        let mut marks = SecretMarks::new();
+        for row in rows {
+            let (worker, name, nonce): (String, String, Vec<u8>) = row.map_err(db_err)?;
+            marks.entry(worker).or_default().insert(name, nonce);
+        }
+        Ok(marks)
     }
 
     fn list(&self, worker: &str) -> Result<Vec<(String, i64, i64)>, CoreError> {

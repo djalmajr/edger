@@ -374,13 +374,14 @@ const METHOD_CALLS: [(&str, Option<&str>); 6] = [
 ];
 
 /// The other calls the router makes. None of them declares a route.
-const OTHER_CALLS: [&str; 6] = [
+const OTHER_CALLS: [&str; 7] = [
     "new",
     "layer",
     "route_layer",
     "max",
     "map_response",
     "from_fn_with_state",
+    "clone",
 ];
 
 /// `(method, path)` of every write route the Admin API router declares.

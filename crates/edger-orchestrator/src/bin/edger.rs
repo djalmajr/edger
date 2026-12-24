@@ -70,8 +70,10 @@ use edger_isolation::{
 };
 use edger_orchestrator::compression::{CompressionConfig, MIN_COMPRESSIBLE_BYTES};
 use edger_orchestrator::deploy::{
-    boot_release_ended, finish_boot, release_and_prewarm_at_boot, stop_boot,
+    boot_release_ended, finish_boot, prewarm_at_standby_boot, release_and_prewarm_at_boot,
+    stop_boot,
 };
+use edger_orchestrator::handover::{BootRole, Handover, LoadedState};
 use edger_orchestrator::observability::{
     OperationalEventInput, OperationalEventLevel, OperationalEventSource, OperationalStore,
 };
@@ -79,8 +81,7 @@ use edger_orchestrator::tenant_identity::TenantIdentityClient;
 use edger_orchestrator::{
     assemble_wasm_isolate, bind_ip_from_env, build_pipeline, init_tracing_from_env,
     load_manifests_at_boot, parse_runtime_worker_dirs, port_from_env, serve, ControlAuth,
-    CronScheduler, CronSchedulerConfig, OrchestratorState, ReservedHosts, ServerConfig,
-    ServerState,
+    CronSchedulerConfig, OrchestratorState, ReservedHosts, ServerConfig, ServerState,
 };
 use edger_worker::{
     IsolateFactory, LifecycleEventSender, PoolConfig, WorkerLifecycleEvent,
@@ -451,6 +452,9 @@ async fn main() -> anyhow::Result<()> {
                 .context("managed sqld requires existing worker roots")?;
         }
     }
+    // (EDG-115) Before anything is written to the volume. An error from here on
+    // ends the process, and the kernel releases the lock.
+    let role = BootRole::take(&worker_dirs, &server.leadership());
     let mut master_evidence = None;
     let app_secrets: Option<std::sync::Arc<edger_orchestrator::app_secrets::AppSecretVault>> = {
         let db_path = std::env::var("EDGER_APP_SECRETS_DB")
@@ -566,6 +570,13 @@ async fn main() -> anyhow::Result<()> {
     if let Some(enabled) = &managed {
         server.set_sqld_managed(Arc::clone(enabled.service()), enabled.data_origin());
     }
+    // (EDG-115) Before any process starts, and with the vault and the managed
+    // database registered; only an instance on standby compares it later.
+    let loaded = if role.is_standby() {
+        LoadedState::read(&index, &server).await
+    } else {
+        LoadedState::default()
+    };
     // EDG-9: the pool's completion wait must mirror the isolates'
     // `EDGER_STREAM_ABANDON_DRAIN_MAX_MS` (the drain's own deadline is
     // measured from the consumer loss, which happens before the body's drop
@@ -622,7 +633,12 @@ async fn main() -> anyhow::Result<()> {
     server.mark_ready(pool.clone());
     // Run each worker's release command (migrations) once per version before
     // serving, then prewarm. The failure of one app stays in that app (EDG-105).
-    release_and_prewarm_at_boot(&index, &pool, &server.operational_events()).await;
+    // On standby the releases are left to the leader (EDG-115).
+    if role.is_standby() {
+        prewarm_at_standby_boot(&index, &pool, &server.operational_events()).await;
+    } else {
+        release_and_prewarm_at_boot(&index, &pool, &server.operational_events()).await;
+    }
 
     // Console por senha (root user + sessões `ses-` persistentes): mesmo
     // arquivo de banco das api-keys. A semente vem de EDGER_ROOT_PASSWORD_FILE
@@ -715,40 +731,48 @@ async fn main() -> anyhow::Result<()> {
     // EDG-26: the cron scheduler reconciles its jobs from the living index
     // (only the version the unversioned route resolves to contributes), so
     // no registration list is collected at boot here anymore.
-    let cron_scheduler = if env_flag_default_true("EDGER_CRON_ENABLED") {
-        Some(
-            CronScheduler::start(
-                CronSchedulerConfig::new(state.auth.root_key_for_internal_clients()),
-                state.index.clone(),
-                app.clone(),
-                state.server.cron_metrics(),
-            )
-            .await,
-        )
-    } else {
-        None
-    };
+    // (EDG-115) Only the leader runs it.
+    let cron = env_flag_default_true("EDGER_CRON_ENABLED")
+        .then(|| CronSchedulerConfig::new(state.auth.root_key_for_internal_clients()));
+    let handover = Arc::new(Handover::start(role, loaded, state.clone(), app.clone(), cron).await);
 
+    // No sinal, a liderança é entregue primeiro (EDG-115): alterações novas são
+    // recusadas, as em curso terminam, o cron para e a trava é solta. Só então o
+    // servidor deixa de aceitar conexões; até lá ele segue atendendo visitas.
+    //
     // O desligamento graceful do axum espera as conexões abertas acabarem, e
-    // uma conexão SSE nunca acaba sozinha: o broker encerra os streams no
-    // próprio sinal, antes de o servidor esperar por eles (EDG-55).
+    // uma conexão SSE nunca acaba sozinha: o broker encerra os streams antes de
+    // o servidor esperar por eles (EDG-55).
     //
     // Um cliente que parou de ler mantém uma escrita pendente no socket e o
     // broker não consegue destravá-la; o relógio de `EDGER_HTTP_DRAIN_MS`
-    // começa no sinal e, ao vencer, o desligamento segue (broker, cron, pool)
-    // e as conexões restantes morrem com o processo.
+    // começa no sinal e, ao vencer, o desligamento segue (broker, pool) e as
+    // conexões restantes morrem com o processo. O mesmo limite vale para as
+    // alterações em curso, então ele e o prazo do cron são tudo o que a entrega
+    // da liderança acrescenta antes do pool.
+    let drain_limit = http_drain_limit_from_env();
     let sse_shutdown = Arc::clone(&sse_broker);
     let (signalled_tx, signalled_rx) = tokio::sync::oneshot::channel::<()>();
+    let (stepped_down_tx, stepped_down_rx) = tokio::sync::oneshot::channel::<()>();
     finish_boot().await;
-    let serve_future = serve(config, app, async move {
+    // A task of its own: the drain deadline drops the server, not this.
+    let stepping_down = Arc::clone(&handover);
+    tokio::spawn(async move {
         if shutdown.await.is_err() {
             std::future::pending::<()>().await;
         }
-        sse_shutdown.shutdown();
         let _ = signalled_tx.send(());
+        stepping_down.step_down(drain_limit).await;
+        sse_shutdown.shutdown();
+        let _ = stepped_down_tx.send(());
+    });
+    let serve_future = serve(config, app, async move {
+        if stepped_down_rx.await.is_err() {
+            std::future::pending::<()>().await;
+        }
     });
     tokio::pin!(serve_future);
-    let serve_result = match http_drain_limit_from_env() {
+    let serve_result = match drain_limit {
         None => serve_future.await,
         Some(limit) => {
             let deadline = async move {
@@ -770,14 +794,13 @@ async fn main() -> anyhow::Result<()> {
             }
         }
     };
+    // Waits for the one of the signal, or is the first when the server failed.
+    handover.step_down(drain_limit).await;
     sse_broker.shutdown();
     // The requests had their drain: a bundle still running, or in line, must
-    // not hold the cron, the pool or the exit (EDG-108).
+    // not hold the pool or the exit (EDG-108).
     stop_bundling(BUNDLE_STOP_WAIT);
-    tracing::info!("HTTP server stopped; shutting down cron scheduler and worker pool");
-    if let Some(mut cron_scheduler) = cron_scheduler {
-        cron_scheduler.shutdown().await;
-    }
+    tracing::info!("HTTP server stopped; shutting down the worker pool");
     // Await the graceful worker drain (beforeunload + waitUntil) before exiting so
     // platform shutdown/scale-down runs the same cleanup as a TTL/idle recycle.
     if let Some(drain) = server.shutdown_pool() {

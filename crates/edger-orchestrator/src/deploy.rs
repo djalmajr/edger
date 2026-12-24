@@ -1251,14 +1251,18 @@ async fn rescan_and_prewarm(
 ) -> Result<RescanReport, CoreError> {
     // It reads every version directory: off the runtime threads.
     let scanned = index.clone();
-    let report = tokio::task::spawn_blocking(move || rescan_workers(&scanned, dry_run))
-        .await
-        .map_err(|err| {
-            CoreError::new(
-                "DEPLOY_INTERNAL",
-                format!("the rescan did not complete: {err}"),
-            )
-        })??;
+    let change = crate::leadership::current_change();
+    let report = tokio::task::spawn_blocking(move || {
+        let _change = change;
+        rescan_workers(&scanned, dry_run)
+    })
+    .await
+    .map_err(|err| {
+        CoreError::new(
+            "DEPLOY_INTERNAL",
+            format!("the rescan did not complete: {err}"),
+        )
+    })??;
     if !dry_run {
         let (_, mut failures) = run_releases(index, events, None).await;
         let (_, prewarm_failures) = prewarm_workers(index, pool, events, &failures).await;
@@ -1286,15 +1290,102 @@ pub async fn release_and_prewarm_at_boot(
     events: &OperationalStore,
 ) {
     let deadline = tokio::time::Instant::now() + BOOT_APPS_BUDGET;
+    let unreleased = run_releases_or_hold(index, events, deadline).await;
+    prewarm_at_boot(index, pool, events, &unreleased, deadline).await;
+}
+
+/// (EDG-115) The same for an instance that starts on standby. The releases are
+/// for the leader to run: a version that still waits for one is not served
+/// here.
+pub async fn prewarm_at_standby_boot(
+    index: &ManifestIndex,
+    pool: &WorkerPool,
+    events: &OperationalStore,
+) {
+    let deadline = tokio::time::Instant::now() + BOOT_APPS_BUDGET;
+    let unreleased = hold_pending_releases(index);
+    prewarm_at_boot(index, pool, events, &unreleased, deadline).await;
+}
+
+/// (EDG-115) The pending releases of an instance that is about to lead, on an
+/// index it does not serve from yet, with the rules and the limits of the boot.
+pub(crate) async fn run_releases_at_takeover(index: &ManifestIndex, events: &OperationalStore) {
+    run_releases_or_hold(
+        index,
+        events,
+        tokio::time::Instant::now() + BOOT_APPS_BUDGET,
+    )
+    .await;
+}
+
+async fn run_releases_or_hold(
+    index: &ManifestIndex,
+    events: &OperationalStore,
+    deadline: tokio::time::Instant,
+) -> Vec<AppFailure> {
     let (_, unreleased) = run_releases(index, Some(events), Some(deadline)).await;
     for failure in &unreleased {
         hold_unreleased_version(index, &failure.worker, &unreleased);
     }
-    hold_if_stopping().await;
-    let versions = floored_workers(index, &unreleased)
+    unreleased
+}
+
+const RELEASE_PENDING: &str = "RELEASE_PENDING";
+
+/// Take every enabled version with a pending release out of service, in memory
+/// only.
+fn hold_pending_releases(index: &ManifestIndex) -> Vec<AppFailure> {
+    let pending = index
+        .worker_refs()
+        .into_iter()
+        .filter(|worker| worker.config.enabled && has_pending_release(worker))
+        .map(|worker| AppFailure {
+            worker,
+            error: CoreError::new(RELEASE_PENDING, "the release did not run yet"),
+        })
+        .collect::<Vec<_>>();
+    for app in &pending {
+        hold_unreleased_version(index, &app.worker, &pending);
+    }
+    pending
+}
+
+/// (EDG-115) [`hold_pending_releases`], for an index about to be served while
+/// the releases run; whether there was any.
+pub(crate) fn hold_versions_to_release(index: &ManifestIndex) -> bool {
+    !hold_pending_releases(index).is_empty()
+}
+
+/// (EDG-115) Prewarm every `minProcesses` floor in the background.
+pub(crate) fn prewarm_in_background(
+    index: &ManifestIndex,
+    pool: &WorkerPool,
+    events: &OperationalStore,
+) {
+    tokio::spawn(prewarm_in_turn(
+        index.clone(),
+        pool.clone(),
+        events.clone(),
+        floored_versions(index, &[]),
+    ));
+}
+
+fn floored_versions(index: &ManifestIndex, unreleased: &[AppFailure]) -> Vec<(String, String)> {
+    floored_workers(index, unreleased)
         .into_iter()
         .map(|worker| (worker.name, worker.version))
-        .collect::<Vec<_>>();
+        .collect()
+}
+
+async fn prewarm_at_boot(
+    index: &ManifestIndex,
+    pool: &WorkerPool,
+    events: &OperationalStore,
+    unreleased: &[AppFailure],
+    deadline: tokio::time::Instant,
+) {
+    hold_if_stopping().await;
+    let versions = floored_versions(index, unreleased);
     if versions.is_empty() {
         return;
     }
@@ -1397,7 +1488,16 @@ fn hold_unreleased_version(index: &ManifestIndex, worker: &WorkerRef, unreleased
             worker = ?name,
             version = ?version,
             serving = ?index.resolve_default_version(name),
-            "release failed: the version stays out of service until the next boot tries again"
+            "{}",
+            if unreleased.iter().any(|app| {
+                app.error.code == RELEASE_PENDING
+                    && app.worker.name == name
+                    && app.worker.version == version
+            }) {
+                "the release did not run yet: the version stays out of service until this instance leads"
+            } else {
+                "release failed: the version stays out of service until the next boot tries again"
+            }
         ),
         Err(error) => tracing::error!(
             worker = ?name,
@@ -1572,7 +1672,7 @@ fn prewarm_error(name: &str, version: &str, err: WorkerError) -> CoreError {
 
 /// Release timeout: migrations may be slow, but a hung command must not wedge the
 /// deploy forever.
-const RELEASE_TIMEOUT: Duration = Duration::from_secs(300);
+pub(crate) const RELEASE_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// (EDG-105) All the time the apps can take from the boot, releases and
 /// prewarms together. The server answers no probe before that, so the chart
@@ -1629,6 +1729,16 @@ pub fn stop_boot() -> bool {
 pub async fn boot_release_ended() {
     let mut running = BOOT_RELEASE_RUNNING.subscribe();
     let _ = running.wait_for(|running| !running).await;
+}
+
+/// (EDG-115) A shutdown signal while serving: a takeover starts no release from
+/// here on. Then wait with [`boot_release_ended`] for the one in progress.
+pub(crate) fn stop_releases() {
+    BOOT_PHASE.send_replace(BootPhase::Stopping);
+}
+
+pub(crate) fn boot_release_running() -> bool {
+    *BOOT_RELEASE_RUNNING.borrow()
 }
 
 async fn hold_if_stopping() {
@@ -1964,7 +2074,22 @@ async fn run_release(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let output = tokio::time::timeout(limit, cmd.output());
+    // Outside the boot the command goes on when nobody waits for it any more
+    // (a dropped request, `RELEASE_TIMEOUT`), and so does the change it is part
+    // of (EDG-115).
+    let change = crate::leadership::current_change();
+    let output = async move {
+        if boot_deadline.is_some() {
+            return cmd.output().await;
+        }
+        tokio::spawn(async move {
+            let _change = change;
+            cmd.output().await
+        })
+        .await
+        .unwrap_or_else(|error| Err(std::io::Error::other(error)))
+    };
+    let output = tokio::time::timeout(limit, output);
     let output = tokio::select! {
         output = output => output,
         () = BootRelease::stop_wait_over(), if boot_deadline.is_some() => {

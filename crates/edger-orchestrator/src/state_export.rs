@@ -119,7 +119,9 @@ pub(crate) async fn export_state(
     let keys: Option<Arc<ApiKeyService>> = key_service.cloned();
     let secrets: Option<Arc<AppSecretVault>> = app_secrets.cloned();
     let temp_dir = temp_dir.map(PathBuf::from);
+    let change = crate::leadership::current_change();
     let built = tokio::task::spawn_blocking(move || {
+        let _change = change;
         // O guard vive com a tarefa (revisão P2): se o future da requisição
         // for descartado, a montagem segue destacada e o plano só libera
         // quando a closure terminar.

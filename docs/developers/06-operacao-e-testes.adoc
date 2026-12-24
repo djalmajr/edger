@@ -331,6 +331,8 @@ Métricas v1:
 * `edger_ephemeral_rejected_total`
 * `edger_cron_executions_total`
 * `edger_cron_failures_total`
+* `edger_leader` e `edger_leader_changed_timestamp_seconds`: se a instância é a
+  líder e desde quando (ver "Troca de instância no mesmo volume");
 * `edger_cron_jobs{state="active"}` e `edger_cron_jobs{state="draining"}`
   (gauges; somente contagem, sem labels de worker/path/schedule — as
   identidades dos jobs ficam na listagem `GET /api/admin/cron/jobs`)
@@ -1382,6 +1384,88 @@ Resposta esperada:
 ----
 {"status":"ok"}
 ----
+
+==== Troca de instância no mesmo volume
+
+Duas instâncias podem usar o mesmo volume enquanto uma substitui a outra, no
+mesmo servidor (EDG-115). Só uma, a líder, altera o disco e roda o cron.
+
+* A líder segura uma trava exclusiva do kernel (`flock`) em
+  `<primeira raiz de apps>/.edger/leader.lock`. A trava é do processo: qualquer
+  morte a solta, e nenhum processo filho a herda. Quando a primeira raiz é ela
+  mesma um app, o arquivo fica ao lado do app, e não dentro dele.
+* A instância que não consegue a trava sobe em espera: carrega os apps, aquece,
+  fica pronta em `/ready` e atende visitas. Ela tenta a trava a cada 250 ms. Uma
+  versão com `release` pendente não é servida ali: a `release` é da líder.
+* Em espera, toda rota de administração que altera algo responde `503` com o
+  código `EDGER_STANDBY` e `Retry-After: 5`, por HTTP e por MCP. Continuam
+  funcionando as leituras, o login e o logout do console, `invoke` e
+  `health-check`. `GET /api/admin/state/export` também exige a líder, porque a
+  cópia só é consistente em quem segura as alterações.
+* A instância em espera não vê as alterações que a líder faz depois que ela
+  carregou. Ao assumir, ela relê do disco os apps, a versão padrão, os marcadores
+  e as políticas de rota, recicla os processos das versões que mudaram (ver
+  abaixo), roda as `release` pendentes e só então aceita alterações e liga o cron. Um app que já
+  era servido e não carrega mais continua como estava, com um `warn`. Se a
+  releitura inteira falhar, a instância continua em espera, atendendo, e tenta de
+  novo (de 1 s até 30 s entre as tentativas).
+
+Um processo recebe o ambiente só na partida. Por isso a instância em espera anota,
+antes de subir o primeiro processo, a revisão dos arquivos de cada versão, os
+segredos de cada app (uma marca de cada gravação, nunca o valor) e o estado do
+banco gerenciado. Ao assumir, ela compara e recicla só as versões que mudaram em
+um destes pontos:
+
+* os arquivos (install, `files` ou reversão) ou o manifesto (`env`, `allowNet`,
+  `egress`, limites, nomes em `secrets`);
+* um segredo declarado que foi gravado, trocado ou removido, mesmo que o valor
+  tenha voltado ao antigo;
+* a ligação do banco gerenciado. A renovação do `SQLD_TOKEN` pelo próprio EdgeR
+  não conta: quem usa o token novo é a guarda do host.
+
+Um app WASM lê os segredos a cada execução e não precisa disso. Se o cofre ou o
+registro do banco não puder ser lido na hora de comparar, a instância continua em
+espera e tenta de novo, sem prazo: enquanto isso, ela atende visitas, mas recusa
+alterações e não roda o cron. Se o `warn` persistir, repare o arquivo ou reinicie
+a instância. Se o estado não pôde ser lido na partida, ela recicla todos os
+processos ao assumir. Um `recycle` pedido na líder vale só para os processos dela:
+sem mudança em um dos pontos acima, a troca não o repete. Se o motivo dele for
+outro (um arquivo editado à mão no volume, um valor que o app busca fora do EdgeR
+ao iniciar), peça o `recycle` de novo na nova líder.
+
+No `SIGTERM` ou `SIGINT` a líder, nesta ordem: recusa alterações novas (o mesmo
+`503`), espera as que estão em curso por até `EDGER_HTTP_DRAIN_MS`, para o cron
+(até 8 s) e solta a trava. Até esse ponto ela aceita visitas; depois segue o
+encerramento de sempre. O limite de `EDGER_HTTP_DRAIN_MS` é contado do sinal, e o
+total continua em até 36 s com os valores padrão. Se uma alteração ou uma tarefa
+do cron não terminar no prazo, a trava fica com o processo até ele sair. Com
+`EDGER_HTTP_DRAIN_MS=0`, uma alteração cujo cliente ainda espera tem o tempo que
+precisar; quando só restam alterações sem cliente (por exemplo, a `release` de um
+install abandonado), elas têm até 300 s, e depois a trava também fica com o
+processo até ele sair.
+
+Uma chave de API revogada na líder deixa de valer na instância em espera em até
+60 s, o tempo do cache de chaves, e imediatamente quando ela assume.
+
+Se `leader.lock` existe (ou pode existir) e a instância não tem permissão para
+abri-lo, ela não sabe se há outra líder: fica em espera, atende visitas, repete um
+`warn` a cada 60 s e tenta de novo a cada 250 ms. O mesmo vale quando a pasta
+`.edger` não pode ser consultada, ainda que o arquivo não exista. Corrija o dono ou
+a permissão do arquivo e da pasta (na imagem oficial, o UID é `10001`); enquanto
+isso, nenhuma alteração é aceita nela.
+
+Onde a trava não funciona (sistema de arquivos sem `flock` ou somente leitura,
+pasta sem escrita e ainda sem o arquivo), a instância sobe como líder com um `warn`, como antes da trava. Não rode duas
+instâncias nesse volume. O mesmo vale para uma versão do EdgeR anterior à trava:
+ela não a respeita, então a primeira atualização para uma versão com a trava
+ainda precisa parar a instância antiga antes de subir a nova.
+
+`/metrics` mostra `edger_leader` (`1` na líder, `0` nas outras) e
+`edger_leader_changed_timestamp_seconds` (a última mudança, ou a partida do
+processo). O log tem uma linha `leadership changed` com `role` e `previous`.
+
+Prova: `tests/leadership_handover.rs` (binários reais) e
+`tests/leadership_standby.rs` (o roteador).
 
 ==== Operação segura
 

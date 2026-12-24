@@ -3,7 +3,7 @@
 //! Full multi-dir loading lands in story 07.01.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use edger_core::{
@@ -331,6 +331,77 @@ impl ManifestIndex {
             .expect("manifest index lock")
             .reserved_hosts = reserved;
         index
+    }
+
+    pub(crate) fn reserved_hosts(&self) -> ReservedHosts {
+        self.inner
+            .read()
+            .map(|state| state.reserved_hosts.clone())
+            .unwrap_or_default()
+    }
+
+    /// (EDG-115) A copy that shares nothing with this index. A clone is only
+    /// another handle to the same one.
+    pub(crate) fn detached(&self) -> Result<Self, CoreError> {
+        let state = self.inner.read().map_err(|_| lock_err())?.clone();
+        let copy = Self::default();
+        *copy.inner.write().map_err(|_| lock_err())? = state;
+        Ok(copy)
+    }
+
+    /// (EDG-115) Put the content of `fresh` in this index at once, for every
+    /// handle to it.
+    pub(crate) fn replace_with(&self, fresh: &Self) -> Result<(), CoreError> {
+        let state = fresh.inner.read().map_err(|_| lock_err())?.clone();
+        *self.inner.write().map_err(|_| lock_err())? = state;
+        Ok(())
+    }
+
+    /// (EDG-115) Add the version that `serving` has in `dir`, as it is there,
+    /// except for an enabled marker that can still be read. `false`, and nothing
+    /// changes, when it has none or when another directory of this index took
+    /// its `name@version` or one of its hosts.
+    pub(crate) fn adopt(&self, serving: &Self, dir: &Path) -> bool {
+        let (Ok(from), Ok(mut state)) = (serving.inner.read(), self.inner.write()) else {
+            return false;
+        };
+        let Some(mut entry) = from
+            .entries
+            .values()
+            .flatten()
+            .find(|entry| entry.worker.dir == dir)
+            .cloned()
+        else {
+            return false;
+        };
+        let name = entry.worker.name.clone();
+        let taken = state.entries.get(&name).is_some_and(|bucket| {
+            bucket
+                .iter()
+                .any(|other| other.worker.version == entry.worker.version)
+        });
+        if taken || refuse_taken_hosts(&state, &name, &entry.hosts).is_err() {
+            return false;
+        }
+        if let Ok(Some(enabled)) = crate::deploy::read_enabled_override(dir) {
+            entry.worker.config.enabled = enabled;
+        }
+        if from.homepage.as_ref().is_some_and(|home| home.dir == dir) {
+            state.homepage = from.homepage.clone();
+            state.shell = from.shell.clone();
+        }
+        state.plugins.extend(
+            from.plugins
+                .iter()
+                .filter(|plugin| plugin.dir == dir)
+                .cloned(),
+        );
+        state
+            .plugins
+            .sort_by_key(|plugin| std::cmp::Reverse(plugin.base.len()));
+        state.entries.entry(name.clone()).or_default().push(entry);
+        rebuild_host_routes(&mut state, &name);
+        true
     }
 
     /// (EDG-103) Refuse a manifest that claims a console path (`base`) or a

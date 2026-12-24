@@ -181,6 +181,9 @@ async fn metrics_handler(
         return admin_api::admin_error(admin_api::map_error_status(&err), &err, &headers);
     }
     let mut body = pool_metrics_prometheus(&state.pool.get_metrics());
+    body.push_str(&crate::metrics::leadership_metrics_prometheus(
+        &state.server.leadership(),
+    ));
     body.push_str(&cron_metrics_prometheus(&state.server.cron_metrics()));
     body.push_str(&crate::metrics::http_metrics_prometheus(
         &state.server.http_metrics(),

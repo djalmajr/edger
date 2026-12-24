@@ -590,7 +590,8 @@ impl ApiKeyService {
         }
     }
 
-    fn clear_cache(&self) {
+    /// Every key is read again from the store on its next use.
+    pub(crate) fn clear_cache(&self) {
         self.cache_generation.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut cache) = self.cache.write() {
             cache.clear();
