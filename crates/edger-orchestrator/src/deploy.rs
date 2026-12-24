@@ -18,7 +18,7 @@ use serde::Serialize;
 use crate::manifest_index_stub::ManifestIndex;
 use crate::manifest_loader::{
     clear_persisted_default_version, load_worker_manifest_with_name_fallback,
-    read_persisted_routing_policies, reload_persisted_default_versions,
+    read_persisted_routing_policies, reload_persisted_default_versions_except,
     reload_routing_policies_for_rescan, scan_worker_manifests,
 };
 use crate::observability::{
@@ -1189,6 +1189,14 @@ pub fn rescan_workers(index: &ManifestIndex, dry_run: bool) -> Result<RescanRepo
     read_persisted_routing_policies(index)?;
     if !dry_run {
         let mut index = index.clone();
+        // (EDG-105) Turned off in memory by a failed boot release: the
+        // persisted default pointer must not put it back in service here.
+        let held = index
+            .worker_refs()
+            .into_iter()
+            .filter(|worker| !worker.config.enabled && has_pending_release(worker))
+            .map(|worker| (worker.name, worker.version))
+            .collect::<HashSet<_>>();
         for (key, dir, manifest, origin) in disk {
             if added.contains(&key) {
                 index.insert_with_origin(dir, manifest, origin)?;
@@ -1205,7 +1213,7 @@ pub fn rescan_workers(index: &ManifestIndex, dry_run: bool) -> Result<RescanRepo
         // Releitura sob o mesmo guard de PUT/DELETE. Um PUT entre a leitura
         // inicial e este ponto fica no disco e entra na tabela.
         reload_routing_policies_for_rescan(&index)?;
-        reload_persisted_default_versions(&index);
+        reload_persisted_default_versions_except(&index, &held);
     }
 
     Ok(RescanReport {
@@ -1216,17 +1224,15 @@ pub fn rescan_workers(index: &ManifestIndex, dry_run: bool) -> Result<RescanRepo
     })
 }
 
+/// Apply the disk diff, run the pending releases and prewarm the
+/// `minProcesses` floors. Every app is attempted (EDG-105); the answer is
+/// still an error when any of them failed, see [`first_failure`].
 pub async fn rescan_workers_and_prewarm(
     index: &ManifestIndex,
     pool: &WorkerPool,
     dry_run: bool,
 ) -> Result<RescanReport, CoreError> {
-    let report = rescan_workers(index, dry_run)?;
-    if !dry_run {
-        run_pending_releases(index).await?;
-        prewarm_min_process_workers(index, pool).await?;
-    }
-    Ok(report)
+    rescan_and_prewarm(index, pool, None, dry_run).await
 }
 
 pub async fn rescan_workers_and_prewarm_with_events(
@@ -1235,31 +1241,266 @@ pub async fn rescan_workers_and_prewarm_with_events(
     events: &OperationalStore,
     dry_run: bool,
 ) -> Result<RescanReport, CoreError> {
+    rescan_and_prewarm(index, pool, Some(events), dry_run).await
+}
+
+async fn rescan_and_prewarm(
+    index: &ManifestIndex,
+    pool: &WorkerPool,
+    events: Option<&OperationalStore>,
+    dry_run: bool,
+) -> Result<RescanReport, CoreError> {
     let report = rescan_workers(index, dry_run)?;
     if !dry_run {
-        run_pending_releases_with_events(index, events).await?;
-        prewarm_min_process_workers(index, pool).await?;
+        let (_, mut failures) = run_releases(index, events, OnReleaseTimeout::Detach).await;
+        let (_, prewarm_failures) = prewarm_workers(index, pool, events, &failures).await;
+        failures.extend(prewarm_failures);
+        first_failure(failures)?;
     }
     Ok(report)
 }
 
+/// (EDG-105) Boot counterpart of the rescan: pending releases, then the
+/// `minProcesses` prewarm. The failure of one app never fails the boot. It
+/// lands in a `warn` line and in an operational event, and:
+///
+/// - a version whose release failed is turned off in memory only, before any
+///   prewarm (`hold_unreleased_version`), so the next boot tries it again;
+/// - a version whose prewarm failed stays enabled, and the next request
+///   spawns it through the ordinary path.
+///
+/// Apps are handled one at a time, so the wait is at most the sum of the
+/// limits of each one: `RELEASE_TIMEOUT` per pending release plus
+/// [`prewarm_wait_limit`] per prewarmed version.
+pub async fn release_and_prewarm_at_boot(
+    index: &ManifestIndex,
+    pool: &WorkerPool,
+    events: &OperationalStore,
+) {
+    let (_, unreleased) = run_releases(index, Some(events), OnReleaseTimeout::Kill).await;
+    for failure in &unreleased {
+        hold_unreleased_version(index, &failure.worker);
+    }
+    for worker in floored_workers(index, &unreleased) {
+        let limit = prewarm_wait_limit(&worker.config);
+        let (name, version) = (worker.name.clone(), worker.version.clone());
+        let (pool, events) = (pool.clone(), events.clone());
+        // A task, so that giving up the wait does not cancel the spawn: it
+        // goes on in the background and reports its own failure.
+        let prewarm =
+            tokio::spawn(async move { prewarm_or_report(worker, &pool, Some(&events)).await });
+        if tokio::time::timeout(limit, prewarm).await.is_err() {
+            tracing::warn!(
+                worker = ?name,
+                version = ?version,
+                waited_ms = limit.as_millis() as u64,
+                "min-processes prewarm is still running; the boot goes on without it"
+            );
+        }
+    }
+}
+
+/// How long the boot waits for the prewarm of one version: the worker
+/// `timeout`, plus the warmup budget when there is one, per floor process.
+/// The spawn alone is not bounded by it, because the first `deno bundle` of
+/// a version has no time limit.
+fn prewarm_wait_limit(config: &WorkerConfig) -> Duration {
+    let warmup_ms = config
+        .warmup
+        .as_ref()
+        .map_or(0, |warmup| warmup.timeout_ms.min(config.timeout_ms));
+    let processes = config.min_processes.min(config.max_processes.max(1)) as u64;
+    Duration::from_millis(
+        config
+            .timeout_ms
+            .saturating_add(warmup_ms)
+            .saturating_mul(processes),
+    )
+}
+
+/// Take a version whose release failed out of service, in memory only: no
+/// `.edger-enabled` marker and no change to the persisted default pointer.
+///
+/// The unversioned route then follows the rule of any unavailable default:
+/// the highest enabled semver, or not found when there is none. The `warn`
+/// names what it serves now.
+fn hold_unreleased_version(index: &ManifestIndex, worker: &WorkerRef) {
+    let (name, version) = (worker.name.as_str(), worker.version.as_str());
+    let mut held = index.set_worker_enabled(name, Some(version), false);
+    if held
+        .as_ref()
+        .is_err_and(|error| error.code == "CORE_DEFAULT_REQUIRED")
+    {
+        // A core app keeps one enabled version. The others may be off only
+        // because this one was the active cPanel: bring back the highest.
+        if let Some(other) = highest_other_version(index, worker) {
+            held = index
+                .set_worker_enabled(name, Some(&other), true)
+                .and_then(|info| {
+                    if index.is_worker_enabled(name, version) {
+                        index.set_worker_enabled(name, Some(version), false)
+                    } else {
+                        Ok(info)
+                    }
+                });
+        }
+    }
+    match held {
+        Ok(_) => tracing::warn!(
+            worker = ?name,
+            version = ?version,
+            serving = ?index.resolve_default_version(name),
+            "release failed: the version stays out of service until the next boot tries again"
+        ),
+        Err(error) => tracing::error!(
+            worker = ?name,
+            version = ?version,
+            code = %error.code,
+            error = ?error.message,
+            "release failed and the version could not be taken out of service"
+        ),
+    }
+}
+
+fn highest_other_version(index: &ManifestIndex, worker: &WorkerRef) -> Option<String> {
+    index
+        .admin_workers()
+        .into_iter()
+        .filter(|other| {
+            other.name == worker.name && other.version != worker.version && !other.staged
+        })
+        .filter_map(|other| Some((semver::Version::parse(&other.version).ok()?, other.version)))
+        .max()
+        .map(|(_, version)| version)
+}
+
+/// One app that failed its release or its prewarm.
+struct AppFailure {
+    worker: WorkerRef,
+    error: CoreError,
+}
+
+/// The first failure as the error of the whole operation, with the other
+/// failed versions named at the end of its message.
+fn first_failure(failures: Vec<AppFailure>) -> Result<(), CoreError> {
+    let mut failures = failures.into_iter();
+    let Some(AppFailure { mut error, .. }) = failures.next() else {
+        return Ok(());
+    };
+    let others = failures
+        .map(|other| {
+            format!(
+                "{}@{} [{}]",
+                other.worker.name, other.worker.version, other.error.code
+            )
+        })
+        .collect::<Vec<_>>();
+    if !others.is_empty() {
+        error.message = format!("{}; also failed: {}", error.message, others.join(", "));
+    }
+    Err(error)
+}
+
+/// Prewarm the `minProcesses` floor of every enabled version. Every version
+/// is attempted; the first failure is returned at the end.
 pub async fn prewarm_min_process_workers(
     index: &ManifestIndex,
     pool: &WorkerPool,
 ) -> Result<usize, CoreError> {
+    let (spawned, failures) = prewarm_workers(index, pool, None, &[]).await;
+    first_failure(failures)?;
+    Ok(spawned)
+}
+
+/// Prewarm every floored version, one at a time, collecting the failures.
+async fn prewarm_workers(
+    index: &ManifestIndex,
+    pool: &WorkerPool,
+    events: Option<&OperationalStore>,
+    unreleased: &[AppFailure],
+) -> (usize, Vec<AppFailure>) {
     let mut spawned = 0;
-    for worker in index.worker_refs() {
-        if worker.config.enabled
-            && worker.config.min_processes > 0
-            && worker.kind.uses_process_backend()
-        {
-            spawned += pool
-                .prewarm_worker(&worker)
-                .await
-                .map_err(|err| prewarm_error(&worker.name, &worker.version, err))?;
+    let mut failures = Vec::new();
+    for worker in floored_workers(index, unreleased) {
+        match prewarm_or_report(worker, pool, events).await {
+            Ok(created) => spawned += created,
+            Err(failure) => failures.push(*failure),
         }
     }
-    Ok(spawned)
+    (spawned, failures)
+}
+
+/// The enabled versions with a `minProcesses` floor, except the ones whose
+/// release just failed.
+fn floored_workers(index: &ManifestIndex, unreleased: &[AppFailure]) -> Vec<WorkerRef> {
+    let mut workers = index.worker_refs();
+    workers.retain(|worker| {
+        worker.config.enabled
+            && worker.config.min_processes > 0
+            && worker.kind.uses_process_backend()
+            && !unreleased.iter().any(|failure| {
+                failure.worker.name == worker.name && failure.worker.version == worker.version
+            })
+    });
+    workers
+}
+
+/// Prewarm one version; a failure is logged and recorded here. App-controlled
+/// text is Debug-escaped in the log, so it cannot forge a line.
+async fn prewarm_or_report(
+    worker: WorkerRef,
+    pool: &WorkerPool,
+    events: Option<&OperationalStore>,
+) -> Result<usize, Box<AppFailure>> {
+    let started = Instant::now();
+    match pool.prewarm_worker(&worker).await {
+        Ok(created) => Ok(created),
+        Err(error) => {
+            let error = prewarm_error(&worker.name, &worker.version, error);
+            tracing::warn!(
+                worker = ?worker.name,
+                version = ?worker.version,
+                code = %error.code,
+                error = ?error.message,
+                "min-processes prewarm failed; the version stays enabled"
+            );
+            if let Some(events) = events {
+                record_prewarm_failure(events, &worker, &error, started.elapsed());
+            }
+            Err(Box::new(AppFailure { worker, error }))
+        }
+    }
+}
+
+/// Same envelope as the prewarm that follows an install, promote or enable.
+fn record_prewarm_failure(
+    events: &OperationalStore,
+    worker: &WorkerRef,
+    error: &CoreError,
+    elapsed: Duration,
+) {
+    events.record(OperationalEventInput {
+        source: OperationalEventSource::Orchestrator,
+        kind: "worker.prewarm".into(),
+        level: OperationalEventLevel::Warn,
+        namespace: worker.namespace.clone(),
+        worker: Some(worker.name.clone()),
+        version: Some(worker.version.clone()),
+        process_id: None,
+        request_id: None,
+        trace_id: None,
+        outcome: Some("failed".into()),
+        status: None,
+        duration_ms: Some(elapsed.as_millis().max(1) as u64),
+        timeout_ms: None,
+        code: Some(error.code.clone()),
+        message: Some(error.message.clone()),
+        truncated: None,
+        dropped_count: None,
+        method: None,
+        path: None,
+        content_type: None,
+    });
 }
 
 fn prewarm_error(name: &str, version: &str, err: WorkerError) -> CoreError {
@@ -1278,8 +1519,30 @@ const RELEASE_TIMEOUT: Duration = Duration::from_secs(300);
 /// The versioned worker dir plus a `.edger-release` marker make it idempotent per
 /// node; the command itself must stay safe under concurrency (e.g. a pg advisory
 /// lock) for multi-node deploys.
+///
+/// Every version is attempted; the first failure is returned at the end.
 pub async fn run_pending_releases(index: &ManifestIndex) -> Result<usize, CoreError> {
+    let (ran, failures) = run_releases(index, None, OnReleaseTimeout::Detach).await;
+    first_failure(failures)?;
+    Ok(ran)
+}
+
+pub async fn run_pending_releases_with_events(
+    index: &ManifestIndex,
+    events: &OperationalStore,
+) -> Result<usize, CoreError> {
+    let (ran, failures) = run_releases(index, Some(events), OnReleaseTimeout::Detach).await;
+    first_failure(failures)?;
+    Ok(ran)
+}
+
+async fn run_releases(
+    index: &ManifestIndex,
+    events: Option<&OperationalStore>,
+    on_timeout: OnReleaseTimeout,
+) -> (usize, Vec<AppFailure>) {
     let mut ran = 0;
+    let mut failures = Vec::new();
     for worker in index.worker_refs() {
         if !worker.config.enabled {
             continue;
@@ -1305,46 +1568,48 @@ pub async fn run_pending_releases(index: &ManifestIndex) -> Result<usize, CoreEr
                 continue;
             }
         };
-        if run_release(&worker.dir, &worker.config).await? {
-            ran += 1;
+        let released = match events {
+            Some(events) => run_release_for_worker(&worker, events, on_timeout).await,
+            None => run_release(&worker.dir, &worker.config, on_timeout).await,
+        };
+        match released {
+            Ok(true) => ran += 1,
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(
+                    worker = ?worker.name,
+                    version = ?worker.version,
+                    code = %error.code,
+                    error = ?error.message,
+                    "release command failed"
+                );
+                failures.push(AppFailure { worker, error });
+            }
         }
         // `_slot` cai no fim da iteração.
     }
-    Ok(ran)
+    (ran, failures)
 }
 
-pub async fn run_pending_releases_with_events(
-    index: &ManifestIndex,
-    events: &OperationalStore,
-) -> Result<usize, CoreError> {
-    let mut ran = 0;
-    for worker in index.worker_refs() {
-        if !worker.config.enabled {
-            continue;
-        }
-        // Slot por versão: mesma justificativa de `run_pending_releases`
-        // (o rescan também escreve o marcador `.edger-release`).
-        let _slot = match claim_worker_mutation_slot(
-            worker.dir.parent().unwrap_or_else(|| Path::new("")),
-            &worker.name,
-            &worker.version,
-        ) {
-            Ok(slot) => slot,
-            Err(error) => {
-                tracing::warn!(
-                    worker = %worker.name,
-                    version = %worker.version,
-                    code = %error.code,
-                    "skipping pending release: the version mutation slot is held"
-                );
-                continue;
-            }
-        };
-        if run_release_for_worker(&worker, events).await? {
-            ran += 1;
-        }
-    }
-    Ok(ran)
+/// The version declares a release command that never succeeded here.
+fn has_pending_release(worker: &WorkerRef) -> bool {
+    worker
+        .config
+        .release_command
+        .as_deref()
+        .is_some_and(|command| !command.trim().is_empty())
+        && !worker.dir.join(RELEASE_FILE).exists()
+}
+
+/// What happens to a release command that outlives `RELEASE_TIMEOUT`.
+#[derive(Clone, Copy)]
+enum OnReleaseTimeout {
+    /// It keeps running (install and rescan).
+    Detach,
+    /// It is killed (boot): the process goes on serving the other apps, and
+    /// the next boot runs the same command again. Only the shell is
+    /// signalled, not what it left in the background.
+    Kill,
 }
 
 /// Runs the release lifecycle for one exact deployment candidate.
@@ -1356,12 +1621,13 @@ pub async fn run_worker_release_with_events(
     worker: &WorkerRef,
     events: &OperationalStore,
 ) -> Result<bool, CoreError> {
-    run_release_for_worker(worker, events).await
+    run_release_for_worker(worker, events, OnReleaseTimeout::Detach).await
 }
 
 async fn run_release_for_worker(
     worker: &WorkerRef,
     events: &OperationalStore,
+    on_timeout: OnReleaseTimeout,
 ) -> Result<bool, CoreError> {
     let Some(command) = worker.config.release_command.as_deref() else {
         return Ok(false);
@@ -1380,7 +1646,7 @@ async fn run_release_for_worker(
         None,
     );
     let started = Instant::now();
-    match run_release(&worker.dir, &worker.config).await {
+    match run_release(&worker.dir, &worker.config, on_timeout).await {
         Ok(true) => {
             record_release_event(
                 events,
@@ -1463,7 +1729,11 @@ fn record_release_event(
 /// env). It never sees `ROOT_API_KEY`, `EDGER_ROOT_KEY_FILE` or any other
 /// inherited credential. Returns whether it actually ran. A non-zero exit
 /// fails the deploy so a broken migration never reaches serving.
-async fn run_release(dir: &Path, config: &WorkerConfig) -> Result<bool, CoreError> {
+async fn run_release(
+    dir: &Path,
+    config: &WorkerConfig,
+    on_timeout: OnReleaseTimeout,
+) -> Result<bool, CoreError> {
     let Some(command) = config.release_command.as_deref() else {
         return Ok(false);
     };
@@ -1485,6 +1755,7 @@ async fn run_release(dir: &Path, config: &WorkerConfig) -> Result<bool, CoreErro
             cmd.env(var, value);
         }
     }
+    cmd.kill_on_drop(matches!(on_timeout, OnReleaseTimeout::Kill));
     cmd.envs(&config.env) // manifest env on top of the clean inherited env
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1849,7 +2120,7 @@ fn target_dir(root: &Path, name: &str, version: &str) -> Result<PathBuf, CoreErr
     ))
 }
 
-fn sanitize_dir_name(name: &str) -> String {
+pub(crate) fn sanitize_dir_name(name: &str) -> String {
     name.trim_start_matches('@')
         .chars()
         .map(|ch| {
@@ -1899,7 +2170,9 @@ mod release_tests {
         .unwrap();
         let events = crate::observability::OperationalStore::default();
 
-        let error = run_release_for_worker(&worker, &events).await.unwrap_err();
+        let error = run_release_for_worker(&worker, &events, OnReleaseTimeout::Detach)
+            .await
+            .unwrap_err();
         assert_eq!(error.code, "RELEASE_FAILED");
         assert!(!dir.path().join(RELEASE_FILE).exists());
 
@@ -1934,8 +2207,16 @@ mod release_tests {
         .unwrap();
         let events = crate::observability::OperationalStore::default();
 
-        assert!(run_release_for_worker(&worker, &events).await.unwrap());
-        assert!(!run_release_for_worker(&worker, &events).await.unwrap());
+        assert!(
+            run_release_for_worker(&worker, &events, OnReleaseTimeout::Detach)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !run_release_for_worker(&worker, &events, OnReleaseTimeout::Detach)
+                .await
+                .unwrap()
+        );
         assert!(dir.path().join(RELEASE_FILE).exists());
 
         let page = events.query(crate::observability::OperationalEventQuery {
@@ -1975,12 +2256,16 @@ mod release_tests {
         let config = parse_worker_config(&manifest);
 
         // First run executes the command and writes the marker.
-        assert!(run_release(dir.path(), &config).await.unwrap());
+        assert!(run_release(dir.path(), &config, OnReleaseTimeout::Detach)
+            .await
+            .unwrap());
         assert!(dir.path().join("out.txt").exists());
         assert!(dir.path().join(RELEASE_FILE).exists());
 
         // Second run is a no-op (marker present) — once per version.
-        assert!(!run_release(dir.path(), &config).await.unwrap());
+        assert!(!run_release(dir.path(), &config, OnReleaseTimeout::Detach)
+            .await
+            .unwrap());
     }
 
     #[tokio::test]
@@ -1990,7 +2275,9 @@ mod release_tests {
             name: "no-rel".into(),
             ..Default::default()
         });
-        assert!(!run_release(dir.path(), &config).await.unwrap());
+        assert!(!run_release(dir.path(), &config, OnReleaseTimeout::Detach)
+            .await
+            .unwrap());
     }
 
     #[tokio::test]
@@ -2002,9 +2289,52 @@ mod release_tests {
             ..Default::default()
         };
         let config = parse_worker_config(&manifest);
-        assert!(run_release(dir.path(), &config).await.is_err());
+        assert!(run_release(dir.path(), &config, OnReleaseTimeout::Detach)
+            .await
+            .is_err());
         // No marker on failure — the deploy must not be considered released.
         assert!(!dir.path().join(RELEASE_FILE).exists());
+    }
+
+    /// Dropping the future is what `RELEASE_TIMEOUT` does to the command.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn boot_release_past_the_limit_is_killed_and_the_install_one_is_not() {
+        for (on_timeout, survives) in [
+            (OnReleaseTimeout::Kill, false),
+            (OnReleaseTimeout::Detach, true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let config = parse_worker_config(&WorkerManifest {
+                name: "slow".into(),
+                release: Some("echo $$ > pid; exec sleep 20".into()),
+                ..Default::default()
+            });
+            let pid_file = dir.path().join("pid");
+            tokio::select! {
+                result = run_release(dir.path(), &config, on_timeout) => {
+                    panic!("the command ended by itself: {result:?}")
+                }
+                () = async {
+                    while !fs::read_to_string(&pid_file).is_ok_and(|pid| pid.ends_with('\n')) {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                } => {}
+            }
+            let pid = fs::read_to_string(&pid_file).unwrap().trim().to_string();
+            let running = || {
+                fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+                    !stat
+                        .rsplit_once(')')
+                        .is_some_and(|(_, tail)| tail.trim_start().starts_with('Z'))
+                })
+            };
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while running() && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(running(), survives);
+        }
     }
 
     #[tokio::test]

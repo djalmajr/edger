@@ -1,6 +1,6 @@
 //! Filesystem manifest discovery for worker directories (story 07.01).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -51,21 +51,45 @@ pub fn load_manifests_from_roots(
     core_overlay_root: Option<&PathBuf>,
     user_roots: &[PathBuf],
 ) -> Result<ManifestIndex, CoreError> {
-    load_manifests_with_reserved_hosts(
+    load_index(
         core_bundled_roots,
         core_overlay_root,
         user_roots,
         ReservedHosts::default(),
+        true,
     )
 }
 
-/// `load_manifests_from_roots` with the operator's reserved hosts (EDG-103):
-/// a version that declares one is indexed without it and the load goes on.
-pub fn load_manifests_with_reserved_hosts(
+/// [`load_manifests_from_roots`] for the boot. A version that declares one of
+/// the operator's reserved hosts is indexed without it (EDG-103). A worker
+/// directory that cannot be loaded (invalid manifest, unreadable file or
+/// marker, `name` reserved for a core app, `name@version` or host already
+/// taken) is left out with a `warn`, and the others load. For a repeated `name@version`,
+/// the directory an install of that version uses wins over one whose manifest
+/// was edited later; otherwise the first in path order does. An unreadable
+/// worker root and an invalid routing policy still fail: they are not the
+/// failure of one app.
+pub fn load_manifests_at_boot(
     core_bundled_roots: &[PathBuf],
     core_overlay_root: Option<&PathBuf>,
     user_roots: &[PathBuf],
     reserved_hosts: ReservedHosts,
+) -> Result<ManifestIndex, CoreError> {
+    load_index(
+        core_bundled_roots,
+        core_overlay_root,
+        user_roots,
+        reserved_hosts,
+        false,
+    )
+}
+
+fn load_index(
+    core_bundled_roots: &[PathBuf],
+    core_overlay_root: Option<&PathBuf>,
+    user_roots: &[PathBuf],
+    reserved_hosts: ReservedHosts,
+    fail_on_worker_error: bool,
 ) -> Result<ManifestIndex, CoreError> {
     let mut index = ManifestIndex::with_reserved_hosts(reserved_hosts);
 
@@ -80,28 +104,22 @@ pub fn load_manifests_with_reserved_hosts(
         ),
         (user_roots, WorkerOrigin::User),
     ] {
-        for (worker_dir, manifest) in scan_worker_manifests(roots)? {
-            if origin == WorkerOrigin::CoreOverlay {
-                // D8: bundled e overlay com a mesma `name@version` não mais
-                // derrubam o boot — o bundled vence e a entrada do overlay é
-                // ignorada com um aviso no log.
-                let worker = edger_core::create_worker_ref(worker_dir.clone(), manifest.clone())?;
-                let already_bundled = index.admin_workers().into_iter().any(|existing| {
-                    existing.name == worker.name
-                        && existing.version == worker.version
-                        && existing.origin == WorkerOrigin::CoreBundled
-                });
-                if already_bundled {
-                    tracing::warn!(
-                        worker = %worker.name,
-                        version = %worker.version,
-                        dir = %worker_dir.display(),
-                        "overlay core worker has the same version as the bundled one; the bundled version wins"
-                    );
-                    continue;
-                }
+        let worker_dirs = discover_worker_dirs(roots)?;
+        let installed = if fail_on_worker_error {
+            HashMap::new()
+        } else {
+            installed_versions(&worker_dirs)
+        };
+        for worker_dir in worker_dirs {
+            match load_worker_dir(&mut index, &worker_dir, origin, &installed) {
+                Err(error) if !fail_on_worker_error => tracing::warn!(
+                    dir = ?worker_dir,
+                    code = %error.code,
+                    error = ?error.message,
+                    "worker directory left out of this boot; the other workers load"
+                ),
+                loaded => loaded?,
             }
-            index.insert_with_origin(worker_dir, manifest, origin)?;
         }
     }
 
@@ -113,6 +131,80 @@ pub fn load_manifests_with_reserved_hosts(
     reload_persisted_default_versions(&index);
     reload_persisted_routing_policies(&index)?;
     Ok(index)
+}
+
+/// `(name, version)` of every directory named as an install names it
+/// (`<name>` or `<name>@<version>`), with that directory.
+fn installed_versions(worker_dirs: &[PathBuf]) -> HashMap<(String, String), PathBuf> {
+    let mut installed = HashMap::new();
+    for worker_dir in worker_dirs {
+        let Ok(Some(manifest)) = scan_worker_dir(worker_dir) else {
+            continue;
+        };
+        let Ok(worker) = edger_core::create_worker_ref(worker_dir.clone(), manifest) else {
+            continue;
+        };
+        let base = crate::deploy::sanitize_dir_name(&worker.name);
+        let found = dir_name(worker_dir);
+        if found == base || found == format!("{base}@{}", worker.version) {
+            installed
+                .entry((worker.name, worker.version))
+                .or_insert_with(|| worker_dir.clone());
+        }
+    }
+    installed
+}
+
+/// Parse one worker directory and add it to the index, unless `installed`
+/// gives its `name@version` to another directory.
+fn load_worker_dir(
+    index: &mut ManifestIndex,
+    worker_dir: &Path,
+    origin: WorkerOrigin,
+    installed: &HashMap<(String, String), PathBuf>,
+) -> Result<(), CoreError> {
+    let Some(manifest) = scan_worker_dir(worker_dir)? else {
+        return Ok(());
+    };
+    if !installed.is_empty() {
+        let worker = edger_core::create_worker_ref(worker_dir.to_path_buf(), manifest.clone())?;
+        let identity = (worker.name, worker.version);
+        if let Some(owner) = installed
+            .get(&identity)
+            .filter(|owner| *owner != worker_dir)
+        {
+            return Err(CoreError::new(
+                "COLLISION",
+                format!(
+                    "duplicate worker {}@{}: it is installed in {}",
+                    identity.0,
+                    identity.1,
+                    owner.display()
+                ),
+            ));
+        }
+    }
+    if origin == WorkerOrigin::CoreOverlay {
+        // D8: bundled e overlay com a mesma `name@version` não mais
+        // derrubam o boot — o bundled vence e a entrada do overlay é
+        // ignorada com um aviso no log.
+        let worker = edger_core::create_worker_ref(worker_dir.to_path_buf(), manifest.clone())?;
+        let already_bundled = index.admin_workers().into_iter().any(|existing| {
+            existing.name == worker.name
+                && existing.version == worker.version
+                && existing.origin == WorkerOrigin::CoreBundled
+        });
+        if already_bundled {
+            tracing::warn!(
+                worker = %worker.name,
+                version = %worker.version,
+                dir = %worker_dir.display(),
+                "overlay core worker has the same version as the bundled one; the bundled version wins"
+            );
+            return Ok(());
+        }
+    }
+    index.insert_with_origin(worker_dir.to_path_buf(), manifest, origin)
 }
 
 const DEFAULT_VERSIONS_DIR: &str = ".edger-defaults";
@@ -580,6 +672,15 @@ pub(crate) fn clear_persisted_default_version(
 }
 
 pub(crate) fn reload_persisted_default_versions(index: &ManifestIndex) {
+    reload_persisted_default_versions_except(index, &HashSet::new());
+}
+
+/// Same, but a pointer to a `(name, version)` in `held` is not applied:
+/// restoring a pointer enables the version it names.
+pub(crate) fn reload_persisted_default_versions_except(
+    index: &ManifestIndex,
+    held: &HashSet<(String, String)>,
+) {
     index.clear_default_versions();
     let mut directories = index
         .all_roots()
@@ -617,6 +718,14 @@ pub(crate) fn reload_persisted_default_versions(index: &ManifestIndex) {
                     path = %path.display(),
                     worker = %pointer.name,
                     "ignoring mismatched persisted worker default version filename"
+                );
+                continue;
+            }
+            if held.contains(&(pointer.name.clone(), pointer.version.clone())) {
+                tracing::warn!(
+                    worker = ?pointer.name,
+                    version = ?pointer.version,
+                    "persisted default version is out of service after a failed release; using semver fallback"
                 );
                 continue;
             }
@@ -1263,23 +1372,29 @@ pub fn scan_worker_manifests(
 ) -> Result<Vec<(PathBuf, WorkerManifest)>, CoreError> {
     let mut manifests = Vec::new();
     for worker_dir in discover_worker_dirs(paths)? {
-        let manifest = load_worker_manifest(&worker_dir)?;
-        if manifest.enabled == Some(false) {
-            // EDG-21: a persisted `enabled=true` beats the manifest's
-            // `enabled: false` — keep the dir and let `insert_with_origin`
-            // apply the marker; only a dir without such a marker (or with
-            // one that says false) is skipped.
-            if crate::deploy::read_enabled_override(&worker_dir)
-                .ok()
-                .flatten()
-                != Some(true)
-            {
-                continue;
-            }
+        if let Some(manifest) = scan_worker_dir(&worker_dir)? {
+            manifests.push((worker_dir, manifest));
         }
-        manifests.push((worker_dir, manifest));
     }
     Ok(manifests)
+}
+
+/// The manifest of one worker directory, or `None` when it is disabled.
+fn scan_worker_dir(worker_dir: &Path) -> Result<Option<WorkerManifest>, CoreError> {
+    let manifest = load_worker_manifest(worker_dir)?;
+    // EDG-21: a persisted `enabled=true` beats the manifest's
+    // `enabled: false` — keep the dir and let `insert_with_origin`
+    // apply the marker; only a dir without such a marker (or with
+    // one that says false) is skipped.
+    if manifest.enabled == Some(false)
+        && crate::deploy::read_enabled_override(worker_dir)
+            .ok()
+            .flatten()
+            != Some(true)
+    {
+        return Ok(None);
+    }
+    Ok(Some(manifest))
 }
 
 fn discover_worker_dirs(paths: &[PathBuf]) -> Result<Vec<PathBuf>, CoreError> {

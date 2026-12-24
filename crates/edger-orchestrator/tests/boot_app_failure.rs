@@ -1,0 +1,871 @@
+//! EDG-105: an app that fails while EdgeR starts does not take EdgeR down.
+//!
+//! The in-process tests call the two functions the `edger` binary calls at
+//! boot (`load_manifests_at_boot` and `release_and_prewarm_at_boot`) with a
+//! fake process backend. The `binary_*` tests start the real `edger` binary;
+//! the ones that need `deno` are `#[ignore]`d and never skip:
+//!
+//! `EDGER_DENO_BIN=... cargo test -p edger-orchestrator --test boot_app_failure -- --ignored`
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use axum::body::Body;
+use bytes::Bytes;
+use edger_core::{
+    Isolate, IsolationError, SerializedRequest, SerializedResponse, WorkerConfig, WorkerRef,
+};
+use edger_orchestrator::deploy::release_and_prewarm_at_boot;
+use edger_orchestrator::manifest_loader::load_manifests_at_boot;
+use edger_orchestrator::observability::{OperationalEvent, OperationalEventQuery};
+use edger_orchestrator::ReservedHosts;
+use edger_orchestrator::{
+    build_pipeline, load_manifests_from_roots, rescan_workers_and_prewarm_with_events, ControlAuth,
+    ManifestIndex, OrchestratorState, ServerState,
+};
+use edger_worker::{IsolateFactory, PoolConfig, WorkerPool, WorkerState};
+use http::{Request, StatusCode};
+use tower::ServiceExt;
+
+const ROOT_KEY: &str = "boot-failure-root";
+
+/// Fake process backend: `index.ts` decides whether the process starts. It is
+/// read at each start, so a test can repair an app.
+#[derive(Default)]
+struct FakeFactory {
+    /// `name@version` of every attempted start, in order.
+    starts: Arc<Mutex<Vec<String>>>,
+}
+
+struct FakeIsolate {
+    key: String,
+    entry: PathBuf,
+    starts: Arc<Mutex<Vec<String>>>,
+}
+
+impl IsolateFactory for FakeFactory {
+    fn create_isolate(&self, worker: &WorkerRef) -> Box<dyn Isolate> {
+        Box::new(FakeIsolate {
+            key: format!("{}@{}", worker.name, worker.version),
+            entry: worker.dir.join("index.ts"),
+            starts: Arc::clone(&self.starts),
+        })
+    }
+}
+
+#[async_trait]
+impl Isolate for FakeIsolate {
+    async fn prepare(&mut self, _config: &WorkerConfig) -> Result<(), IsolationError> {
+        self.starts.lock().unwrap().push(self.key.clone());
+        match fs::read_to_string(&self.entry).unwrap().as_str() {
+            "throw" => Err(IsolationError::new("UDS_WORKER_FAILED", "boom")),
+            "hang" => std::future::pending().await,
+            _ => Ok(()),
+        }
+    }
+
+    async fn execute_fetch(
+        &mut self,
+        _req: SerializedRequest,
+        _config: &WorkerConfig,
+    ) -> Result<SerializedResponse, IsolationError> {
+        Ok(SerializedResponse {
+            status: 200,
+            headers: vec![],
+            body: Some(Bytes::from(self.key.clone())),
+        })
+    }
+
+    async fn execute_routes(
+        &mut self,
+        req: SerializedRequest,
+        config: &WorkerConfig,
+    ) -> Result<SerializedResponse, IsolationError> {
+        self.execute_fetch(req, config).await
+    }
+
+    async fn serve_static_spa(
+        &mut self,
+        _path: &str,
+        _base_href: Option<&str>,
+        _config: &WorkerConfig,
+    ) -> Result<SerializedResponse, IsolationError> {
+        unreachable!("no static app in these tests")
+    }
+
+    async fn execute_wasm(
+        &mut self,
+        _req: SerializedRequest,
+        _config: &WorkerConfig,
+    ) -> Result<SerializedResponse, IsolationError> {
+        unreachable!("no wasm app in these tests")
+    }
+}
+
+/// `<root>/<name>@<version>` with a process app; `extra` is appended to the
+/// manifest.
+fn write_app(root: &Path, name: &str, version: &str, entry: &str, extra: &str) -> PathBuf {
+    let dir = root.join(format!("{name}@{version}"));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("manifest.yaml"),
+        format!(
+            "name: {name}\nversion: {version}\nentrypoint: index.ts\nkind: fetch\nttl: 60s\n{extra}"
+        ),
+    )
+    .unwrap();
+    fs::write(dir.join("index.ts"), entry).unwrap();
+    dir
+}
+
+const FLOOR: &str = "minProcesses: 1\n";
+const BAD_RELEASE: &str = "minProcesses: 1\nrelease: echo ran >> attempts; exit 3\n";
+
+struct Boot {
+    state: OrchestratorState,
+    app: axum::Router,
+    starts: Arc<Mutex<Vec<String>>>,
+}
+
+impl Boot {
+    fn starts(&self) -> Vec<String> {
+        self.starts.lock().unwrap().clone()
+    }
+
+    /// `name@version` of every process that is up.
+    fn live(&self) -> BTreeSet<String> {
+        self.state
+            .pool
+            .worker_stats()
+            .into_iter()
+            .filter(|worker| worker.state == WorkerState::Idle)
+            .map(|worker| format!("{}@{}", worker.name, worker.version))
+            .collect()
+    }
+
+    fn events(&self, kind: &str) -> Vec<OperationalEvent> {
+        self.state
+            .server
+            .operational_events()
+            .query(OperationalEventQuery::default())
+            .events
+            .into_iter()
+            .filter(|event| event.kind == kind)
+            .collect()
+    }
+
+    async fn get(&self, path: &str) -> (StatusCode, String) {
+        let response = self
+            .app
+            .clone()
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8_lossy(&body).into_owned())
+    }
+}
+
+/// The boot of `bin/edger.rs`, from the index load to the prewarm.
+async fn boot_index(index: ManifestIndex) -> Boot {
+    let factory = FakeFactory::default();
+    let starts = Arc::clone(&factory.starts);
+    let pool = WorkerPool::with_factory(PoolConfig::default(), Arc::new(factory));
+    let live = index.clone();
+    pool.set_enabled_predicate(move |worker| live.is_worker_enabled(&worker.name, &worker.version));
+    let server = ServerState::new_unready();
+    server.mark_ready(pool.clone());
+    release_and_prewarm_at_boot(&index, &pool, &server.operational_events()).await;
+    let state = OrchestratorState {
+        server,
+        pool,
+        index,
+        auth: ControlAuth::with_static_key(ROOT_KEY),
+    };
+    Boot {
+        app: build_pipeline(state.clone()),
+        state,
+        starts,
+    }
+}
+
+async fn boot(root: &Path) -> Boot {
+    boot_index(
+        load_manifests_at_boot(&[], None, &[root.to_path_buf()], ReservedHosts::default()).unwrap(),
+    )
+    .await
+}
+
+fn set(items: &[&str]) -> BTreeSet<String> {
+    items.iter().map(|item| item.to_string()).collect()
+}
+
+// [A1] [boundary] The broken app first, in the middle, last, everywhere and
+// nowhere: every app is attempted exactly once and the healthy ones are up.
+#[tokio::test]
+async fn a_failed_prewarm_stays_in_its_app() {
+    let cases: [&[&str]; 6] = [&["a"], &["b"], &["c"], &["a", "c"], &["a", "b", "c"], &[]];
+    for broken in cases {
+        let root = tempfile::tempdir().unwrap();
+        for name in ["a", "b", "c"] {
+            let entry = if broken.contains(&name) {
+                "throw"
+            } else {
+                "ok"
+            };
+            write_app(root.path(), name, "1.0.0", entry, FLOOR);
+        }
+        let boot = boot(root.path()).await;
+
+        assert_eq!(
+            boot.starts(),
+            ["a@1.0.0", "b@1.0.0", "c@1.0.0"],
+            "{broken:?}"
+        );
+        for name in ["a", "b", "c"] {
+            let is_broken = broken.contains(&name);
+            let key = format!("{name}@1.0.0");
+            assert_eq!(boot.live().contains(&key), !is_broken, "{broken:?} {name}");
+            assert!(boot.state.index.is_worker_enabled(name, "1.0.0"), "{name}");
+        }
+        let mut reported = boot.events("worker.prewarm");
+        reported.reverse();
+        assert_eq!(
+            reported
+                .iter()
+                .map(|event| event.worker.as_deref().unwrap())
+                .collect::<Vec<_>>(),
+            broken,
+        );
+        for event in reported {
+            assert_eq!(serde_json::to_value(event.level).unwrap(), "warn");
+            assert_eq!(event.version.as_deref(), Some("1.0.0"));
+            assert_eq!(event.outcome.as_deref(), Some("failed"));
+            assert_eq!(event.code.as_deref(), Some("WORKER_PREWARM_FAILED"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_boot_without_apps_is_quiet() {
+    let root = tempfile::tempdir().unwrap();
+    let boot = boot(root.path()).await;
+    assert!(boot.starts().is_empty());
+    assert!(boot.events("worker.prewarm").is_empty());
+}
+
+// [A1] [lifetime] The floor does not retry by itself; a request does, through
+// the ordinary path, and it works once the app is repaired. With a floor of
+// two, the process that was never started does not block that request.
+#[tokio::test]
+async fn the_next_request_tries_a_failed_app_again() {
+    for floor in ["minProcesses: 1\n", "minProcesses: 2\nmaxProcesses: 2\n"] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = write_app(root.path(), "a", "1.0.0", "throw", floor);
+        let boot = boot(root.path()).await;
+        assert_eq!(boot.starts().len(), 1);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(boot.starts().len(), 1, "the floor retried by itself");
+
+        let (status, body) = boot.get("/a/").await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert!(body.contains("WORKER_ERROR"), "{body}");
+        assert_eq!(boot.starts().len(), 2);
+
+        fs::write(dir.join("index.ts"), "ok").unwrap();
+        let (status, body) = boot.get("/a/").await;
+        assert_eq!(
+            (status, body.as_str()),
+            (StatusCode::OK, "a@1.0.0"),
+            "{floor}"
+        );
+    }
+}
+
+// [A6] A start that never ends holds the boot for the worker `timeout` per
+// floor process, not longer, and the others are still prewarmed.
+#[tokio::test(start_paused = true)]
+async fn a_start_that_hangs_holds_the_boot_for_its_own_timeout() {
+    let root = tempfile::tempdir().unwrap();
+    for (name, extra) in [
+        ("a", "timeout: 4s\nminProcesses: 1\n"),
+        ("b", "timeout: 4s\nminProcesses: 2\nmaxProcesses: 2\n"),
+    ] {
+        write_app(root.path(), name, "1.0.0", "hang", extra);
+    }
+    write_app(root.path(), "c", "1.0.0", "ok", FLOOR);
+    let started = tokio::time::Instant::now();
+    let boot = tokio::time::timeout(Duration::from_secs(3600), boot(root.path()))
+        .await
+        .expect("the boot waited without a limit");
+    let waited = started.elapsed();
+    assert!(
+        (Duration::from_secs(12)..Duration::from_secs(13)).contains(&waited),
+        "{waited:?}"
+    );
+    assert_eq!(boot.live(), set(&["c@1.0.0"]));
+}
+
+// [A2] [identity] [shared] The version whose release failed is off in memory
+// only; the other version of the same app and the other apps go on.
+#[tokio::test]
+async fn a_failed_release_takes_only_its_version_out() {
+    let root = tempfile::tempdir().unwrap();
+    write_app(root.path(), "app", "1.0.0", "ok", FLOOR);
+    let failed = write_app(root.path(), "app", "2.0.0", "ok", BAD_RELEASE);
+    let released = write_app(
+        root.path(),
+        "other",
+        "1.0.0",
+        "ok",
+        "minProcesses: 1\nrelease: 'true'\n",
+    );
+    // The operator promoted the version that fails.
+    let pointer = {
+        let boot = boot(root.path()).await;
+        let response = boot
+            .app
+            .clone()
+            .oneshot(
+                Request::post("/api/admin/workers/app/promote?version=2.0.0")
+                    .header("authorization", format!("Bearer {ROOT_KEY}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"version":"2.0.0"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        // The promote rewrote no marker of its own here; clear the retention
+        // and toggle state so the next boot starts from the pointer only.
+        let _ = fs::remove_file(failed.join(".edger-enabled"));
+        fs::read_dir(root.path().join(".edger-defaults"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path()
+    };
+    let pointer_before = fs::read(&pointer).unwrap();
+    fs::remove_file(released.join(".edger-release")).unwrap();
+    fs::remove_file(failed.join("attempts")).unwrap();
+
+    for attempt in 1..=2 {
+        let boot = boot(root.path()).await;
+        // Tried once per boot: the previous boot left nothing that stops it.
+        assert_eq!(
+            fs::read_to_string(failed.join("attempts")).unwrap(),
+            "ran\n".repeat(attempt)
+        );
+        assert!(!failed.join(".edger-release").exists());
+        assert!(!failed.join(".edger-enabled").exists());
+        assert_eq!(fs::read(&pointer).unwrap(), pointer_before);
+        assert!(released.join(".edger-release").exists());
+
+        assert_eq!(boot.starts(), ["app@1.0.0", "other@1.0.0"]);
+        assert_eq!(boot.live(), set(&["app@1.0.0", "other@1.0.0"]));
+        assert_eq!(boot.get("/app@2.0.0/").await.0, StatusCode::NOT_FOUND);
+        // The rule for an unavailable default: the highest enabled semver.
+        assert_eq!(
+            boot.get("/app/").await,
+            (StatusCode::OK, "app@1.0.0".into())
+        );
+        assert_eq!(
+            boot.get("/other/").await,
+            (StatusCode::OK, "other@1.0.0".into())
+        );
+        let events = boot.events("release.failed");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].worker.as_deref(), Some("app"));
+        assert_eq!(events[0].version.as_deref(), Some("2.0.0"));
+        assert_eq!(events[0].code.as_deref(), Some("RELEASE_FAILED"));
+
+        // The mutation slot is free, and a rescan (which reapplies the
+        // pointer) neither serves nor warms the version again.
+        rescan_workers_and_prewarm_with_events(
+            &boot.state.index,
+            &boot.state.pool,
+            &boot.state.server.operational_events(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(!boot.state.index.is_worker_enabled("app", "2.0.0"));
+        assert_eq!(boot.get("/app/").await.1, "app@1.0.0");
+        assert_eq!(
+            fs::read_to_string(failed.join("attempts")).unwrap(),
+            "ran\n".repeat(attempt)
+        );
+        let toggled = boot
+            .app
+            .clone()
+            .oneshot(
+                Request::post("/api/admin/workers/app/disable?version=2.0.0")
+                    .header("authorization", format!("Bearer {ROOT_KEY}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(toggled.status(), StatusCode::OK, "slot still held");
+        let _ = fs::remove_file(failed.join(".edger-enabled"));
+        fs::write(&pointer, &pointer_before).unwrap();
+    }
+
+    // The migration works again: the promoted version is back.
+    fs::write(
+        failed.join("manifest.yaml"),
+        fs::read_to_string(failed.join("manifest.yaml"))
+            .unwrap()
+            .replace("exit 3", "exit 0"),
+    )
+    .unwrap();
+    let boot = boot(root.path()).await;
+    assert!(failed.join(".edger-release").exists());
+    assert_eq!(boot.get("/app/").await.1, "app@2.0.0");
+}
+
+// [A2] [boundary] No other version to fall back to: not found, not served.
+#[tokio::test]
+async fn an_app_whose_only_version_failed_its_release_is_not_served() {
+    let root = tempfile::tempdir().unwrap();
+    write_app(root.path(), "app", "1.0.0", "ok", BAD_RELEASE);
+    write_app(root.path(), "other", "1.0.0", "ok", FLOOR);
+    let boot = boot(root.path()).await;
+    assert_eq!(boot.get("/app/").await.0, StatusCode::NOT_FOUND);
+    assert_eq!(boot.get("/other/").await.0, StatusCode::OK);
+    assert_eq!(boot.starts(), ["other@1.0.0"]);
+}
+
+// [A2] The active cPanel turned the bundled one off at load; when its release
+// fails, the bundled one is what the core floor brings back.
+#[tokio::test]
+async fn a_core_overlay_that_fails_its_release_gives_way_to_the_bundled_version() {
+    let root = tempfile::tempdir().unwrap();
+    let (core, overlay) = (root.path().join("core"), root.path().join("overlay"));
+    write_app(&core, "cpanel", "1.0.0", "ok", FLOOR);
+    let failed = write_app(&overlay, "cpanel", "2.0.0", "ok", BAD_RELEASE);
+    let index =
+        load_manifests_at_boot(&[core], Some(&overlay), &[], ReservedHosts::default()).unwrap();
+    assert_eq!(
+        index.resolve_default_version("cpanel").as_deref(),
+        Some("2.0.0")
+    );
+    let boot = boot_index(index).await;
+    assert!(!boot.state.index.is_worker_enabled("cpanel", "2.0.0"));
+    assert_eq!(boot.live(), set(&["cpanel@1.0.0"]));
+    assert!(!failed.join(".edger-enabled").exists());
+}
+
+// [A3] The rescan warms every app and still answers the first error.
+#[tokio::test]
+async fn a_rescan_attempts_every_app_and_still_answers_an_error() {
+    let root = tempfile::tempdir().unwrap();
+    let boot = boot(root.path()).await;
+    write_app(root.path(), "a", "1.0.0", "ok", BAD_RELEASE);
+    write_app(root.path(), "b", "1.0.0", "throw", FLOOR);
+    let last = write_app(
+        root.path(),
+        "c",
+        "1.0.0",
+        "ok",
+        "minProcesses: 1\nrelease: 'true'\n",
+    );
+    let response = boot
+        .app
+        .clone()
+        .oneshot(
+            Request::post("/api/admin/workers/rescan")
+                .header("authorization", format!("Bearer {ROOT_KEY}"))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"dryRun":false}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body = String::from_utf8_lossy(&body);
+    assert!(body.contains("RELEASE_FAILED"), "{body}");
+    assert!(body.contains("b@1.0.0 [WORKER_PREWARM_FAILED]"), "{body}");
+    assert!(last.join(".edger-release").exists());
+    assert_eq!(boot.starts(), ["b@1.0.0", "c@1.0.0"]);
+    assert_eq!(boot.live(), set(&["c@1.0.0"]));
+}
+
+// [A5] Each way one directory can fail to load leaves only that directory
+// out at boot; the strict loader keeps refusing the whole set.
+#[cfg(unix)]
+#[test]
+fn a_directory_that_cannot_be_loaded_is_left_out_of_the_boot() {
+    use std::os::unix::fs::symlink;
+    type Break = fn(&Path);
+    let break_it: [(&str, Break); 5] = [
+        ("PARSE_ERROR", |dir| {
+            fs::write(dir.join("manifest.yaml"), "name: [").unwrap()
+        }),
+        ("MANIFEST_IO", |dir| {
+            fs::write(dir.join("manifest.yaml"), [0xff, 0xfe]).unwrap()
+        }),
+        // Unreadable for any user, root included: a directory in its place.
+        ("DEPLOY_IO", |dir| {
+            fs::create_dir(dir.join(".edger-enabled")).unwrap()
+        }),
+        ("COLLISION", |dir| {
+            fs::write(
+                dir.join("manifest.yaml"),
+                "name: a\nversion: 1.0.0\nentrypoint: index.ts\n",
+            )
+            .unwrap()
+        }),
+        ("COLLISION", |dir| {
+            fs::write(
+                dir.join("manifest.yaml"),
+                "name: b\nversion: 1.0.0\nentrypoint: index.ts\nhosts: [a.example.com]\n",
+            )
+            .unwrap()
+        }),
+    ];
+    for (code, break_it) in break_it {
+        let root = tempfile::tempdir().unwrap();
+        let first = write_app(root.path(), "a", "1.0.0", "ok", "hosts: [a.example.com]\n");
+        break_it(&write_app(root.path(), "b", "1.0.0", "ok", ""));
+        write_app(root.path(), "c", "1.0.0", "ok", "");
+        let roots = [root.path().to_path_buf()];
+
+        let strict = load_manifests_from_roots(&[], None, &roots).unwrap_err();
+        assert_eq!(strict.code, code, "{strict}");
+        let index = load_manifests_at_boot(&[], None, &roots, ReservedHosts::default()).unwrap();
+        assert_eq!(
+            index
+                .worker_refs()
+                .iter()
+                .map(|worker| worker.name.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "c"],
+            "{code}"
+        );
+        assert_eq!(index.resolve_worker("a", None).unwrap().dir, first);
+        assert_eq!(index.host_owner("a.example.com").as_deref(), Some("a"));
+    }
+
+    // Not the failure of one app: the boot still stops.
+    let root = tempfile::tempdir().unwrap();
+    write_app(root.path(), "a", "1.0.0", "ok", "");
+    let missing = root.path().join("missing");
+    let error =
+        load_manifests_at_boot(&[], None, &[missing], ReservedHosts::default()).unwrap_err();
+    assert_eq!(error.code, "MANIFEST_IO");
+    let routing = root.path().join(".edger-routing");
+    fs::create_dir(&routing).unwrap();
+    symlink("/dev/null", routing.join("61.json")).unwrap();
+    let error = load_manifests_at_boot(
+        &[],
+        None,
+        &[root.path().to_path_buf()],
+        ReservedHosts::default(),
+    )
+    .unwrap_err();
+    assert_eq!(error.code, "VALIDATION_ERROR");
+}
+
+// [A5] [hostile] A files upload can rewrite the manifest of an app with a name
+// the next index load refuses. Only that app is left out, and it does not take
+// the place of the app whose `name@version` it copied, although its directory
+// comes first in path order.
+#[tokio::test]
+async fn an_uploaded_manifest_with_a_refused_identity_leaves_out_only_its_app() {
+    for (name, code) in [
+        ("cpanel", "CORE_NAME_RESERVED"),
+        ("webide", "CORE_NAME_RESERVED"),
+        ("'  '", "VALIDATION_ERROR"),
+        ("victim", "COLLISION"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let edited = write_app(root.path(), "aaa", "1.0.0", "ok", FLOOR);
+        let victim = write_app(root.path(), "victim", "1.0.0", "ok", FLOOR);
+        let running = boot(root.path()).await;
+
+        let mut package = std::io::Cursor::new(Vec::new());
+        let mut writer = zip::ZipWriter::new(&mut package);
+        writer
+            .start_file("manifest.yaml", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        std::io::Write::write_all(
+            &mut writer,
+            format!("name: {name}\nversion: 1.0.0\nentrypoint: index.ts\nkind: fetch\n").as_bytes(),
+        )
+        .unwrap();
+        writer.finish().unwrap();
+        let response = running
+            .app
+            .clone()
+            .oneshot(
+                Request::post("/api/admin/workers/aaa/files?version=1.0.0")
+                    .header("authorization", format!("Bearer {ROOT_KEY}"))
+                    .header("content-type", "application/zip")
+                    .body(Body::from(package.into_inner()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{name}");
+        assert!(fs::read_to_string(edited.join("manifest.yaml"))
+            .unwrap()
+            .contains(name));
+
+        let roots = [root.path().to_path_buf()];
+        let strict = load_manifests_from_roots(&[], None, &roots).unwrap_err();
+        assert_eq!(strict.code, code, "{strict}");
+        let next = boot(root.path()).await;
+        assert_eq!(next.starts(), ["victim@1.0.0"], "{name}");
+        let served = next.state.index.resolve_worker("victim", None).unwrap();
+        assert_eq!(served.dir, victim, "{name}");
+        assert_eq!(next.state.index.worker_refs().len(), 1, "{name}");
+        assert_eq!(next.get("/victim/").await.0, StatusCode::OK);
+        assert_eq!(next.get("/aaa/").await.0, StatusCode::NOT_FOUND);
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod binary {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+    use std::process::{Child, Command, Stdio};
+    use std::time::Instant;
+
+    struct Edger {
+        child: Child,
+        port: u16,
+        log: PathBuf,
+        _state: tempfile::TempDir,
+    }
+
+    impl Drop for Edger {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    impl Edger {
+        /// Starts the binary on `workers` and waits until it answers.
+        fn start(workers: &Path, deno: &str) -> Self {
+            let state = tempfile::tempdir().unwrap();
+            let core = state.path().join("core");
+            fs::create_dir(&core).unwrap();
+            let log = state.path().join("edger.log");
+            let output = fs::File::create(&log).unwrap();
+            let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            let child = Command::new(env!("CARGO_BIN_EXE_edger"))
+                .env_clear()
+                .env("PATH", std::env::var("PATH").unwrap())
+                .env("HOME", state.path())
+                .env("TMPDIR", state.path())
+                .env("NO_COLOR", "1")
+                .env("ROOT_API_KEY", ROOT_KEY)
+                .env("EDGER_BIND", "127.0.0.1")
+                .env("PORT", port.to_string())
+                .env("RUNTIME_WORKER_DIRS", workers)
+                .env("EDGER_CORE_WORKER_DIR", &core)
+                .env("EDGER_CORE_WORKER_OVERLAY_DIR", state.path().join("ov"))
+                .env("EDGER_API_KEYS_DB", state.path().join("keys.db"))
+                .env("EDGER_DENO_BIN", deno)
+                .current_dir(state.path())
+                .stdin(Stdio::null())
+                .stdout(output.try_clone().unwrap())
+                .stderr(output)
+                .spawn()
+                .unwrap();
+            let mut edger = Self {
+                child,
+                port,
+                log,
+                _state: state,
+            };
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while edger.try_get("/health").is_none() {
+                if let Some(status) = edger.child.try_wait().unwrap() {
+                    panic!("edger exited at boot ({status}):\n{}", edger.log());
+                }
+                assert!(Instant::now() < deadline, "no answer:\n{}", edger.log());
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            edger
+        }
+
+        fn log(&self) -> String {
+            fs::read_to_string(&self.log).unwrap()
+        }
+
+        fn try_get(&self, path: &str) -> Option<(u16, String)> {
+            let address = SocketAddr::from((Ipv4Addr::LOCALHOST, self.port));
+            let mut stream = TcpStream::connect(address).ok()?;
+            stream
+                .set_read_timeout(Some(Duration::from_secs(30)))
+                .unwrap();
+            write!(
+                stream,
+                "GET {path} HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer {ROOT_KEY}\r\naccept-encoding: identity\r\nconnection: close\r\n\r\n"
+            )
+            .ok()?;
+            let mut raw = Vec::new();
+            stream.read_to_end(&mut raw).ok()?;
+            let text = String::from_utf8_lossy(&raw).into_owned();
+            let status = text.split(' ').nth(1)?.parse().ok()?;
+            Some((status, text))
+        }
+
+        fn get(&self, path: &str) -> (u16, String) {
+            self.try_get(path)
+                .unwrap_or_else(|| panic!("no answer for {path}:\n{}", self.log()))
+        }
+
+        /// Command lines of the direct children that are not zombies.
+        fn children(&self) -> Vec<String> {
+            let mut found = Vec::new();
+            for task in fs::read_dir(format!("/proc/{}/task", self.child.id())).unwrap() {
+                let Ok(list) = fs::read_to_string(task.unwrap().path().join("children")) else {
+                    continue;
+                };
+                for pid in list.split_whitespace() {
+                    let command = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+                    if !command.is_empty() {
+                        found.push(String::from_utf8_lossy(&command).replace('\0', " "));
+                    }
+                }
+            }
+            found
+        }
+    }
+
+    fn write_site(root: &Path, name: &str) {
+        let dir = root.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("manifest.yaml"),
+            format!("name: {name}\nversion: 1.0.0\nkind: spa\nentrypoint: index.html\n"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("index.html"),
+            "<!doctype html><html><head></head><body>site-ok</body></html>",
+        )
+        .unwrap();
+    }
+
+    // [A1] [A2] [A5] [hostile] One app for each failure, no `deno` needed: the
+    // process backend cannot start, so the prewarm fails for that reason.
+    #[test]
+    fn binary_boots_with_one_broken_app_of_each_kind() {
+        let root = tempfile::tempdir().unwrap();
+        write_app(root.path(), "a-prewarm", "1.0.0", "", FLOOR);
+        let release = write_app(
+            root.path(),
+            "b-release",
+            "1.0.0",
+            "",
+            "release: \"printf 'x\\\\nFORGED line\\\\n' >&2; exit 3\"\n",
+        );
+        let manifest = write_app(root.path(), "c-manifest", "1.0.0", "", "");
+        fs::write(manifest.join("manifest.yaml"), "name: [").unwrap();
+        let reserved = write_app(root.path(), "c-reserved", "1.0.0", "", "");
+        fs::write(reserved.join("manifest.yaml"), "name: cpanel\n").unwrap();
+        write_site(root.path(), "d-site");
+
+        let edger = Edger::start(root.path(), "/nonexistent/deno");
+        assert_eq!(edger.get("/health").0, 200);
+        let (status, body) = edger.get("/d-site/");
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("site-ok"), "{body}");
+        assert_eq!(edger.get("/a-prewarm/").0, 500);
+        assert_eq!(edger.get("/b-release/").0, 404);
+        assert_eq!(edger.get("/c-manifest/").0, 404);
+        assert!(!release.join(".edger-release").exists());
+        assert!(!release.join(".edger-enabled").exists());
+
+        let log = edger.log();
+        for code in [
+            "WORKER_PREWARM_FAILED",
+            "RELEASE_FAILED",
+            "PARSE_ERROR",
+            "CORE_NAME_RESERVED",
+        ] {
+            assert!(
+                log.lines()
+                    .any(|line| line.contains("WARN") && line.contains(code)),
+                "{code} missing:\n{log}"
+            );
+        }
+        assert!(log.contains("FORGED line"), "{log}");
+        assert!(
+            !log.lines()
+                .any(|line| line.trim_start().starts_with("FORGED")),
+            "{log}"
+        );
+    }
+
+    // [A1] [lifetime] [hostile] The reproduction of the card, with the real
+    // Deno: `throw` at the top of the module and `minProcesses: 1`.
+    #[test]
+    #[ignore = "needs a real deno (EDGER_DENO_BIN)"]
+    fn binary_boots_with_a_real_app_that_throws_on_import() {
+        let deno = std::env::var("EDGER_DENO_BIN").expect("EDGER_DENO_BIN is required");
+        let root = tempfile::tempdir().unwrap();
+        let broken = write_app(
+            root.path(),
+            "a-broken",
+            "1.0.0",
+            "throw new Error(\"boom\\nFORGED line\");",
+            FLOOR,
+        );
+        let healthy = "Deno.serve(() => new Response('healthy'));";
+        write_app(root.path(), "b-healthy", "1.0.0", healthy, FLOOR);
+        let edger = Edger::start(root.path(), &deno);
+
+        assert_eq!(edger.get("/health").0, 200);
+        let (status, body) = edger.get("/b-healthy/");
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("healthy"), "{body}");
+        // Time for a retry of the floor, if there were one.
+        std::thread::sleep(Duration::from_secs(2));
+        let children = edger.children();
+        assert_eq!(children.len(), 1, "{children:?}");
+        assert!(children[0].contains("b-healthy"), "{children:?}");
+        let log = edger.log();
+        assert_eq!(
+            log.matches("min-processes prewarm failed; the version")
+                .count(),
+            1,
+            "{log}"
+        );
+        assert!(log.contains("boom") && log.contains("FORGED line"), "{log}");
+        assert!(
+            !log.lines()
+                .any(|line| line.trim_start().starts_with("FORGED")),
+            "{log}"
+        );
+
+        let (status, body) = edger.get("/a-broken/");
+        assert_eq!(status, 500, "{body}");
+        assert!(body.contains("WORKER_ERROR"), "{body}");
+        assert_eq!(edger.children().len(), 1);
+        fs::write(broken.join("index.ts"), healthy).unwrap();
+        let (status, body) = edger.get("/a-broken/");
+        assert_eq!(status, 200, "{body}");
+    }
+}
