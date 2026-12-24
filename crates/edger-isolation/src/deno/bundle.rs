@@ -25,6 +25,8 @@ use tokio::sync::watch;
 mod bundle_limits;
 
 pub(crate) use bundle_limits::BundleCancel;
+#[cfg(feature = "multiproc")]
+pub(crate) use bundle_limits::{evict_running_bundle, EvictedBundle};
 use bundle_limits::{
     is_limit_error, output_text, run_bounded, take_turn, take_turn_blocking, BundleRun, BundleTurn,
     RunError,

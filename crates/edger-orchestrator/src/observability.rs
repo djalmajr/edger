@@ -275,6 +275,41 @@ impl OperationalStore {
         }
     }
 
+    /// An app process killed for its memory (EDG-111).
+    pub fn record_memory_kill(&self, kill: &edger_isolation::MemoryKill) {
+        let mut message = kill.message();
+        if let edger_isolation::MemoryKillCause::Container(usage) = kill.cause {
+            let mb = |bytes: u64| bytes / (1024 * 1024);
+            message.push_str(&format!(
+                " (container: {} MB of {} MB)",
+                mb(usage.used_bytes),
+                mb(usage.limit_bytes)
+            ));
+        }
+        self.record(OperationalEventInput {
+            source: OperationalEventSource::Runtime,
+            kind: "worker.memory_limit".into(),
+            level: OperationalEventLevel::Warn,
+            namespace: kill.owner.namespace.clone(),
+            worker: Some(kill.owner.worker.clone()),
+            version: Some(kill.owner.version.clone()),
+            process_id: Some(kill.process_id.clone()),
+            request_id: None,
+            trace_id: None,
+            outcome: Some(kill.cause.label().into()),
+            status: None,
+            duration_ms: None,
+            timeout_ms: None,
+            code: Some(edger_isolation::MEMORY_LIMIT_CODE.into()),
+            message: Some(message),
+            truncated: None,
+            dropped_count: None,
+            method: None,
+            path: None,
+            content_type: None,
+        });
+    }
+
     pub fn record(&self, input: OperationalEventInput) -> Option<u64> {
         let Ok(mut inner) = self.inner.lock() else {
             return None;

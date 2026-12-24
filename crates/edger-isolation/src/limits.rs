@@ -76,15 +76,20 @@ pub trait ProcessSampler: Send + Sync {
     fn sample(&self, pid: u32) -> Option<ProcessUsage>;
 }
 
-/// Reads `/proc/<pid>/stat` + `/proc/<pid>/statm` on Linux; `None` elsewhere.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct ProcFsSampler;
+/// Reads `/proc/<pid>/statm` and, for the CPU time, `/proc/<pid>/stat` on
+/// Linux; `None` elsewhere.
+#[derive(Debug, Clone, Copy)]
+pub struct ProcFsSampler {
+    /// The CPU time costs most of a sample: it adds up every thread. Without
+    /// it, `cpu_ms` is zero.
+    pub cpu: bool,
+}
 
 impl ProcessSampler for ProcFsSampler {
     fn sample(&self, pid: u32) -> Option<ProcessUsage> {
         #[cfg(target_os = "linux")]
         {
-            proc_sample_linux(pid)
+            proc_sample_linux(pid, self.cpu)
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -95,10 +100,23 @@ impl ProcessSampler for ProcFsSampler {
 }
 
 #[cfg(target_os = "linux")]
-fn proc_sample_linux(pid: u32) -> Option<ProcessUsage> {
-    // Standard Linux constants; avoids a libc call for a coarse cap.
-    const CLK_TCK: u64 = 100;
+fn proc_sample_linux(pid: u32, cpu: bool) -> Option<ProcessUsage> {
+    // Standard Linux constant; avoids a libc call for a coarse cap.
     const PAGE_SIZE: u64 = 4096;
+
+    let cpu_ms = if cpu { proc_cpu_ms(pid)? } else { 0 };
+    let statm = std::fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
+    // Field 2 = resident pages.
+    let resident_pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
+    let rss_bytes = resident_pages.saturating_mul(PAGE_SIZE);
+
+    Some(ProcessUsage { cpu_ms, rss_bytes })
+}
+
+#[cfg(target_os = "linux")]
+fn proc_cpu_ms(pid: u32) -> Option<u64> {
+    // Standard Linux constant, as above.
+    const CLK_TCK: u64 = 100;
 
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     // The comm field (2nd) can contain spaces/parens; split after the last ')'.
@@ -108,14 +126,7 @@ fn proc_sample_linux(pid: u32) -> Option<ProcessUsage> {
     // stime = field 15 -> index 12.
     let utime: u64 = fields.get(11)?.parse().ok()?;
     let stime: u64 = fields.get(12)?.parse().ok()?;
-    let cpu_ms = (utime + stime).saturating_mul(1000) / CLK_TCK.max(1);
-
-    let statm = std::fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
-    // Field 2 = resident pages.
-    let resident_pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
-    let rss_bytes = resident_pages.saturating_mul(PAGE_SIZE);
-
-    Some(ProcessUsage { cpu_ms, rss_bytes })
+    Some((utime + stime).saturating_mul(1000) / CLK_TCK)
 }
 
 /// Outcome of evaluating a sample against the configured limits.
@@ -175,7 +186,7 @@ pub async fn monitor_process<S, H, T>(
     mut on_hard: H,
 ) where
     S: ProcessSampler,
-    H: FnMut(LimitBreach),
+    H: FnMut(LimitBreach, ProcessUsage),
     T: FnMut(LimitBreach),
 {
     let mut soft_reported = false;
@@ -188,7 +199,7 @@ pub async fn monitor_process<S, H, T>(
         match evaluate_limits(usage, &limits) {
             LimitBreach::None => {}
             breach if breach.is_hard() => {
-                on_hard(breach);
+                on_hard(breach, usage);
                 return;
             }
             soft => {
@@ -360,8 +371,9 @@ mod tests {
             move |_| {
                 s2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             },
-            move |b| {
+            move |b, usage| {
                 assert!(b.is_hard());
+                assert_eq!(usage.cpu_ms, 2500);
                 h2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             },
         )
@@ -371,14 +383,18 @@ mod tests {
     }
 
     #[test]
-    fn procfs_sampler_is_noop_off_linux() {
+    fn procfs_sampler_reads_the_cpu_only_when_asked() {
+        let sample = |cpu| ProcFsSampler { cpu }.sample(std::process::id());
         // On the macOS dev host this must return None (no enforcement, compiles).
         #[cfg(not(target_os = "linux"))]
-        assert!(ProcFsSampler.sample(std::process::id()).is_none());
-        // On Linux it should read the current process without panicking.
+        assert!(sample(true).is_none());
         #[cfg(target_os = "linux")]
         {
-            let _ = ProcFsSampler.sample(std::process::id());
+            let started = std::time::Instant::now();
+            while started.elapsed() < Duration::from_millis(50) {}
+            let (with, without) = (sample(true).unwrap(), sample(false).unwrap());
+            assert!(with.cpu_ms > 0 && with.rss_bytes > 0, "{with:?}");
+            assert!(without.cpu_ms == 0 && without.rss_bytes > 0, "{without:?}");
         }
     }
 }

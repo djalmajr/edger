@@ -1503,6 +1503,48 @@ cp manifest.yaml dist/ && cd dist && zip -r ../app.zip .
 Na raiz do pacote vão só o `index.js` e o `manifest.yaml`, sem outro arquivo de
 código ao lado (assets podem ficar em subdiretório).
 
+==== Quando um app usa memória demais
+
+No Linux, um app que enche a memória cai sozinho (EDG-111). Há dois limites:
+
+[cols="1,2,2"]
+|===
+| Causa no evento | Quando | O que fazer
+
+| `worker`
+| O processo Deno chegou ao `memoryMb` do manifesto (padrão 512, ou 128 com
+  `lowMemory`). A conferência ocorre a cada 50 ms.
+| Subir `memoryMb` ou reduzir o uso do app.
+
+| `container`
+| O container passou de 90% do limite de memória, sem contar o cache de disco
+  que o kernel libera sozinho.
+| Reduzir o uso dos apps ou dar mais memória ao container.
+|===
+
+No limite do container, o EdgeR para um processo por vez e espera a memória
+voltar antes de olhar de novo. A ordem é:
+
+. o empacotamento em andamento (`DENO_BUNDLE_MEMORY`);
+. o processo mais perto do próprio `memoryMb`;
+. se a memória encher de novo em até uma hora, o app que mais cresceu desde a
+  última queda. Se nenhum cresceu 5% do container, o maior processo. Assim, um
+  app com `memoryMb` alto não derruba os vizinhos em ciclo.
+
+Sem limite de memória no container, essa parte fica desligada.
+
+A requisição em andamento responde 500 com `WORKER_MEMORY_LIMIT`, o uso e o
+limite, e não é repetida. Uma resposta que já estava em stream é cortada. A
+requisição seguinte sobe outro processo. O `warn` no log e o evento
+`worker.memory_limit` trazem o app, a versão, o uso, o limite e a causa.
+
+Os processos de app também nascem com `oom_score_adj` maior que o do `edger`:
+se a memória acabar antes, o kernel os escolhe primeiro.
+
+O WASM roda dentro do processo `edger`. A memória dele conta para o container,
+mas o EdgeR não tem um processo separado para parar; cada instância tem o teto
+próprio de 512 MiB (128 MiB com `lowMemory`).
+
 ==== Rescan (disco como fonte de verdade)
 
 Para workers copiados manualmente (cp, git pull, MCP):
