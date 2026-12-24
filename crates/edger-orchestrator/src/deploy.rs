@@ -1286,6 +1286,9 @@ pub async fn release_and_prewarm_at_boot(
         .into_iter()
         .map(|worker| (worker.name, worker.version))
         .collect::<Vec<_>>();
+    if versions.is_empty() {
+        return;
+    }
     // A task, so that giving up the wait does not cancel the prewarms.
     let prewarms = tokio::spawn(prewarm_in_turn(
         index.clone(),
