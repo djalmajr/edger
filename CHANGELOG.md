@@ -4,23 +4,6 @@ All notable changes to EdgeR will be documented here.
 
 ## [Unreleased]
 
-- Bundling a worker can no longer take EdgeR and the other apps down (EDG-108):
-  - Only one bundle runs at a time in the whole process. The others wait for at most their worker `timeout` and then fail with `DENO_BUNDLE_BUSY`. A version that is already bundled does not wait.
-  - Each bundle has a time limit, `EDGER_BUNDLE_TIMEOUT_MS` (chart `bundle.timeoutMs`, default `120000`), and a memory limit for the bundler processes together, `EDGER_BUNDLE_MEMORY_MB` (chart `bundle.memoryMb`, default `2048`, or half of the container memory limit when that is less; Linux only). At a limit, the bundler and its children are killed and the app fails with `DENO_BUNDLE_TIMEOUT` or `DENO_BUNDLE_MEMORY`. For 60 s that version answers the same error at once, without holding the others back; a later request, or one after a file of the app changes, tries again.
-  - Waiting for another app's bundle (`DENO_BUNDLE_BUSY`) does not open the circuit breaker of the app that waited.
-  - The shutdown stops the bundle in progress instead of waiting for it. SIGTERM or SIGINT during the boot now also stops it, waits up to 30 s for a `release` command in progress, starts nothing new and ends the process, with exit code 143 or 130. A `release` that does not end in that time is killed and runs again at the next boot. Before, the image ignored both signals during the boot.
-  - A request cancelled during a bundle that then failed no longer leaves the version answering `DENO_BUNDLE_WAIT_TIMEOUT` until a restart.
-  - A long bundler output in an error message is cut to its first and last 32 KiB.
-  - To avoid bundling a large server in EdgeR, deploy it already bundled in a single file.
-
-- An app that fills the memory falls alone, instead of taking EdgeR and the other apps down (EDG-111, Linux only):
-  - Close to the memory limit of the container (above 90%, without the disk cache), EdgeR stops one app process at a time until there is room: a bundle in progress first, then the process closest to its own `memoryMb`. For an hour, the app that grew since the first stop is the one that falls, also with a slow leak; an app that only came back to its size is left alone. When stopping every app would not make room, none is stopped and the log has a `warn`. Without a container limit this is off.
-  - The `memoryMb` of each process is checked every 50 ms (it was 500 ms) and from the start of the process, so a module that leaks while it loads is stopped too.
-  - A request whose process was stopped for its memory answers 500 with the code `WORKER_MEMORY_LIMIT`, the usage and the limit. It was `WORKER_ERROR` with a transport error, and a `GET` was run a second time. A process stopped between two requests is replaced without an error.
-  - New operational event `worker.memory_limit`, with the cause `worker` or `container`, and a `warn` in the log.
-  - A stop for the memory of the container does not count in the circuit breaker of the app; one for its own `memoryMb` does.
-  - App processes and the bundler start with a higher `oom_score_adj` than EdgeR.
-
 - WASM isolates share one process Engine and an eight-module SHA-256 LRU cache, so ephemeral (`ttl: 0`) workers reuse resident compilations while import policy, HTTP grants, secrets, env and guest state remain per execution.
 
 - Managed database backups use HTTP/1.0 with a bounded lexical completion check and aggregate SQLD fragments into byte-bounded 1 MiB messages and use `max(256 MiB, 4 × app quota)` from the ledger; size and deadline failures return static `SQLD_BACKUP_TOO_LARGE` (507) and `SQLD_BACKUP_TIMEOUT` (504). Failures before publication preserve prior copies; a deadline observed after successful `finish()` can return timeout after publishing the complete copy and running retention. Existing cancellation, deadlines, atomic publication and retention remain.
@@ -1065,6 +1048,25 @@ zero-downtime host switch, 21/21 probes 200 across four promotes).
   `OTEL_*` variables. Upstream change kept: the OTLP exporters now retry a
   failed export up to 3 times with backoff (off the request path, in the
   batch processor).
+
+## [0.3.2-rc.35]
+
+- Bundling a worker can no longer take EdgeR and the other apps down (EDG-108):
+  - Only one bundle runs at a time in the whole process. The others wait for at most their worker `timeout` and then fail with `DENO_BUNDLE_BUSY`. A version that is already bundled does not wait.
+  - Each bundle has a time limit, `EDGER_BUNDLE_TIMEOUT_MS` (chart `bundle.timeoutMs`, default `120000`), and a memory limit for the bundler processes together, `EDGER_BUNDLE_MEMORY_MB` (chart `bundle.memoryMb`, default `2048`, or half of the container memory limit when that is less; Linux only). At a limit, the bundler and its children are killed and the app fails with `DENO_BUNDLE_TIMEOUT` or `DENO_BUNDLE_MEMORY`. For 60 s that version answers the same error at once, without holding the others back; a later request, or one after a file of the app changes, tries again.
+  - Waiting for another app's bundle (`DENO_BUNDLE_BUSY`) does not open the circuit breaker of the app that waited.
+  - The shutdown stops the bundle in progress instead of waiting for it. SIGTERM or SIGINT during the boot now also stops it, waits up to 30 s for a `release` command in progress, starts nothing new and ends the process, with exit code 143 or 130. A `release` that does not end in that time is killed and runs again at the next boot. Before, the image ignored both signals during the boot.
+  - A request cancelled during a bundle that then failed no longer leaves the version answering `DENO_BUNDLE_WAIT_TIMEOUT` until a restart.
+  - A long bundler output in an error message is cut to its first and last 32 KiB.
+  - To avoid bundling a large server in EdgeR, deploy it already bundled in a single file.
+
+- An app that fills the memory falls alone, instead of taking EdgeR and the other apps down (EDG-111, Linux only):
+  - Close to the memory limit of the container (above 90%, without the disk cache), EdgeR stops one app process at a time until there is room: a bundle in progress first, then the process closest to its own `memoryMb`. For an hour, the app that grew since the first stop is the one that falls, also with a slow leak; an app that only came back to its size is left alone. When stopping every app would not make room, none is stopped and the log has a `warn`. Without a container limit this is off.
+  - The `memoryMb` of each process is checked every 50 ms (it was 500 ms) and from the start of the process, so a module that leaks while it loads is stopped too.
+  - A request whose process was stopped for its memory answers 500 with the code `WORKER_MEMORY_LIMIT`, the usage and the limit. It was `WORKER_ERROR` with a transport error, and a `GET` was run a second time. A process stopped between two requests is replaced without an error.
+  - New operational event `worker.memory_limit`, with the cause `worker` or `container`, and a `warn` in the log.
+  - A stop for the memory of the container does not count in the circuit breaker of the app; one for its own `memoryMb` does.
+  - App processes and the bundler start with a higher `oom_score_adj` than EdgeR.
 
 ## [0.3.2-rc.34]
 
