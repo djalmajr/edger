@@ -621,6 +621,9 @@ pub fn install_worker_from_zip(
         .release
         .as_deref()
         .is_some_and(|release| !release.trim().is_empty());
+    // EDG-103: same reason to read it here; it is only raised below, after the
+    // key scope.
+    let reserved_hosts_check = index.refuse_reserved_hosts(&inspected_manifest);
     let inspected_worker = create_worker_ref(inspected_package_dir, inspected_manifest)?;
     // Escopo por worker da key, ANTES de qualquer efeito no root de install:
     // o nome definitivo só existe depois de inspecionar o manifest do ZIP.
@@ -641,6 +644,9 @@ pub fn install_worker_from_zip(
             "only root may declare a release command",
         ));
     }
+    // EDG-103: no app may own a host the operator reserved — root and staged
+    // installs included, and before any write to the install root.
+    reserved_hosts_check?;
     let core = is_core_name(&inspected_worker.name);
     let root = install_root(index, core)?;
     let staging = tempfile::Builder::new()

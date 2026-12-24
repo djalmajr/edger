@@ -29,6 +29,9 @@
 //! - `EDGER_AUTO_DISABLE_OLD_VERSIONS` — `on` (default) | `off`: when the
 //!   default version of an app changes, keep enabled only the new default and
 //!   the previous one (EDG-98)
+//! - `EDGER_RESERVED_HOSTS` — comma-separated hosts no app may declare in
+//!   `hosts` (default empty), such as the console host; an invalid item
+//!   aborts the boot (EDG-103)
 //! - `EDGER_APP_SECRETS_DB` — SQLite do cofre de segredos de app (EDG-38;
 //!   default `<primeiro diretório de workers>/.edger/app-secrets.db`) — o
 //!   valor dos segredos fica cifrado (ChaCha20-Poly1305) com a chave mestra
@@ -43,7 +46,7 @@
 //!   milliseconds (default `300000`; `0` disables; manifest `streamTimeout`
 //!   overrides this value)
 //!
-//! Invalid values log a warning and fall back to the default.
+//! Unless noted, invalid values log a warning and fall back to the default.
 
 use anyhow::Context;
 use std::path::{Path, PathBuf};
@@ -64,9 +67,10 @@ use edger_orchestrator::observability::{
 use edger_orchestrator::tenant_identity::TenantIdentityClient;
 use edger_orchestrator::{
     assemble_wasm_isolate, bind_ip_from_env, build_pipeline, init_tracing_from_env,
-    load_manifests_from_roots, parse_runtime_worker_dirs, port_from_env,
+    load_manifests_with_reserved_hosts, parse_runtime_worker_dirs, port_from_env,
     prewarm_min_process_workers, run_pending_releases_with_events, serve, ControlAuth,
-    CronScheduler, CronSchedulerConfig, OrchestratorState, ServerConfig, ServerState,
+    CronScheduler, CronSchedulerConfig, OrchestratorState, ReservedHosts, ServerConfig,
+    ServerState,
 };
 use edger_worker::{
     IsolateFactory, LifecycleEventSender, PoolConfig, WorkerLifecycleEvent,
@@ -348,6 +352,7 @@ impl IsolateFactory for RuntimeIsolateFactory {
 async fn main() -> anyhow::Result<()> {
     let _tracing = init_tracing_from_env()?;
     let auth = ControlAuth::from_env()?;
+    let reserved_hosts = reserved_hosts_from_env()?;
     let managed_settings =
         edger_orchestrator::sqld_managed_config::sqld_managed_settings_from_env()?;
     let configured = matches!(
@@ -463,10 +468,11 @@ async fn main() -> anyhow::Result<()> {
         server.set_app_secrets(std::sync::Arc::clone(vault));
     }
     let core_overlay_dir = core_overlay_dir_from_env();
-    let index = load_manifests_from_roots(
+    let index = load_manifests_with_reserved_hosts(
         std::slice::from_ref(&core_worker_dir),
         Some(&core_overlay_dir),
         &worker_dirs,
+        reserved_hosts,
     )?;
     let managed = if configured {
         let vault = app_secrets
@@ -792,6 +798,18 @@ fn auto_disable_old_versions_from_env() -> bool {
                 "invalid value (expected on or off); using the default (on)"
             );
             true
+        }
+    }
+}
+
+/// Read `EDGER_RESERVED_HOSTS` (EDG-103). Unlike the tuning variables, an
+/// invalid value is an error: a dropped item would leave that host open.
+fn reserved_hosts_from_env() -> anyhow::Result<ReservedHosts> {
+    match std::env::var(ReservedHosts::VAR) {
+        Ok(raw) => Ok(ReservedHosts::parse(&raw)?),
+        Err(std::env::VarError::NotPresent) => Ok(ReservedHosts::default()),
+        Err(std::env::VarError::NotUnicode(raw)) => {
+            anyhow::bail!("{}: invalid value {raw:?}: not UTF-8", ReservedHosts::VAR)
         }
     }
 }

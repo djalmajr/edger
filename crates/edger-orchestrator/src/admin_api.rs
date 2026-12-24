@@ -3190,6 +3190,19 @@ fn uploaded_zip_has_unicode_manifest_alias(zip_bytes: &[u8]) -> Result<bool, Cor
 }
 
 fn uploaded_manifest_declares_release(zip_bytes: &[u8]) -> Result<bool, CoreError> {
+    // F2: any candidate counts — the refusal never clears, whatever comes
+    // after in the archive.
+    Ok(uploaded_root_manifests(zip_bytes)?.iter().any(|manifest| {
+        manifest
+            .release
+            .as_deref()
+            .is_some_and(|release| !release.trim().is_empty())
+    }))
+}
+
+/// Every version-root manifest of an uploaded zip that parses, read under the
+/// limits above. A manifest that does not parse is left out.
+fn uploaded_root_manifests(zip_bytes: &[u8]) -> Result<Vec<WorkerManifest>, CoreError> {
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes))
         .map_err(|err| CoreError::new("DEPLOY_INVALID_PACKAGE", format!("invalid zip: {err}")))?;
     // G1, pass 1: collect the root manifest candidates (same normalization
@@ -3230,7 +3243,7 @@ fn uploaded_manifest_declares_release(zip_bytes: &[u8]) -> Result<bool, CoreErro
     // G1, pass 2: read each candidate under a per-entry cap (bounds a
     // single decompression even when the metadata under-reports it) and
     // enforce the AGGREGATE read budget.
-    let mut declares = false;
+    let mut manifests = Vec::new();
     let mut read_total: u64 = 0;
     for (index, _) in &candidates {
         let entry = archive.by_index(*index).map_err(|err| {
@@ -3251,19 +3264,13 @@ fn uploaded_manifest_declares_release(zip_bytes: &[u8]) -> Result<bool, CoreErro
         if read_total > MAX_MANIFEST_BYTES as u64 {
             return Err(CoreError::new("PAYLOAD_TOO_LARGE", "manifest too large"));
         }
-        // F2: OR-accumulate — the refusal never clears, whatever comes
-        // after in the archive. A manifest that does not parse keeps the
-        // current behavior.
         if let Ok(manifest) =
             serde_saphyr::from_str_with_options::<WorkerManifest>(&text, manifest_yaml_options())
         {
-            declares |= manifest
-                .release
-                .as_deref()
-                .is_some_and(|release| !release.trim().is_empty());
+            manifests.push(manifest);
         }
     }
-    Ok(declares)
+    Ok(manifests)
 }
 
 fn write_worker_files(
@@ -3329,6 +3336,14 @@ fn write_worker_files(
                 "RELEASE_REQUIRES_ROOT",
                 "only root may declare a release command",
             ));
+        }
+    }
+    // EDG-103: a version-root manifest with a reserved host is refused before
+    // any write, whoever sends it. A manifest that lands some other way loses
+    // the host at the next index load.
+    if at_version_root && state.index.has_reserved_hosts()? {
+        for manifest in uploaded_root_manifests(zip_bytes)? {
+            state.index.refuse_reserved_hosts(&manifest)?;
         }
     }
     // EDG-21/EDG-24: uma extração na raiz da versão (por qualquer grafia)
@@ -4747,6 +4762,7 @@ pub(crate) fn map_error_status(err: &CoreError) -> StatusCode {
         | "FORBIDDEN"
         | "KEY_GRANT_DENIED"
         | "USER_IMMUTABLE"
+        | "HOST_RESERVED"
         | "RELEASE_REQUIRES_ROOT" => StatusCode::FORBIDDEN,
         "STATE_EXPORT_IN_PROGRESS" => StatusCode::CONFLICT,
         "CONSOLE_STORE_UNAVAILABLE"

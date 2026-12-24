@@ -10,7 +10,7 @@ use edger_core::{AdminWorkerInfo, CoreError, WorkerManifest, WorkerOrigin, Worke
 use serde::{Deserialize, Serialize};
 
 use crate::deploy::{claim_worker_mutation_slot, clear_worker_staged, WorkerMutationSlot};
-use crate::manifest_index_stub::ManifestIndex;
+use crate::manifest_index_stub::{ManifestIndex, ReservedHosts};
 use crate::routing_policy::{parse_routing_policy, RoutingPolicy, RoutingPolicyTable};
 
 const ENTRYPOINT_CANDIDATES: [&str; 6] = [
@@ -51,7 +51,23 @@ pub fn load_manifests_from_roots(
     core_overlay_root: Option<&PathBuf>,
     user_roots: &[PathBuf],
 ) -> Result<ManifestIndex, CoreError> {
-    let mut index = ManifestIndex::new();
+    load_manifests_with_reserved_hosts(
+        core_bundled_roots,
+        core_overlay_root,
+        user_roots,
+        ReservedHosts::default(),
+    )
+}
+
+/// `load_manifests_from_roots` with the operator's reserved hosts (EDG-103):
+/// a version that declares one is indexed without it and the load goes on.
+pub fn load_manifests_with_reserved_hosts(
+    core_bundled_roots: &[PathBuf],
+    core_overlay_root: Option<&PathBuf>,
+    user_roots: &[PathBuf],
+    reserved_hosts: ReservedHosts,
+) -> Result<ManifestIndex, CoreError> {
+    let mut index = ManifestIndex::with_reserved_hosts(reserved_hosts);
 
     for (roots, origin) in [
         (core_bundled_roots, WorkerOrigin::CoreBundled),

@@ -72,11 +72,11 @@ pub use egress_wasm_bridge::{
     assemble_wasm_isolate, assemble_wasm_isolate_with_database, EgressWasmBridge,
 };
 pub use manifest_index_stub::{
-    versions_to_retire, ManifestEntry, ManifestIndex, RetentionCandidate,
+    versions_to_retire, ManifestEntry, ManifestIndex, ReservedHosts, RetentionCandidate,
 };
 pub use manifest_loader::{
     clear_persisted_routing_policy, load_manifests_from_dirs, load_manifests_from_roots,
-    parse_runtime_worker_dirs, persist_routing_policy,
+    load_manifests_with_reserved_hosts, parse_runtime_worker_dirs, persist_routing_policy,
 };
 pub use metrics::{egress_metrics_prometheus, pool_metrics_prometheus, EgressMetrics};
 pub use oidc::{JwksSource, OidcConfig, OidcDiscovery, OidcError, OidcValidator};

@@ -230,6 +230,33 @@ gravar. Listar, revogar e apagar não filtram por escopo: qualquer portador de
 `keys:manage` enxerga e derruba as keys da instância inteira, inclusive as de
 outro tenant.
 
+==== Hosts reservados pelo operador
+
+Um app recebe todos os caminhos dos domínios que declara em `hosts`, e o
+control plane só responde em hosts sem dono. `EDGER_RESERVED_HOSTS` (lista
+separada por vírgulas, vazia por padrão, lida uma vez no boot; `reservedHosts`
+no chart) define os hosts que nenhum app pode declarar. *Reserve o host do
+console* e qualquer outro em que o próprio EdgeR responda.
+
+* O install que declara um host reservado é recusado com `403`
+  `HOST_RESERVED`, por HTTP e por MCP, também para a root key e com
+  `staged=true`, antes de qualquer escrita no root de install. O upload de
+  arquivos que troca o manifesto da versão recebe a mesma recusa.
+* A versão que já está no disco (boot e rescan) é indexada sem o host
+  reservado, mantém os demais e gera um `warn` com worker, versão e host. O
+  boot continua.
+* A versão que perde todos os hosts não passa a responder em `/<nome>/`: a
+  regra de `nameRoute` usa o que o manifesto declarou.
+* A comparação ignora maiúsculas, porta e ponto final. Subdomínio é outro host.
+  Nome internacionalizado entra na forma punycode (`xn--`), a que chega no
+  header `Host`.
+* Item inválido na variável aborta o boot com um erro que cita a variável e o
+  item.
+
+A regra mora em `claimable_host_aliases`, no `ManifestIndex`: todo caminho que
+indexa um manifesto obtém dela os hosts da versão. A proteção não depende do
+ingress.
+
 ==== Isolamento JS/TS
 
 O runtime JS/TS padrão usa um processo Deno persistente por worker, com módulo
@@ -298,6 +325,7 @@ revogada.
   delete de uma key viva é recusado com `409` `KEY_NOT_REVOKED`.
 * Trate `keys:manage` como delegação ampla: o teto do portador limita só a
   criação; listar, revogar e apagar alcançam qualquer key da instância.
+* Reserve o host do console em `EDGER_RESERVED_HOSTS`.
 * Não injete segredos em manifests sem uma política de env allowlist.
 * Configure `allowNet` por worker ou `EDGER_DENO_ALLOW_NET` global antes de
   operar em ambiente multi-tenant; a ausência de allowlist deixa a rede aberta

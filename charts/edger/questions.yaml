@@ -54,6 +54,13 @@ questions:
     default: true
     group: Runtime
 
+  - variable: reservedHosts
+    label: Reserved Hosts
+    description: Comma-separated hosts no app may declare. Include the console host.
+    type: string
+    default: ""
+    group: Runtime
+
   - variable: cron.enabled
     label: Enable Cron Jobs
     description: Enables manifest cron[] jobs through EDGER_CRON_ENABLED.

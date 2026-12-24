@@ -2,7 +2,7 @@
 //!
 //! Full multi-dir loading lands in story 07.01.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
@@ -18,6 +18,55 @@ use crate::routing_policy::{
     cohort_bucket, version_for_weight_bucket, RoutingPolicy, RoutingPolicyTable,
 };
 
+/// (EDG-103) Hosts the operator keeps for the control plane: no app may own
+/// one, so a request to them is always answered as an owner-less host.
+#[derive(Clone, Debug, Default)]
+pub struct ReservedHosts(BTreeSet<String>);
+
+impl ReservedHosts {
+    pub const VAR: &'static str = "EDGER_RESERVED_HOSTS";
+
+    /// Parse the comma-separated value of `EDGER_RESERVED_HOSTS`. Empty items
+    /// are skipped. An item that could never match a request (a URL, a
+    /// wildcard, a non-ASCII name instead of its punycode form) is an error:
+    /// skipping it would leave the host open without the operator knowing.
+    pub fn parse(raw: &str) -> Result<Self, CoreError> {
+        let mut hosts = BTreeSet::new();
+        for item in raw.split(',') {
+            let invalid = |reason: &str| {
+                CoreError::new(
+                    "VALIDATION_ERROR",
+                    format!("{}: invalid host {item:?}: {reason}", Self::VAR),
+                )
+            };
+            let normalized = normalize_host_alias(item)
+                .map_err(|_| invalid("expected a plain host name, without scheme or path"))?;
+            let Some(host) = normalized else {
+                continue;
+            };
+            if !host.is_ascii() {
+                return Err(invalid(
+                    "use the punycode (xn--) form of an internationalized name",
+                ));
+            }
+            hosts.insert(host);
+        }
+        Ok(Self(hosts))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Split normalized aliases into the ones an app may own and the
+    /// reserved ones.
+    fn split(&self, aliases: Vec<String>) -> (Vec<String>, Vec<String>) {
+        aliases
+            .into_iter()
+            .partition(|alias| !self.0.contains(alias))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ManifestEntry {
     pub worker: WorkerRef,
@@ -26,6 +75,7 @@ pub struct ManifestEntry {
     pub staged: bool,
     /// Hosts normalizados que o manifesto desta versão declara. O host
     /// pertence ao nome do worker; a versão que responde precisa listá-lo.
+    /// Nunca contém um host reservado pelo operador (EDG-103).
     pub hosts: Vec<String>,
 }
 
@@ -243,11 +293,53 @@ struct ManifestIndexState {
     /// Remover ou reinserir uma versão não reescreve este mapa: o snapshot
     /// guarda os nomes originais e não transfere peso para outra versão.
     routing_policies: RoutingPolicyTable,
+    /// (EDG-103) Fixed at construction and shared by every clone of the index.
+    reserved_hosts: ReservedHosts,
 }
 
 impl ManifestIndex {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// (EDG-103) An empty index that never gives one of `reserved` to an app.
+    pub fn with_reserved_hosts(reserved: ReservedHosts) -> Self {
+        let index = Self::default();
+        index
+            .inner
+            .write()
+            .expect("manifest index lock")
+            .reserved_hosts = reserved;
+        index
+    }
+
+    pub(crate) fn has_reserved_hosts(&self) -> Result<bool, CoreError> {
+        let state = self.inner.read().map_err(|_| lock_err())?;
+        Ok(!state.reserved_hosts.is_empty())
+    }
+
+    /// (EDG-103) Refuse a manifest that declares a reserved host. For the
+    /// routes that can still refuse before writing anything; whatever is
+    /// already on disk is indexed without the host instead
+    /// (`claimable_host_aliases`). An alias that does not normalize is left
+    /// for the index validation.
+    pub(crate) fn refuse_reserved_hosts(&self, manifest: &WorkerManifest) -> Result<(), CoreError> {
+        let aliases = manifest
+            .hosts
+            .iter()
+            .filter_map(|host| normalize_host_alias(host).ok().flatten())
+            .collect();
+        let state = self.inner.read().map_err(|_| lock_err())?;
+        let (_, reserved) = state.reserved_hosts.split(aliases);
+        // The code is repeated in the message because an MCP tool failure
+        // carries only the status and the message.
+        match reserved.first() {
+            Some(host) => Err(CoreError::new(
+                "HOST_RESERVED",
+                format!("host is reserved by the operator (HOST_RESERVED): {host}"),
+            )),
+            None => Ok(()),
+        }
     }
 
     pub fn with_homepage(self, worker: WorkerRef) -> Self {
@@ -287,7 +379,7 @@ impl ManifestIndex {
             ));
         }
 
-        let host_aliases = normalize_host_aliases(&manifest.hosts)?;
+        let (host_aliases, reserved_hosts) = claimable_host_aliases(&state, &manifest)?;
         // O domínio pertence ao nome do worker: colide apenas se o dono
         // registrado for outro nome. Versões do mesmo nome podem repetir o
         // host desde a instalação, inclusive staged (reserva para o promote).
@@ -339,6 +431,7 @@ impl ManifestIndex {
             }
         }
 
+        let version = worker.version.clone();
         state
             .entries
             .entry(key.clone())
@@ -351,6 +444,8 @@ impl ManifestIndex {
                 hosts: host_aliases,
             });
         rebuild_host_routes(&mut state, &key);
+        drop(state);
+        warn_reserved_hosts(&key, &version, &reserved_hosts);
         Ok(())
     }
 
@@ -388,9 +483,9 @@ impl ManifestIndex {
         }
         validate_origin_identity(&worker.name, manifest.base.as_deref(), origin)?;
         let key = worker.name.clone();
-        let host_aliases = normalize_host_aliases(&manifest.hosts)?;
         let plugin_base = manifest.base.as_deref().and_then(normalize_base);
         let mut state = self.inner.write().map_err(|_| lock_err())?;
+        let (host_aliases, reserved_hosts) = claimable_host_aliases(&state, &manifest)?;
         let (position, previous) = {
             let bucket = state
                 .entries
@@ -452,6 +547,8 @@ impl ManifestIndex {
             .expect("replacement bucket exists")[position] = replacement.clone();
         register_entry_routes(&mut state, &replacement, &manifest);
         rebuild_host_routes(&mut state, &key);
+        drop(state);
+        warn_reserved_hosts(&key, &previous.worker.version, &reserved_hosts);
         Ok(previous)
     }
 
@@ -1704,6 +1801,33 @@ fn normalize_base(base: &str) -> Option<String> {
         format!("/{trimmed}")
     };
     Some(normalized)
+}
+
+/// (EDG-103) The single rule for the hosts an indexed version may own: the
+/// normalized aliases of the manifest minus the reserved ones, returned apart.
+/// Every path that indexes a manifest takes its hosts from here. The worker's
+/// `config.hosts` keeps what the manifest declared, so losing a host never
+/// opens the name route (EDG-27).
+fn claimable_host_aliases(
+    state: &ManifestIndexState,
+    manifest: &WorkerManifest,
+) -> Result<(Vec<String>, Vec<String>), CoreError> {
+    Ok(state
+        .reserved_hosts
+        .split(normalize_host_aliases(&manifest.hosts)?))
+}
+
+/// One line per version. The name and the version come from a manifest, so
+/// they are logged escaped.
+fn warn_reserved_hosts(name: &str, version: &str, reserved: &[String]) {
+    if !reserved.is_empty() {
+        tracing::warn!(
+            worker = ?name,
+            version = ?version,
+            hosts = %reserved.join(","),
+            "worker declares a host reserved by the operator; indexed without it"
+        );
+    }
 }
 
 fn normalize_host_aliases(hosts: &[String]) -> Result<Vec<String>, CoreError> {
