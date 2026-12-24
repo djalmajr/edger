@@ -14,6 +14,7 @@ use edger_core::{
 };
 use edger_worker::{WorkerError, WorkerPool};
 use serde::Serialize;
+use tokio::sync::watch;
 
 use crate::manifest_index_stub::{is_core_app, require_core_root, ManifestIndex, ManifestOwner};
 use crate::manifest_loader::{
@@ -1275,6 +1276,7 @@ pub async fn release_and_prewarm_at_boot(
     for failure in &unreleased {
         hold_unreleased_version(index, &failure.worker, &unreleased);
     }
+    hold_if_stopping().await;
     let versions = floored_workers(index, &unreleased)
         .into_iter()
         .map(|worker| (worker.name, worker.version))
@@ -1307,6 +1309,7 @@ async fn prewarm_in_turn(
     versions: Vec<(String, String)>,
 ) {
     for (name, version) in versions {
+        hold_if_stopping().await;
         // Read again: the boot may be over, and the version turned off,
         // removed or reinstalled since.
         let Some(worker) = floored_workers(&index, &[])
@@ -1332,8 +1335,8 @@ async fn prewarm_in_turn(
 
 /// How long the prewarm of one version holds the next one: the worker
 /// `timeout`, plus the warmup budget when there is one, per floor process.
-/// The spawn alone is not bounded by it, because the first `deno bundle` of
-/// a version has no time limit.
+/// The spawn alone is not bounded by it: the first bundle of a version may
+/// take longer, up to its own limit (`EDGER_BUNDLE_TIMEOUT_MS`, EDG-108).
 fn prewarm_wait_limit(config: &WorkerConfig) -> Duration {
     let warmup_ms = config
         .warmup
@@ -1564,6 +1567,91 @@ pub const BOOT_APPS_BUDGET: Duration = Duration::from_secs(240);
 
 /// Release timeout at boot, within [`BOOT_APPS_BUDGET`].
 const BOOT_RELEASE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// (EDG-108) How long a shutdown signal during the boot waits for the release
+/// command in progress. With the 3 s of the bundler stop, it stays below the
+/// 45 s of the chart `terminationGracePeriodSeconds`.
+const BOOT_STOP_RELEASE_WAIT: Duration = Duration::from_secs(30);
+
+/// (EDG-108) What a shutdown signal finds. The boot ends once, either way.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BootPhase {
+    Booting,
+    Serving,
+    Stopping,
+}
+
+static BOOT_PHASE: LazyLock<watch::Sender<BootPhase>> =
+    LazyLock::new(|| watch::channel(BootPhase::Booting).0);
+/// Whether a release command of the boot is running (they run one at a time).
+static BOOT_RELEASE_RUNNING: LazyLock<watch::Sender<bool>> =
+    LazyLock::new(|| watch::channel(false).0);
+
+fn end_boot(next: BootPhase) -> bool {
+    BOOT_PHASE.send_if_modified(|phase| {
+        let booting = *phase == BootPhase::Booting;
+        if booting {
+            *phase = next;
+        }
+        booting
+    })
+}
+
+/// The boot is over and the server takes the signals from here. Never returns
+/// when a signal came first: the process is about to exit.
+pub async fn finish_boot() {
+    end_boot(BootPhase::Serving);
+    hold_if_stopping().await;
+}
+
+/// A shutdown signal arrived. During the boot, nothing new starts from here on
+/// and the answer is `true`; `false` when the server is already serving.
+pub fn stop_boot() -> bool {
+    end_boot(BootPhase::Stopping)
+}
+
+/// After [`stop_boot`]: wait for the release command in progress. It has
+/// `BOOT_STOP_RELEASE_WAIT` to end and is killed after that.
+pub async fn boot_release_ended() {
+    let mut running = BOOT_RELEASE_RUNNING.subscribe();
+    let _ = running.wait_for(|running| !running).await;
+}
+
+async fn hold_if_stopping() {
+    if *BOOT_PHASE.borrow() == BootPhase::Stopping {
+        std::future::pending::<()>().await;
+    }
+}
+
+struct BootRelease;
+
+impl BootRelease {
+    /// Counted BEFORE the check, and `stop_boot` sets the phase before looking
+    /// at the count: a command either is waited for or never starts.
+    async fn start() -> Self {
+        BOOT_RELEASE_RUNNING.send_replace(true);
+        let release = Self;
+        if *BOOT_PHASE.borrow() == BootPhase::Stopping {
+            drop(release);
+            std::future::pending::<()>().await;
+            unreachable!("pending never ends");
+        }
+        release
+    }
+
+    /// Ends when the command in progress has used up its time after a signal.
+    async fn stop_wait_over() {
+        let mut phase = BOOT_PHASE.subscribe();
+        let _ = phase.wait_for(|phase| *phase == BootPhase::Stopping).await;
+        tokio::time::sleep(BOOT_STOP_RELEASE_WAIT).await;
+    }
+}
+
+impl Drop for BootRelease {
+    fn drop(&mut self) {
+        BOOT_RELEASE_RUNNING.send_replace(false);
+    }
+}
 
 /// Runs each worker's `release` command once per deployed version, before it
 /// serves — the place for migrations (edger owns the WHEN, the app owns the HOW).
@@ -1827,6 +1915,11 @@ async fn run_release(
     if marker.exists() {
         return Ok(false); // already released for this version
     }
+    // Kept until the marker is written.
+    let _boot_release = match boot_deadline {
+        Some(_) => Some(BootRelease::start().await),
+        None => None,
+    };
     let limit = match boot_deadline {
         None => RELEASE_TIMEOUT,
         Some(deadline) => {
@@ -1857,7 +1950,20 @@ async fn run_release(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let output = match tokio::time::timeout(limit, cmd.output()).await {
+    let output = tokio::time::timeout(limit, cmd.output());
+    let output = tokio::select! {
+        output = output => output,
+        () = BootRelease::stop_wait_over(), if boot_deadline.is_some() => {
+            return Err(CoreError::new(
+                "RELEASE_TIMEOUT",
+                format!(
+                    "release command cut {}s after the shutdown signal",
+                    BOOT_STOP_RELEASE_WAIT.as_secs()
+                ),
+            ));
+        }
+    };
+    let output = match output {
         Ok(Ok(output)) => output,
         Ok(Err(err)) => {
             return Err(CoreError::new(

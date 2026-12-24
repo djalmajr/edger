@@ -429,14 +429,17 @@ removes the limit and the wait is unbounded again; an invalid value logs a
 connections die with the process after a `warn`; cron and the worker pool still
 shut down normally and the exit is successful. It applies to every HTTP
 connection, not only SSE. The default budgets add up the drain (10 s), cron
-(8 s: 5 grace, 1 abort-wait, 1 margin, 1 post-abort wait) and the pool (up to
-15 s), which is a 33 s ceiling when `EDGER_HTTP_DRAIN_MS` is not `0`.
+(8 s: 5 grace, 1 abort-wait, 1 margin, 1 post-abort wait), the pool (up to
+15 s) and the stop of a worker bundle in progress (up to 3 s), which is a 36 s
+ceiling when `EDGER_HTTP_DRAIN_MS` is not `0`.
 After aborting the cron supervisor, shutdown waits at most one more second
 and warns if it still has not stopped. This chart sets
 `terminationGracePeriodSeconds: 45` by default, configurable through the value
 of the same name, leaving margin over those default budgets. Increase it when
 changing shutdown budgets. This is derived from the code, not tested in a
-cluster. Set `httpDrainMs` to emit `EDGER_HTTP_DRAIN_MS`; an empty string
+cluster. A SIGTERM during the boot has nothing to drain: EdgeR stops a worker
+bundle in progress (up to 3 s), waits up to 30 s for a `release` command in
+progress, starts nothing new and exits with code 143. Set `httpDrainMs` to emit `EDGER_HTTP_DRAIN_MS`; an empty string
 retains the binary default, and `0` is passed through (unbounded drain).
 
 
@@ -570,8 +573,11 @@ The bundler runs in the same Pod as every app, so it is limited:
   moment, so keep a margin.
 
 At a limit, the bundler and the processes it started are killed. Only that app
-fails; its next request tries again, and nothing retries on its own. The `warn`
-in the log names the app and the limit. An invalid value or zero logs a `warn`
+fails, and nothing retries on its own. A bundle that reached the time or memory
+limit answers the same error at once for 60 s, without waiting for its turn, so
+that it does not hold the others back; a request after that tries again, and so
+does one after a file of the app changes. The `warn` in the log names the app
+and the limit. An invalid value or zero logs a `warn`
 and keeps the default.
 
 Measured on x86_64 with Deno 2.9.8: an app whose output has 20 MB needs 1.25 to

@@ -953,6 +953,44 @@ async fn an_edited_manifest_with_a_refused_identity_leaves_out_only_its_app() {
     }
 }
 
+/// (EDG-108) After the signal the boot stays where it is until the process
+/// exits: no release, no prewarm and no serving. The signal is for good, so
+/// this runs in a process of its own.
+#[tokio::test]
+async fn a_boot_that_got_the_signal_goes_no_further() {
+    const CHILD: &str = "EDGER_TEST_STOPPED_BOOT";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "a_boot_that_got_the_signal_goes_no_further"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{text}");
+        assert!(text.contains("1 passed"), "{text}");
+        return;
+    }
+    assert!(edger_orchestrator::deploy::stop_boot());
+    let wait = Duration::from_secs(1);
+    let releases = tempfile::tempdir().unwrap();
+    let app = write_app(releases.path(), "a", "1.0.0", "", "release: touch ran\n");
+    let held = tokio::time::timeout(wait, boot(releases.path())).await;
+    assert!(held.is_err(), "the boot went past the release");
+    assert!(!app.join("ran").exists());
+
+    let floored = tempfile::tempdir().unwrap();
+    write_app(floored.path(), "a", "1.0.0", "", FLOOR);
+    let held = tokio::time::timeout(wait, boot(floored.path())).await;
+    assert!(held.is_err(), "the boot went past the prewarm");
+
+    let serving = edger_orchestrator::deploy::finish_boot();
+    assert!(tokio::time::timeout(wait, serving).await.is_err());
+    let ended = edger_orchestrator::deploy::boot_release_ended();
+    tokio::time::timeout(wait, ended)
+        .await
+        .expect("no release in progress to wait for");
+}
+
 #[cfg(target_os = "linux")]
 mod binary {
     use super::*;
@@ -978,6 +1016,20 @@ mod binary {
     impl Edger {
         /// Starts the binary on `workers` and waits until it answers.
         fn start(workers: &Path, deno: &str) -> Self {
+            let mut edger = Self::spawn(workers, deno);
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while edger.try_get("/health").is_none() {
+                if let Some(status) = edger.child.try_wait().unwrap() {
+                    panic!("edger exited at boot ({status}):\n{}", edger.log());
+                }
+                assert!(Instant::now() < deadline, "no answer:\n{}", edger.log());
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            edger
+        }
+
+        /// Starts the binary on `workers` without waiting for the boot.
+        fn spawn(workers: &Path, deno: &str) -> Self {
             let state = tempfile::tempdir().unwrap();
             let core = state.path().join("core");
             fs::create_dir(&core).unwrap();
@@ -1008,21 +1060,40 @@ mod binary {
                 .stderr(output)
                 .spawn()
                 .unwrap();
-            let mut edger = Self {
+            Self {
                 child,
                 port,
                 log,
                 _state: state,
-            };
-            let deadline = Instant::now() + Duration::from_secs(60);
-            while edger.try_get("/health").is_none() {
-                if let Some(status) = edger.child.try_wait().unwrap() {
-                    panic!("edger exited at boot ({status}):\n{}", edger.log());
-                }
-                assert!(Instant::now() < deadline, "no answer:\n{}", edger.log());
-                std::thread::sleep(Duration::from_millis(50));
             }
-            edger
+        }
+
+        /// Waits for a file the boot writes, while it is still booting.
+        fn wait_for(&mut self, file: &Path) {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !file.exists() {
+                assert!(self.child.try_wait().unwrap().is_none(), "{}", self.log());
+                assert!(Instant::now() < deadline, "no {file:?}:\n{}", self.log());
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(self.try_get("/health").is_none(), "still booting");
+        }
+
+        /// Sends the signal and returns the exit code and the time it took.
+        fn signal(&mut self, signal: &str) -> (Option<i32>, Duration) {
+            let sent = Instant::now();
+            let kill = Command::new("kill")
+                .args([signal, &self.child.id().to_string()])
+                .status()
+                .unwrap();
+            assert!(kill.success());
+            while sent.elapsed() < Duration::from_secs(60) {
+                if let Some(status) = self.child.try_wait().unwrap() {
+                    return (status.code(), sent.elapsed());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("edger did not exit:\n{}", self.log());
         }
 
         fn log(&self) -> String {
@@ -1134,6 +1205,83 @@ mod binary {
                 .any(|line| line.trim_start().starts_with("FORGED")),
             "{log}"
         );
+    }
+
+    /// A `deno` that records its start and hangs on `bundle`.
+    fn hanging_deno(root: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let deno = root.join("fake-deno");
+        let script = r#"#!/bin/sh
+case "$1" in
+  --version) echo fake; exit 0 ;;
+  info) printf '{"roots":[],"modules":[]}'; exit 0 ;;
+esac
+echo "$$" > ROOT/deno-pid.tmp; mv ROOT/deno-pid.tmp ROOT/deno-pid
+exec sleep 300
+"#;
+        fs::write(&deno, script.replace("ROOT", &root.display().to_string())).unwrap();
+        fs::set_permissions(&deno, fs::Permissions::from_mode(0o755)).unwrap();
+        deno
+    }
+
+    /// (EDG-108) The release in progress ends and is recorded; the release and
+    /// the prewarm that come after it never start.
+    #[test]
+    fn a_signal_at_boot_waits_for_the_release_in_progress_and_starts_nothing_new() {
+        let root = tempfile::tempdir().unwrap();
+        let deno = hanging_deno(root.path());
+        let workers = root.path().join("workers");
+        let running = "release: touch started; sleep 3; touch finished\n";
+        let first = write_app(&workers, "a", "1.0.0", "", running);
+        let next = write_app(&workers, "b", "1.0.0", "", "release: touch started\n");
+        let floored = write_app(&workers, "c", "1.0.0", "import './lib.ts';", FLOOR);
+        fs::write(floored.join("lib.ts"), "export {};").unwrap();
+
+        let mut edger = Edger::spawn(&workers, deno.to_str().unwrap());
+        edger.wait_for(&first.join("started"));
+        let (code, took) = edger.signal("-TERM");
+        assert_eq!(code, Some(143), "{}", edger.log());
+        assert!(took > Duration::from_secs(1), "{took:?}");
+        assert!(took < Duration::from_secs(8), "{took:?}");
+        assert!(first.join("finished").exists());
+        assert!(first.join(".edger-release").exists());
+        assert!(!next.join("started").exists());
+        assert!(!root.path().join("deno-pid").exists());
+    }
+
+    /// (EDG-108) 30 s, below the 45 s the Pod has, and nothing is left behind.
+    #[test]
+    fn a_signal_at_boot_cuts_a_release_that_does_not_end() {
+        let root = tempfile::tempdir().unwrap();
+        let hung = "release: echo $$ > pid.tmp; mv pid.tmp pid; exec sleep 300\n";
+        let app = write_app(root.path(), "a", "1.0.0", "", hung);
+        let mut edger = Edger::spawn(root.path(), "/nonexistent/deno");
+        edger.wait_for(&app.join("pid"));
+        let (code, took) = edger.signal("-INT");
+        assert_eq!(code, Some(130), "{}", edger.log());
+        assert!((30..40).contains(&took.as_secs()), "{took:?}");
+        assert!(!app.join(".edger-release").exists());
+        assert!(is_dead(fs::read_to_string(app.join("pid")).unwrap().trim()));
+    }
+
+    /// (EDG-108) With no release in progress there is nothing to wait for: the
+    /// bundler is killed and the process exits.
+    #[test]
+    fn a_signal_at_boot_kills_the_bundler_and_exits_at_once() {
+        for (signal, expected) in [("-TERM", 143), ("-INT", 130)] {
+            let root = tempfile::tempdir().unwrap();
+            let deno = hanging_deno(root.path());
+            let workers = root.path().join("workers");
+            let app = write_app(&workers, "a", "1.0.0", "import './lib.ts';", FLOOR);
+            fs::write(app.join("lib.ts"), "export {};").unwrap();
+            let mut edger = Edger::spawn(&workers, deno.to_str().unwrap());
+            let pid = root.path().join("deno-pid");
+            edger.wait_for(&pid);
+            let (code, took) = edger.signal(signal);
+            assert_eq!(code, Some(expected), "{}", edger.log());
+            assert!(took < Duration::from_secs(5), "{took:?}");
+            assert!(is_dead(fs::read_to_string(&pid).unwrap().trim()));
+        }
     }
 
     // [A1] [lifetime] [hostile] The reproduction of the card, with the real

@@ -11,12 +11,13 @@
 //! limit does not see the native memory, and `GOMEMLIMIT` is only a target for
 //! the Go garbage collector. `GOMEMLIMIT` is still set, for headroom.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::io::{self, Read};
 use std::path::Path;
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
@@ -38,6 +39,10 @@ const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How often a running bundler is checked (exit, time, memory, stop).
 const TICK: Duration = Duration::from_millis(20);
+/// How long a bundle that reached its time or memory limit is refused without
+/// taking the turn. It would reach the limit again, and an app that keeps being
+/// requested would hold the turn most of the time, with the others failing.
+const RETRY_PAUSE: Duration = Duration::from_secs(60);
 /// How long a killed group may take to disappear before the turn is released.
 const KILL_WAIT: Duration = Duration::from_secs(2);
 /// The dependency graph is parsed in THIS process, so its size is bounded too.
@@ -168,6 +173,9 @@ impl Drop for CancelOnDrop {
 #[derive(Debug, Clone)]
 pub(super) struct BundleRun {
     app: String,
+    /// What is bundled (the files of one version), to pause it after a limit.
+    /// `None`: the version probe, which takes no turn.
+    key: Option<String>,
     limits: BundleLimits,
     /// What sets the time limit, for the error message.
     timeout_source: &'static str,
@@ -179,11 +187,36 @@ impl BundleRun {
     pub(super) fn new(worker_dir: &Path, limits: BundleLimits, cancel: BundleCancel) -> Self {
         Self {
             app: app_label(worker_dir),
+            key: None,
             limits,
             timeout_source: BUNDLE_TIMEOUT_VAR,
             started: Instant::now(),
             cancel,
         }
+    }
+
+    pub(super) fn with_key(mut self, key: String) -> Self {
+        self.key = Some(key);
+        self
+    }
+
+    /// The error of the limit this same bundle reached a moment ago.
+    fn paused(&self) -> Option<IsolationError> {
+        let paused = PAUSED.lock().expect("paused bundles lock");
+        paused.as_ref()?.error(self.key.as_ref()?, Instant::now())
+    }
+
+    /// The error of a limit the bundle itself reached; pauses the bundle.
+    fn own_limit_error(&self, code: &str, limit: String) -> IsolationError {
+        let err = self.limit_error(code, limit);
+        if let Some(key) = &self.key {
+            PAUSED
+                .lock()
+                .expect("paused bundles lock")
+                .get_or_insert_default()
+                .insert(key.clone(), err.clone(), Instant::now());
+        }
+        err
     }
 
     /// The same bundle with its clock at zero: the wait for the turn does not
@@ -199,6 +232,7 @@ impl BundleRun {
     /// `VERSION_PROBE_TIMEOUT`.
     pub(super) fn version_probe(&self) -> Self {
         let mut run = self.start();
+        run.key = None;
         if run.limits.timeout > VERSION_PROBE_TIMEOUT {
             run.limits.timeout = VERSION_PROBE_TIMEOUT;
             run.timeout_source = "fixed limit of `deno --version`";
@@ -224,7 +258,7 @@ impl BundleRun {
     }
 
     fn time_error(&self) -> IsolationError {
-        self.limit_error(
+        self.own_limit_error(
             CODE_TIMEOUT,
             format!(
                 "took longer than {} ms ({})",
@@ -235,7 +269,7 @@ impl BundleRun {
     }
 
     fn memory_error(&self) -> IsolationError {
-        self.limit_error(
+        self.own_limit_error(
             CODE_MEMORY,
             format!(
                 "used more than {} MB of memory ({BUNDLE_MEMORY_VAR})",
@@ -245,7 +279,7 @@ impl BundleRun {
     }
 
     fn output_error(&self) -> IsolationError {
-        self.limit_error(
+        self.own_limit_error(
             CODE_MEMORY,
             format!(
                 "produced a dependency graph of more than {} MB",
@@ -270,7 +304,7 @@ impl BundleRun {
             app = %self.app,
             code,
             limit = %limit,
-            "edger: the worker could not be bundled; the next request tries again. To avoid bundling, deploy the server already bundled in a single file"
+            "edger: the worker could not be bundled. A later request tries again: after 60 s, or once a file of the app changes, when the bundle itself reached the limit. To avoid bundling, deploy the server already bundled in a single file"
         );
         IsolationError::new(
             code,
@@ -298,6 +332,27 @@ fn app_label(worker_dir: &Path) -> String {
     }
 }
 
+/// Bundles that reached a limit less than `RETRY_PAUSE` ago. Every insert drops
+/// the old ones, and a bundle needs the turn to get here, so it stays small.
+#[derive(Default)]
+struct PausedBundles(HashMap<String, (Instant, IsolationError)>);
+
+impl PausedBundles {
+    fn insert(&mut self, key: String, err: IsolationError, now: Instant) {
+        self.0
+            .retain(|_, (since, _)| now.duration_since(*since) < RETRY_PAUSE);
+        self.0.insert(key, (now, err));
+    }
+
+    fn error(&self, key: &str, now: Instant) -> Option<IsolationError> {
+        let (since, err) = self.0.get(key)?;
+        (now.duration_since(*since) < RETRY_PAUSE).then(|| err.clone())
+    }
+}
+
+/// Locked only to read or write it, never while waiting for the turn.
+static PAUSED: Mutex<Option<PausedBundles>> = Mutex::new(None);
+
 /// The turn to bundle: ONE in the whole process, whatever the app or version.
 /// Closed for good by `stop_bundling`. The permit is released by its drop, so
 /// an error, a panic or a cancellation gives the turn back too.
@@ -308,12 +363,17 @@ static RUNNING: AtomicUsize = AtomicUsize::new(0);
 pub(super) type BundleTurn = SemaphorePermit<'static>;
 
 /// Wait for the turn for at most `wait`; a free turn is taken even with zero.
+/// A paused bundle never takes it. That is looked at after the wait too: an
+/// equal bundle (uncached or bridge) may have reached the limit meanwhile.
 pub(super) async fn take_turn(
     run: &BundleRun,
     wait: Duration,
 ) -> Result<BundleTurn, IsolationError> {
+    if let Some(err) = run.paused() {
+        return Err(err);
+    }
     match tokio::time::timeout(wait, TURN.acquire()).await {
-        Ok(Ok(turn)) => Ok(turn),
+        Ok(Ok(turn)) => run.paused().map_or(Ok(turn), Err),
         Ok(Err(_closed)) => Err(run.stopped("EdgeR is shutting down")),
         Err(_elapsed) => Err(run.busy_error(wait)),
     }
@@ -333,13 +393,16 @@ pub(super) fn take_turn_blocking(
     run: &BundleRun,
     wait: Duration,
 ) -> Result<BundleTurn, IsolationError> {
+    if let Some(err) = run.paused() {
+        return Err(err);
+    }
     let waker = Waker::from(Arc::new(UnparkThread(std::thread::current())));
     let mut context = Context::from_waker(&waker);
     let mut acquire = std::pin::pin!(TURN.acquire());
     let started = Instant::now();
     loop {
         match acquire.as_mut().poll(&mut context) {
-            Poll::Ready(Ok(turn)) => return Ok(turn),
+            Poll::Ready(Ok(turn)) => return run.paused().map_or(Ok(turn), Err),
             Poll::Ready(Err(_closed)) => return Err(run.stopped("EdgeR is shutting down")),
             Poll::Pending => {}
         }
@@ -614,6 +677,15 @@ fn group_usage(group: libc::pid_t) -> GroupUsage {
         let Ok(status) = std::fs::read_to_string(entry.path().join("status")) else {
             continue;
         };
+        usage.add_process(&status);
+    }
+    usage
+}
+
+#[cfg(target_os = "linux")]
+impl GroupUsage {
+    /// Add one member, from its `/proc/<pid>/status`.
+    fn add_process(&mut self, status: &str) {
         let mut zombie = false;
         for line in status.lines() {
             let Some((key, value)) = line.split_once(':') else {
@@ -628,14 +700,13 @@ fn group_usage(group: libc::pid_t) -> GroupUsage {
                         .next()
                         .and_then(|kib| kib.parse::<u64>().ok())
                         .unwrap_or(0);
-                    usage.memory_bytes = usage.memory_bytes.saturating_add(kib * 1024);
+                    self.memory_bytes = self.memory_bytes.saturating_add(kib * 1024);
                 }
                 _ => {}
             }
         }
-        usage.alive += usize::from(!zombie);
+        self.alive += usize::from(!zombie);
     }
-    usage
 }
 
 /// Without `/proc` (macOS, development only) the memory limit is not enforced;
@@ -734,6 +805,35 @@ mod tests {
         assert_eq!(limits.timeout, Duration::from_millis(1500));
         assert_eq!(limits.memory_bytes, 314_572_800);
         assert!(invalid.is_empty());
+    }
+
+    #[test]
+    fn a_paused_bundle_is_free_after_a_minute_and_forgotten() {
+        let error = |code: &str| IsolationError::new(code, "limit");
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        let mut paused = PausedBundles::default();
+        paused.insert("shop/1.0.0".into(), error(CODE_TIMEOUT), start);
+        assert_eq!(
+            paused.error("shop/1.0.0", at(59)).unwrap().code,
+            CODE_TIMEOUT
+        );
+        assert!(paused.error("shop/2.0.0", at(1)).is_none());
+        assert!(paused.error("shop/1.0.0", at(60)).is_none());
+
+        for second in 0..1000 {
+            paused.insert(format!("app-{second}"), error(CODE_MEMORY), at(second));
+        }
+        assert!(paused.0.len() <= 60, "{}", paused.0.len());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_usage_of_a_group_adds_resident_and_swapped_memory() {
+        let mut usage = GroupUsage::default();
+        usage.add_process("Name:\tdeno\nState:\tS (sleeping)\nVmSize:\t 9000 kB\nVmRSS:\t   1000 kB\nVmSwap:\t    24 kB\n");
+        usage.add_process("Name:\tesbuild\nState:\tZ (zombie)\n");
+        assert_eq!((usage.alive, usage.memory_bytes), (1, 1_048_576));
     }
 
     #[test]

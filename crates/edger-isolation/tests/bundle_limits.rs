@@ -68,6 +68,7 @@ case "$mode" in
   noise) head -c 30000000 /dev/zero | tr '\0' x >&2; echo "error: last words" >&2; exit 1 ;;
   flood) head -c 100000000 /dev/zero; exit 0 ;;
   slow) sleep 0.5 ;;
+  nap-*) sleep "${mode#nap-}" ;;
 esac
 if [ "$1" = "info" ]; then printf '{"roots":[],"modules":[]}'; exit 0; fi
 out=; prev=
@@ -110,6 +111,13 @@ printf 'const bundled = true;\n' > "$out"
 
     fn heal(&self, step: &str, app: &str) {
         fs::remove_file(self.rec().join(format!("mode-{step}-{app}"))).unwrap();
+    }
+
+    /// Changes the files of the app, as a new deploy or an edit in place does.
+    fn edit(&self, app: &str) {
+        let lib = self.worker_path(app).join("lib.ts");
+        let source = fs::read_to_string(&lib).unwrap();
+        fs::write(lib, format!("{source}// edited\n")).unwrap();
     }
 
     fn calls(&self) -> Vec<String> {
@@ -354,12 +362,148 @@ async fn a_failed_bundle_gives_the_turn_back() {
     lab.resolve(roomy(), "next", Duration::ZERO)
         .await
         .expect("the turn is free");
+
+    // An ordinary failure is not paused: the next request bundles again.
+    let again = lab.resolve(roomy(), "broken", LONG).await;
+    assert_eq!(code(&again), "DENO_BUNDLE_FAILED");
+    assert_eq!(lab.count("bundle broken"), 2);
+}
+
+/// Two versions of one app and other apps: only the bundle that reached the
+/// limit is paused.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_app_that_keeps_hanging_does_not_starve_the_others() {
+    let _serial = SERIAL.lock().await;
+    let lab = Lab::new();
+    for app in ["shop/1.0.0", "shop/2.0.0", "a", "b"] {
+        lab.worker(app);
+    }
+    lab.mode("bundle", "shop_1.0.0", "hang");
+    let short = limits(Duration::from_millis(1500), 1024);
+    let first = lab.resolve(short, "shop/1.0.0", LONG).await;
+    assert_eq!(code(&first), "DENO_BUNDLE_TIMEOUT");
+
+    // Requests for the stuck version go on, with no pause between them.
+    let (bundler, stuck) = (lab.bundler(short), lab.worker_path("shop/1.0.0"));
+    let requests = tokio::spawn(async move {
+        loop {
+            let started = Instant::now();
+            let result = resolve(bundler.clone(), stuck.clone(), LONG).await;
+            assert_eq!(code(&result), "DENO_BUNDLE_TIMEOUT");
+            assert!(started.elapsed() < Duration::from_secs(1), "at once");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    for app in ["a", "shop/2.0.0", "b"] {
+        lab.resolve(roomy(), app, Duration::from_millis(500))
+            .await
+            .unwrap_or_else(|err| panic!("{app}: {err}"));
+    }
+    assert!(!requests.is_finished(), "every answer was the pause");
+    requests.abort();
+    assert_eq!(lab.count("bundle shop_1.0.0"), 1);
+}
+
+/// Refused even while the turn is taken: the pause never joins the queue.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paused_bundle_answers_without_waiting_for_the_turn() {
+    let _serial = SERIAL.lock().await;
+    let lab = Lab::new();
+    lab.worker("fat");
+    lab.worker("busy");
+    lab.mode("bundle", "fat", "eat");
+    lab.mode("bundle", "busy", "hang");
+    let first = lab
+        .resolve(limits(LONG, 150), "fat", LONG)
+        .await
+        .unwrap_err();
+    assert_eq!(first.code, "DENO_BUNDLE_MEMORY");
+    let busy = tokio::spawn(resolve(
+        lab.bundler(limits(Duration::from_secs(3), 1024)),
+        lab.worker_path("busy"),
+        LONG,
+    ));
+    lab.until_hung("busy").await;
+    let started = Instant::now();
+    let again = lab.resolve(roomy(), "fat", LONG).await.unwrap_err();
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert_eq!((&again.code, &again.message), (&first.code, &first.message));
+    assert!(!busy.is_finished());
+    let _ = busy.await;
+}
+
+/// Equal uncached bundles wait in line with no single flight: the first one
+/// that reaches the limit answers for all of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn uncached_requests_already_in_line_do_not_repeat_the_limit() {
+    let _serial = SERIAL.lock().await;
+    let lab = Lab::new();
+    let worker = lab.worker("app");
+    fs::write(worker.join(".edger-bundle-cache"), "").unwrap();
+    lab.mode("bundle", "app", "hang");
+    let short = limits(Duration::from_secs(1), 1024);
+    let (a, b, c) = tokio::join!(
+        lab.resolve(short, "app", LONG),
+        lab.resolve(short, "app", LONG),
+        lab.resolve(short, "app", LONG),
+    );
+    for result in [a, b, c] {
+        assert_eq!(code(&result), "DENO_BUNDLE_TIMEOUT");
+    }
+    assert_eq!(lab.count("bundle app"), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_wait_in_line_does_not_count_toward_the_time_limit() {
+    let _serial = SERIAL.lock().await;
+    let lab = Lab::new();
+    lab.worker("first");
+    lab.worker("second");
+    lab.mode("bundle", "first", "nap-3");
+    lab.mode("bundle", "second", "nap-1.5");
+    let first = tokio::spawn(resolve(
+        lab.bundler(roomy()),
+        lab.worker_path("first"),
+        LONG,
+    ));
+    eventually("the first one bundles", || lab.count("bundle first") == 1).await;
+    // 3 s in line plus 1.5 s of bundle, with a limit of 4 s.
+    lab.resolve(limits(Duration::from_secs(4), 1024), "second", LONG)
+        .await
+        .expect("only its own time counts");
+    first.await.unwrap().unwrap();
+}
+
+/// The variable is read from the environment, so this runs in its own process.
+#[test]
+fn a_gomemlimit_of_the_operator_is_kept() {
+    let _serial = SERIAL.blocking_lock();
+    if std::env::var_os("GOMEMLIMIT").is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "a_gomemlimit_of_the_operator_is_kept"])
+            .env("GOMEMLIMIT", "700MiB")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{text}");
+        assert!(text.contains("1 passed"), "{text}");
+        return;
+    }
+    let lab = Lab::new();
+    lab.worker("app");
+    tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(lab.resolve(roomy(), "app", LONG))
+        .unwrap();
+    let seen = fs::read_to_string(lab.rec().join("gomemlimit")).unwrap();
+    assert_eq!(seen, "700MiB");
 }
 
 // ---- T1: time
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_bundler_that_hangs_is_killed_with_its_children_and_the_next_request_retries() {
+async fn a_bundler_that_hangs_is_killed_with_its_children_and_an_edited_app_retries() {
     let _serial = SERIAL.lock().await;
     let lab = Lab::new();
     lab.worker("app");
@@ -380,6 +524,7 @@ async fn a_bundler_that_hangs_is_killed_with_its_children_and_the_next_request_r
         assert!(started.elapsed() < Duration::from_secs(10));
         lab.assert_no_process_left(at_least);
         lab.heal(step, "app");
+        lab.edit("app");
     }
     let calls = lab.calls();
     assert_eq!(lab.count("bundle app"), 1, "no retry on its own: {calls:?}");
@@ -387,7 +532,7 @@ async fn a_bundler_that_hangs_is_killed_with_its_children_and_the_next_request_r
     lab.resolve(roomy(), "other", Duration::ZERO).await.unwrap();
     lab.resolve(roomy(), "app", Duration::ZERO)
         .await
-        .expect("the next request bundles again");
+        .expect("the edited app bundles");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -511,6 +656,7 @@ async fn eventually_resolves(lab: &Lab, app: &str) {
     let first = lab.resolve(roomy(), app, LONG).await;
     if first.is_err() {
         assert_eq!(code(&first), "DENO_BUNDLE_TIMEOUT");
+        lab.edit(app);
         lab.resolve(roomy(), app, LONG).await.unwrap();
     }
 }
@@ -624,6 +770,9 @@ async fn the_uncached_path_waits_its_turn_and_has_the_same_limits() {
     assert_eq!(code(&cut), "DENO_BUNDLE_TIMEOUT");
     lab.assert_no_process_left(6);
     lab.heal("bundle", "app");
+    let again = lab.resolve(roomy(), "app", LONG).await;
+    assert_eq!(code(&again), "DENO_BUNDLE_TIMEOUT", "paused here too");
+    lab.edit("app");
     let entry = lab.resolve(roomy(), "app", LONG).await.unwrap();
     assert!(entry.dir.is_some(), "the per-process bundle");
 }
@@ -697,6 +846,10 @@ fn the_bridge_waits_its_turn_and_obeys_the_operator_limits() {
         let memory = fetch(bridge_config(&late, 30_000)).await;
         assert_eq!(memory.code, "DENO_BUNDLE_MEMORY");
         assert!(started.elapsed() < Duration::from_millis(4500));
+        let again = fetch(bridge_config(&late, 30_000)).await;
+        assert_eq!(again.code, "DENO_BUNDLE_MEMORY");
+        let calls = fs::read_to_string(root.join("rec/calls")).unwrap();
+        assert_eq!(calls.matches("bundle late").count(), 1, "paused: {calls}");
         let timeout = fetch(app).await;
         assert_eq!(timeout.code, "DENO_BUNDLE_TIMEOUT");
         assert!(timeout.message.contains("5000 ms"), "{}", timeout.message);
@@ -732,6 +885,7 @@ async fn a_real_20_mb_bundle_fits_in_the_default_limits() {
     let tight = DenoCliBundler::default().with_limits(limits(LONG, 200));
     let result = resolve(tight, root.path().to_path_buf(), LONG).await;
     assert_eq!(code(&result), "DENO_BUNDLE_MEMORY");
+    fs::write(root.path().join("deno.json"), "{ }\n").unwrap();
 
     let started = Instant::now();
     let entry = resolve(DenoCliBundler::default(), root.path().to_path_buf(), LONG)

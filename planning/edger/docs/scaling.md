@@ -101,7 +101,14 @@ argumentos do bundler e o caminho absoluto canônico do diretório do worker —
 copiar a versão para outro caminho é um `miss` —) e todo processo posterior da mesma versão reaproveita
 esse bundle (`hit`), sem re-bundlar. Spawns concorrentes da mesma versão
 single-flight num único build (os outros esperam, limitado pelo `timeout` do
-worker), uma falha de bundle nunca é cacheada (o próximo spawn tenta de novo)
+worker). Entre versões e apps diferentes, só um empacotamento roda por vez no
+processo `edger` (EDG-108): os outros esperam até o `timeout` do worker e então
+falham com `DENO_BUNDLE_BUSY`; um `hit` não espera. Cada empacotamento tem limite
+de tempo (`EDGER_BUNDLE_TIMEOUT_MS`, padrão `120000`) e de memória
+(`EDGER_BUNDLE_MEMORY_MB`, padrão `2048` ou metade do limite do contêiner, o que
+for menor). Uma falha de bundle nunca é cacheada: o próximo spawn tenta de novo,
+mas uma versão que bateu num desses limites responde o mesmo erro por 60 s, ou
+até um arquivo dela mudar,
 e editar um arquivo no lugar invalida a chave (o próximo spawn é `miss`). O
 fingerprint e o bundler rodam em `tokio::task::spawn_blocking` — nenhum
 `std::process` bloqueia a thread do runtime async no caminho de spawn. Se o
