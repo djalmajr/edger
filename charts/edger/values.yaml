@@ -27,6 +27,9 @@ service:
 
 # Allow startup to rebuild all worker bundles when the image's Deno version
 # changes; the default failure budget is 60 checks every 5 seconds (5 minutes).
+# Keep periodSeconds x failureThreshold above 240 seconds: at boot, the release
+# commands and the minProcesses prewarms of the apps can take up to that long
+# before EdgeR answers the probe (BOOT_APPS_BUDGET in deploy.rs).
 probes:
   startup:
     enabled: true
