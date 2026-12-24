@@ -230,13 +230,16 @@ gravar. Listar, revogar e apagar não filtram por escopo: qualquer portador de
 `keys:manage` enxerga e derruba as keys da instância inteira, inclusive as de
 outro tenant.
 
-==== Hosts reservados pelo operador
+==== Hosts reservados e caminhos do console
 
 Um app recebe todos os caminhos dos domínios que declara em `hosts`, e o
 control plane só responde em hosts sem dono. `EDGER_RESERVED_HOSTS` (lista
 separada por vírgulas, vazia por padrão, lida uma vez no boot; `reservedHosts`
 no chart) define os hosts que nenhum app pode declarar. *Reserve o host do
-console* e qualquer outro em que o próprio EdgeR responda.
+console* e qualquer outro em que o próprio EdgeR responda. O host reservado se
+comporta como um host sem dono: respondem as rotas do control plane e o console,
+e `/` redireciona para ele. Os apps sem `hosts` continuam respondendo ali em
+`/<nome>/` e na própria `base`.
 
 * O install que declara um host reservado é recusado com `403`
   `HOST_RESERVED`, por HTTP e por MCP, também para a root key e com
@@ -250,12 +253,19 @@ console* e qualquer outro em que o próprio EdgeR responda.
 * A comparação ignora maiúsculas, porta e ponto final. Subdomínio é outro host.
   Nome internacionalizado entra na forma punycode (`xn--`), a que chega no
   header `Host`.
-* Item inválido na variável aborta o boot com um erro que cita a variável e o
-  item.
+* A variável aceita só rótulos com letras ASCII, dígitos, `-` e `_`, separados
+  por ponto. Outro item aborta o boot com um erro que cita a variável e o item.
 
-A regra mora em `claimable_host_aliases`, no `ManifestIndex`: todo caminho que
-indexa um manifesto obtém dela os hosts da versão. A proteção não depende do
-ingress.
+Com ou sem a lista, um app de usuário não pode declarar `base` igual a `/cpanel`
+ou `/webide`, nem abaixo deles, em nenhuma grafia (barras a mais, `.` e `..`,
+codificação percentual, `@versão`). O install e o upload recusam com `400`
+`CORE_NAME_RESERVED`; a versão que já está no disco é indexada sem a `base`, com
+um `warn`, e continua respondendo em `/<nome>/`. Nenhuma `base` intercepta as
+rotas fixas do control plane.
+
+As regras moram em `claimable_host_aliases` e `claimable_base`, no
+`ManifestIndex`: todo caminho que indexa um manifesto obtém delas os hosts e a
+`base` da versão. A proteção não depende do ingress.
 
 ==== Isolamento JS/TS
 

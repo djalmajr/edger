@@ -13,7 +13,7 @@ use edger_core::{
     WorkerVisibility,
 };
 
-use crate::router::PluginRef;
+use crate::router::{PathParser, PluginRef};
 use crate::routing_policy::{
     cohort_bucket, version_for_weight_bucket, RoutingPolicy, RoutingPolicyTable,
 };
@@ -28,34 +28,30 @@ impl ReservedHosts {
 
     /// Parse the comma-separated value of `EDGER_RESERVED_HOSTS`. Empty items
     /// are skipped. An item that could never match a request (a URL, a
-    /// wildcard, a non-ASCII name instead of its punycode form) is an error:
+    /// wildcard, two hosts joined by `;`, a non-ASCII name) is an error:
     /// skipping it would leave the host open without the operator knowing.
     pub fn parse(raw: &str) -> Result<Self, CoreError> {
         let mut hosts = BTreeSet::new();
         for item in raw.split(',') {
-            let invalid = |reason: &str| {
-                CoreError::new(
-                    "VALIDATION_ERROR",
-                    format!("{}: invalid host {item:?}: {reason}", Self::VAR),
-                )
-            };
-            let normalized = normalize_host_alias(item)
-                .map_err(|_| invalid("expected a plain host name, without scheme or path"))?;
-            let Some(host) = normalized else {
+            if item.trim().is_empty() {
                 continue;
-            };
-            if !host.is_ascii() {
-                return Err(invalid(
-                    "use the punycode (xn--) form of an internationalized name",
-                ));
             }
+            let host = normalize_host_alias(item)
+                .ok()
+                .flatten()
+                .filter(|host| is_dns_name(host))
+                .ok_or_else(|| {
+                    CoreError::new(
+                        "VALIDATION_ERROR",
+                        format!(
+                            "{}: invalid host {item:?}: expected a plain host name (letters, digits, '-', '_' and dots; punycode for an internationalized name)",
+                            Self::VAR
+                        ),
+                    )
+                })?;
             hosts.insert(host);
         }
         Ok(Self(hosts))
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
     }
 
     /// Split normalized aliases into the ones an app may own and the
@@ -313,17 +309,22 @@ impl ManifestIndex {
         index
     }
 
-    pub(crate) fn has_reserved_hosts(&self) -> Result<bool, CoreError> {
-        let state = self.inner.read().map_err(|_| lock_err())?;
-        Ok(!state.reserved_hosts.is_empty())
-    }
-
-    /// (EDG-103) Refuse a manifest that declares a reserved host. For the
-    /// routes that can still refuse before writing anything; whatever is
-    /// already on disk is indexed without the host instead
-    /// (`claimable_host_aliases`). An alias that does not normalize is left
-    /// for the index validation.
-    pub(crate) fn refuse_reserved_hosts(&self, manifest: &WorkerManifest) -> Result<(), CoreError> {
+    /// (EDG-103) Refuse a manifest that claims a console path (`base`) or a
+    /// reserved host. For the routes that can still refuse before writing
+    /// anything; whatever is already on disk is indexed without the claim
+    /// instead (`claimable_base`, `claimable_host_aliases`). An alias that
+    /// does not normalize is left for the index validation.
+    pub(crate) fn refuse_reserved_claims(
+        &self,
+        manifest: &WorkerManifest,
+        origin: WorkerOrigin,
+    ) -> Result<(), CoreError> {
+        if let (_, Some(base)) = claimable_base(manifest, origin) {
+            return Err(CoreError::new(
+                "CORE_NAME_RESERVED",
+                format!("base is reserved for a core app: {base}"),
+            ));
+        }
         let aliases = manifest
             .hosts
             .iter()
@@ -365,7 +366,7 @@ impl ManifestIndex {
         if let Some(enabled) = crate::deploy::read_enabled_override(&worker.dir)? {
             worker.config.enabled = enabled;
         }
-        validate_origin_identity(&worker.name, manifest.base.as_deref(), origin)?;
+        validate_origin_identity(&worker.name, origin)?;
         let key = worker.name.clone();
         let mut state = self.inner.write().map_err(|_| lock_err())?;
         if state
@@ -396,7 +397,7 @@ impl ManifestIndex {
             }
         }
 
-        let plugin_base = manifest.base.as_deref().and_then(normalize_base);
+        let (plugin_base, reserved_base) = claimable_base(&manifest, origin);
         if plugin_base.as_deref() == Some("/") {
             if !staged {
                 state.homepage = Some(worker.clone());
@@ -445,7 +446,7 @@ impl ManifestIndex {
             });
         rebuild_host_routes(&mut state, &key);
         drop(state);
-        warn_reserved_hosts(&key, &version, &reserved_hosts);
+        warn_reserved_claims(&key, &version, reserved_base.as_deref(), &reserved_hosts);
         Ok(())
     }
 
@@ -481,9 +482,9 @@ impl ManifestIndex {
         if let Some(enabled) = crate::deploy::read_enabled_override(&worker.dir)? {
             worker.config.enabled = enabled;
         }
-        validate_origin_identity(&worker.name, manifest.base.as_deref(), origin)?;
+        validate_origin_identity(&worker.name, origin)?;
         let key = worker.name.clone();
-        let plugin_base = manifest.base.as_deref().and_then(normalize_base);
+        let (plugin_base, reserved_base) = claimable_base(&manifest, origin);
         let mut state = self.inner.write().map_err(|_| lock_err())?;
         let (host_aliases, reserved_hosts) = claimable_host_aliases(&state, &manifest)?;
         let (position, previous) = {
@@ -548,7 +549,12 @@ impl ManifestIndex {
         register_entry_routes(&mut state, &replacement, &manifest);
         rebuild_host_routes(&mut state, &key);
         drop(state);
-        warn_reserved_hosts(&key, &previous.worker.version, &reserved_hosts);
+        warn_reserved_claims(
+            &key,
+            &previous.worker.version,
+            reserved_base.as_deref(),
+            &reserved_hosts,
+        );
         Ok(previous)
     }
 
@@ -723,6 +729,14 @@ impl ManifestIndex {
                 continue;
             }
             if path == plugin.base || path.starts_with(&format!("{}/", plugin.base)) {
+                // EDG-103: a base of slashes only (`//`) names no core app but
+                // still prefixes `///cpanel/`, which the parser gives to one.
+                if !CORE_APP_NAMES.contains(&plugin.name.as_str())
+                    && PathParser::parse(path)
+                        .is_ok_and(|parsed| CORE_APP_NAMES.contains(&parsed.name.as_str()))
+                {
+                    continue;
+                }
                 let remainder = path
                     .strip_prefix(&plugin.base)
                     .unwrap_or("")
@@ -1763,25 +1777,14 @@ fn admin_worker_info(entry: &ManifestEntry) -> AdminWorkerInfo {
     }
 }
 
-fn validate_origin_identity(
-    name: &str,
-    base: Option<&str>,
-    origin: WorkerOrigin,
-) -> Result<(), CoreError> {
-    const RESERVED: [&str; 2] = ["cpanel", "webide"];
-    let normalized_base = base.and_then(normalize_base);
-    let claims_reserved_path = normalized_base.as_deref().is_some_and(|path| {
-        RESERVED
-            .iter()
-            .any(|reserved| path == format!("/{reserved}"))
-    });
-    if origin == WorkerOrigin::User && (RESERVED.contains(&name) || claims_reserved_path) {
+fn validate_origin_identity(name: &str, origin: WorkerOrigin) -> Result<(), CoreError> {
+    if origin == WorkerOrigin::User && CORE_APP_NAMES.contains(&name) {
         return Err(CoreError::new(
             "CORE_NAME_RESERVED",
-            format!("worker name or pathname is reserved for a core app: {name}"),
+            format!("worker name is reserved for a core app: {name}"),
         ));
     }
-    if origin != WorkerOrigin::User && !RESERVED.contains(&name) {
+    if origin != WorkerOrigin::User && !CORE_APP_NAMES.contains(&name) {
         return Err(CoreError::new(
             "CORE_NAME_INVALID",
             format!("unknown core worker name: {name}"),
@@ -1803,6 +1806,74 @@ fn normalize_base(base: &str) -> Option<String> {
     Some(normalized)
 }
 
+/// (EDG-103) The single rule for the plugin `base` an indexed version may own:
+/// the normalized base, or the reason to index without it. A user app may not
+/// own a path of a core app. Returns `(owned, refused)`.
+fn claimable_base(
+    manifest: &WorkerManifest,
+    origin: WorkerOrigin,
+) -> (Option<String>, Option<String>) {
+    match manifest.base.as_deref().and_then(normalize_base) {
+        Some(base) if origin == WorkerOrigin::User && claims_core_path(&base) => (None, Some(base)),
+        base => (base, None),
+    }
+}
+
+/// Whether a base covers `/cpanel` or `/webide`, a version pin of them
+/// (`/cpanel@1.0.0`) or anything below. The router matches a base literally
+/// but skips empty segments when it looks for an app name, and a client or a
+/// proxy may resolve `.`, `..`, `\` and percent escapes, so the first segment
+/// is checked both as written and after resolving the path. Case matters, as
+/// in the router.
+fn claims_core_path(base: &str) -> bool {
+    let decoded = percent_decode_fully(base).replace('\\', "/");
+    let segments = decoded
+        .split('/')
+        .filter(|segment| !segment.is_empty() && *segment != ".");
+    let mut resolved = Vec::new();
+    for segment in segments.clone() {
+        if segment == ".." {
+            resolved.pop();
+        } else {
+            resolved.push(segment);
+        }
+    }
+    segments
+        .take(1)
+        .chain(resolved.first().copied())
+        .any(|segment| {
+            let name = segment.split('@').next().unwrap_or_default();
+            CORE_APP_NAMES.contains(&name)
+        })
+}
+
+/// Decode percent escapes, nested ones included, in a single pass.
+fn percent_decode_fully(raw: &str) -> String {
+    let mut out = Vec::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        out.push(byte);
+        while let [.., b'%', high, low] = out[..] {
+            let (Some(high), Some(low)) = ((high as char).to_digit(16), (low as char).to_digit(16))
+            else {
+                break;
+            };
+            out.truncate(out.len() - 3);
+            out.push((high * 16 + low) as u8);
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Dot-separated, non-empty labels of ASCII letters, digits, `-` and `_`.
+fn is_dns_name(host: &str) -> bool {
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    })
+}
+
 /// (EDG-103) The single rule for the hosts an indexed version may own: the
 /// normalized aliases of the manifest minus the reserved ones, returned apart.
 /// Every path that indexes a manifest takes its hosts from here. The worker's
@@ -1817,9 +1888,17 @@ fn claimable_host_aliases(
         .split(normalize_host_aliases(&manifest.hosts)?))
 }
 
-/// One line per version. The name and the version come from a manifest, so
+/// At most one line per version and claim. The name and the version come from a manifest, so
 /// they are logged escaped.
-fn warn_reserved_hosts(name: &str, version: &str, reserved: &[String]) {
+fn warn_reserved_claims(name: &str, version: &str, base: Option<&str>, reserved: &[String]) {
+    if let Some(base) = base {
+        tracing::warn!(
+            worker = ?name,
+            version = ?version,
+            base = ?base,
+            "worker declares a base reserved for a core app; indexed without it"
+        );
+    }
     if !reserved.is_empty() {
         tracing::warn!(
             worker = ?name,
@@ -1893,14 +1972,15 @@ fn poison_manifest_index_lock(index: &ManifestIndex) {
     index.poison_lock_for_test();
 }
 
-const RESERVED_ROUTING_NAMES: [&str; 2] = ["cpanel", "webide"];
+/// The apps that ship with EdgeR.
+const CORE_APP_NAMES: [&str; 2] = ["cpanel", "webide"];
 
 fn check_routing_policy_eligibility(
     state: &ManifestIndexState,
     policy: &RoutingPolicy,
     require_indexed_name: bool,
 ) -> Result<(), CoreError> {
-    if RESERVED_ROUTING_NAMES.contains(&policy.name.as_str()) {
+    if CORE_APP_NAMES.contains(&policy.name.as_str()) {
         return Err(CoreError::new(
             "CORE_NAME_RESERVED",
             format!("worker name is reserved for a core app: {}", policy.name),
@@ -2502,9 +2582,15 @@ mod tests {
         let mut claims_path = manifest("other", "1.0.0");
         claims_path.base = Some("/webide".into());
         let err = index
-            .insert(PathBuf::from("/w/other"), claims_path)
+            .refuse_reserved_claims(&claims_path, WorkerOrigin::User)
             .unwrap_err();
         assert_eq!(err.code, "CORE_NAME_RESERVED");
+        // Already on disk: indexed, without the base (EDG-103).
+        index
+            .insert(PathBuf::from("/w/other"), claims_path)
+            .unwrap();
+        assert!(index.resolve_worker("other", None).is_ok());
+        assert!(index.plugin_for_path("/webide/").is_none());
     }
 
     #[test]

@@ -1853,6 +1853,48 @@ async fn dual_manifest_upload_with_release_is_refused_in_both_orders() {
     }
 }
 
+// EDG-103: só o segundo manifesto do ZIP declara `release`. Olhar apenas o
+// primeiro deixaria passar um comando que roda fora do sandbox.
+#[tokio::test]
+async fn release_only_in_the_second_uploaded_manifest_is_refused() {
+    let clean = "name: second\nversion: \"1.0.0\"\nentrypoint: index.ts\nkind: fetch\n";
+    let release = format!("{clean}release: \"true\"\n");
+    for (first, second) in [
+        ("manifest.yml", "manifest.yaml"),
+        ("manifest.yaml", "manifest.yml"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("second@1.0.0");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("manifest.yaml"), clean).unwrap();
+        fs::write(dir.join("index.ts"), "export default () => new Response();").unwrap();
+        let app = build_pipeline(state_with_root_and_keys(root.path().to_path_buf()));
+        let (status, created, _) = create_key(app.clone(), &["files:write"]).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let upload = |second_manifest: &str| {
+            send(
+                app.clone(),
+                "POST",
+                "/api/admin/workers/second/files?version=1.0.0",
+                created["rawKey"].as_str(),
+                "application/zip",
+                zip_package(&[(first, clean), (second, second_manifest)]),
+            )
+        };
+        let (status, denied, text) = upload(&release).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "unexpected body: {text}");
+        assert_eq!(denied["code"], "RELEASE_REQUIRES_ROOT");
+        assert_eq!(
+            fs::read_to_string(dir.join("manifest.yaml")).unwrap(),
+            clean
+        );
+        assert!(!dir.join("manifest.yml").exists());
+        // Control: the same upload without `release` goes through.
+        let (status, _, text) = upload(clean).await;
+        assert_eq!(status, StatusCode::OK, "unexpected body: {text}");
+    }
+}
+
 // EDG-24 revisão F3: um `.edger-release` embarcado num pacote desembrulhado
 // (subpasta única) não pode suprimir o release da versão nova — o marcador
 // final é o que o EdgeR escreve após rodar (ou ausente, sem release).
