@@ -117,7 +117,7 @@ spec:
             - name: EDGER_SECRETS_KEY_FILE
               value: {{ include "edger.appSecretsKeyFilePath" . | quote }}
             {{- end }}
-            {{- range $name, $value := dict "EDGER_SSE_MAX_CONNECTIONS" .Values.sse.maxConnections "EDGER_SSE_MAX_CONNECTIONS_PER_APP" .Values.sse.maxConnectionsPerApp "EDGER_SSE_HEARTBEAT_MS" .Values.sse.heartbeatMs "EDGER_HTTP_DRAIN_MS" .Values.httpDrainMs }}
+            {{- range $name, $value := dict "EDGER_SSE_MAX_CONNECTIONS" .Values.sse.maxConnections "EDGER_SSE_MAX_CONNECTIONS_PER_APP" .Values.sse.maxConnectionsPerApp "EDGER_SSE_HEARTBEAT_MS" .Values.sse.heartbeatMs "EDGER_HTTP_DRAIN_MS" .Values.httpDrainMs "EDGER_BUNDLE_TIMEOUT_MS" .Values.bundle.timeoutMs "EDGER_BUNDLE_MEMORY_MB" .Values.bundle.memoryMb }}
             {{- if ne (toString $value) "" }}
             - name: {{ $name }}
               value: {{ $value | quote }}

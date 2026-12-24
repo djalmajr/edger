@@ -68,6 +68,12 @@ A JS/TS worker directory needs `index.{ts,js,mjs}` compatible with one of:
 - `export default { routes }` — Bun.serve-style table: exact match > `:param`
   > `*` wildcard, per-method maps, `fetch` fallback
 
+EdgeR bundles the server itself when the entrypoint has relative imports or the
+package root has other source files. For a large server, bundle it in your build
+and deploy a single file, which EdgeR runs as it is:
+[references/manifest.md](references/manifest.md), "When EdgeR bundles the
+server".
+
 ## Common errors
 
 | HTTP | Code | Cause | Fix |
@@ -85,6 +91,8 @@ A JS/TS worker directory needs `index.{ts,js,mjs}` compatible with one of:
 | 403 | `CORE_REQUIRES_ROOT` | Any write on `cpanel` or `webide` with a credential that is not root (an `admin` console user included) | Use another app name; only the operator, with the root credential, publishes the core apps |
 | 400 | `MANIFEST_IDENTITY_CHANGED` | A files upload whose manifest (or the `package.json` that completes it) changes the `name` or the `version`; also per path in the 200 body of a files delete, and on install of a package without `name` that would load under the directory name | Keep both as installed and declare them in `manifest.yaml`; to publish another version, install a new package |
 | 409 | `COLLISION` on a files upload | `hosts:` in the uploaded manifest lists a host of another app | Remove that host from `hosts:` |
+| 500 | `WORKER_ERROR` with `DENO_BUNDLE_MEMORY` or `DENO_BUNDLE_TIMEOUT` | EdgeR could not bundle the server within the operator's limits | Bundle the server in your build and deploy a single file |
+| 500 | `WORKER_ERROR` with `DENO_BUNDLE_BUSY` | Another app was being bundled for longer than this worker's `timeout` | Try again; a single-file server never waits |
 | 401 | `UNAUTHORIZED` | Missing or invalid credential | Send `Authorization: Bearer $EDGER_API_KEY` |
 
 ## SPA blank page or wrong asset paths behind a prefix?

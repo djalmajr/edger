@@ -32,6 +32,11 @@
 //! - `EDGER_RESERVED_HOSTS` — comma-separated hosts no app may declare in
 //!   `hosts` (default empty), such as the console host; an invalid item
 //!   aborts the boot (EDG-103)
+//! - `EDGER_BUNDLE_TIMEOUT_MS` — time limit of one worker bundle, all of its
+//!   subprocesses included (default `120000`; zero is invalid) (EDG-108)
+//! - `EDGER_BUNDLE_MEMORY_MB` — memory limit of the bundler process group
+//!   (default `2048`, or half of the container memory limit when that is
+//!   less; zero is invalid; Linux only) (EDG-108)
 //! - `EDGER_APP_SECRETS_DB` — SQLite do cofre de segredos de app (EDG-38;
 //!   default `<primeiro diretório de workers>/.edger/app-secrets.db`) — o
 //!   valor dos segredos fica cifrado (ChaCha20-Poly1305) com a chave mestra
@@ -50,12 +55,15 @@
 
 use anyhow::Context;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 #[path = "edger/managed_database_boot.rs"]
 mod managed_database_boot;
 
 use edger_core::ExecutionKind;
+use edger_isolation::deno::{stop_bundling, BundleLimits};
 use edger_isolation::{
     ConsoleLogContext, ConsoleLogSender, ConsoleStream, DenoFacade, DenoIsolate,
     DenoProcessIsolate, StreamDetachBudget,
@@ -348,9 +356,47 @@ impl IsolateFactory for RuntimeIsolateFactory {
     }
 }
 
+/// How long the exit waits for a killed bundler to disappear (EDG-108).
+const BUNDLE_STOP_WAIT: Duration = Duration::from_secs(3);
+
+/// The runtime waits for its blocking threads when `main` returns, and a bundle
+/// runs in one: every way out of `main`, an error included, stops it first.
+struct StopBundlingOnExit;
+
+impl Drop for StopBundlingOnExit {
+    fn drop(&mut self) {
+        stop_bundling(BUNDLE_STOP_WAIT);
+    }
+}
+
+/// Listen for the shutdown signal from the start of the boot. The receiver
+/// resolves on a signal that arrives once `serving` is set. Before that there
+/// is nothing to drain: the running bundle is killed, because its process group
+/// does not get the signal of the terminal or of the container, and the process
+/// ends as the signal alone would end it.
+fn listen_for_shutdown(serving: Arc<AtomicBool>) -> tokio::sync::oneshot::Receiver<()> {
+    let (signalled, receiver) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let exit_code = shutdown_signal().await;
+        if serving.load(Ordering::SeqCst) {
+            let _ = signalled.send(());
+            return;
+        }
+        tracing::info!("the signal arrived during the boot; exiting");
+        stop_bundling(BUNDLE_STOP_WAIT);
+        std::process::exit(exit_code);
+    });
+    receiver
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let _tracing = init_tracing_from_env()?;
+    let _stop_bundling = StopBundlingOnExit;
+    let serving = Arc::new(AtomicBool::new(false));
+    let shutdown = listen_for_shutdown(Arc::clone(&serving));
+    // Read now so an invalid value is reported at boot, not at the first bundle.
+    BundleLimits::from_env();
     let auth = ControlAuth::from_env()?;
     let reserved_hosts = reserved_hosts_from_env()?;
     let managed_settings =
@@ -678,8 +724,11 @@ async fn main() -> anyhow::Result<()> {
     // e as conexões restantes morrem com o processo.
     let sse_shutdown = Arc::clone(&sse_broker);
     let (signalled_tx, signalled_rx) = tokio::sync::oneshot::channel::<()>();
+    serving.store(true, Ordering::SeqCst);
     let serve_future = serve(config, app, async move {
-        shutdown_signal().await;
+        if shutdown.await.is_err() {
+            std::future::pending::<()>().await;
+        }
         sse_shutdown.shutdown();
         let _ = signalled_tx.send(());
     });
@@ -707,6 +756,9 @@ async fn main() -> anyhow::Result<()> {
         }
     };
     sse_broker.shutdown();
+    // The requests had their drain: a bundle still running, or in line, must
+    // not hold the cron, the pool or the exit (EDG-108).
+    stop_bundling(BUNDLE_STOP_WAIT);
     tracing::info!("HTTP server stopped; shutting down cron scheduler and worker pool");
     if let Some(mut cron_scheduler) = cron_scheduler {
         cron_scheduler.shutdown().await;
@@ -970,8 +1022,9 @@ fn record_console_event(events: &OperationalStore, record: edger_isolation::Cons
     });
 }
 
+/// Wait for SIGTERM or SIGINT; returns the exit code of a death by that signal.
 #[cfg(unix)]
-async fn shutdown_signal() {
+async fn shutdown_signal() -> i32 {
     use tokio::signal::unix::{signal, SignalKind};
 
     let mut terminate = match signal(SignalKind::terminate()) {
@@ -979,22 +1032,26 @@ async fn shutdown_signal() {
         Err(error) => {
             tracing::warn!(%error, "failed to install SIGTERM handler; waiting for SIGINT only");
             wait_for_sigint().await;
-            return;
+            return SIGINT_EXIT_CODE;
         }
     };
 
     tokio::select! {
-        _ = wait_for_sigint() => {}
+        _ = wait_for_sigint() => SIGINT_EXIT_CODE,
         _ = terminate.recv() => {
             tracing::info!("SIGTERM received; starting graceful shutdown");
+            128 + 15
         }
     }
 }
 
 #[cfg(not(unix))]
-async fn shutdown_signal() {
+async fn shutdown_signal() -> i32 {
     wait_for_sigint().await;
+    SIGINT_EXIT_CODE
 }
+
+const SIGINT_EXIT_CODE: i32 = 128 + 2;
 
 async fn wait_for_sigint() {
     match tokio::signal::ctrl_c().await {

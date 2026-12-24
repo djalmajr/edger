@@ -19,7 +19,7 @@ require_env() {
   fi
 }
 render >"$tmp/default.yaml"
-if grep -E 'EDGER_SQLD_|EDGER_SSE_|EDGER_HTTP_DRAIN_MS' "$tmp/default.yaml"; then
+if grep -E 'EDGER_SQLD_|EDGER_SSE_|EDGER_HTTP_DRAIN_MS|EDGER_BUNDLE_' "$tmp/default.yaml"; then
   echo 'FAIL: optional environment present by default' >&2
   exit 1
 fi
@@ -83,4 +83,10 @@ for name in EDGER_SSE_MAX_CONNECTIONS EDGER_SSE_MAX_CONNECTIONS_PER_APP EDGER_SS
 done
 require 'value: "0"' "$tmp/tuning.yaml"
 require 'terminationGracePeriodSeconds: 60' "$tmp/tuning.yaml"
-echo 'RENDER_CHECK_PASS: default, reserved hosts, managed, existingClaim, partial, vault, SSE and shutdown'
+render --set bundle.timeoutMs=90000 --set bundle.memoryMb=1024 >"$tmp/bundle.yaml"
+for name in EDGER_BUNDLE_TIMEOUT_MS EDGER_BUNDLE_MEMORY_MB; do
+  require_env "$name" "$tmp/bundle.yaml"
+done
+require 'value: "90000"' "$tmp/bundle.yaml"
+require 'value: "1024"' "$tmp/bundle.yaml"
+echo 'RENDER_CHECK_PASS: default, reserved hosts, managed, existingClaim, partial, vault, SSE, shutdown and bundle limits'

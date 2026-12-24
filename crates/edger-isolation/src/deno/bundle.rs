@@ -11,7 +11,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -20,6 +20,16 @@ use edger_core::IsolationError;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tokio::sync::watch;
+
+#[path = "bundle_limits.rs"]
+mod bundle_limits;
+
+pub(crate) use bundle_limits::BundleCancel;
+use bundle_limits::{
+    is_limit_error, output_text, run_bounded, take_turn, take_turn_blocking, BundleRun, BundleTurn,
+    RunError,
+};
+pub use bundle_limits::{stop_bundling, BundleLimits, BUNDLE_MEMORY_VAR, BUNDLE_TIMEOUT_VAR};
 
 /// Loaded module bundle metadata.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,13 +62,26 @@ pub trait ModuleBundler: Send + Sync {
 #[derive(Debug, Clone, Default)]
 pub struct DenoCliBundler {
     executable: Option<String>,
+    /// `None`: the operator's limits (EDG-108).
+    limits: Option<BundleLimits>,
 }
 
 impl DenoCliBundler {
     pub fn new(executable: impl Into<String>) -> Self {
         Self {
             executable: Some(executable.into()),
+            limits: None,
         }
+    }
+
+    /// Use these limits instead of the operator's.
+    pub fn with_limits(mut self, limits: BundleLimits) -> Self {
+        self.limits = Some(limits);
+        self
+    }
+
+    fn limits(&self) -> BundleLimits {
+        self.limits.unwrap_or_else(BundleLimits::from_env)
     }
 
     pub fn executable_candidates(&self) -> Vec<String> {
@@ -76,10 +99,15 @@ impl ModuleBundler for DenoCliBundler {
         entrypoint: &Path,
         output_dir: &Path,
     ) -> Result<ModuleBundle, IsolationError> {
-        // The origin signal (EDG-30) is dropped here: the trait surface
-        // predates it and its callers never publish to the per-version cache.
-        self.bundle_entrypoint_origin(worker_dir, entrypoint, output_dir)
-            .map(|(bundle, _cacheable)| bundle)
+        // No worker timeout is known here: the wait for the turn takes the
+        // time limit of a bundle.
+        self.bundle_entrypoint_within(
+            worker_dir,
+            entrypoint,
+            output_dir,
+            self.limits().timeout,
+            BundleCancel::default(),
+        )
     }
 
     fn load_eszip(&self, path: &str) -> Result<ModuleBundle, IsolationError> {
@@ -99,11 +127,31 @@ impl ModuleBundler for DenoCliBundler {
 /// publishes it. The signal lives in the return value, not in the bundle's
 /// header comment.
 impl DenoCliBundler {
+    /// `bundle_entrypoint` for a synchronous caller: waits for the turn to
+    /// bundle (EDG-108) for at most `wait` and stops when `cancel` says so.
+    pub(crate) fn bundle_entrypoint_within(
+        &self,
+        worker_dir: &Path,
+        entrypoint: &Path,
+        output_dir: &Path,
+        wait: Duration,
+        cancel: BundleCancel,
+    ) -> Result<ModuleBundle, IsolationError> {
+        let run = BundleRun::new(worker_dir, self.limits(), cancel);
+        let _turn = take_turn_blocking(&run, wait)?;
+        // The origin signal (EDG-30) is dropped here: these callers never
+        // publish to the per-version cache.
+        self.bundle_entrypoint_origin(worker_dir, entrypoint, output_dir, &run.start())
+            .map(|(bundle, _cacheable)| bundle)
+    }
+
+    /// The caller holds the turn to bundle, and `run` is its running clock.
     fn bundle_entrypoint_origin(
         &self,
         worker_dir: &Path,
         entrypoint: &Path,
         output_dir: &Path,
+        run: &BundleRun,
     ) -> Result<(ModuleBundle, bool), IsolationError> {
         let worker_dir = worker_dir.canonicalize().map_err(|err| {
             IsolationError::new(
@@ -135,8 +183,9 @@ impl DenoCliBundler {
         let mut spawn_errors = Vec::new();
 
         for executable in &candidates {
-            match validate_bundle_graph(executable, &worker_dir, &entrypoint) {
+            match validate_bundle_graph(executable, &worker_dir, &entrypoint, run) {
                 Ok(()) => {}
+                Err(BundleCommandError::Limit(err)) => return Err(err),
                 Err(BundleCommandError::Spawn(err))
                     if err.kind() == std::io::ErrorKind::NotFound =>
                 {
@@ -164,10 +213,11 @@ impl DenoCliBundler {
                     ));
                 }
             }
-            match run_bundle_command(executable, &worker_dir, &entrypoint, &output_path) {
+            match run_bundle_command(executable, &worker_dir, &entrypoint, &output_path, run) {
                 Ok(()) => {
                     return bundle_from_output(&output_path).map(|bundle| (bundle, true));
                 }
+                Err(BundleCommandError::Limit(err)) => return Err(err),
                 Err(BundleCommandError::Spawn(err))
                     if err.kind() == std::io::ErrorKind::NotFound =>
                 {
@@ -199,10 +249,17 @@ impl DenoCliBundler {
                     // bounded retry, so the real `deno bundle` output wins
                     // before the minimal relative-module fallback is used.
                     std::thread::sleep(BUNDLE_RETRY_DELAY);
-                    match run_bundle_command(executable, &worker_dir, &entrypoint, &output_path) {
+                    match run_bundle_command(
+                        executable,
+                        &worker_dir,
+                        &entrypoint,
+                        &output_path,
+                        run,
+                    ) {
                         Ok(()) => {
                             return bundle_from_output(&output_path).map(|bundle| (bundle, true));
                         }
+                        Err(BundleCommandError::Limit(err)) => return Err(err),
                         Err(BundleCommandError::Spawn(err))
                             if err.kind() == std::io::ErrorKind::NotFound =>
                         {
@@ -234,12 +291,16 @@ impl DenoCliBundler {
                                     &entrypoint,
                                     &output_path,
                                 )
-                                .and_then(|()| validate_fallback_output(executable, &output_path));
+                                .and_then(|()| {
+                                    validate_fallback_output(executable, &output_path, run)
+                                });
                                 match fallback {
                                     Ok(()) => {
                                         return bundle_from_output(&output_path)
                                             .map(|bundle| (bundle, false));
                                     }
+                                    // A limit keeps its own code (EDG-108).
+                                    Err(err) if is_limit_error(&err) => return Err(err),
                                     Err(fallback_err) => {
                                         return Err(IsolationError::new(
                                             "DENO_BUNDLE_FAILED",
@@ -282,32 +343,28 @@ fn validate_bundle_graph(
     executable: &str,
     worker_dir: &Path,
     entrypoint: &Path,
+    run: &BundleRun,
 ) -> Result<(), BundleCommandError> {
     let mut command = Command::new(executable);
-    command
-        .arg("info")
-        .arg("--json")
-        .current_dir(worker_dir)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    command.arg("info").arg("--json").current_dir(worker_dir);
     if let Some(config_path) = deno_config_path(worker_dir) {
         command.arg("--config").arg(config_path);
     }
     command.arg(entrypoint);
 
-    let output = command.output().map_err(BundleCommandError::Spawn)?;
+    let output = run_bounded(&mut command, run)?;
     if !output.status.success() {
         return Err(BundleCommandError::Status {
             code: output.status.code(),
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stdout: output_text(&output.stdout),
         });
     }
     validate_dependency_graph_json(worker_dir, &output.stdout).map_err(|message| {
         BundleCommandError::Status {
             code: output.status.code(),
             stderr: message,
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stdout: output_text(&output.stdout),
         }
     })
 }
@@ -791,35 +848,55 @@ static DENO_VERSION_MEMO: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::n
 /// `deno --version` of the first candidate that spawns, computed once per
 /// process lifetime and memoized per executable. A candidate that cannot be
 /// spawned is memoized as `unknown` (its absence does not change within the
-/// process lifetime).
+/// process lifetime); one stopped by a limit is not (EDG-108), and answers
+/// `unknown` for this call only.
 pub fn deno_version_for_candidates(candidates: &[String]) -> String {
+    let run = BundleRun::new(
+        Path::new("deno"),
+        BundleLimits::from_env(),
+        BundleCancel::default(),
+    );
+    probe_deno_version(candidates, &run).unwrap_or_else(|_| UNKNOWN_DENO_VERSION.to_string())
+}
+
+const UNKNOWN_DENO_VERSION: &str = "unknown";
+
+/// The memo is not locked while the probe runs: a Deno that hangs must not
+/// hold the workers that use another one.
+fn probe_deno_version(candidates: &[String], run: &BundleRun) -> Result<String, IsolationError> {
     let memo = DENO_VERSION_MEMO.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut guard = memo.lock().expect("deno version memo lock");
     for candidate in candidates {
-        if let Some(version) = guard.get(candidate) {
-            // A memoized `unknown` means this executable could not be
-            // probed: keep trying the next candidate (the bundler skips
-            // unspawnable candidates the same way).
-            if version != "unknown" {
-                return version.clone();
+        let known = memo
+            .lock()
+            .expect("deno version memo lock")
+            .get(candidate)
+            .cloned();
+        let version = match known {
+            Some(version) => version,
+            None => {
+                let mut command = Command::new(candidate);
+                command.arg("--version");
+                let version = match run_bounded(&mut command, &run.version_probe()) {
+                    Ok(output) if output.status.success() => {
+                        String::from_utf8_lossy(&output.stdout).trim().to_string()
+                    }
+                    Err(RunError::Limit(err)) => return Err(err),
+                    _ => UNKNOWN_DENO_VERSION.to_string(),
+                };
+                memo.lock()
+                    .expect("deno version memo lock")
+                    .insert(candidate.clone(), version.clone());
+                version
             }
-            continue;
-        }
-        let output = std::process::Command::new(candidate)
-            .arg("--version")
-            .output();
-        let version = match output {
-            Ok(output) if output.status.success() => {
-                String::from_utf8_lossy(&output.stdout).trim().to_string()
-            }
-            _ => "unknown".to_string(),
         };
-        guard.insert(candidate.clone(), version.clone());
-        if version != "unknown" {
-            return version;
+        // A memoized `unknown` means this executable could not be probed:
+        // keep trying the next candidate (the bundler skips unspawnable
+        // candidates the same way).
+        if version != UNKNOWN_DENO_VERSION {
+            return Ok(version);
         }
     }
-    "unknown".to_string()
+    Ok(UNKNOWN_DENO_VERSION.to_string())
 }
 
 /// A resolved worker entry for a multiproc spawn. `dir` is `Some` when the
@@ -891,6 +968,34 @@ fn remove_bundle_job(key: &str, job: &Arc<BundleJob>) {
         .is_some_and(|existing| Arc::ptr_eq(existing, job))
     {
         jobs.remove(key);
+    }
+}
+
+/// The builder's side of a job: whatever happens to the build (an error, a
+/// panic, the runtime going away), the waiters get an answer and the key is
+/// free again, so the next spawn retries.
+struct BuilderJob {
+    key: String,
+    job: Arc<BundleJob>,
+    finished: bool,
+}
+
+impl BuilderJob {
+    fn finish(mut self, result: Result<BundleJobResult, IsolationError>) {
+        self.job.finish(result);
+        self.finished = true;
+    }
+}
+
+impl Drop for BuilderJob {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.job.finish(Err(IsolationError::new(
+                "DENO_BUNDLE_WAIT_LOST",
+                "bundle builder went away without a result",
+            )));
+        }
+        remove_bundle_job(&self.key, &self.job);
     }
 }
 
@@ -1064,6 +1169,7 @@ fn build_and_publish(
     entrypoint: &Path,
     key: &str,
     cache_root: &Path,
+    run: &BundleRun,
 ) -> Result<BundleBuildStep, IsolationError> {
     // Fresh check right before the staging mkdir: the probe ran earlier and
     // the root may have been swapped since.
@@ -1087,7 +1193,7 @@ fn build_and_publish(
     // A failed bundle is never cached: drop the staging dir and surface the
     // same error as before.
     let (bundle, cacheable) = bundler
-        .bundle_entrypoint_origin(worker_dir, entrypoint, staging.path())
+        .bundle_entrypoint_origin(worker_dir, entrypoint, staging.path(), run)
         .inspect_err(|_err| {
             cleanup_staging(worker_dir, staging.path());
         })?;
@@ -1415,6 +1521,9 @@ impl DenoCliBundler {
     /// `.edger-bundle-cache` is a symlink / non-directory (never followed) —
     /// the legacy per-process tempdir behavior is kept (logged once at `warn`
     /// per worker dir).
+    ///
+    /// Only what runs the bundler waits for the process-wide turn (EDG-108),
+    /// for at most `timeout`: a cache hit never does.
     pub async fn resolve_bundle_entry(
         &self,
         worker_dir: &Path,
@@ -1430,9 +1539,12 @@ impl DenoCliBundler {
         // probe of the first call is a process spawn).
         let key_bundler = self.clone();
         let key_worker_dir = worker_dir.clone();
+        let cancel = BundleCancel::default();
+        let _cancel_probe = cancel.on_drop();
+        let key_run = BundleRun::new(&worker_dir, self.limits(), cancel);
         let key = tokio::task::spawn_blocking(move || {
             let candidates = key_bundler.executable_candidates();
-            let deno_version = deno_version_for_candidates(&candidates);
+            let deno_version = probe_deno_version(&candidates, &key_run)?;
             worker_bundle_key(&key_worker_dir, &deno_version)
         })
         .await
@@ -1464,7 +1576,13 @@ impl DenoCliBundler {
                 "the .edger-bundle-cache path cannot be created (the worker dir is probably not writable)"
             };
             return self
-                .fallback_bundle(&canonical_worker_dir, &entrypoint, &fallback_dir, reason)
+                .fallback_bundle(
+                    &canonical_worker_dir,
+                    &entrypoint,
+                    &fallback_dir,
+                    reason,
+                    timeout,
+                )
                 .await;
         }
 
@@ -1517,6 +1635,7 @@ impl DenoCliBundler {
                             &entrypoint,
                             &fallback_dir,
                             ROOT_LOST_FALLBACK_REASON,
+                            timeout,
                         )
                         .await;
                 }
@@ -1526,21 +1645,83 @@ impl DenoCliBundler {
             return Ok(BundleEntry { bundle, dir });
         }
 
-        // 5. The build, off the runtime.
-        let build_bundler = self.clone();
-        let build_worker_dir = canonical_worker_dir.clone();
-        let build_entrypoint = entrypoint.clone();
+        // 5. The build, in a task of its own: the bundle is shared with the
+        // waiters and the next spawns, so the cancellation of the request that
+        // started it does not stop it. The limits bound it.
+        let builder = BuilderJob {
+            key,
+            job,
+            finished: false,
+        };
+        let build = tokio::spawn(self.clone().build_bundle_entry(
+            builder,
+            canonical_worker_dir.clone(),
+            entrypoint.clone(),
+            cache_root,
+            entry_file,
+            fallback_dir.clone(),
+            timeout,
+        ));
+        match build.await {
+            // The cache root stopped being the real directory while building:
+            // nothing was published through it. Take the per-process fallback
+            // (a waiter takes the same path), counted `uncached`, so the
+            // spawn still succeeds.
+            Ok(Err(err)) if err.code == BUNDLE_ROOT_LOST_CODE => {
+                self.fallback_bundle(
+                    &canonical_worker_dir,
+                    &entrypoint,
+                    &fallback_dir,
+                    ROOT_LOST_FALLBACK_REASON,
+                    timeout,
+                )
+                .await
+            }
+            Ok(result) => result,
+            Err(join_err) => Err(IsolationError::new(
+                "DENO_BUNDLE_BLOCKING",
+                format!("bundle build task failed: {join_err}"),
+            )),
+        }
+    }
+
+    /// The single-flight build of `resolve_bundle_entry`: waits for the turn,
+    /// bundles, publishes and answers the job.
+    #[allow(clippy::too_many_arguments)]
+    async fn build_bundle_entry(
+        self,
+        builder: BuilderJob,
+        worker_dir: PathBuf,
+        entrypoint: PathBuf,
+        cache_root: PathBuf,
+        entry_file: PathBuf,
+        fallback_dir: PathBuf,
+        timeout: Duration,
+    ) -> Result<BundleEntry, IsolationError> {
+        // This task is dropped before its end only when the runtime goes away.
+        let cancel = BundleCancel::default();
+        let _cancel_build = cancel.on_drop();
+        let run = BundleRun::new(&worker_dir, self.limits(), cancel);
+        let turn = match take_turn(&run, timeout).await {
+            Ok(turn) => turn,
+            Err(err) => {
+                record_bundle_outcome(BundleOutcome::Error);
+                builder.finish(Err(err.clone()));
+                return Err(err);
+            }
+        };
+        let key = builder.key.clone();
         let build_key = key.clone();
-        let build_cache_root = cache_root.clone();
-        let build_entry_file = entry_file.clone();
-        let build_fallback_dir = fallback_dir.clone();
+        let build_worker_dir = worker_dir.clone();
         let build = tokio::task::spawn_blocking(move || -> Result<BuiltBundle, IsolationError> {
+            let _turn: BundleTurn = turn;
+            let run = run.start();
             let started = Instant::now();
             // Re-check: the entry may have been published between the
             // step-3 lookup and this point (leftover from a previous
             // process). Same validation: regular file inside the
             // verified cache root, never a symlink.
-            if let Some(path) = validated_bundle_file(&build_worker_dir, &build_entry_file) {
+            if let Some(path) = validated_bundle_file(&build_worker_dir, &entry_file) {
                 return Ok(BuiltBundle {
                     bundle: ModuleBundle {
                         path,
@@ -1553,11 +1734,12 @@ impl DenoCliBundler {
                 });
             }
             let step = build_and_publish(
-                &build_bundler,
+                &self,
                 &build_worker_dir,
-                &build_entrypoint,
+                &entrypoint,
                 &build_key,
-                &build_cache_root,
+                &cache_root,
+                &run,
             )?;
             let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
             match step {
@@ -1578,7 +1760,7 @@ impl DenoCliBundler {
                     let inline = Some((file_name.clone(), bytes.clone()));
                     let (bundle, dir) = materialize_fallback_bundle_sync(
                         &build_worker_dir,
-                        &build_fallback_dir,
+                        &fallback_dir,
                         &file_name,
                         &bytes,
                     )?;
@@ -1596,43 +1778,21 @@ impl DenoCliBundler {
         let build = match build {
             Ok(inner) => inner,
             // The blocking task panicked or the runtime was torn down: the
-            // build produced nothing. Finish the job (so waiters fail with
-            // the same typed error instead of hanging until their bound)
-            // and drop it — the next spawn retries.
-            Err(join_err) => {
-                let err = IsolationError::new(
-                    "DENO_BUNDLE_BLOCKING",
-                    format!("bundle build task failed: {join_err}"),
-                );
-                record_bundle_outcome(BundleOutcome::Error);
-                job.finish(Err(err.clone()));
-                remove_bundle_job(&key, &job);
-                return Err(err);
-            }
+            // build produced nothing.
+            Err(join_err) => Err(IsolationError::new(
+                "DENO_BUNDLE_BLOCKING",
+                format!("bundle build task failed: {join_err}"),
+            )),
         };
-
         let built = match build {
             Ok(built) => built,
-            // The cache root stopped being the real directory while building:
-            // nothing was published through it. Finish the job (a waiter
-            // takes the same path) and take the per-process fallback —
-            // counted `uncached` — so the spawn still succeeds.
-            Err(err) if err.code == BUNDLE_ROOT_LOST_CODE => {
-                job.finish(Err(err.clone()));
-                remove_bundle_job(&key, &job);
-                return self
-                    .fallback_bundle(
-                        &canonical_worker_dir,
-                        &entrypoint,
-                        &fallback_dir,
-                        ROOT_LOST_FALLBACK_REASON,
-                    )
-                    .await;
-            }
             Err(err) => {
-                record_bundle_outcome(BundleOutcome::Error);
-                job.finish(Err(err.clone()));
-                remove_bundle_job(&key, &job);
+                // A lost cache root is not a failure yet: the per-process
+                // fallback comes next and counts its own outcome.
+                if err.code != BUNDLE_ROOT_LOST_CODE {
+                    record_bundle_outcome(BundleOutcome::Error);
+                }
+                builder.finish(Err(err.clone()));
                 return Err(err);
             }
         };
@@ -1643,10 +1803,10 @@ impl DenoCliBundler {
             rebuilt,
             elapsed_ms,
         } = built;
-        job.finish(Ok(BundleJobResult {
+        let shared = BundleJobResult {
             bundle: bundle.clone(),
             inline: inline.clone(),
-        }));
+        };
         if rebuilt {
             if inline.is_some() {
                 // EDG-30: the real `deno bundle` failed and the minimal
@@ -1678,7 +1838,7 @@ impl DenoCliBundler {
         } else {
             record_bundle_outcome(BundleOutcome::Hit);
         }
-        remove_bundle_job(&key, &job);
+        builder.finish(Ok(shared));
         Ok(BundleEntry { bundle, dir })
     }
 
@@ -1693,16 +1853,29 @@ impl DenoCliBundler {
         entrypoint: &Path,
         fallback_dir: &Path,
         warn_reason: &str,
+        timeout: Duration,
     ) -> Result<BundleEntry, IsolationError> {
         warn_bundle_cache_disabled(worker_dir, warn_reason);
+        // Nobody else can use this bundle: a cancelled request stops it.
+        let cancel = BundleCancel::default();
+        let _cancel_build = cancel.on_drop();
+        let run = BundleRun::new(worker_dir, self.limits(), cancel);
+        let turn = take_turn(&run, timeout)
+            .await
+            .inspect_err(|_err| record_bundle_outcome(BundleOutcome::Error))?;
         let fb_bundler = self.clone();
         let fb_worker_dir = worker_dir.to_path_buf();
         let fb_entrypoint = entrypoint.to_path_buf();
         let fb_fallback_dir = fallback_dir.to_path_buf();
         let result = tokio::task::spawn_blocking(move || {
+            let _turn: BundleTurn = turn;
             let dir = create_bundle_tempdir(&fb_worker_dir, &fb_fallback_dir)?;
-            let bundle =
-                fb_bundler.bundle_entrypoint(&fb_worker_dir, &fb_entrypoint, dir.path())?;
+            let (bundle, _cacheable) = fb_bundler.bundle_entrypoint_origin(
+                &fb_worker_dir,
+                &fb_entrypoint,
+                dir.path(),
+                &run.start(),
+            )?;
             Ok(BundleEntry {
                 bundle,
                 dir: Some(dir),
@@ -1743,6 +1916,9 @@ fn bundle_from_output(output_path: &Path) -> Result<ModuleBundle, IsolationError
 
 enum BundleCommandError {
     Spawn(std::io::Error),
+    /// A limit was reached or the bundle was stopped (EDG-108): final, with
+    /// neither the retry nor the minimal fallback.
+    Limit(IsolationError),
     Status {
         code: Option<i32>,
         stderr: String,
@@ -1750,11 +1926,21 @@ enum BundleCommandError {
     },
 }
 
+impl From<RunError> for BundleCommandError {
+    fn from(err: RunError) -> Self {
+        match err {
+            RunError::Spawn(err) => Self::Spawn(err),
+            RunError::Limit(err) => Self::Limit(err),
+        }
+    }
+}
+
 fn run_bundle_command(
     executable: &str,
     worker_dir: &Path,
     entrypoint: &Path,
     output_path: &Path,
+    run: &BundleRun,
 ) -> Result<(), BundleCommandError> {
     let mut command = Command::new(executable);
     command
@@ -1767,15 +1953,13 @@ fn run_bundle_command(
         .arg("--inline-imports=true")
         .arg("--output")
         .arg(output_path)
-        .current_dir(worker_dir)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .current_dir(worker_dir);
     if let Some(config_path) = deno_config_path(worker_dir) {
         command.arg("--config").arg(config_path);
     }
     command.arg(entrypoint);
 
-    let output = command.output().map_err(BundleCommandError::Spawn)?;
+    let output = run_bounded(&mut command, run)?;
     if output.status.success() {
         return Ok(());
     }
@@ -1783,7 +1967,7 @@ fn run_bundle_command(
     Err(BundleCommandError::Status {
         code: output.status.code(),
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stdout: output_text(&output.stdout),
     })
 }
 
@@ -1845,7 +2029,11 @@ fn write_minimal_relative_bundle(
 /// `jsr:` targets are ignored (the previous behavior for them is kept). When
 /// `deno info` itself exits with an error status, the output is refused only
 /// when the failure output names a `file:` module.
-fn validate_fallback_output(executable: &str, output_path: &Path) -> Result<(), IsolationError> {
+fn validate_fallback_output(
+    executable: &str,
+    output_path: &Path,
+    run: &BundleRun,
+) -> Result<(), IsolationError> {
     let working_dir = output_path.parent().ok_or_else(|| {
         IsolationError::new(
             "DENO_BUNDLE_FALLBACK_GRAPH",
@@ -1870,16 +2058,17 @@ fn validate_fallback_output(executable: &str, output_path: &Path) -> Result<(), 
         .arg("--json")
         .current_dir(working_dir)
         .arg(file_name);
-    let output = command.output().map_err(|err| {
-        IsolationError::new(
+    let output = run_bounded(&mut command, run).map_err(|err| match err {
+        RunError::Limit(err) => err,
+        RunError::Spawn(err) => IsolationError::new(
             "DENO_BUNDLE_FALLBACK_GRAPH",
             format!("failed to inspect the fallback bundle graph with {executable}: {err}"),
-        )
+        ),
     })?;
     if !output.status.success() {
         let mut failure = String::from_utf8_lossy(&output.stderr).into_owned();
         failure.push(' ');
-        failure.push_str(&String::from_utf8_lossy(&output.stdout));
+        failure.push_str(&output_text(&output.stdout));
         let Some(specifier) = first_file_url(&failure) else {
             // A non-`file:` failure (remote / `npm:` / `jsr:` resolution,
             // environment): the previous behavior is kept — the fallback
@@ -2269,6 +2458,14 @@ fn binary_exists_on_path(binary: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    fn test_run() -> BundleRun {
+        BundleRun::new(
+            Path::new("app"),
+            BundleLimits::default(),
+            BundleCancel::default(),
+        )
+    }
+
     use super::*;
 
     /// A small two-file worker whose entrypoint imports a relative module:
@@ -2710,8 +2907,15 @@ export default () => new Response(message);
         let bundler = DenoCliBundler::default();
         let entrypoint = worker.join("index.ts");
         let key = worker_bundle_key(&worker, "deno 2.9.7 (test)").unwrap();
-        let err = build_and_publish(&bundler, &worker, &entrypoint, &key, &cache_root)
-            .expect_err("a swapped cache root must not be written into");
+        let err = build_and_publish(
+            &bundler,
+            &worker,
+            &entrypoint,
+            &key,
+            &cache_root,
+            &test_run(),
+        )
+        .expect_err("a swapped cache root must not be written into");
         assert_eq!(
             err.code, BUNDLE_ROOT_LOST_CODE,
             "the typed root-lost error makes the caller fall back: {err}"
@@ -2751,7 +2955,13 @@ export default () => new Response(message);
         // counted `uncached`.
         let before_stats = bundle_cache_stats();
         let entry = bundler
-            .fallback_bundle(&worker, &entrypoint, root.path(), ROOT_LOST_FALLBACK_REASON)
+            .fallback_bundle(
+                &worker,
+                &entrypoint,
+                root.path(),
+                ROOT_LOST_FALLBACK_REASON,
+                Duration::from_secs(30),
+            )
             .await
             .expect("the fallback resolves the entry");
         let after_stats = bundle_cache_stats();
@@ -3453,8 +3663,9 @@ exit 0
         )
         .unwrap();
         std::fs::set_permissions(&file_cause, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let err = validate_fallback_output(&file_cause.to_string_lossy(), &output_path)
-            .expect_err("a non-zero deno info naming a file: module refuses the output");
+        let err =
+            validate_fallback_output(&file_cause.to_string_lossy(), &output_path, &test_run())
+                .expect_err("a non-zero deno info naming a file: module refuses the output");
         assert_eq!(err.code, "DENO_BUNDLE_FALLBACK_GRAPH");
         assert!(
             err.message.contains("file:///staging/x.js"),
@@ -3468,7 +3679,7 @@ exit 0
         )
         .unwrap();
         std::fs::set_permissions(&remote_cause, std::fs::Permissions::from_mode(0o755)).unwrap();
-        validate_fallback_output(&remote_cause.to_string_lossy(), &output_path)
+        validate_fallback_output(&remote_cause.to_string_lossy(), &output_path, &test_run())
             .expect("a non-file: deno info failure keeps the previous behavior (served)");
     }
 
@@ -3485,7 +3696,7 @@ exit 0
         let bundler = DenoCliBundler::new(fake.to_string_lossy().into_owned());
 
         let (bundle, cacheable) = bundler
-            .bundle_entrypoint_origin(&worker, &entry, &output_dir)
+            .bundle_entrypoint_origin(&worker, &entry, &output_dir, &test_run())
             .expect("a persistent esbuild failure keeps the minimal fallback");
         assert!(
             !cacheable,
@@ -3512,7 +3723,7 @@ exit 0
         let bundler = DenoCliBundler::new(fake.to_string_lossy().into_owned());
 
         let (bundle, cacheable) = bundler
-            .bundle_entrypoint_origin(&worker, &entry, &output_dir)
+            .bundle_entrypoint_origin(&worker, &entry, &output_dir, &test_run())
             .expect("a transient esbuild failure recovers on the single retry");
         assert!(
             cacheable,

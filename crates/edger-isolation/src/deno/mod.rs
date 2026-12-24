@@ -8,7 +8,8 @@ mod cli;
 mod facade;
 
 pub use crate::deno_bundle::{
-    entry_needs_bundle, BundleFormat, DenoCliBundler, ModuleBundle, ModuleBundler,
+    entry_needs_bundle, stop_bundling, BundleFormat, BundleLimits, DenoCliBundler, ModuleBundle,
+    ModuleBundler, BUNDLE_MEMORY_VAR, BUNDLE_TIMEOUT_VAR,
 };
 pub use cli::DenoCliRunner;
 pub use facade::DenoFacade;
@@ -65,6 +66,11 @@ async fn execute_fetch_blocking(
     req: SerializedRequest,
     config: WorkerConfig,
 ) -> Result<SerializedResponse, IsolationError> {
+    // The blocking thread outlives a cancelled request: the guard stops the
+    // bundle it may be running (EDG-108).
+    let cancel = crate::deno_bundle::BundleCancel::default();
+    let _cancel_bundle = cancel.on_drop();
+    let runner = runner.with_cancel(cancel);
     tokio::task::spawn_blocking(move || runner.execute_fetch(req, &config))
         .await
         .map_err(|err| {
