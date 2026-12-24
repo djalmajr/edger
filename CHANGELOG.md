@@ -4,7 +4,7 @@ All notable changes to EdgeR will be documented here.
 
 ## [Unreleased]
 
-- A version of a user app with a symbolic link that ends outside its own directory no longer starts (EDG-106). An app cannot create such a link; it can only arrive with a restore or a manual copy on the volume:
+- A version of a user app with a symbolic link that ends outside its own directory no longer starts (EDG-106). An app cannot create such a link; it can only arrive with a restore, a manual copy on the volume or the `release` command of a root install:
   - The whole version directory is checked before each new Deno process and before a WASM module is loaded. The request answers 500 with `WORKER_SYMLINK_OUTSIDE`, the app, the version and the path of the link, never its destination. Files that EdgeR serves itself (SPA and fullstack assets) are checked one by one: the file behind such a link is refused, the others are served.
   - At boot, that version is left out with a `warn` and the other apps load. A rescan is refused, as with an invalid manifest.
   - Links that end inside the version directory go on working, and the version directory can itself be reached through a link. A directory that cannot be read is refused.
