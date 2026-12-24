@@ -1768,6 +1768,7 @@ async fn a_change_that_keeps_the_manifest_does_not_judge_its_claims() {
         let release = manifest("tool", "1.0.0", "release: \"true\"\n");
         let files = [("manifest.yaml", release.as_str()), ("package.json", "{}")];
         write_files(&user.join("tool"), &files);
+        fs::write(user.join("tool/.edger-release"), "released\n").unwrap();
     });
     let token = key(&fixture.app, &["tool"]).await;
     for files in [
@@ -2013,4 +2014,293 @@ async fn the_install_refusal_says_to_declare_the_name() {
         message.ends_with("declare name in manifest.yaml or package.json"),
         "{message}"
     );
+}
+
+/// Whatever `package.json` is, the manifest that takes effect is judged.
+#[tokio::test]
+async fn delete_checks_the_manifest_with_any_package_json() {
+    for (rule, bad, _, code) in refused_claims("pair") {
+        for package in ["{", "", "[]", "{\"name\": 1}"] {
+            let fixture = boot_with(|user| {
+                let good = manifest("pair", "1.0.0", "");
+                let files = [("manifest.yaml", good.as_str()), ("manifest.yml", &bad)];
+                write_files(&user.join("pair"), &files);
+            });
+            let next_boot = fixture.next_boot();
+            let token = key(&fixture.app, &["pair"]).await;
+            let case = format!("{rule}: {package:?}");
+            let files = [("package.json", package)];
+            let (status, body) = upload(&fixture.app, &token, "pair/files", &files).await;
+            assert_eq!(status, StatusCode::OK, "{case}: {body}");
+            for paths in [vec!["manifest.yaml"], vec!["package.json", "manifest.yaml"]] {
+                let (deleted, errors) = delete_files(&fixture.app, &token, "pair", &paths).await;
+                assert!(deleted.is_empty(), "{case}: {deleted:?}");
+                assert!(
+                    errors.iter().all(|(_, got)| got == code),
+                    "{case}: {errors:?}"
+                );
+            }
+            // Both ways out of the invalid file leave the app as it was.
+            let files = [("package.json", "{}")];
+            let (status, body) = upload(&fixture.app, &token, "pair/files", &files).await;
+            assert_eq!(status, StatusCode::OK, "{case}: {body}");
+            let (deleted, errors) =
+                delete_files(&fixture.app, &token, "pair", &["package.json"]).await;
+            assert_eq!(deleted, ["package.json"], "{case}: {errors:?}");
+            assert_eq!(fixture.next_boot(), next_boot, "{case}");
+        }
+    }
+}
+
+/// The same for what only an operator puts there.
+#[cfg(unix)]
+#[tokio::test]
+async fn delete_checks_the_manifest_with_an_unreadable_or_linked_package_json() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    for kind in ["unreadable", "directory", "dangling link", "link"] {
+        let fixture = boot_with(|user| {
+            let good = manifest("pair", "1.0.0", "");
+            let bad = manifest("pair", "1.0.0", "release: \"true\"\n");
+            let dir = user.join("pair");
+            write_files(&dir, &[("manifest.yaml", &good), ("manifest.yml", &bad)]);
+            fs::write(dir.join("other.json"), "{").unwrap();
+        });
+        let dir = fixture.user().join("pair");
+        let package = dir.join("package.json");
+        match kind {
+            "unreadable" => {
+                fs::write(&package, "{}").unwrap();
+                fs::set_permissions(&package, fs::Permissions::from_mode(0o000)).unwrap();
+            }
+            "directory" => fs::create_dir(&package).unwrap(),
+            "dangling link" => symlink("missing.json", &package).unwrap(),
+            _ => symlink("other.json", &package).unwrap(),
+        }
+        let token = key(&fixture.app, &["pair"]).await;
+        let (deleted, errors) =
+            delete_files(&fixture.app, &token, "pair", &["manifest.yaml"]).await;
+        assert!(deleted.is_empty(), "{kind}");
+        assert_eq!(errors[0].1, "RELEASE_REQUIRES_ROOT", "{kind}");
+    }
+}
+
+/// A manifest that cannot be judged does not take effect through a delete, and
+/// one already in effect keeps the files its identity may come from.
+#[tokio::test]
+async fn a_manifest_that_does_not_parse_does_not_open_the_way() {
+    let fixture = boot_with(|user| {
+        let good = manifest("pair", "1.0.0", "");
+        let files = [
+            ("manifest.yaml", good.as_str()),
+            ("manifest.yml", "name: ["),
+        ];
+        write_files(&user.join("pair"), &files);
+        let good = manifest("lone", "1.0.0", "");
+        let files = [("manifest.yaml", good.as_str()), ("package.json", "{}")];
+        write_files(&user.join("lone"), &files);
+    });
+    let broken = fixture.user().join("lone/manifest.yaml");
+    fs::write(&broken, "name: [").unwrap();
+    let before = fixture.tree();
+    let callers = upload_callers(&fixture.app, &["pair", "lone"]).await;
+    for token in &callers {
+        for (app, path) in [("pair", "manifest.yaml"), ("lone", "package.json")] {
+            let (deleted, errors) = delete_files(&fixture.app, token, app, &[path]).await;
+            assert!(deleted.is_empty(), "{app}");
+            assert_eq!(errors[0].1, "PARSE_ERROR", "{app}");
+        }
+        let files = [("package.json", r#"{"name":"free"}"#)];
+        let (status, body) = upload(&fixture.app, token, "lone/files", &files).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["code"], "PARSE_ERROR", "{body}");
+        assert_eq!(fixture.tree(), before);
+    }
+    // Ordinary files and the repair are still open.
+    let token = &callers[2];
+    let good = manifest("lone", "1.0.0", "");
+    for files in [
+        vec![("new.txt", "x")],
+        vec![("manifest.yaml", good.as_str()), ("package.json", "{}")],
+    ] {
+        let (status, body) = upload(&fixture.app, token, "lone/files", &files).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let paths = ["manifest.yml", "index.ts"];
+    let (deleted, errors) = delete_files(&fixture.app, token, "pair", &paths).await;
+    assert_eq!(deleted, paths, "{errors:?}");
+}
+
+#[tokio::test]
+async fn ordinary_files_change_beside_an_invalid_package_json() {
+    let fixture = boot();
+    let token = key(&fixture.app, &["site"]).await;
+    for files in [
+        [("package.json", "{")],
+        [("new.txt", "x")],
+        [("docs/a.txt", "x")],
+    ] {
+        let (status, body) = upload(&fixture.app, &token, "site/files", &files).await;
+        assert_eq!(status, StatusCode::OK, "{files:?}: {body}");
+    }
+    let paths = ["index.ts", "new.txt", "docs", "package.json"];
+    let (deleted, errors) = delete_files(&fixture.app, &token, "site", &paths).await;
+    assert_eq!(deleted, paths, "{errors:?}");
+}
+
+// --- EDG-109: a version whose release has not finished -------------------------
+
+/// The callers that are not root get the refusal for any path of `app`, and
+/// nothing changes.
+async fn assert_files_are_locked(fixture: &Fixture, app: &str, callers: &[String]) {
+    let before = fixture.tree();
+    for token in callers {
+        for (target, files) in [
+            ("files", [("run.sh", "exit 0")]),
+            ("files", [("docs/a.txt", "x")]),
+            ("files?path=docs", [("a.txt", "x")]),
+            ("files", [("package.json", "{}")]),
+        ] {
+            let target = format!("{app}/{target}");
+            let (status, body) = upload(&fixture.app, token, &target, &files).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{target}: {body}");
+            assert_eq!(body["code"], "RELEASE_REQUIRES_ROOT", "{target}: {body}");
+        }
+        for path in ["run.sh", "docs/readme.txt", "missing.txt"] {
+            let uri = format!("/api/admin/workers/{app}/files/delete");
+            let body = json!({ "paths": [path] });
+            let (status, body) = call_json(&fixture.app, token, "POST", &uri, body).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {body}");
+            assert_eq!(body["code"], "RELEASE_REQUIRES_ROOT", "{path}: {body}");
+        }
+    }
+    assert_eq!(fixture.tree(), before);
+}
+
+async fn assert_files_are_open(fixture: &Fixture, app: &str, callers: &[String]) {
+    for token in callers {
+        let files = [("run.sh", "exit 0"), ("docs/readme.txt", "x")];
+        let (status, body) = upload(&fixture.app, token, &format!("{app}/files"), &files).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (deleted, errors) = delete_files(&fixture.app, token, app, &["docs"]).await;
+        assert_eq!(deleted, ["docs"], "{errors:?}");
+    }
+}
+
+fn write_job(user: &Path, extra: &str) {
+    let text = manifest("job", "1.0.0", extra);
+    let files = [("manifest.yaml", text.as_str()), ("run.sh", "exit 0")];
+    write_files(&user.join("job"), &files);
+    fs::create_dir(user.join("job/docs")).unwrap();
+    fs::write(user.join("job/docs/readme.txt"), "x").unwrap();
+}
+
+async fn job_callers(app: &Router) -> Vec<String> {
+    vec![
+        key(app, &["job"]).await,
+        key(app, &["*"]).await,
+        session(app, "operator").await,
+        session(app, "admin").await,
+    ]
+}
+
+const RELEASE: &str = "release: sh run.sh\n";
+
+#[tokio::test]
+async fn only_root_changes_files_while_the_release_is_pending() {
+    let fixture = boot_with(|user| write_job(user, RELEASE));
+    let callers = job_callers(&fixture.app).await;
+    assert_files_are_locked(&fixture, "job", &callers).await;
+    assert_files_are_open(&fixture, "job", &[ROOT_KEY.to_string()]).await;
+
+    // The rescan runs the command and leaves the marker.
+    let uri = "/api/admin/workers/rescan";
+    let body = json!({ "dryRun": false });
+    let (status, body) = call_json(&fixture.app, ROOT_KEY, "POST", uri, body).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(fixture.user().join("job/.edger-release").is_file());
+    assert_files_are_open(&fixture, "job", &callers).await;
+    // An app without the command was never locked.
+    assert_files_are_open(&fixture, "site", &callers[1..]).await;
+}
+
+/// The next boot runs the command of the manifest on disk, and a rescan the
+/// one of the index: either of them is enough.
+#[tokio::test]
+async fn a_pending_release_counts_on_disk_and_in_the_index() {
+    let fixture = boot_with(|user| write_job(user, ""));
+    let callers = job_callers(&fixture.app).await;
+    assert_files_are_open(&fixture, "job", &callers).await;
+    let release = manifest("job", "1.0.0", RELEASE);
+    let files = [
+        ("manifest.yaml", release.as_str()),
+        ("docs/readme.txt", "x"),
+    ];
+    let (status, body) = upload(&fixture.app, ROOT_KEY, "job/files", &files).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_files_are_locked(&fixture, "job", &callers).await;
+    let plain = manifest("job", "1.0.0", "");
+    let files = [("manifest.yaml", plain.as_str())];
+    let (status, body) = upload(&fixture.app, ROOT_KEY, "job/files", &files).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_files_are_open(&fixture, "job", &callers).await;
+
+    let fixture = boot_with(|user| write_job(user, RELEASE));
+    let callers = job_callers(&fixture.app).await;
+    let (status, body) = upload(&fixture.app, ROOT_KEY, "job/files", &files).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_files_are_locked(&fixture, "job", &callers).await;
+}
+
+/// The check runs with the slot of the version, which a running release holds.
+#[tokio::test]
+async fn a_running_release_keeps_the_files_busy() {
+    let fixture = boot_with(|user| {
+        write_job(
+            user,
+            "release: touch started; while [ ! -f go ]; do sleep 0.05; done\n",
+        );
+    });
+    let token = key(&fixture.app, &["job"]).await;
+    let dir = fixture.user().join("job");
+    let app = fixture.app.clone();
+    let rescan = tokio::spawn(async move {
+        let uri = "/api/admin/workers/rescan";
+        call_json(&app, ROOT_KEY, "POST", uri, json!({ "dryRun": false })).await
+    });
+    for _ in 0..200 {
+        if dir.join("started").exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(dir.join("started").exists());
+    let files = [("run.sh", "exit 1")];
+    for caller in [ROOT_KEY, &token] {
+        let (status, body) = upload(&fixture.app, caller, "job/files", &files).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "DEPLOY_IN_PROGRESS", "{body}");
+    }
+    fs::write(dir.join("go"), "").unwrap();
+    let (status, body) = rescan.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_files_are_open(&fixture, "job", &[token]).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_manifest_that_cannot_be_read_does_not_open_the_files() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = boot_with(|user| write_job(user, ""));
+    let token = key(&fixture.app, &["job"]).await;
+    let path = fixture.user().join("job/manifest.yaml");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read(&path).is_ok() {
+        return; // This user reads any file.
+    }
+    let files = [("run.sh", "exit 0")];
+    let (status, body) = upload(&fixture.app, &token, "job/files", &files).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(body["code"], "MANIFEST_IO", "{body}");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_files_are_open(&fixture, "job", &[token]).await;
 }

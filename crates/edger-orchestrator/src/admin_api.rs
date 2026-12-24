@@ -33,8 +33,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 
 use crate::deploy::{
     commit_install, delete_worker as delete_worker_deployment, extract_zip_entries,
-    install_worker_from_zip, rollback_install, run_worker_release_with_events,
-    MAX_DEPLOY_PACKAGE_BYTES,
+    install_worker_from_zip, refuse_change_before_release, rollback_install,
+    run_worker_release_with_events, MAX_DEPLOY_PACKAGE_BYTES,
 };
 use crate::manifest_index_stub::{is_core_app, require_core_root, ManifestOwner};
 use crate::manifest_loader::{
@@ -3357,6 +3357,7 @@ fn write_worker_files(
         .ok_or_else(|| CoreError::new("DEPLOY_INTERNAL", "worker directory has no parent"))?;
     let _slot =
         crate::deploy::claim_worker_mutation_slot(mutation_root, &worker.name, &worker.version)?;
+    refuse_change_before_release(&state.index, principal, &worker.name, &worker.version)?;
     // EDG-39: a subpasta nova do `?path=` só nasce na fase 2 — a parte que
     // já existe é aberta segmento a segmento a partir da versão, o resto é
     // criado (e desfeito num rollback) junto com as entradas do zip.
@@ -4243,6 +4244,7 @@ fn delete_worker_file_paths(
         .ok_or_else(|| CoreError::new("DEPLOY_INTERNAL", "worker directory has no parent"))?;
     let _slot =
         crate::deploy::claim_worker_mutation_slot(mutation_root, &worker.name, &worker.version)?;
+    refuse_change_before_release(&state.index, principal, &worker.name, &worker.version)?;
     let mut deleted = Vec::new();
     let mut errors = Vec::new();
     // EDG-107: decided before the first removal and by the state the whole
