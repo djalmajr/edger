@@ -4,25 +4,6 @@ All notable changes to EdgeR will be documented here.
 
 ## [Unreleased]
 
-- `EDGER_RESERVED_HOSTS` (chart `reservedHosts`, empty by default) lists hosts no app may declare in `hosts:`. **Reserve the console host.** Installing a package that declares one, or uploading such a manifest, is refused with `403 HOST_RESERVED` before anything is written, for the root key and staged installs too. A version already on disk is indexed without the reserved host, with a `warn`, and keeps its other hosts. An invalid entry stops the boot (EDG-103).
-
-- A user app may no longer declare a `base:` at or below `/cpanel` or `/webide`, in any spelling. Install and files upload answer `400 CORE_NAME_RESERVED` before anything is written, and a version already on disk is indexed without that `base:`, with a `warn`, instead of failing the boot. A files upload by the root key now follows the manifest limits the other keys already had (1 MiB in total, UTF-8) (EDG-103).
-
-- Only root changes the core apps `cpanel` and `webide` (EDG-107). Install (staged and draft too), files upload and delete, promote, enable, disable, delete, recycle, secrets, managed database and routing policy answer `403 CORE_REQUIRES_ROOT` to any other credential, over HTTP and MCP, before anything is written. **This includes a console user with the `admin` role and an API key with every permission**: use the root credential to publish a console version. Reading, invoking and the health check keep their permissions.
-
-- A files upload to the version root no longer changes the `name` or the `version` of the app: it is refused with `400 MANIFEST_IDENTITY_CHANGED`, for the root key too, before anything is written. To publish another version, install a package. A files delete that would change them keeps those files and answers that code for each of them, and an install of a package without a `name` is refused with it when the target directory would give the app another name at the next start. An uploaded manifest that declares a host of another app is refused with `409 COLLISION`, as an install already was (EDG-107).
-
-- One rule for every manifest at the root of a version (EDG-109): it keeps the identity of the app, declares no console path, no reserved host and no host of another app, and declares a `release` command only when root sends it. Install, files upload and files delete apply it. A delete answers the code of the rule for each path it keeps (`RELEASE_REQUIRES_ROOT`, `COLLISION`, `HOST_RESERVED`, `CORE_NAME_RESERVED` or `MANIFEST_IDENTITY_CHANGED`). **A package or a files upload that would leave both `manifest.yaml` and `manifest.yml` at the root is now refused** with `400 DEPLOY_INVALID_PACKAGE`: keep only one. A version already on disk with both still loads.
-
-- While the `release` command of a version is pending, only root changes its files: any other files upload or delete answers `403 RELEASE_REQUIRES_ROOT` and changes nothing. It opens again when the command finishes (EDG-109).
-
-- An app that fails while EdgeR starts no longer stops EdgeR (EDG-105). Before, one app whose `minProcesses` prewarm, `release` command or manifest failed ended the `edger` process and no app came up. Now each failure is a `warn` in the log and the other apps start:
-  - prewarm: the version stays enabled and the next request spawns it again; the failure is also a `worker.prewarm` operational event with the code. The boot waits for each version at most its `timeout` (plus the `warmup` budget) per `minProcesses`, then goes on while the spawn finishes in the background.
-  - time: releases and prewarms together take at most 240 s of the boot, below the 300 s of the chart `startupProbe`. A `release` is cut and killed at 120 s at boot (install and rescan keep 300 s), and one that finds no time left does not start and counts as failed. The prewarms left go on in the background, one version at a time.
-  - `release`: the version stays out of service, in memory only, and the next boot runs the command again; a rescan does not bring it back. The unversioned route serves the highest enabled version left, or 404, and the log names it. A core app goes back to its highest version without a pending release.
-  - loading: a worker directory with an invalid manifest, a reserved core name, an unreadable file or a `name@version` or host already taken is left out; for a host, the `warn` names both apps. The hosts of an app left out have no owner until it loads again, so another app can take them meanwhile. An unreadable worker root and an invalid routing policy still stop the boot.
-  - `POST /api/admin/workers/rescan` with `dryRun: false` now attempts every release and prewarm. It still answers the first error, whose message now also names the other failed versions. An invalid manifest still refuses the whole rescan.
-
 - WASM isolates share one process Engine and an eight-module SHA-256 LRU cache, so ephemeral (`ttl: 0`) workers reuse resident compilations while import policy, HTTP grants, secrets, env and guest state remain per execution.
 
 - Managed database backups use HTTP/1.0 with a bounded lexical completion check and aggregate SQLD fragments into byte-bounded 1 MiB messages and use `max(256 MiB, 4 × app quota)` from the ledger; size and deadline failures return static `SQLD_BACKUP_TOO_LARGE` (507) and `SQLD_BACKUP_TIMEOUT` (504). Failures before publication preserve prior copies; a deadline observed after successful `finish()` can return timeout after publishing the complete copy and running retention. Existing cancellation, deadlines, atomic publication and retention remain.
@@ -1067,6 +1048,27 @@ zero-downtime host switch, 21/21 probes 200 across four promotes).
   `OTEL_*` variables. Upstream change kept: the OTLP exporters now retry a
   failed export up to 3 times with backoff (off the request path, in the
   batch processor).
+
+## [0.3.2-rc.34]
+
+- `EDGER_RESERVED_HOSTS` (chart `reservedHosts`, empty by default) lists hosts no app may declare in `hosts:`. **Reserve the console host.** Installing a package that declares one, or uploading such a manifest, is refused with `403 HOST_RESERVED` before anything is written, for the root key and staged installs too. A version already on disk is indexed without the reserved host, with a `warn`, and keeps its other hosts. An invalid entry stops the boot (EDG-103).
+
+- A user app may no longer declare a `base:` at or below `/cpanel` or `/webide`, in any spelling. Install and files upload answer `400 CORE_NAME_RESERVED` before anything is written, and a version already on disk is indexed without that `base:`, with a `warn`, instead of failing the boot. A files upload by the root key now follows the manifest limits the other keys already had (1 MiB in total, UTF-8) (EDG-103).
+
+- Only root changes the core apps `cpanel` and `webide` (EDG-107). Install (staged and draft too), files upload and delete, promote, enable, disable, delete, recycle, secrets, managed database and routing policy answer `403 CORE_REQUIRES_ROOT` to any other credential, over HTTP and MCP, before anything is written. **This includes a console user with the `admin` role and an API key with every permission**: use the root credential to publish a console version. Reading, invoking and the health check keep their permissions.
+
+- A files upload to the version root no longer changes the `name` or the `version` of the app: it is refused with `400 MANIFEST_IDENTITY_CHANGED`, for the root key too, before anything is written. To publish another version, install a package. A files delete that would change them keeps those files and answers that code for each of them, and an install of a package without a `name` is refused with it when the target directory would give the app another name at the next start. An uploaded manifest that declares a host of another app is refused with `409 COLLISION`, as an install already was (EDG-107).
+
+- One rule for every manifest at the root of a version (EDG-109): it keeps the identity of the app, declares no console path, no reserved host and no host of another app, and declares a `release` command only when root sends it. Install, files upload and files delete apply it. A delete answers the code of the rule for each path it keeps (`RELEASE_REQUIRES_ROOT`, `COLLISION`, `HOST_RESERVED`, `CORE_NAME_RESERVED` or `MANIFEST_IDENTITY_CHANGED`). **A package or a files upload that would leave both `manifest.yaml` and `manifest.yml` at the root is now refused** with `400 DEPLOY_INVALID_PACKAGE`: keep only one. A version already on disk with both still loads.
+
+- While the `release` command of a version is pending, only root changes its files: any other files upload or delete answers `403 RELEASE_REQUIRES_ROOT` and changes nothing. It opens again when the command finishes (EDG-109).
+
+- An app that fails while EdgeR starts no longer stops EdgeR (EDG-105). Before, one app whose `minProcesses` prewarm, `release` command or manifest failed ended the `edger` process and no app came up. Now each failure is a `warn` in the log and the other apps start:
+  - prewarm: the version stays enabled and the next request spawns it again; the failure is also a `worker.prewarm` operational event with the code. The boot waits for each version at most its `timeout` (plus the `warmup` budget) per `minProcesses`, then goes on while the spawn finishes in the background.
+  - time: releases and prewarms together take at most 240 s of the boot, below the 300 s of the chart `startupProbe`. A `release` is cut and killed at 120 s at boot (install and rescan keep 300 s), and one that finds no time left does not start and counts as failed. The prewarms left go on in the background, one version at a time.
+  - `release`: the version stays out of service, in memory only, and the next boot runs the command again; a rescan does not bring it back. The unversioned route serves the highest enabled version left, or 404, and the log names it. A core app goes back to its highest version without a pending release.
+  - loading: a worker directory with an invalid manifest, a reserved core name, an unreadable file or a `name@version` or host already taken is left out; for a host, the `warn` names both apps. The hosts of an app left out have no owner until it loads again, so another app can take them meanwhile. An unreadable worker root and an invalid routing policy still stop the boot.
+  - `POST /api/admin/workers/rescan` with `dryRun: false` now attempts every release and prewarm. It still answers the first error, whose message now also names the other failed versions. An invalid manifest still refuses the whole rescan.
 
 ## [0.3.2-rc.33]
 
