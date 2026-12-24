@@ -6,9 +6,10 @@
 #![cfg(all(target_os = "linux", feature = "deno", feature = "multiproc"))]
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -111,6 +112,38 @@ impl Lab {
         eventually("the expected kills", || self.killed().len() >= count).await;
     }
 
+    /// From here on the container uses `base_mb` and what the app processes have
+    /// at the moment the guard reads it, as the count of the kernel does. A file
+    /// written now and then is old as soon as the machine is busy: the guard
+    /// would still see the memory of a process that is gone.
+    fn follow_the_processes(&self, base_mb: u64) -> Followed {
+        let current = self.root.path().join("cgroup/memory.current");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        let answer = std::thread::spawn(move || {
+            replace_with_fifo(&current);
+            while !stopped.load(Ordering::SeqCst) {
+                let Some(mut reader) = waiting_reader(&current) else {
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                };
+                // The next read gets another file: this one ends here.
+                replace_with_fifo(&current);
+                let _ = writeln!(reader, "{}", (base_mb + children_mb()) * MIB);
+            }
+            // Nobody may be left waiting for an answer.
+            let last = current.with_extension("last");
+            fs::rename(&current, &last).unwrap();
+            if let Some(mut reader) = waiting_reader(&last) {
+                let _ = writeln!(reader, "0");
+            }
+        });
+        Followed {
+            stop,
+            answer: Some(answer),
+        }
+    }
+
     /// Fill the container, and make room again as soon as one app falls.
     async fn pressure(&self) {
         let before = self.killed().len();
@@ -119,6 +152,45 @@ impl Lab {
         self.container_uses(self.limit_mb * MIB / 2);
         settle().await;
     }
+}
+
+struct Followed {
+    stop: Arc<AtomicBool>,
+    answer: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Followed {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = self.answer.take().unwrap().join();
+    }
+}
+
+fn replace_with_fifo(path: &Path) {
+    let new = path.with_extension("fifo");
+    let name = std::ffi::CString::new(new.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: a valid C string that lives through the call.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    fs::rename(new, path).unwrap();
+}
+
+/// The other end of the FIFO, when someone is reading it.
+fn waiting_reader(fifo: &Path) -> Option<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).custom_flags(libc::O_NONBLOCK);
+    options.open(fifo).ok()
+}
+
+/// What the child processes of this one have now. The tests take turns, so they
+/// are the ones of the test that asks.
+fn children_mb() -> u64 {
+    let threads = fs::read_dir("/proc/self/task").unwrap();
+    let children = threads.filter_map(|thread| {
+        // A thread may end in the meantime.
+        fs::read_to_string(thread.ok()?.path().join("children")).ok()
+    });
+    let resident = |pids: String| pids.split_whitespace().map(resident_mb).sum::<u64>();
+    children.map(resident).sum()
 }
 
 struct App {
@@ -462,7 +534,7 @@ fn resident_mb(pid: &str) -> u64 {
 }
 
 /// `busy` never grows, but it uses more than a new process may. `slow` has two
-/// versions and leaks 2 MB at a time. The usage of the container follows them.
+/// versions and leaks 2 MB at a time.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_slow_leak_does_not_cost_a_steady_neighbor_more_than_one_fall() {
     let _serial = SERIAL.lock().await;
@@ -474,27 +546,21 @@ async fn a_slow_leak_does_not_cost_a_steady_neighbor_more_than_one_fall() {
     let mut busy = lab.app_with("busy", 400, &format!("const held = [];\n{loaded}"));
     let mut slow = [lab.app("slow", 3000), lab.app("slow", 3000)];
     slow[1].isolate = slow[1].isolate_with_version(&lab, "2.0.0");
-    let mut pids = [
-        busy.pid().await,
-        slow[0].hold(60).await,
-        slow[1].hold(40).await,
-    ];
-    let base = 890 - pids.iter().map(|pid| resident_mb(pid)).sum::<u64>();
+    busy.pid().await;
+    slow[0].hold(60).await;
+    slow[1].hold(40).await;
+    let apps = children_mb();
+    assert!(apps > 300, "the three processes are counted: {apps}");
+    let _followed = lab.follow_the_processes(890 - apps);
     for step in 0..150 {
         // A normal recycle of one of the versions, in the middle of it.
         if step == 50 {
             slow[0].isolate.terminate().await.unwrap();
         }
-        // The leak does not stop at its first fall.
-        if let Ok(pid) = slow[step % 2].call("GET", "/?mb=2").await {
-            pids[1 + step % 2] = pid;
-        }
-        // Constant traffic to the neighbor.
-        if let Ok(pid) = busy.call("GET", "/").await {
-            pids[0] = pid;
-        }
-        let apps: u64 = pids.iter().map(|pid| resident_mb(pid)).sum();
-        lab.container_uses((base + apps) * MIB);
+        // The leak does not stop at its first fall, and the traffic to the
+        // neighbor is constant. Either may fall in the middle of a request.
+        let _ = slow[step % 2].call("GET", "/?mb=2").await;
+        let _ = busy.call("GET", "/").await;
         tokio::time::sleep(Duration::from_millis(60)).await;
     }
     let killed = lab.killed();

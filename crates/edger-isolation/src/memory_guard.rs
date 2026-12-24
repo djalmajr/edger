@@ -34,10 +34,17 @@ pub const CHECK_INTERVAL: Duration = Duration::from_millis(50);
 const RELEASE_WAIT: Duration = Duration::from_secs(5);
 /// How long the guard remembers a kill to tell who fills the memory.
 const HISTORY_WINDOW: Duration = Duration::from_secs(60 * 60);
-/// How long an app that is back after a fall has to load what it needs. What it
-/// adds after that is growth.
+/// How long after an app is back its usage becomes its reference: what it adds
+/// after that is growth, unless it turns out to be the rest of a load.
 const SETTLE: Duration = Duration::from_secs(1);
-/// How often to look whether an app that fell is back.
+/// The load ended when, for this long, the usage does not rise more than
+/// `STILL_RISE`. The reference is then corrected, once.
+const STILL_FOR: Duration = Duration::from_secs(2);
+const STILL_RISE: u64 = 8 * MIB;
+/// The load has to end, with the time it is still included, before this. A leak
+/// that grows for longer and then stops is not taken for a load.
+const LOAD_LIMIT: Duration = Duration::from_secs(10);
+/// How often to look at an app that fell, until its load ends.
 const BACK_CHECK: Duration = Duration::from_millis(250);
 /// What an app that came after the first kill of the window may use before it
 /// counts as growing.
@@ -537,29 +544,63 @@ struct AppHistory {
     fell_at: Option<Instant>,
     /// It fell at least once for growing.
     grew: bool,
-    /// What it used once it was back from the last fall and loaded.
+    /// Its reference since the last fall, once it is back.
     settled: Option<u64>,
-    /// When to look at it for `settled`, and whether it was running last time.
-    settles: Option<(Instant, bool)>,
+    /// When to look at it again, while `settled` may change.
+    look_at: Option<Instant>,
+    load: Option<Load>,
+}
+
+/// The start of an app after a fall.
+#[derive(Debug, Clone, Copy)]
+struct Load {
+    began: Instant,
+    /// Since when, and from which usage, it is not rising.
+    still: (Instant, u64),
 }
 
 impl AppHistory {
     /// The growth since the last fall. One that only came back stays flat after
     /// it loads, and one that leaks goes on.
     fn climb(&self, used: u64) -> u64 {
-        used.saturating_sub(self.settled.unwrap_or(self.reference))
+        match self.settled {
+            Some(settled) => used.saturating_sub(settled),
+            // It fell and was not measured since: nothing is known against it.
+            None if self.falls > 0 => 0,
+            None => used.saturating_sub(self.reference),
+        }
     }
 
+    /// One look at an app that fell. `used` is the sum of its processes.
     fn settle(&mut self, now: Instant, used: u64) {
-        match self.settles {
-            Some((at, _)) if now < at => {}
-            Some((_, true)) if used > 0 => {
+        if !self.look_at.is_some_and(|at| now >= at) {
+            return;
+        }
+        self.look_at = Some(now + BACK_CHECK);
+        if used == 0 {
+            // Not back yet, or it ended while it was loading.
+            self.load = None;
+            return;
+        }
+        let load = self.load.get_or_insert(Load {
+            began: now,
+            still: (now, used),
+        });
+        let loading_for = now.duration_since(load.began);
+        let (since, from) = load.still;
+        if loading_for >= SETTLE && self.settled.is_none() {
+            self.settled = Some(used);
+        }
+        if loading_for >= LOAD_LIMIT {
+            self.look_at = None;
+        } else if used > from + STILL_RISE {
+            load.still = (now, used);
+        } else if now.duration_since(since) >= STILL_FOR {
+            // A slow leak also ends here. It keeps the reference it has.
+            if self.settled.is_some_and(|had| used > had + STILL_RISE) {
                 self.settled = Some(used);
-                self.settles = None;
             }
-            Some(_) if used > 0 => self.settles = Some((now + SETTLE, true)),
-            Some(_) => self.settles = Some((now + BACK_CHECK, false)),
-            None => {}
+            self.look_at = None;
         }
     }
 }
@@ -585,7 +626,7 @@ impl History {
     }
 
     fn has_to_settle(&self, now: Instant) -> bool {
-        let due = |app: &AppHistory| app.settles.is_some_and(|(at, _)| now >= at);
+        let due = |app: &AppHistory| app.look_at.is_some_and(|at| now >= at);
         self.apps.values().any(due)
     }
 
@@ -628,7 +669,7 @@ impl History {
     ///    fell counts only from 5% of the container above what it used then:
     ///    below that it just came back.
     /// 2. With no such app, among the ones that fell for growing and are back,
-    ///    the one that grew the most since it came back.
+    ///    the one that grew the most since it came back, then the last that fell.
     /// 3. With none either, an app that did not fall yet; else the one that
     ///    climbed the most, then the last that fell (the memory was enough until
     ///    it came back), then the largest.
@@ -645,7 +686,7 @@ impl History {
             .or_else(|| {
                 apps()
                     .filter(|(_, history, used)| history.grew && *used >= history.before_fall / 2)
-                    .max_by_key(|(_, history, used)| history.climb(*used))
+                    .max_by_key(|(_, history, used)| (history.climb(*used), history.fell_at))
             })
             .or_else(|| {
                 apps().max_by_key(|(_, history, used)| {
@@ -666,7 +707,8 @@ impl History {
         history.grew |= used > history.reference || history.climb(used) > 0;
         history.fell_at = Some(now);
         history.settled = None;
-        history.settles = Some((now + BACK_CHECK, false));
+        history.load = None;
+        history.look_at = Some(now + BACK_CHECK);
         self.apps.insert(app, history);
     }
 }
@@ -823,6 +865,12 @@ mod tests {
         leak: u64,
         /// How far a steady usage goes up and down, as with a garbage collector.
         noise: u64,
+        /// What a process that comes back adds per look until it has `start`.
+        /// With 0 it has everything at once.
+        load: u64,
+        /// How many looks each step of that load takes.
+        load_every: u64,
+        loading: bool,
         used: u64,
     }
 
@@ -834,6 +882,9 @@ mod tests {
             start: used,
             leak: 0,
             noise: 0,
+            load: 0,
+            load_every: 1,
+            loading: false,
             used,
         }
     }
@@ -884,6 +935,13 @@ mod tests {
             for look in 0..looks {
                 self.now += self.look_every;
                 for (id, app) in self.apps.iter_mut().enumerate() {
+                    if app.loading {
+                        if look % app.load_every == 0 {
+                            app.used = (app.used + app.load).min(app.start);
+                        }
+                        app.loading = app.used < app.start;
+                        continue;
+                    }
                     app.used += app.leak;
                     if app.noise > 0 {
                         let step = look * 7919 + id as u64 * 31;
@@ -919,10 +977,12 @@ mod tests {
                 let id: usize = chosen.process.process_id.parse().unwrap();
                 self.fallen.push(self.apps[id].name);
                 self.apps[id].used = 0;
+                self.apps[id].loading = self.apps[id].load > 0;
             }
             // Constant traffic: who fell is back before the next look.
             for app in &mut self.apps {
-                app.used = app.used.max(app.start);
+                let least = if app.loading { 20 } else { app.start };
+                app.used = app.used.max(least);
             }
         }
 
@@ -994,6 +1054,414 @@ mod tests {
         }
         for name in ["slow", "slower"] {
             assert!(container.falls(name) >= 5, "{name} {:?}", container.fallen);
+        }
+    }
+
+    /// `other` opens the window. `busy` comes after that and uses more than a new
+    /// app may, so it falls once; `slow` has two versions and leaks.
+    fn a_leak_and_a_slow_load(busy: &[SimulatedApp], leak: u64) -> Container {
+        let mut container = Container::new(&[
+            steady("other", 200, 190),
+            leaking("slow", 3000, 150, leak),
+            leaking("slow", 3000, 140, leak),
+            steady("large", 2000, 430),
+        ]);
+        container.look_every = Duration::from_millis(250);
+        container.run(1);
+        assert_eq!(container.fallen, ["other"]);
+        container.apps[3].used = 180;
+        container.apps[3].start = 180;
+        container.apps.extend(busy);
+        container
+    }
+
+    /// The falls of `busy` and of `slow`. `busy` is one process, or two of them
+    /// in two versions, and loads `load` MB each `load_every` looks.
+    fn falls_next_to_a_load(load: u64, load_every: u64, leak: u64, processes: u64) -> [usize; 2] {
+        let busy = SimulatedApp {
+            load: load / processes,
+            load_every,
+            ..steady("busy", 400, 220 / processes)
+        };
+        let busy = vec![busy; processes as usize];
+        let mut container = a_leak_and_a_slow_load(&busy, leak);
+        container.run(4000);
+        assert_eq!(container.falls("large"), 0, "{:?}", container.fallen);
+        ["busy", "slow"].map(|name| container.falls(name))
+    }
+
+    #[test]
+    fn a_steady_app_that_loads_for_seconds_does_not_pay_for_a_slow_leak() {
+        // 200 MB in 4 s, in steps with a pause and all at once, next to leaks of
+        // 8 and 16 MB/s.
+        for (load, load_every) in [(13, 1), (40, 4), (0, 1)] {
+            for leak in [1, 2] {
+                for processes in [1, 2] {
+                    let [busy, slow] = falls_next_to_a_load(load, load_every, leak, processes);
+                    let what = format!("{load}/{load_every} {leak} {processes}: {busy} {slow}");
+                    assert_eq!(busy, 1, "{what}");
+                    assert!(slow >= 60, "{what}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_load_longer_than_the_limit_costs_no_more_than_with_a_fixed_second() {
+        // 200 MB in 20 s: the accepted loss. The numbers are the falls with the
+        // rule from before EDG-112, a reference taken after 1 s for good.
+        for (leak, processes, busy_before, slow_before) in [
+            (1, 1, 43, 43),
+            (1, 2, 2, 62),
+            (2, 1, 64, 74),
+            (2, 2, 1, 125),
+        ] {
+            let [busy, slow] = falls_next_to_a_load(10, 4, leak, processes);
+            let what = format!("{leak} {processes}: {busy} {slow}");
+            assert!(busy <= busy_before, "{what}");
+            assert!(slow >= slow_before, "{what}");
+        }
+    }
+
+    /// The reference, in MB, of an app that is seen with these usages, one each
+    /// 250 ms from the first look after its fall.
+    fn reference_after(looks: impl IntoIterator<Item = u64>) -> Option<u64> {
+        let mut now = Instant::now();
+        let mut history = AppHistory {
+            falls: 1,
+            look_at: Some(now),
+            ..AppHistory::default()
+        };
+        for used in looks {
+            history.settle(now, used * MIB);
+            now += Duration::from_millis(250);
+        }
+        history.settled.map(|used| used / MIB)
+    }
+
+    #[test]
+    fn the_reference_of_who_is_back_is_corrected_when_its_load_ends() {
+        let flat = |used: u64| std::iter::repeat_n(used, 9);
+        let ramp = || (0..16).map(|look| 50 + look * 13);
+        assert_eq!(reference_after([50, 63, 76, 89]), None);
+        assert_eq!(reference_after(ramp()), Some(102), "after 1 s");
+        assert_eq!(reference_after(ramp().chain(flat(250))), Some(250));
+        // In steps, each one shorter than the time it has to be still.
+        let steps = (1..=5).flat_map(|step| [step * 50; 7]);
+        assert_eq!(reference_after(steps.chain(flat(250))), Some(250));
+        // It ended before it was measured, and the next process loads as well.
+        let ended = [60, 90, 90, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(reference_after(ended), None);
+        let next = ended.into_iter().chain(ramp()).chain(flat(250));
+        assert_eq!(reference_after(next), Some(250));
+        // Only once: what it adds after its load is growth.
+        let grows = ramp().chain(flat(250)).chain(flat(300));
+        assert_eq!(reference_after(grows), Some(250));
+    }
+
+    #[test]
+    fn the_reference_of_a_leak_is_the_one_it_had_after_a_second() {
+        let flat = |used: u64| std::iter::repeat_n(used, 20);
+        // 4 MB/s, still for the guard, and 12 MB/s, which never is.
+        assert_eq!(reference_after((0..200).map(|look| 60 + look)), Some(64));
+        let fast = |looks: u64| (0..looks).map(|look| 60 + look * 3);
+        assert_eq!(reference_after(fast(200)), Some(72));
+        // To stop after 11 s does not hide what it added.
+        assert_eq!(reference_after(fast(45).chain(flat(192))), Some(72));
+        // Up and down is not a load.
+        let noise = (0..40).map(|look| 200 + look * 7 % 20);
+        assert_eq!(reference_after(noise), Some(208));
+    }
+
+    #[test]
+    fn who_was_not_measured_since_its_fall_has_nothing_against_it() {
+        // `busy` is back with more than a new app may use, before any look at
+        // it. `slow` leaked 100 MB since it was measured.
+        let now = Instant::now();
+        let fell = |before_fall, settled| AppHistory {
+            reference: START_ALLOWANCE,
+            before_fall: before_fall * MIB,
+            falls: 1,
+            fell_at: Some(now),
+            grew: true,
+            settled,
+            ..AppHistory::default()
+        };
+        let (busy, slow) = (named(None, "busy"), named(None, "slow"));
+        let history = opened(&[
+            (busy.clone(), fell(410, None)),
+            (slow.clone(), fell(213, Some(110 * MIB))),
+        ]);
+        let apps = HashMap::from([(busy, 410 * MIB), (slow.clone(), 210 * MIB)]);
+        assert_eq!(history.who_fills(&apps, 1000 * MIB), Some(slow));
+    }
+
+    #[test]
+    fn with_nothing_to_tell_them_apart_the_last_that_fell_falls_again() {
+        let now = Instant::now();
+        let fell = |seconds| AppHistory {
+            reference: START_ALLOWANCE,
+            before_fall: 200 * MIB,
+            falls: 1,
+            fell_at: Some(now + Duration::from_secs(seconds)),
+            grew: true,
+            ..AppHistory::default()
+        };
+        let (first, last) = (named(None, "first"), named(None, "last"));
+        let apps = HashMap::from([(first.clone(), 200 * MIB), (last.clone(), 200 * MIB)]);
+        // The order of a map changes from one map to the next.
+        for _ in 0..50 {
+            let history = opened(&[(first.clone(), fell(1)), (last.clone(), fell(2))]);
+            assert_eq!(history.who_fills(&apps, 1000 * MIB).as_ref(), Some(&last));
+        }
+    }
+
+    #[test]
+    fn a_load_ends_with_its_two_still_seconds_before_ten() {
+        // It stops 7.75 s and 8 s after it is back.
+        let stops_at = |last: u64| (0..60).map(move |look: u64| 50 + look.min(last) * 13);
+        assert_eq!(reference_after(stops_at(31)), Some(453));
+        assert_eq!(reference_after(stops_at(32)), Some(102));
+    }
+
+    /// An app in time, not in looks.
+    #[derive(Clone, Copy)]
+    struct TimedApp {
+        namespace: Option<&'static str>,
+        name: &'static str,
+        limit: u64,
+        /// What it has `load_ms` after it starts, and what it adds per second.
+        mb: u64,
+        load_ms: u64,
+        leak: u64,
+        /// It leaks for the first time and stops for the second one, in turns.
+        burst_ms: (u64, u64),
+        /// How far it goes up and down, as with a garbage collector.
+        noise: u64,
+        arrives_ms: u64,
+        /// A deploy replaces the process each so often. 0 is never.
+        deploy_ms: u64,
+    }
+
+    impl TimedApp {
+        fn new(name: &'static str, limit: u64, mb: u64) -> Self {
+            Self {
+                namespace: None,
+                name,
+                limit,
+                mb,
+                load_ms: 0,
+                leak: 0,
+                burst_ms: (1, 0),
+                noise: 0,
+                arrives_ms: 0,
+                deploy_ms: 0,
+            }
+        }
+
+        fn used(&self, age_ms: u64, at_ms: u64) -> u64 {
+            let loaded = match age_ms < self.load_ms {
+                true => 20 + (self.mb - 20) * age_ms / self.load_ms,
+                false => self.mb,
+            };
+            let (on, off) = self.burst_ms;
+            let leaked_ms = age_ms / (on + off) * on + (age_ms % (on + off)).min(on);
+            loaded + self.leak * leaked_ms / 1000 + self.noise * (at_ms / 250 * 7919 % 101) / 101
+        }
+    }
+
+    /// The falls in one hour, as in production: a look each 50 ms, and a process
+    /// that is back `restart_ms` after its fall. `opener` fills the container,
+    /// opens the window with its fall and is small from then on.
+    fn falls_in_an_hour(restart_ms: u64, apps: &[TimedApp]) -> impl Fn(&str) -> usize {
+        let mut apps = apps.to_vec();
+        let largest: u64 = apps.iter().map(|app| app.used(0, 0)).sum();
+        apps.push(TimedApp::new("opener", 1001, 1000 - largest.min(100)));
+        let mut born: Vec<u64> = apps.iter().map(|app| app.arrives_ms).collect();
+        let mut history: Option<History> = None;
+        let mut container = Container::new(&[]);
+        let (started, mut fallen) = (container.now, Vec::new());
+        for at in (50..3_590_000).step_by(50) {
+            let now = started + Duration::from_millis(at);
+            container.apps.clear();
+            for (app, born) in apps.iter().zip(&mut born) {
+                if app.deploy_ms > 0 && at >= *born + app.deploy_ms {
+                    *born = at;
+                }
+                container.apps.push(SimulatedApp {
+                    namespace: app.namespace,
+                    ..steady(
+                        app.name,
+                        app.limit,
+                        at.checked_sub(*born).map_or(0, |age| app.used(age, at)),
+                    )
+                });
+            }
+            let used: u64 = container.apps.iter().map(|app| app.used).sum();
+            let settles = history.as_ref().is_some_and(|h| h.has_to_settle(now));
+            if used <= 900 && !settles {
+                if let Some(history) = &mut history {
+                    history.relieved = true;
+                }
+                continue;
+            }
+            let mut candidates = container.candidates();
+            candidates.retain(|candidate| candidate.used > 0);
+            if let Some(history) = &mut history {
+                history.settle(now, &usage_by_app(&candidates));
+            }
+            if used <= 900 {
+                continue;
+            }
+            let history = history.get_or_insert_with(|| History::open(now, &candidates));
+            let chosen = history.choose(&candidates, 1000 * MIB).unwrap();
+            history.fell(chosen, &candidates, now);
+            let id: usize = chosen.process.process_id.parse().unwrap();
+            fallen.push(apps[id].name);
+            born[id] = at + restart_ms;
+            if apps[id].name == "opener" {
+                apps[id].mb = 150;
+            }
+        }
+        assert_eq!(fallen.first(), Some(&"opener"));
+        move |name| fallen.iter().filter(|fallen| **fallen == name).count()
+    }
+
+    /// `busy` arrives after the first fall of the window, so what it uses is not
+    /// in the reference of anyone.
+    fn late(name: &'static str, limit: u64, mb: u64, load_ms: u64) -> TimedApp {
+        TimedApp {
+            load_ms,
+            arrives_ms: 5000,
+            ..TimedApp::new(name, limit, mb)
+        }
+    }
+
+    fn leak(rate: u64) -> TimedApp {
+        TimedApp {
+            leak: rate,
+            ..TimedApp::new("slow", 3000, 60)
+        }
+    }
+
+    #[test]
+    fn a_steady_app_that_comes_after_the_first_fall_falls_once_next_to_a_leak() {
+        let large = TimedApp::new("large", 2000, 280);
+        for rate in [3, 5, 6, 8, 20, 40] {
+            for load_ms in [0, 800, 4000] {
+                for restart_ms in [100, 300, 1100] {
+                    let busy = late("busy", 400, 220, load_ms);
+                    let falls = falls_in_an_hour(restart_ms, &[busy, leak(rate), large]);
+                    let (busy, slow) = (falls("busy"), falls("slow"));
+                    let what = format!("{rate} {load_ms} {restart_ms}: {busy} {slow}");
+                    assert_eq!(busy, 1, "{what}");
+                    assert_eq!(falls("large"), 0, "{what}");
+                    assert!(slow as u64 >= 10 * rate, "{what}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_leak_that_grows_in_long_bursts_does_not_hide_in_its_pauses() {
+        // 6 MB/s for 25 s and 5 s still, and 12 MB/s for 12 s and 15 s still.
+        for (rate, on, off) in [(6, 25_000, 5000), (12, 12_000, 15_000)] {
+            // The same 40 hours each time: xorshift from a fixed seed.
+            let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+            let mut between = |low: u64, high: u64| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                low + (seed >> 11) % (high - low + 1)
+            };
+            let mut falls_of_busy = Vec::new();
+            for _ in 0..40 {
+                let busy = TimedApp {
+                    noise: 15,
+                    ..late("busy", 400, between(180, 260), between(300, 4000))
+                };
+                let slow = TimedApp {
+                    mb: between(50, 90),
+                    burst_ms: (
+                        between(on * 8 / 10, on * 12 / 10),
+                        between(off * 8 / 10, off * 12 / 10),
+                    ),
+                    ..leak(rate)
+                };
+                let large = TimedApp::new("large", 2000, 300);
+                let falls = falls_in_an_hour(between(200, 1500), &[busy, slow, large]);
+                assert!(falls("slow") as u64 >= 5 * rate, "{}", falls("slow"));
+                assert_eq!(falls("large"), 0);
+                falls_of_busy.push(falls("busy"));
+            }
+            // With 10 s for a load, 300 other hours gave 1.0 and 1.1 falls an
+            // hour, and 6 in the worst one; these give 41 and 49 in 40 hours.
+            // The slack is for harmless changes: with 30 s the first is 97.
+            let total: usize = falls_of_busy.iter().sum();
+            let what = format!("{rate}: {total} {falls_of_busy:?}");
+            assert!(
+                total <= 60 && falls_of_busy.iter().all(|falls| *falls <= 6),
+                "{what}"
+            );
+        }
+    }
+
+    #[test]
+    fn who_was_not_measured_yet_is_not_blamed_for_a_leak() {
+        let large = TimedApp::new("large", 2000, 200);
+        let two = |app: TimedApp| [app, app];
+        let half = two(late("busy", 400, 110, 800));
+        let deployed = TimedApp {
+            deploy_ms: 47_000,
+            ..late("busy", 400, 220, 800)
+        };
+        let late_leak = |rate| TimedApp {
+            arrives_ms: 9000,
+            ..leak(rate)
+        };
+        let other_shop = |rate| TimedApp {
+            namespace: Some("@b"),
+            ..leak(rate)
+        };
+        let first = late("busy", 400, 200, 0);
+        let second = late("second", 600, 180, 800);
+        for rate in [8, 40] {
+            let cases: [(&str, Vec<TimedApp>); 6] = [
+                ("two processes", vec![half[0], half[1], leak(rate), large]),
+                ("deploys", vec![deployed, leak(rate), large]),
+                ("late leak", vec![first, late_leak(rate), large]),
+                ("large", vec![late("busy", 900, 415, 0), leak(rate)]),
+                ("two apps", vec![first, second, leak(rate)]),
+                ("namespace", vec![first, other_shop(rate), large]),
+            ];
+            for (case, apps) in cases {
+                for restart_ms in [100, 300, 1100] {
+                    let falls = falls_in_an_hour(restart_ms, &apps);
+                    let [busy, second, slow] = ["busy", "second", "slow"].map(&falls);
+                    let what = format!("{case} {rate} {restart_ms}: {busy} {second} {slow}");
+                    assert!(busy <= 1 && second <= 1, "{what}");
+                    assert_eq!(falls("large"), 0, "{what}");
+                    assert!(slow as u64 >= 10 * rate, "{what}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn who_rises_to_put_the_reference_off_is_still_the_one_that_falls() {
+        // Leaks of 8 to 40 MB/s next to a `busy` that goes up and down and fell
+        // for growing, and one so fast that it falls before it is measured.
+        for (leak, noise) in [(1, 30), (2, 6), (3, 40), (5, 12), (40, 0)] {
+            let busy = SimulatedApp {
+                noise,
+                ..steady("busy", 400, 220)
+            };
+            let mut container = a_leak_and_a_slow_load(&[busy], leak);
+            container.run(4000);
+            let what = format!("{leak}: {:?}", container.fallen);
+            assert_eq!(container.falls("busy"), 1, "{what}");
+            assert_eq!(container.falls("large"), 0, "{what}");
+            assert!(container.falls("slow") >= 5, "{what}");
         }
     }
 

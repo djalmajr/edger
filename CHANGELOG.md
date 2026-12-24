@@ -12,6 +12,7 @@ All notable changes to EdgeR will be documented here.
   - **To do after the update:** give a deploy key that brings new domains a `hosts` list. The list is set when the key is created, over the API, MCP or the console, and nobody grants more hosts than it may claim.
   - Existing keys keep working without a change. The `hosts` column is added to `api-keys.db` on boot; the previous version still opens the file, but applies no list.
 - A visit that arrives while the only process of an app with `minProcesses` is starting (after an install, a promote, an enable or a refill) is served as soon as the process is ready. Without `warmup` it waited in the queue until `WORKER_QUEUE_TIMEOUT` (EDG-119).
+- When memory is short, the rest of a load of a few seconds is much less often taken for a memory leak (EDG-112). After a stop, EdgeR took what the app used one second after it was back as its size, so a steady app that was still loading could be stopped again and again for the slow leak of another one. Now that size is corrected when the load ends, within 10 s, and an app that was stopped and not measured yet has nothing against it.
 
 - WASM isolates share one process Engine and an eight-module SHA-256 LRU cache, so ephemeral (`ttl: 0`) workers reuse resident compilations while import policy, HTTP grants, secrets, env and guest state remain per execution.
 
