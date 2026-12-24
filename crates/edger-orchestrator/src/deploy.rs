@@ -15,10 +15,10 @@ use edger_core::{
 use edger_worker::{WorkerError, WorkerPool};
 use serde::Serialize;
 
-use crate::manifest_index_stub::{is_core_app, require_core_root, ManifestIndex};
+use crate::manifest_index_stub::{is_core_app, require_core_root, ManifestIndex, ManifestOwner};
 use crate::manifest_loader::{
     clear_persisted_default_version, load_worker_manifest_with_name_fallback,
-    read_persisted_routing_policies, refuse_unstable_identity,
+    read_persisted_routing_policies, refuse_package_claims,
     reload_persisted_default_versions_except, reload_routing_policies_for_rescan,
     scan_worker_manifests,
 };
@@ -615,22 +615,7 @@ pub fn install_worker_from_zip(
         &inspected_package_dir,
         package_name_hint.as_deref(),
     )?;
-    // EDG-24: a non-root principal may not declare a `release` command (it
-    // runs outside the Deno sandbox); read the flag before `inspected_manifest`
-    // moves into the worker ref below.
-    let inspected_release_declared = inspected_manifest
-        .release
-        .as_deref()
-        .is_some_and(|release| !release.trim().is_empty());
-    // EDG-103: same reason to read it here; it is only raised below, after the
-    // key scope.
-    let inspected_origin = if is_core_app(&inspected_manifest.name) {
-        WorkerOrigin::CoreOverlay
-    } else {
-        WorkerOrigin::User
-    };
-    let reserved_claims_check = index.refuse_reserved_claims(&inspected_manifest, inspected_origin);
-    let inspected_worker = create_worker_ref(inspected_package_dir, inspected_manifest)?;
+    let inspected_worker = create_worker_ref(inspected_package_dir.clone(), inspected_manifest)?;
     // EDG-107: before the key scope, so a core app always gets this answer.
     require_core_root(principal, &inspected_worker.name)?;
     // Escopo por worker da key, ANTES de qualquer efeito no root de install:
@@ -641,22 +626,30 @@ pub fn install_worker_from_zip(
             format!("api key is not scoped to worker: {}", inspected_worker.name),
         ));
     }
-    // EDG-24: the `release` command runs outside the Deno sandbox as a
-    // subprocess of the EdgeR process — declaring it is a root-only
-    // privilege. The check happens after the package manifest is read and
-    // before any write to the install root, so a refused package leaves no
-    // staging dir, slot, version dir or index entry.
-    if !principal.is_root && inspected_release_declared {
-        return Err(CoreError::new(
-            "RELEASE_REQUIRES_ROOT",
-            "only root may declare a release command",
-        ));
-    }
-    // EDG-103: no app may own a console path or a host the operator reserved —
-    // root and staged installs included, and before any write to the install
-    // root.
-    reserved_claims_check?;
     let core = is_core_app(&inspected_worker.name);
+    let origin = if core {
+        WorkerOrigin::CoreOverlay
+    } else {
+        WorkerOrigin::User
+    };
+    let owner = ManifestOwner {
+        principal,
+        origin,
+        name: &inspected_worker.name,
+        version: &inspected_worker.version,
+        advice: "declare name in manifest.yaml or package.json",
+    };
+    // EDG-24/EDG-103/EDG-109: root and staged installs included, and before any
+    // write to the install root, so a refused package leaves no staging dir,
+    // slot, version dir or index entry. Checked again below for the name the
+    // target directory gives.
+    refuse_package_claims(
+        index,
+        &owner,
+        &inspected_package_dir,
+        &inspected_package_dir,
+        Some(&inspected_worker.name),
+    )?;
     let root = install_root(index, core)?;
     let staging = tempfile::Builder::new()
         .prefix(".edger-install-")
@@ -767,11 +760,6 @@ pub fn install_worker_from_zip(
         ));
     }
 
-    let origin = if core {
-        WorkerOrigin::CoreOverlay
-    } else {
-        WorkerOrigin::User
-    };
     let mut replacement = None;
     let target = if let Some(existing) = existing {
         let info = index
@@ -856,7 +844,7 @@ pub fn install_worker_from_zip(
                 "replacement target is outside the configured worker root",
             ));
         }
-        refuse_unstable_identity(&package_dir, &target, &worker.name, &worker.version)?;
+        refuse_package_claims(index, &owner, &package_dir, &target, None)?;
         let mut previous_manifest =
             load_worker_manifest_with_name_fallback(&target, Some(&worker.name))?;
         previous_manifest.enabled = Some(existing.config.enabled);
@@ -901,7 +889,7 @@ pub fn install_worker_from_zip(
         target
     } else {
         let target = target_dir(&root, &worker.name, &worker.version)?;
-        refuse_unstable_identity(&package_dir, &target, &worker.name, &worker.version)?;
+        refuse_package_claims(index, &owner, &package_dir, &target, None)?;
         fs::rename(&package_dir, &target)
             .map_err(|err| deploy_io(format!("failed to move package into place: {err}")))?;
         // EDG-21: mesmo motivo do ramo de replace acima — o marcador do

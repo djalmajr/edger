@@ -34,14 +34,17 @@ struct NamedFactory;
 
 impl IsolateFactory for NamedFactory {
     fn create_isolate(&self, worker_ref: &WorkerRef) -> Box<dyn Isolate> {
-        Box::new(NamedIsolate(format!(
-            "app:{}@{}",
-            worker_ref.name, worker_ref.version
-        )))
+        Box::new(NamedIsolate {
+            label: format!("app:{}@{}", worker_ref.name, worker_ref.version),
+            unhealthy: worker_ref.dir.join("unhealthy.txt").exists(),
+        })
     }
 }
 
-struct NamedIsolate(String);
+struct NamedIsolate {
+    label: String,
+    unhealthy: bool,
+}
 
 #[async_trait::async_trait]
 impl Isolate for NamedIsolate {
@@ -51,9 +54,9 @@ impl Isolate for NamedIsolate {
         _config: &WorkerConfig,
     ) -> Result<SerializedResponse, IsolationError> {
         Ok(SerializedResponse {
-            status: 200,
+            status: if self.unhealthy { 503 } else { 200 },
             headers: Vec::new(),
-            body: Some(bytes::Bytes::from(self.0.clone())),
+            body: Some(bytes::Bytes::from(self.label.clone())),
         })
     }
 
@@ -135,7 +138,7 @@ fn load(root: &Path) -> ManifestIndex {
         &[root.join("bundled")],
         Some(&root.join("overlay")),
         &[root.join("user")],
-        ReservedHosts::parse("").unwrap(),
+        ReservedHosts::parse("console.example").unwrap(),
     )
     .unwrap()
 }
@@ -211,13 +214,21 @@ fn write_files(dir: &Path, files: &[(&str, &str)]) {
 }
 
 fn zip_package(files: &[(&str, &str)]) -> Vec<u8> {
+    let files: Vec<_> = files
+        .iter()
+        .map(|(name, text)| (*name, text.as_bytes()))
+        .collect();
+    zip_bytes(&files)
+}
+
+fn zip_bytes(files: &[(&str, &[u8])]) -> Vec<u8> {
     let mut cursor = std::io::Cursor::new(Vec::new());
     let mut writer = zip::ZipWriter::new(&mut cursor);
     for (name, contents) in files {
         writer
             .start_file(*name, zip::write::SimpleFileOptions::default())
             .unwrap();
-        writer.write_all(contents.as_bytes()).unwrap();
+        writer.write_all(contents).unwrap();
     }
     writer.finish().unwrap();
     cursor.into_inner()
@@ -353,27 +364,110 @@ fn is_core_refusal(status: StatusCode, body: &Value) -> bool {
 
 // --- B1, B2: the routes ----------------------------------------------------
 
+const METHOD_CALLS: [(&str, Option<&str>); 6] = [
+    ("get", None),
+    ("post", Some("POST")),
+    ("put", Some("PUT")),
+    ("patch", Some("PATCH")),
+    ("delete", Some("DELETE")),
+    ("any", Some("POST")),
+];
+
+/// The other calls the router makes. None of them declares a route.
+const OTHER_CALLS: [&str; 6] = [
+    "new",
+    "layer",
+    "route_layer",
+    "max",
+    "map_response",
+    "from_fn_with_state",
+];
+
 /// `(method, path)` of every write route the Admin API router declares.
 fn declared_write_routes() -> Vec<(&'static str, String)> {
-    let source = include_str!("../src/admin_api.rs");
+    write_routes_of(include_str!("../src/admin_api.rs")).unwrap()
+}
+
+/// Reads the body of `router()`. Every call in it has to be known here, so a
+/// route declared in another way is an error and not a route left out.
+fn write_routes_of(source: &str) -> Result<Vec<(&'static str, String)>, String> {
     let router = source.split("pub fn router(").nth(1).unwrap();
     let router = router.split("\n}\n").next().unwrap();
+    let router = router.split_once('{').unwrap().1;
+    let router = router
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut declarations = router.split(".route(");
     let mut routes = Vec::new();
-    for declaration in router.split(".route(").skip(1) {
-        let path = declaration.split('"').nth(1).unwrap();
-        for (call, method) in [
-            ("post(", "POST"),
-            ("put(", "PUT"),
-            ("patch(", "PATCH"),
-            ("delete(", "DELETE"),
-            ("any(", "POST"),
-        ] {
-            if declaration.contains(call) {
-                routes.push((method, path.to_string()));
+    if let Some(call) = calls_in(declarations.next().unwrap())
+        .iter()
+        .find(|call| !OTHER_CALLS.contains(call))
+    {
+        return Err(format!("unknown call before the routes: {call}"));
+    }
+    for declaration in declarations {
+        let mut quoted = declaration.splitn(3, '"');
+        let (Some(""), Some(path), Some(rest)) =
+            (quoted.next().map(str::trim), quoted.next(), quoted.next())
+        else {
+            return Err(format!("route without a literal path: {declaration}"));
+        };
+        let mut methods = 0;
+        for call in calls_in(rest) {
+            if let Some((_, method)) = METHOD_CALLS.iter().find(|(name, _)| *name == call) {
+                methods += 1;
+                routes.extend(method.map(|method| (method, path.to_string())));
+            } else if !OTHER_CALLS.contains(&call) {
+                return Err(format!("{path}: unknown call {call}"));
             }
         }
+        if methods == 0 {
+            return Err(format!("{path}: no method"));
+        }
     }
-    routes
+    Ok(routes)
+}
+
+/// The identifiers followed by `(`.
+fn calls_in(code: &str) -> Vec<&str> {
+    let parts: Vec<_> = code.split('(').collect();
+    parts[..parts.len() - 1]
+        .iter()
+        .map(|part| {
+            let part = part.trim_end();
+            let start = part
+                .rfind(|ch: char| !ch.is_alphanumeric() && ch != '_')
+                .map_or(0, |index| index + 1);
+            &part[start..]
+        })
+        .filter(|call| !call.is_empty())
+        .collect()
+}
+
+#[test]
+fn a_route_declared_in_an_unknown_way_is_an_error() {
+    let source = |route: &str| {
+        format!("pub fn router(state: S) -> R {{\n    Router::new()\n        {route}\n}}\n")
+    };
+    let known = r#".route("/a/{name}", get(read).put(write).layer(DefaultBodyLimit::max(1)))"#;
+    assert_eq!(
+        write_routes_of(&source(known)).unwrap(),
+        [("PUT", "/a/{name}".to_string())]
+    );
+    for route in [
+        r#".route("/a/{name}", on(MethodFilter::POST, write))"#,
+        r#".route("/a/{name}", get(read).on(MethodFilter::POST, write))"#,
+        r#".route("/a/{name}", post_service(write))"#,
+        r#".route("/a/{name}", write_methods)"#,
+        r#".route(PATH, post(write))"#,
+        r#".route_service("/a/{name}", write)"#,
+        r#".merge(other())"#,
+        r#".route("/a", get(read)).nest("/b", other)"#,
+    ] {
+        assert!(write_routes_of(&source(route)).is_err(), "{route}");
+    }
 }
 
 /// Write routes that do not change one app named in the path: the ones that
@@ -970,11 +1064,6 @@ async fn an_upload_that_keeps_the_name_and_the_version_is_accepted() {
     let other_package = r#"{"name":"other","version":"9.0.0"}"#;
     for (case, target, files) in [
         ("same manifest", "", vec![("manifest.yaml", good.as_str())]),
-        (
-            "both files",
-            "",
-            vec![("manifest.yaml", &good), ("manifest.yml", &good)],
-        ),
         // The directory is named `site`.
         ("no name", "", vec![("manifest.yaml", nameless)]),
         (
@@ -1378,6 +1467,11 @@ async fn deleting_a_manifest_that_does_not_parse_keeps_the_identity_too() {
     let fixture = boot_for_delete();
     for app in ["drift", "same"] {
         let files = [("manifest.yaml", "name: [")];
+        if app == "same" {
+            // Two manifests: only an edit on disk leaves it like this.
+            fs::write(fixture.user().join("same/manifest.yaml"), files[0].1).unwrap();
+            continue;
+        }
         let (status, body) = upload(&fixture.app, ROOT_KEY, &format!("{app}/files"), &files).await;
         assert_eq!(status, StatusCode::OK, "{body}");
     }
@@ -1477,4 +1571,446 @@ async fn an_install_that_the_next_load_would_rename_is_refused_before_any_write(
             "{app}: {next_boot:?}"
         );
     }
+}
+
+// --- EDG-109: what a version-root manifest may claim --------------------------
+
+/// `(rule, manifest of `name`, code)` for each claim no app may make, plus the
+/// `release` command, which only root may declare.
+fn refused_claims(name: &str) -> Vec<(&'static str, String, StatusCode, &'static str)> {
+    let with = |extra: &str| manifest(name, "1.0.0", extra);
+    vec![
+        (
+            "name",
+            manifest("free", "1.0.0", ""),
+            StatusCode::BAD_REQUEST,
+            "MANIFEST_IDENTITY_CHANGED",
+        ),
+        (
+            "version",
+            manifest(name, "7.0.0", ""),
+            StatusCode::BAD_REQUEST,
+            "MANIFEST_IDENTITY_CHANGED",
+        ),
+        (
+            "base",
+            with("base: /cpanel\n"),
+            StatusCode::BAD_REQUEST,
+            "CORE_NAME_RESERVED",
+        ),
+        (
+            "reserved host",
+            with("hosts: [\"console.example\"]\n"),
+            StatusCode::FORBIDDEN,
+            "HOST_RESERVED",
+        ),
+        (
+            "host of another app",
+            with("hosts: [\"other.example\"]\n"),
+            StatusCode::CONFLICT,
+            "COLLISION",
+        ),
+        (
+            "release",
+            with("release: \"true\"\n"),
+            StatusCode::FORBIDDEN,
+            "RELEASE_REQUIRES_ROOT",
+        ),
+    ]
+}
+
+const CODE: (&str, &str) = ("index.ts", "export default () => new Response();");
+
+/// The rules hold for the only manifest and for a second one beside it.
+#[tokio::test]
+async fn install_checks_every_root_manifest_before_any_write() {
+    let fixture = boot();
+    let callers = upload_callers(&fixture.app, &["shop"]).await;
+    let before = fixture.tree();
+    let good = manifest("shop", "1.0.0", "");
+    for (rule, bad, status, code) in refused_claims("shop") {
+        let mut packages = vec![
+            vec![
+                ("manifest.yaml", good.as_str()),
+                ("manifest.yml", &bad),
+                CODE,
+            ],
+            vec![("manifest.yml", &bad), ("manifest.yaml", &good), CODE],
+            vec![("manifest.yaml", &good), ("Manifest.yml", &bad), CODE],
+        ];
+        // Alone, another name or version is just another package.
+        if code != "MANIFEST_IDENTITY_CHANGED" {
+            packages.push(vec![("manifest.yaml", &bad), CODE]);
+            packages.push(vec![("manifest.yml", &bad), CODE]);
+        }
+        for files in packages {
+            for (caller, token) in callers.iter().enumerate() {
+                // Root may declare the command; two manifests are still refused.
+                let root_release = caller == 0 && rule == "release";
+                if root_release && files.len() == 2 {
+                    continue;
+                }
+                for query in ["", "?staged=true"] {
+                    let (got, body) =
+                        install(&fixture.app, token, query, zip_package(&files)).await;
+                    let expected = if root_release {
+                        (StatusCode::BAD_REQUEST, "DEPLOY_INVALID_PACKAGE")
+                    } else {
+                        (status, code)
+                    };
+                    assert_eq!(got, expected.0, "{rule}: {files:?}: {body}");
+                    assert_eq!(body["code"], expected.1, "{rule}: {files:?}: {body}");
+                    assert_eq!(fixture.tree(), before, "{rule}: {files:?}");
+                }
+            }
+        }
+    }
+    // Controls: one manifest without those claims, and `release` from root.
+    let zip = zip_package(&[("manifest.yml", &good), CODE]);
+    let (status, body) = install(&fixture.app, &callers[2], "", zip).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let release = manifest("shop", "2.0.0", "release: \"true\"\n");
+    let zip = zip_package(&[("manifest.yaml", &release), CODE]);
+    let (status, body) = install(&fixture.app, ROOT_KEY, "", zip).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let package = r#"{"name":"shop","version":"3.0.0"}"#;
+    let zip = zip_package(&[("package.json", package), CODE]);
+    let (status, body) = install(&fixture.app, &callers[2], "", zip).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+}
+
+#[tokio::test]
+async fn upload_checks_every_root_manifest_before_any_write() {
+    let fixture = boot();
+    let callers = upload_callers(&fixture.app, &["site"]).await;
+    let before = fixture.tree();
+    let good = manifest("site", "1.0.0", "");
+    for (rule, bad, status, code) in refused_claims("site") {
+        for files in [
+            vec![("manifest.yaml", bad.as_str()), ("new.txt", "x")],
+            vec![("manifest.yml", &bad)],
+            vec![("manifest.yaml", &good), ("manifest.yml", &bad)],
+            vec![("manifest.yml", &bad), ("manifest.yaml", &good)],
+        ] {
+            for (caller, token) in callers.iter().enumerate() {
+                let (got, body) = upload(&fixture.app, token, "site/files", &files).await;
+                if caller == 0 && rule == "release" {
+                    // Root may declare it, in the one manifest of the app.
+                    if files[0].0 == "manifest.yaml" && files.len() == 2 && files[1].0 == "new.txt"
+                    {
+                        assert_eq!(got, StatusCode::OK, "{body}");
+                        let files = [("manifest.yaml", good.as_str())];
+                        let (got, body) = upload(&fixture.app, token, "site/files", &files).await;
+                        assert_eq!(got, StatusCode::OK, "{body}");
+                    } else {
+                        assert_eq!(body["code"], "DEPLOY_INVALID_PACKAGE", "{body}");
+                    }
+                    continue;
+                }
+                assert_eq!(got, status, "{rule}: {files:?}: {body}");
+                assert_eq!(body["code"], code, "{rule}: {files:?}: {body}");
+            }
+        }
+        if rule != "release" {
+            assert_eq!(fixture.tree(), before, "{rule}");
+        }
+    }
+}
+
+/// Apps already on disk with a second manifest load by the first one, and
+/// removing the first is judged by what the second claims.
+#[tokio::test]
+async fn delete_checks_the_manifest_that_takes_effect() {
+    let claims = refused_claims("pair");
+    for (rule, bad, _, code) in &claims {
+        let fixture = boot_with(|user| {
+            let good = manifest("pair", "1.0.0", "");
+            let files = [("manifest.yaml", good.as_str()), ("manifest.yml", bad)];
+            write_files(&user.join("pair"), &files);
+        });
+        let next_boot = fixture.next_boot();
+        assert!(next_boot.contains(&"pair@1.0.0".to_string()), "{rule}");
+        let before = fixture.tree();
+        let root_may = *rule == "release";
+        let mut callers = upload_callers(&fixture.app, &["pair"]).await;
+        callers.reverse();
+        for (index, token) in callers.iter().enumerate() {
+            let root = index == 2;
+            for paths in [vec!["manifest.yaml"], vec!["index.ts", "./manifest.yaml"]] {
+                if root && root_may || paths.len() == 2 && index != 0 {
+                    continue;
+                }
+                let (deleted, errors) = delete_files(&fixture.app, token, "pair", &paths).await;
+                assert!(
+                    !deleted.iter().any(|path| path.contains("manifest")),
+                    "{rule}"
+                );
+                assert_eq!(errors[0].1, *code, "{rule}: {paths:?}");
+                assert!(fixture.user().join("pair/manifest.yaml").is_file());
+                if paths.len() == 1 && index == 0 {
+                    assert_eq!(fixture.tree(), before, "{rule}");
+                }
+            }
+        }
+        if root_may {
+            let paths = ["manifest.yaml"];
+            let (deleted, errors) = delete_files(&fixture.app, ROOT_KEY, "pair", &paths).await;
+            assert_eq!(deleted, paths, "{errors:?}");
+        }
+        assert_eq!(fixture.next_boot(), next_boot, "{rule}");
+    }
+}
+
+/// What root declared stays when another credential changes other files.
+#[tokio::test]
+async fn a_change_that_keeps_the_manifest_does_not_judge_its_claims() {
+    let fixture = boot_with(|user| {
+        let release = manifest("tool", "1.0.0", "release: \"true\"\n");
+        let files = [("manifest.yaml", release.as_str()), ("package.json", "{}")];
+        write_files(&user.join("tool"), &files);
+    });
+    let token = key(&fixture.app, &["tool"]).await;
+    for files in [
+        [("new.txt", "x")],
+        [("package.json", r#"{"dependencies":{}}"#)],
+    ] {
+        let (status, body) = upload(&fixture.app, &token, "tool/files", &files).await;
+        assert_eq!(status, StatusCode::OK, "{files:?}: {body}");
+    }
+    let paths = ["new.txt", "package.json"];
+    let (deleted, errors) = delete_files(&fixture.app, &token, "tool", &paths).await;
+    assert_eq!(deleted, paths, "{errors:?}");
+}
+
+fn assert_two_manifests_refused(status: StatusCode, body: &Value, case: &str) {
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{case}: {body}");
+    assert_eq!(body["code"], "DEPLOY_INVALID_PACKAGE", "{case}: {body}");
+}
+
+#[tokio::test]
+async fn a_package_with_two_root_manifests_is_refused() {
+    let fixture = boot_with(|user| {
+        let draft = manifest("draft", "1.0.0", "visibility: internal\n");
+        write_files(&user.join("draft"), &[("manifest.yaml", &draft)]);
+    });
+    let files = [("note.txt", "x")];
+    let (_, body) = upload(&fixture.app, ROOT_KEY, "draft/files", &files).await;
+    let revision = body["revision"].as_str().unwrap().to_string();
+    let callers = upload_callers(&fixture.app, &["shop", "draft"]).await;
+    let before = fixture.tree();
+    let public = manifest("shop", "1.0.0", "");
+    let draft = manifest("draft", "1.0.0", "visibility: internal\n");
+    let utf16: Vec<u8> = "\u{feff}name: shop\n"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    for (query, first) in [
+        ("", &public),
+        ("?staged=true", &public),
+        ("?force=true", &draft),
+    ] {
+        let large = format!("{first}# {}\n", "x".repeat(1024 * 1024));
+        for (case, name, second) in [
+            ("same", "manifest.yml", first.as_bytes()),
+            ("invalid", "manifest.yml", b"name: [".as_slice()),
+            ("utf-16", "manifest.yml", &utf16),
+            ("large", "manifest.yml", large.as_bytes()),
+            ("upper case", "Manifest.yml", first.as_bytes()),
+        ] {
+            let code = CODE.1.as_bytes();
+            for files in [
+                vec![
+                    ("manifest.yaml", first.as_bytes()),
+                    (name, second),
+                    ("index.ts", code),
+                ],
+                // Wrapped in a folder.
+                vec![
+                    ("pkg/manifest.yaml", first.as_bytes()),
+                    (&*format!("pkg/{name}"), second),
+                    ("pkg/index.ts", code),
+                ],
+            ] {
+                for token in &callers {
+                    let uri = format!("/api/admin/workers/install{query}");
+                    let headers = [("x-edger-expected-revision", revision.as_str())];
+                    let zip = zip_bytes(&files);
+                    let (status, body) =
+                        call(&fixture.app, token, "POST", &uri, &headers, zip).await;
+                    let case = format!("{case} {query}");
+                    assert_two_manifests_refused(status, &body, &case);
+                    let message = body["message"].as_str().unwrap();
+                    assert!(message.contains("keep only one"), "{case}: {message}");
+                    assert_eq!(fixture.tree(), before, "{case}");
+                }
+            }
+        }
+    }
+
+    // A link in the archive is written as a file, so it counts; a directory
+    // with the name of a manifest is not one.
+    for (link, accepted) in [(true, false), (false, true)] {
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        let mut writer = zip::ZipWriter::new(&mut cursor);
+        let options = zip::write::SimpleFileOptions::default();
+        for (name, text) in [("manifest.yaml", public.as_str()), CODE] {
+            writer.start_file(name, options).unwrap();
+            writer.write_all(text.as_bytes()).unwrap();
+        }
+        if link {
+            writer
+                .add_symlink("manifest.yml", "index.ts", options)
+                .unwrap();
+        } else {
+            writer.add_directory("manifest.yml", options).unwrap();
+        }
+        writer.finish().unwrap();
+        let (status, body) = install(&fixture.app, &callers[2], "", cursor.into_inner()).await;
+        if accepted {
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+        } else {
+            assert_two_manifests_refused(status, &body, "link");
+            assert_eq!(fixture.tree(), before);
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_upload_does_not_leave_two_root_manifests() {
+    let fixture = boot_with(|user| {
+        let both = manifest("both", "1.0.0", "");
+        let files = [("manifest.yaml", both.as_str()), ("manifest.yml", &both)];
+        write_files(&user.join("both"), &files);
+    });
+    let callers = upload_callers(&fixture.app, &["site", "both"]).await;
+    let good = manifest("site", "1.0.0", "");
+    let both = manifest("both", "1.0.0", "");
+    let before = fixture.tree();
+    let next_boot = fixture.next_boot();
+    for (target, files) in [
+        ("site/files", vec![("manifest.yml", good.as_str())]),
+        ("site/files?path=.", vec![("manifest.yml", &good)]),
+        ("site/files", vec![("manifest.yml", "name: [")]),
+        (
+            "site/files",
+            vec![("manifest.yaml", &good), ("manifest.yml", &good)],
+        ),
+        // Already on disk with two: a new manifest waits for the other to go.
+        ("both/files", vec![("manifest.yaml", &both)]),
+    ] {
+        for token in &callers {
+            let (status, body) = upload(&fixture.app, token, target, &files).await;
+            assert_two_manifests_refused(status, &body, target);
+        }
+    }
+    // An empty manifest declares no version, which is another identity.
+    let files = [("manifest.yml", "")];
+    let (status, body) = upload(&fixture.app, &callers[2], "site/files", &files).await;
+    assert_identity_refused(status, &body, "empty");
+    let zip = zip_package(&[("manifest.yaml", &good), ("manifest.yml", ""), CODE]);
+    let (status, body) = install(&fixture.app, &callers[2], "?staged=true", zip).await;
+    assert_identity_refused(status, &body, "empty");
+    let files = [("Manifest.yml", good.as_str())];
+    let (status, body) = upload(&fixture.app, ROOT_KEY, "site/files", &files).await;
+    assert_two_manifests_refused(status, &body, "upper case");
+    assert_eq!(fixture.tree(), before);
+
+    // Other files of that app, and the manifest once it is the only one.
+    let token = &callers[2];
+    let files = [("new.txt", "x"), ("docs/manifest.yml", "x")];
+    let (status, body) = upload(&fixture.app, token, "both/files", &files).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (deleted, _) = delete_files(&fixture.app, token, "both", &["manifest.yaml"]).await;
+    assert_eq!(deleted, ["manifest.yaml"]);
+    let files = [("manifest.yml", both.as_str())];
+    let (status, body) = upload(&fixture.app, token, "both/files", &files).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // One for the other: `package.json` keeps the identity in between.
+    let files = [("package.json", r#"{"name":"site","version":"1.0.0"}"#)];
+    let (status, body) = upload(&fixture.app, token, "site/files", &files).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (deleted, _) = delete_files(&fixture.app, token, "site", &["manifest.yaml"]).await;
+    assert_eq!(deleted, ["manifest.yaml"]);
+    let files = [("manifest.yml", good.as_str())];
+    let (status, body) = upload(&fixture.app, token, "site/files", &files).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(fixture.next_boot(), next_boot);
+}
+
+/// A second manifest an operator linked is judged by the file it points at.
+#[cfg(unix)]
+#[tokio::test]
+async fn delete_checks_a_linked_manifest_that_takes_effect() {
+    let fixture = boot_with(|user| {
+        let dir = user.join("linked");
+        let good = manifest("linked", "1.0.0", "");
+        write_files(&dir, &[("manifest.yaml", &good)]);
+        let release = manifest("linked", "1.0.0", "release: \"true\"\n");
+        fs::write(dir.join("alt.yaml"), release).unwrap();
+        std::os::unix::fs::symlink("alt.yaml", dir.join("manifest.yml")).unwrap();
+        // Not a file, so never a manifest.
+        let dir = user.join("folder");
+        let good = manifest("folder", "1.0.0", "");
+        write_files(&dir, &[("manifest.yaml", &good)]);
+        fs::create_dir(dir.join("manifest.yml")).unwrap();
+    });
+    let token = key(&fixture.app, &["linked", "folder"]).await;
+    let (deleted, errors) = delete_files(&fixture.app, &token, "linked", &["manifest.yaml"]).await;
+    assert!(deleted.is_empty());
+    assert_eq!(errors[0].1, "RELEASE_REQUIRES_ROOT");
+    let files = [("manifest.yaml", &*manifest("folder", "1.0.0", ""))];
+    let (status, body) = upload(&fixture.app, &token, "folder/files", &files).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// A failed change puts back what was there, whatever it claims.
+#[tokio::test]
+async fn a_rollback_restores_an_app_that_breaks_the_rules() {
+    let fixture = boot_with(|user| {
+        let claims = "visibility: internal\nhosts: [\"console.example\"]\n";
+        let first = manifest("draft", "1.0.0", claims);
+        let second = manifest("free", "2.0.0", "release: \"true\"\n");
+        let files = [("manifest.yaml", first.as_str()), ("manifest.yml", &second)];
+        write_files(&user.join("draft"), &files);
+    });
+    let token = key(&fixture.app, &["draft"]).await;
+    let files = [("note.txt", "x")];
+    let (status, body) = upload(&fixture.app, &token, "draft/files", &files).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let revision = body["revision"].as_str().unwrap().to_string();
+    let dir = fixture.user().join("draft");
+    let before = tree(&dir);
+
+    let health = "visibility: internal\nhealthCheck:\n  path: /health\n  mode: on-deploy\n";
+    let unhealthy = manifest("draft", "1.0.0", health);
+    let zip = zip_package(&[("manifest.yaml", &unhealthy), CODE, ("unhealthy.txt", "")]);
+    let uri = "/api/admin/workers/install?force=true";
+    let headers = [("x-edger-expected-revision", revision.as_str())];
+    let (status, body) = call(&fixture.app, &token, "POST", uri, &headers, zip).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "DEPLOY_HEALTH_CHECK_FAILED", "{body}");
+    assert_eq!(tree(&dir), before);
+
+    // The second entry needs a directory where there is a file.
+    let files = [("first.txt", "x"), ("index.ts/x", "x")];
+    let (status, body) = upload(&fixture.app, &token, "draft/files", &files).await;
+    assert!(!status.is_success(), "{body}");
+    assert_eq!(tree(&dir), before);
+}
+
+#[tokio::test]
+async fn the_install_refusal_says_to_declare_the_name() {
+    let fixture = boot();
+    let nameless = "version: \"2.0.0\"\nentrypoint: index.ts\nkind: fetch\n";
+    let uri = "/api/admin/workers/install";
+    let headers = [("x-edger-package-name", "site.zip")];
+    let zip = zip_package(&[("manifest.yaml", nameless), CODE]);
+    let (status, body) = call(&fixture.app, ROOT_KEY, "POST", uri, &headers, zip).await;
+    assert_identity_refused(status, &body, "nameless");
+    let message = body["message"].as_str().unwrap();
+    assert!(
+        message.ends_with("declare name in manifest.yaml or package.json"),
+        "{message}"
+    );
 }

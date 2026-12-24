@@ -282,29 +282,50 @@ API, aplica essa regra a toda rota de escrita com o app em `{name}`, antes do
 handler. O install, que só conhece o nome depois de abrir o pacote, e a política
 de roteamento, que o recebe na query, chamam a mesma função.
 
-O upload de arquivos na raiz da versão não troca a identidade do app:
+Todo manifesto na raiz de uma versão segue uma regra só, `refuse_manifest_claims`:
 
-* O `name` e a `version` precisam continuar iguais aos indexados, senão a
-  resposta é `400` `MANIFEST_IDENTITY_CHANGED`. A comparação completa o manifesto
-  como a carga faz: `package.json`, nome do diretório e versão `latest`. O
-  `package.json` só conta onde a carga o usa.
-* Todo manifesto do ZIP é verificado, inclusive o `manifest.yml` ao lado de um
-  `manifest.yaml`.
-* Host registrado por outro app responde `409` `COLLISION`, como no install.
-* A recusa vale também para a root key e acontece antes de qualquer escrita na
-  versão. O manifesto que não interpreta é gravado e recusado pela próxima carga.
+[cols="2,2",options="header"]
+|===
+| O manifesto | Recusa
 
-* A exclusão de arquivos é julgada pelo estado que a chamada inteira deixa. Se
-  ele mudar o nome ou a versão, os arquivos de identidade ficam no lugar, com
-  `MANIFEST_IDENTITY_CHANGED` por path, e os demais são apagados.
-* O install compara o nome com o que a próxima carga daria ao pacote no diretório
-  de destino. O pacote sem `name` que passaria a usar o nome do diretório é
-  recusado antes de ser movido.
+| mantém o `name` e a `version` do app
+| `400` `MANIFEST_IDENTITY_CHANGED`
 
-O upload, a exclusão e o install usam a mesma função de identidade da carga. As
-checagens rodam na própria chamada, com o slot de mutação da versão. Uma edição
-feita direto no disco não passa por elas, e o host é comparado com os que estão
-indexados naquele momento.
+| não declara `base` de um app do core
+| `400` `CORE_NAME_RESERVED`
+
+| não declara host reservado
+| `403` `HOST_RESERVED`
+
+| não declara host registrado por outro app
+| `409` `COLLISION`
+
+| só declara `release` quando quem envia é root
+| `403` `RELEASE_REQUIRES_ROOT`
+|===
+
+Fora o `release`, a regra vale também para a root key. A identidade é completada
+como a carga faz: `package.json`, nome do diretório e versão `latest`. O
+`package.json` só conta onde a carga o usa.
+
+* *Install:* verifica todo manifesto da raiz do pacote, antes de escrever no root
+  de install, e compara o nome com o que a próxima carga daria ao pacote no
+  diretório de destino.
+* *Upload:* verifica todo manifesto da raiz do ZIP, antes de escrever na versão.
+  Quando o ZIP não traz manifesto, o que já estava continua valendo e só a
+  identidade é comparada, se vier um `package.json`.
+* *Exclusão:* é julgada pelo estado que a chamada inteira deixa. O manifesto que
+  passaria a valer é verificado, mesmo que já estivesse no disco. Na recusa, os
+  arquivos de identidade ficam no lugar, com o código por path, e os demais são
+  apagados.
+
+O install e o upload também recusam, com `400` `DEPLOY_INVALID_PACKAGE`, deixar
+`manifest.yaml` e `manifest.yml` juntos na raiz.
+
+As checagens rodam na própria chamada. Uma edição feita direto no disco não passa
+por elas, nem o rollback, que devolve o que havia antes. O manifesto que não
+interpreta é gravado pelo upload e recusado pela próxima carga. O host é comparado
+com os que estão indexados naquele momento.
 
 ==== Isolamento JS/TS
 
