@@ -15,7 +15,7 @@ use edger_core::{
 };
 use edger_isolation::{
     dispatch_fullstack_stream, execute_with_limits, try_serve_fullstack_asset, validate_request,
-    ResourceLimits, CONTAINER_MEMORY_CODE,
+    ResourceLimits, CONTAINER_MEMORY_CODE, OUTSIDE_SYMLINK_CODE,
 };
 use tracing::Instrument;
 use uuid::Uuid;
@@ -337,6 +337,20 @@ pub struct WorkerPool {
 fn is_not_about_the_app(err: &WorkerError) -> bool {
     matches!(err, WorkerError::Isolation(err)
         if ["DENO_BUNDLE_BUSY", CONTAINER_MEMORY_CODE].contains(&err.code.as_str()))
+}
+
+/// The isolate that refuses a version for a symbolic link that leaves its
+/// directory (EDG-106) knows the directory, not the identity: the pool adds it.
+fn name_refused_version(worker_ref: &WorkerRef, mut err: WorkerError) -> WorkerError {
+    if let WorkerError::Isolation(err) = &mut err {
+        if err.code == OUTSIDE_SYMLINK_CODE {
+            err.message = format!(
+                "{}@{}: {}",
+                worker_ref.name, worker_ref.version, err.message
+            );
+        }
+    }
+    err
 }
 
 impl WorkerPool {
@@ -771,7 +785,9 @@ impl WorkerPool {
             }
             let just_spawned = instance.state() == WorkerState::Creating;
             if just_spawned {
-                self.spawn_instance(&instance).await?;
+                self.spawn_instance(&instance)
+                    .await
+                    .map_err(|err| name_refused_version(&worker_ref, err))?;
                 // (EDG-15) Opt-in warmup (manifest `warmup`): right after
                 // this spawn — still holding the instance's dispatch lock,
                 // before the `Ready -> Idle` transition below — one
@@ -1217,6 +1233,7 @@ impl WorkerPool {
         self.fetch_worker_inner(worker_ref, req, kind_hint)
             .instrument(span)
             .await
+            .map_err(|err| name_refused_version(worker_ref, err))
     }
 
     /// Streaming pool entry (story 16.D): FetchHandler/RoutesTable on a
@@ -1240,6 +1257,7 @@ impl WorkerPool {
         self.fetch_worker_stream_inner(worker_ref, req, kind_hint, None)
             .instrument(span)
             .await
+            .map_err(|err| name_refused_version(worker_ref, err))
     }
 
     /// Short-execution entry (EDG-55): runs the guest and returns ONLY after
@@ -1281,6 +1299,7 @@ impl WorkerPool {
         self.fetch_worker_completed_inner(worker_ref, req, kind_hint, max_body_bytes)
             .instrument(span)
             .await
+            .map_err(|err| name_refused_version(worker_ref, err))
     }
 
     async fn fetch_worker_completed_inner(

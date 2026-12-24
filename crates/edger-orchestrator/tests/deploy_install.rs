@@ -2526,8 +2526,9 @@ async fn files_delete_removes_symlinks_without_following_them() {
     let outside = root.path().join("outside");
     fs::create_dir_all(&outside).unwrap();
     fs::write(outside.join("precious.txt"), b"keep").unwrap();
-    std::os::unix::fs::symlink("../outside", dir.join("outside-alias")).unwrap();
     let state = state_with_root(root.path().to_path_buf());
+    // Depois da carga, que recusa um link para fora da versão (EDG-106).
+    std::os::unix::fs::symlink("../outside", dir.join("outside-alias")).unwrap();
     let app = build_pipeline(state);
 
     // root-alias -> .: apaga só o link; a versão continua íntegra.

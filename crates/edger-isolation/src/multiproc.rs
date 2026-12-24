@@ -3317,6 +3317,7 @@ impl DenoProcessIsolate {
             let worker_dir = config.worker_dir.as_ref().ok_or_else(|| {
                 IsolationError::new("UDS_WORKER_DIR", "worker_dir is required for Deno process")
             })?;
+            crate::outside_links::refuse_outside_links_off_runtime(worker_dir).await?;
             let timeout = Duration::from_millis(config.timeout_ms.max(1));
             let limits = crate::limits::ResourceLimits::from_config(config);
             // (EDG-38) App secrets: resolved from the vault and injected into

@@ -1724,6 +1724,9 @@ fn worker_error_to_core(err: WorkerError) -> CoreError {
         {
             CoreError::new(edger_isolation::MEMORY_LIMIT_CODE, err.message)
         }
+        WorkerError::Isolation(err) if err.code == edger_isolation::OUTSIDE_SYMLINK_CODE => {
+            CoreError::new(edger_isolation::OUTSIDE_SYMLINK_CODE, err.message)
+        }
         _ => CoreError::new("WORKER_ERROR", err.to_string()),
     }
 }

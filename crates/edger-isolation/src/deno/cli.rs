@@ -94,6 +94,8 @@ impl DenoCliRunner {
                 format!("invalid worker_dir: {err}"),
             )
         })?;
+        // The bridge starts one process per request, already off the runtime.
+        crate::outside_links::refuse_outside_links(&worker_dir)?;
         let entrypoint = resolve_entrypoint(&worker_dir, config.entrypoint.as_deref())?;
         let preserve_entrypoint_path = config
             .fullstack

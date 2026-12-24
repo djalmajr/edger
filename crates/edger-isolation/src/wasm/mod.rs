@@ -308,6 +308,7 @@ impl Isolate for WasmIsolate {
             if let (Some(dir), Some(entry)) =
                 (config.worker_dir.as_ref(), config.entrypoint.as_deref())
             {
+                crate::outside_links::refuse_outside_links_off_runtime(dir).await?;
                 self.wasm_bytes = Some(load_wasm_from_worker_dir(dir, entry)?);
             }
         }

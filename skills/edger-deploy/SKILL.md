@@ -94,6 +94,7 @@ server".
 | 500 | `WORKER_ERROR` with `DENO_BUNDLE_MEMORY` or `DENO_BUNDLE_TIMEOUT` | EdgeR could not bundle the server within the operator's limits | Bundle the server in your build and deploy a single file |
 | 500 | `WORKER_ERROR` with `DENO_BUNDLE_BUSY` | Another app was being bundled for longer than this worker's `timeout` | Try again; a single-file server never waits |
 | 500 | `WORKER_MEMORY_LIMIT` | The process of the app was stopped for its memory: it reached `memoryMb`, or the server was running out of memory. The message says how much it used and its limit | If it reached its limit: reduce the memory the app uses, or raise `memoryMb` in `manifest.yaml` and install a new version. If the server ran out of memory: repeat the request, and tell the operator if it goes on |
+| 500 | `WORKER_SYMLINK_OUTSIDE` (also in the answer of a rescan) | The directory of the version on the server has a symbolic link that ends outside it, or a directory that cannot be read. The message names the app, the version and the path. An install from a zip does not create such links | Install the version again from its package, or ask the operator to remove the link |
 | 401 | `UNAUTHORIZED` | Missing or invalid credential | Send `Authorization: Bearer $EDGER_API_KEY` |
 
 ## SPA blank page or wrong asset paths behind a prefix?

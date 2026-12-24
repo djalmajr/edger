@@ -9,6 +9,10 @@ pub const MEMORY_LIMIT_CODE: &str = "WORKER_MEMORY_LIMIT";
 /// HTTP answer has [`MEMORY_LIMIT_CODE`] for both.
 pub const CONTAINER_MEMORY_CODE: &str = "WORKER_MEMORY_LIMIT_CONTAINER";
 
+/// The version directory has a symbolic link that leaves it, or cannot be
+/// checked for one.
+pub const OUTSIDE_SYMLINK_CODE: &str = "WORKER_SYMLINK_OUTSIDE";
+
 /// Backend-specific isolation errors for mock and future embedders.
 #[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
 pub enum IsolationBackendError {
