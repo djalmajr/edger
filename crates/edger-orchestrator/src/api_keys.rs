@@ -1087,6 +1087,27 @@ mod tests {
         }
     }
 
+    /// Two processes may open the file of the previous version at once.
+    #[test]
+    fn concurrent_openers_add_the_hosts_column_once() {
+        for _ in 0..10 {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("keys.db");
+            let old = Connection::open(&path).unwrap();
+            old.execute_batch(PREVIOUS_TABLE).unwrap();
+            drop(old);
+            let gate = std::sync::Barrier::new(8);
+            std::thread::scope(|scope| {
+                for _ in 0..8 {
+                    scope.spawn(|| {
+                        gate.wait();
+                        ApiKeyService::open(&path).unwrap();
+                    });
+                }
+            });
+        }
+    }
+
     #[test]
     fn the_previous_binary_still_reads_and_writes_the_store() {
         let dir = tempfile::tempdir().unwrap();
