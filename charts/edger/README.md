@@ -318,9 +318,15 @@ In the Rancher form, write them separated by commas.
   rescan) is indexed without that host and keeps its other hosts, with one
   `warn` line naming the worker, the version and the host. The boot goes on.
   A version left with no host does not start to answer on `/<name>/`.
-- Requests to a reserved host are served as on any host without an owner:
-  the console and `/api/admin` answer. As on any such host, `/` still belongs
-  to the app installed with `base: /`, when there is one.
+- A reserved host is served as any host without an owner: `/api`, the health
+  and metrics routes and the console (`/cpanel`, `/webide`) answer, and `/`
+  redirects to the console. Apps without `hosts:` still answer there on
+  `/<name>/` and on their own `base:`; the list does not turn that off.
+- With or without this list, a user app cannot take a console path: a `base:`
+  at or below `/cpanel` or `/webide` is refused with `400 CORE_NAME_RESERVED`
+  on install and on a files upload. A version already on disk is indexed
+  without that `base:`, with one `warn` line, and keeps answering on
+  `/<name>/`.
 - Names match exactly, ignoring case, port and trailing dot. A subdomain is
   another host. Write an internationalized name in its punycode (`xn--`) form.
 - A malformed entry stops the boot with an error that names it. A misspelled

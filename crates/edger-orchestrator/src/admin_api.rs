@@ -3338,12 +3338,14 @@ fn write_worker_files(
             ));
         }
     }
-    // EDG-103: a version-root manifest with a reserved host is refused before
-    // any write, whoever sends it. A manifest that lands some other way loses
-    // the host at the next index load.
-    if at_version_root && state.index.has_reserved_hosts()? {
+    // EDG-103: a version-root manifest that claims a console path or a
+    // reserved host is refused before any write, whoever sends it. A manifest
+    // that lands some other way loses the claim at the next index load.
+    if at_version_root {
         for manifest in uploaded_root_manifests(zip_bytes)? {
-            state.index.refuse_reserved_hosts(&manifest)?;
+            state
+                .index
+                .refuse_reserved_claims(&manifest, worker.origin)?;
         }
     }
     // EDG-21/EDG-24: uma extração na raiz da versão (por qualquer grafia)

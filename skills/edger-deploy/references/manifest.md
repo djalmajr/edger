@@ -36,8 +36,8 @@ for a deploy and are documented in
 ## Name rules
 
 - **Reserved names.** `cpanel` and `webide` are core apps: a user worker with
-  those names, or with `base: /cpanel` / `/webide`, is rejected with
-  `CORE_NAME_RESERVED`.
+  those names, or with a `base:` at or below `/cpanel` or `/webide`, is
+  rejected with `CORE_NAME_RESERVED`.
 - **Reserved paths.** `/health` and `/ready` (exact), `/api` and `/api/*`, and
   `/.well-known*` are runtime routes on hosts without an owner. A worker named
   `api` or `health` is installed but unreachable at those paths on such hosts.

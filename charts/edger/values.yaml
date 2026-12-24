@@ -130,9 +130,9 @@ compression:
 autoDisableOldVersions: true
 
 # Hosts no app may declare in `hosts:` (EDGER_RESERVED_HOSTS). Reserve the
-# console host here: without it, an app that declares that host receives its
-# traffic, sign-in included. Exact host names; a subdomain is another host.
-# An invalid entry (URL, wildcard, non-punycode name) stops the boot.
+# console host here, so that only EdgeR answers on it. Exact host names; a
+# subdomain is another host. An invalid entry (URL, wildcard, non-punycode
+# name) stops the boot.
 # Example: ["edger.example.com"]
 reservedHosts: []
 
