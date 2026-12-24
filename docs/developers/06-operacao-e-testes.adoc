@@ -1464,8 +1464,31 @@ ainda precisa parar a instância antiga antes de subir a nova.
 `edger_leader_changed_timestamp_seconds` (a última mudança, ou a partida do
 processo). O log tem uma linha `leadership changed` com `role` e `previous`.
 
-Prova: `tests/leadership_handover.rs` (binários reais) e
-`tests/leadership_standby.rs` (o roteador).
+No Kubernetes, o chart usa a troca com `updateStrategy: RollingUpdate`; o padrão
+continua `Recreate`, que tem uma parada.
+
+* A primeira atualização para uma versão com a trava, e a volta para uma versão
+  sem ela, usam `Recreate`.
+* Um volume `ReadWriteOnce` só atende os dois pods no mesmo nó, e o nó precisa de
+  memória e CPU para os dois ao mesmo tempo.
+* O pod antigo espera 5 s (`preStop`) antes do sinal, para o Service parar de lhe
+  mandar visitas. O chart recusa um `terminationGracePeriodSeconds` menor que
+  esses 5 s mais o teto do encerramento (36 s com os valores padrão).
+* Um install feito durante a troca pode receber `503 EDGER_STANDBY`: repita.
+* Uma assinatura SSE fica no pod antigo até o sinal, termina sem erro e o cliente
+  reconecta no novo. Ele perde o que foi publicado pelo pod novo nesse intervalo,
+  porque os eventos não passam de uma instância para a outra: releia o estado
+  depois de reconectar.
+* A atualização que liga `RollingUpdate` ainda corta algumas visitas, por 1 ou
+  2 s, porque o pod que ela encerra nasceu sem o `preStop`.
+* Se o pod novo nunca ficar pronto, o antigo continua atendendo e liderando.
+
+As condições completas e o caminho de volta estão no README do chart
+(`charts/edger/README.md`, seção "Update without downtime").
+
+Prova: `tests/leadership_handover.rs` (binários reais),
+`tests/leadership_standby.rs` (o roteador) e `charts/edger/tests/render-check.sh`
+(o chart).
 
 ==== Operação segura
 

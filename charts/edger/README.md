@@ -160,11 +160,96 @@ appears in Installed Apps and can be upgraded from the UI — and vice versa.
 Workers live on the pod filesystem and the manifest index is in-memory, so a
 second replica would install/serve different state per pod. Until worker
 distribution exists, the chart **enforces** this: any render with
-`replicaCount` greater than 1 or `hpa.enabled=true` **fails on purpose**, and
-enabling worker persistence switches the Deployment to `strategy: Recreate`
-(a RollingUpdate would multi-attach the RWO PVC or race two indices on the
-same node). Do not try to scale by replicas; scale vertically or wait for
-worker distribution.
+`replicaCount` other than 1 or `hpa.enabled=true` **fails on purpose**. Two
+instances work together only during an update, while one replaces the other
+(see the next section). Do not try to scale by replicas; scale vertically or
+wait for worker distribution.
+
+## Update without downtime
+
+`updateStrategy` says how an upgrade replaces the pod:
+
+| Value | What happens | When to use |
+| --- | --- | --- |
+| `Recreate` (default) | The old pod stops, then the new one starts. EdgeR is down meanwhile, for some seconds to some tens of seconds. | Always safe. Required by the two cases below. |
+| `RollingUpdate` | The new pod starts on standby and gets ready, then the old one stops (`maxSurge: 1`, `maxUnavailable: 0`). The apps go on answering. | When every condition below holds. |
+
+Any other value fails the render. Without a persistent volume (workers and
+managed database) the default keeps the strategy of Kubernetes, as before.
+
+Conditions of `RollingUpdate`:
+
+- **The running version and the new one have the leader lock** (EDG-115). A
+  version with it shows `edger_leader` in `/metrics`. The first upgrade to a
+  version with the lock uses `Recreate`, and so does going back to a version
+  without it: that version ignores the lock, and two instances would write to
+  the same volume.
+- **A `ReadWriteOnce` volume needs both pods on the same node.** Elsewhere the
+  new pod waits for the volume and the upgrade does not end; the old one goes
+  on serving. `ReadWriteOncePod` does not work. The file system must support
+  `flock`: where it does not, both instances lead.
+- **The node has room for two pods.** Requests and limits count twice during
+  the upgrade, and each instance keeps its own app processes.
+- **Who installs apps tries again.** During the switch the Service can reach
+  the instance on standby, which answers a change with `503`, the code
+  `EDGER_STANDBY` and `Retry-After: 5`. Repeat the request.
+- **Who listens to SSE reads the state again after a reconnection.** The stream
+  stays with the old pod until its signal, then ends cleanly, and the client
+  connects to the new pod. What an app publishes through the new pod meanwhile
+  (some 5 seconds, plus the time to reconnect) does not reach that client:
+  events are not shared between instances nor kept.
+
+The upgrade that turns `RollingUpdate` on still cuts some visits for a second or
+two: the pod it stops was created without the `preStop`. To do it together with
+the first upgrade to a version with the lock, stop the old pod first
+(`kubectl -n <namespace> scale deployment/<name> --replicas=0`, and wait for the
+pod to be gone), then upgrade with `updateStrategy=RollingUpdate`. That upgrade
+stops EdgeR as `Recreate` does; the next ones do not.
+
+With `RollingUpdate` the chart also sets:
+
+- a `preStop` of 5 seconds, so that the Service stops sending visits to the old
+  pod before its signal. The old pod goes on serving, and leading, meanwhile. A
+  proxy that takes longer than that to drop a pod still loses visits; Traefik
+  with its default settings takes about 2 seconds;
+- `terminationGracePeriodSeconds` of at least the `preStop` plus the shutdown
+  budgets (5 + 36 s; more when `httpDrainMs` is above `10000`). Less than that
+  fails the render. With `httpDrainMs: 0` the drain has no limit, so only the
+  usual 36 s are checked: choose the grace period yourself;
+- `fsGroupChangePolicy: OnRootMismatch`, unless `podSecurityContext` has its
+  own. Without it, some storage drivers open the mode of every file of the
+  volume for the new pod, and the leader refuses its database ledger
+  (`503 SQLD_UNAVAILABLE`) until the init container of the new pod ends. It only
+  helps when the root of the volume already has the group: after you restore a
+  volume or change `fsGroup`, do the first update with `Recreate` and
+  `fsGroupChangePolicy: Always`.
+
+The render refuses `RollingUpdate` with `managedDatabase.enabled` and no
+persistence for the workers, because the lock is on the workers volume. It also
+refuses `EDGER_HTTP_DRAIN_MS` in `extraEnv`: use `httpDrainMs`. Without any
+volume, the installed apps are lost in every update, as before.
+
+A new pod that never gets ready changes nothing: the old one goes on serving
+and leading. Fix the values, or run `helm rollback`.
+
+To go back to a version without the lock, install the published chart of that
+version. It carries the digest of its own image, and it always uses `Recreate`
+with a persistent volume:
+
+```bash
+helm upgrade edger oci://ghcr.io/djalmajr/charts/edger --version <old version> \
+  -n <namespace> -f <values>
+```
+
+Do not go back with `--set image.tag` on the new published chart: its
+`image.digest` wins over the tag, so the pod restarts with the new version.
+`helm rollback` to a revision from before the lock is also safe, because that
+revision has `Recreate` in its own manifest.
+
+With `kubectl apply` of a rendered manifest, go back by applying the whole
+render of the old version. Never use `kubectl rollout undo` or
+`kubectl set image` for that: they keep `RollingUpdate`, and the version without
+the lock would write to the volume next to the leader.
 
 ## Routing: tenant allowlists and A/B splits
 
@@ -415,7 +500,7 @@ plus one staging file per app, each up to that cap (up to 16× a large app's
 quota), in addition to its database, WAL and temporary files. The
 storage driver must honor `fsGroup` so this non-root init container can write
 the volume root. Existing claims must permit that UID to create/chmod these
-directories. Recreate also applies when only managed storage is enabled.
+directories. A release with only managed storage uses `Recreate`.
 Back up the ledger consistently and retain its signer master separately.
 
 `adminUrl` must be a reachable HTTP(S) origin; `userUrl` must be a distinct HTTP
@@ -441,7 +526,8 @@ ceiling when `EDGER_HTTP_DRAIN_MS` is not `0`.
 After aborting the cron supervisor, shutdown waits at most one more second
 and warns if it still has not stopped. This chart sets
 `terminationGracePeriodSeconds: 45` by default, configurable through the value
-of the same name, leaving margin over those default budgets. Increase it when
+of the same name, leaving margin over those default budgets, also with the 5 s
+`preStop` of `updateStrategy: RollingUpdate`. Increase it when
 changing shutdown budgets. This is derived from the code, not tested in a
 cluster. A SIGTERM during the boot has nothing to drain: EdgeR stops a worker
 bundle in progress (up to 3 s), waits up to 30 s for a `release` command in
@@ -537,10 +623,11 @@ it keeps the enabled flag and schedules its floor prewarm when configured.
 
 ## Upgrade notes
 
-With worker persistence enabled, the Deployment uses the `Recreate` strategy
-because the workers PVC is `ReadWriteOnce`: an upgrade terminates the pod and
-starts the new one, so EdgeR is down for a few seconds. The installed workers
-live on the PVC and survive the upgrade.
+With worker persistence enabled, the Deployment uses the `Recreate` strategy by
+default: an upgrade terminates the pod and starts the new one, so EdgeR is down
+meanwhile. `updateStrategy: RollingUpdate` avoids it, under the conditions of
+[Update without downtime](#update-without-downtime). The installed workers live
+on the PVC and survive the upgrade either way.
 
 From this version on, with `userWorkers.persistence.enabled` and
 `runtime.persistCoreWorkerOverlay` (default `true`), the core worker overlay

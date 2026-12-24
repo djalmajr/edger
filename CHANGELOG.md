@@ -10,7 +10,8 @@ All notable changes to EdgeR will be documented here.
   - An instance that may not open an existing lock file stands by, with a `warn` every 60 s, instead of leading.
   - Before it accepts changes, the new leader reads apps, defaults, markers and routing policies again, recycles the processes of the versions that changed and runs the pending releases. A version also changed when a secret it declares was written or removed, or its managed database was bound, while the instance stood by. A `recycle` asked on the old leader is not repeated.
   - `/metrics` has `edger_leader` and `edger_leader_changed_timestamp_seconds`.
-  - An instance alone works as before, also where the lock does not work (a `warn` tells). Earlier versions do not know the lock: **the update to this version must still stop the old instance first**. The chart still uses `Recreate`.
+  - An instance alone works as before, also where the lock does not work (a `warn` tells). Earlier versions do not know the lock: **the update to this version must still stop the old instance first**.
+  - The chart has `updateStrategy`: `Recreate` (default, the same render as before) or `RollingUpdate`, which starts the new pod on standby before it stops the old one, so the apps go on answering. Use it from the second update on, with both pods on the same node for a `ReadWriteOnce` volume; see "Update without downtime" in the chart README. `replicaCount` other than 1 and the HPA are still refused.
 
 - WASM isolates share one process Engine and an eight-module SHA-256 LRU cache, so ephemeral (`ttl: 0`) workers reuse resident compilations while import policy, HTTP grants, secrets, env and guest state remain per execution.
 

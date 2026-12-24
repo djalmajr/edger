@@ -1,9 +1,30 @@
 # Topologia temporariamente single-replica. Os workers instalados ficam no PVC,
 # mas o índice de roteamento é mantido em memória por processo; até existir
 # distribuição/coordenação de workers, o chart rejeita replicaCount diferente
-# de 1 e HPA habilitado para evitar respostas não determinísticas.
+# de 1 e HPA habilitado para evitar respostas não determinísticas. Duas
+# instâncias só convivem durante uma atualização, com updateStrategy:
+# RollingUpdate: a nova sobe em espera e assume quando a antiga sai.
 
 replicaCount: 1
+
+# Como um upgrade troca o pod: Recreate (padrão) ou RollingUpdate.
+#   Recreate       para o pod antigo e só então sobe o novo: há uma parada.
+#   RollingUpdate  sobe o novo, em espera, e só então para o antigo (maxSurge 1,
+#                  maxUnavailable 0): os apps continuam atendendo.
+# Antes de usar RollingUpdate, confira:
+#   - a imagem EM EXECUÇÃO e a nova têm a trava de líder (EDG-115; a versão que
+#     a tem mostra edger_leader em /metrics). A primeira
+#     atualização para uma versão com a trava, e a volta para uma versão sem
+#     ela, usam Recreate: a versão antiga ignora a trava e as duas gravariam;
+#   - com volume ReadWriteOnce, os dois pods precisam caber no mesmo nó;
+#     ReadWriteOncePod não serve;
+#   - o nó tem memória e CPU para os dois pods ao mesmo tempo;
+#   - quem instala apps repete o pedido ao receber 503 EDGER_STANDBY.
+# A atualização que liga RollingUpdate ainda corta algumas visitas: o pod que ela
+# encerra nasceu sem o preStop. Ver "Update without downtime" no README.
+# O chart põe um preStop de 5 s e exige terminationGracePeriodSeconds de pelo
+# menos 5 + 36 s (mais, se httpDrainMs passar de 10000).
+updateStrategy: Recreate
 
 image:
   repository: ghcr.io/djalmajr/edger
@@ -98,8 +119,9 @@ runtime:
 
 # Deve permanecer habilitado em ambientes que recebem workers pela Admin API:
 # o conteúdo sobrevive ao restart enquanto o índice é reconstruído em memória.
-# Com persistência, o Deployment usa Recreate para o PVC RWO nunca ser montado
-# simultaneamente pelo pod antigo e pelo novo.
+# Com persistência e updateStrategy: Recreate, o PVC RWO nunca é montado
+# simultaneamente pelo pod antigo e pelo novo; com RollingUpdate os dois o montam
+# durante a atualização, e só a líder o altera.
 userWorkers:
   persistence:
     enabled: true
@@ -225,7 +247,8 @@ extraEnv: []
 extraEnvFrom: []
 
 # Bloqueado pela validação do chart enquanto a distribuição de workers não
-# coordenar o PVC e o índice em memória entre réplicas.
+# coordenar o PVC e o índice em memória entre réplicas. Duas instâncias só
+# convivem durante uma atualização (updateStrategy: RollingUpdate).
 hpa:
   enabled: false
   minReplicas: 1
@@ -247,6 +270,8 @@ bundle:
   timeoutMs: ""
   memoryMb: ""
 
+# Must cover the shutdown budgets: 36 s by default, plus the 5 s preStop with
+# updateStrategy: RollingUpdate (the render refuses less than the sum there).
 terminationGracePeriodSeconds: 45
 
 # External SQLD only; keys must already exist and signer must differ from vault.

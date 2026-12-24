@@ -165,11 +165,21 @@ questions:
 
   - variable: replicaCount
     label: Replica Count
-    description: Fixed at one replica while worker packages live on a PVC and the routing index remains process-local.
+    description: Fixed at one replica while worker packages live on a PVC and the routing index remains process-local. Two instances run together only during an update with RollingUpdate.
     type: int
     default: 1
     min: 1
     max: 1
+    group: Scaling
+
+  - variable: updateStrategy
+    label: Update Strategy
+    description: Recreate stops the old pod first (short downtime). RollingUpdate starts the new pod on standby first; the running and the new version must both have the leader lock, and a ReadWriteOnce volume needs both pods on the same node.
+    type: enum
+    default: Recreate
+    options:
+      - Recreate
+      - RollingUpdate
     group: Scaling
 
   - variable: tenantRouting.enabled

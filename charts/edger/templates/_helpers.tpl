@@ -110,10 +110,45 @@ bytes, base64 or raw) never enters the ConfigMap, release values or logs.
 {{- end }}
 
 {{/*
+"true" when an update starts the new pod before it stops the old one. A missing
+value (an upgrade with --reuse-values from an older chart) is the default.
+*/}}
+{{- define "edger.rollingUpdate" -}}
+{{- eq (toString (default "Recreate" .Values.updateStrategy)) "RollingUpdate" -}}
+{{- end }}
+
+{{/*
+Seconds between the end of a pod in the Service and its signal.
+*/}}
+{{- define "edger.preStopSeconds" -}}5{{- end }}
+
+{{/*
 Workers are persisted on one PVC while the routing index remains process-local.
-Multiple replicas are therefore unsafe until worker distribution is coordinated.
+Two instances work together only while one replaces the other (one leads); two
+permanent replicas remain unsafe until worker distribution is coordinated.
 */}}
 {{- define "edger.validate" -}}
+{{- $updateStrategy := toString (default "Recreate" .Values.updateStrategy) -}}
+{{- if not (has $updateStrategy (list "Recreate" "RollingUpdate")) -}}
+{{- fail (printf "updateStrategy deve ser Recreate ou RollingUpdate; recebido: %q" $updateStrategy) -}}
+{{- end -}}
+{{- if eq $updateStrategy "RollingUpdate" -}}
+{{- if and .Values.managedDatabase.enabled (not .Values.userWorkers.persistence.enabled) -}}
+{{- fail "updateStrategy=RollingUpdate com managedDatabase.enabled exige userWorkers.persistence.enabled: a trava da líder fica no volume dos workers, e sem ele as duas instâncias alterariam o mesmo ledger" -}}
+{{- end -}}
+{{- if contains "EDGER_HTTP_DRAIN_MS" (toYaml .Values.extraEnv) -}}
+{{- fail "com updateStrategy=RollingUpdate, use httpDrainMs em vez de EDGER_HTTP_DRAIN_MS em extraEnv: o prazo entra na conta de terminationGracePeriodSeconds" -}}
+{{- end -}}
+{{- if and (kindIs "string" .Values.httpDrainMs) (not (regexMatch "^(0|[1-9][0-9]*)?$" .Values.httpDrainMs)) -}}
+{{- fail (printf "httpDrainMs deve ser um inteiro em milissegundos com updateStrategy=RollingUpdate; recebido: %q" .Values.httpDrainMs) -}}
+{{- end -}}
+{{- /* Teto da saída do binário: drenagem HTTP (10 s por padrão) + 26 s de cron, pool e bundle. */ -}}
+{{- $drain := max 10 (div (add (int64 .Values.httpDrainMs) 999) 1000) -}}
+{{- $needed := add (int (include "edger.preStopSeconds" .)) $drain 26 -}}
+{{- if lt (int64 .Values.terminationGracePeriodSeconds) $needed -}}
+{{- fail (printf "terminationGracePeriodSeconds deve ser pelo menos %d com updateStrategy=RollingUpdate (preStop de %s s + drenagem HTTP de %d s + 26 s de encerramento); recebido: %v" $needed (include "edger.preStopSeconds" .) $drain .Values.terminationGracePeriodSeconds) -}}
+{{- end -}}
+{{- end -}}
 {{- if .Values.managedDatabase.enabled -}}
 {{- if not .Values.appSecrets.enabled -}}
 {{- fail "managedDatabase requires appSecrets.enabled=true" -}}
@@ -141,10 +176,10 @@ Multiple replicas are therefore unsafe until worker distribution is coordinated.
 {{- fail "consoleAuth.rootPasswordSecret.key é obrigatório quando consoleAuth.rootPasswordSecret.name está configurado" -}}
 {{- end -}}
 {{- if ne (int .Values.replicaCount) 1 -}}
-{{- fail "replicaCount deve ser 1: os workers ficam no PVC, mas o índice de roteamento é mantido em memória por processo; múltiplas réplicas são não determinísticas até existir distribuição/coordenação de workers" -}}
+{{- fail "replicaCount deve ser 1: os workers ficam no PVC, mas o índice de roteamento é mantido em memória por processo; múltiplas réplicas são não determinísticas até existir distribuição/coordenação de workers. Duas instâncias só convivem durante uma atualização, com updateStrategy=RollingUpdate" -}}
 {{- end -}}
 {{- if .Values.hpa.enabled -}}
-{{- fail "hpa.enabled deve ser false: o autoscaling criaria múltiplas réplicas com índices de workers independentes; habilite HPA somente após implementar distribuição/coordenação de workers" -}}
+{{- fail "hpa.enabled deve ser false: o autoscaling criaria múltiplas réplicas com índices de workers independentes; habilite HPA somente após implementar distribuição/coordenação de workers. Duas instâncias só convivem durante uma atualização, com updateStrategy=RollingUpdate" -}}
 {{- end -}}
 {{- if .Values.appSecrets.enabled -}}
 {{- if not .Values.appSecrets.keySecret.name -}}
