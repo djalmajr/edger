@@ -425,6 +425,20 @@ questions:
     default: ""
     group: Runtime
 
+  - variable: bundle.timeoutMs
+    label: Worker Bundle Time Limit (ms)
+    description: Time limit of one worker bundle; empty retains the binary default (120000).
+    type: string
+    default: ""
+    group: Runtime
+
+  - variable: bundle.memoryMb
+    label: Worker Bundle Memory Limit (MB)
+    description: Memory limit of the bundler processes; empty retains the binary default (2048, or half of the Pod memory limit when that is less).
+    type: string
+    default: ""
+    group: Runtime
+
   - variable: terminationGracePeriodSeconds
     label: Pod Termination Grace (s)
     description: Allow shutdown budgets to complete before SIGKILL.

@@ -84,3 +84,29 @@ the worker directory; write and run denied; network per `allowNet` /
 - `export default fetchFn`
 - `export default { routes }` — Bun.serve-style route table: exact match >
   `:param` > `*` wildcard, per-method maps, `fetch` fallback
+
+### When EdgeR bundles the server
+
+EdgeR runs `deno bundle` before the first process of a version when **either**
+is true:
+
+- the entrypoint has a relative import (`./x.ts`, `../x.js`), static or dynamic;
+- the root of the package has another source file (`.js`, `.mjs`, `.cjs`,
+  `.jsx`, `.ts`, `.mts`, `.cts`, `.tsx`) besides the entrypoint.
+
+It does **not** bundle a single-file server, whose only imports are `npm:`,
+`jsr:`, `node:` or `https:`, nor fullstack apps with the `fresh` or `sveltekit`
+adapter, nor static SPAs and WASM.
+
+Bundling is limited: one app at a time in the whole EdgeR, 120 s and 2 GB of
+memory (or half of the container memory, when that is less) by default. An app
+with about 20 MB of output already needs about 1.3 GB. **For a large server,
+bundle it in your own build** and deploy the single file:
+
+```bash
+deno bundle --platform deno --packages bundle --output dist/index.js src/main.ts
+```
+
+Put `index.js` and `manifest.yaml` at the root of the zip, with no other source
+file next to them (assets in a subdirectory are fine), and leave no relative
+import in the file. EdgeR then starts it directly.

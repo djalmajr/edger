@@ -552,6 +552,37 @@ Take a consistent backup of `api-keys.db` before the upgrade — the state
 export above already ships a consistent copy (`VACUUM INTO`) — and a raw
 file copy is only consistent while EdgeR is stopped.
 
+## Worker bundle limits
+
+EdgeR runs `deno bundle` for a Deno app that is not a single file, once per
+version (again when a file of the version or the image's Deno version changes).
+The bundler runs in the same Pod as every app, so it is limited:
+
+- **One at a time** in the whole process. The others wait for at most their
+  worker `timeout` and then fail with `DENO_BUNDLE_BUSY`. A version that is
+  already bundled does not wait.
+- **Time:** `bundle.timeoutMs` (`EDGER_BUNDLE_TIMEOUT_MS`, default `120000`)
+  for all the steps of one bundle. Above it: `DENO_BUNDLE_TIMEOUT`.
+- **Memory:** `bundle.memoryMb` (`EDGER_BUNDLE_MEMORY_MB`, default `2048`, or
+  half of the container memory limit when that is less) for the resident memory
+  of the bundler processes together, checked every 20 ms. Above it:
+  `DENO_BUNDLE_MEMORY`. A bundler that allocates fast can pass the limit for a
+  moment, so keep a margin.
+
+At a limit, the bundler and the processes it started are killed. Only that app
+fails; its next request tries again, and nothing retries on its own. The `warn`
+in the log names the app and the limit. An invalid value or zero logs a `warn`
+and keeps the default.
+
+Measured on x86_64 with Deno 2.9.8: an app whose output has 20 MB needs 1.25 to
+1.30 GB, and one of 40 MB needs 1.6 to 1.8 GB. **Size the Pod for it:**
+`resources.limits.memory` has to hold EdgeR, the running apps and one bundle.
+With the default limit of 512Mi, a bundle gets 256 MB, which is enough for small
+apps only.
+
+The simple way out is to deploy the server already bundled in a single file:
+EdgeR then runs it as it is, and these limits do not apply.
+
 ## Access and validation
 
 Without an Ingress, forward the service from a machine with cluster access:

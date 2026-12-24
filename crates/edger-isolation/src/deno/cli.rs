@@ -13,7 +13,7 @@ use edger_core::{
 use serde::{Deserialize, Serialize};
 
 use crate::deno_bundle::{
-    default_deno_executable, entry_needs_bundle, DenoCliBundler, ModuleBundler,
+    default_deno_executable, entry_needs_bundle, BundleCancel, DenoCliBundler,
 };
 
 const RESPONSE_PREFIX: &str = "__EDGER_RESPONSE__";
@@ -21,6 +21,8 @@ const RESPONSE_PREFIX: &str = "__EDGER_RESPONSE__";
 #[derive(Debug, Clone)]
 pub struct DenoCliRunner {
     executable: String,
+    /// Stops a bundle in progress when the request goes away (EDG-108).
+    cancel: BundleCancel,
 }
 
 #[derive(Debug, Serialize)]
@@ -52,6 +54,7 @@ impl Default for DenoCliRunner {
     fn default() -> Self {
         Self {
             executable: default_deno_executable(),
+            cancel: BundleCancel::default(),
         }
     }
 }
@@ -60,7 +63,13 @@ impl DenoCliRunner {
     pub fn new(executable: impl Into<String>) -> Self {
         Self {
             executable: executable.into(),
+            cancel: BundleCancel::default(),
         }
+    }
+
+    pub(super) fn with_cancel(mut self, cancel: BundleCancel) -> Self {
+        self.cancel = cancel;
+        self
     }
 
     pub fn execute_fetch(
@@ -90,16 +99,21 @@ impl DenoCliRunner {
             .fullstack
             .as_ref()
             .is_some_and(|fullstack| matches!(fullstack.adapter.as_str(), "fresh" | "sveltekit"));
-        let (entry_url, bundle_dir) = if !preserve_entrypoint_path
-            && entry_needs_bundle(&worker_dir, &entrypoint)?
-        {
-            let bundle_dir = create_bundle_dir(&worker_dir)?;
-            let bundler = DenoCliBundler::new(self.executable.clone());
-            let bundle = bundler.bundle_entrypoint(&worker_dir, &entrypoint, bundle_dir.path())?;
-            (path_to_file_url(Path::new(&bundle.path))?, Some(bundle_dir))
-        } else {
-            (path_to_file_url(&entrypoint)?, None)
-        };
+        let (entry_url, bundle_dir) =
+            if !preserve_entrypoint_path && entry_needs_bundle(&worker_dir, &entrypoint)? {
+                let bundle_dir = create_bundle_dir(&worker_dir)?;
+                let bundler = DenoCliBundler::new(self.executable.clone());
+                let bundle = bundler.bundle_entrypoint_within(
+                    &worker_dir,
+                    &entrypoint,
+                    bundle_dir.path(),
+                    Duration::from_millis(config.timeout_ms),
+                    self.cancel.clone(),
+                )?;
+                (path_to_file_url(Path::new(&bundle.path))?, Some(bundle_dir))
+            } else {
+                (path_to_file_url(&entrypoint)?, None)
+            };
         let input = BridgeRequest {
             body: req.body.map(|body| body.to_vec()),
             headers: req.headers,

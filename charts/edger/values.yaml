@@ -238,6 +238,15 @@ sse:
   maxConnectionsPerApp: ""
   heartbeatMs: ""
 httpDrainMs: ""
+
+# Limits of a worker bundle (`deno bundle`, one at a time in the process).
+# Empty keeps the binary default: 120000 ms, and 2048 MB or half of
+# resources.limits.memory, whichever is less. Zero is not accepted. The Pod
+# needs memoryMb free on top of what EdgeR and the apps already use.
+bundle:
+  timeoutMs: ""
+  memoryMb: ""
+
 terminationGracePeriodSeconds: 45
 
 # External SQLD only; keys must already exist and signer must differ from vault.

@@ -4,6 +4,14 @@ All notable changes to EdgeR will be documented here.
 
 ## [Unreleased]
 
+- Bundling a worker can no longer take EdgeR and the other apps down (EDG-108):
+  - Only one bundle runs at a time in the whole process. The others wait for at most their worker `timeout` and then fail with `DENO_BUNDLE_BUSY`. A version that is already bundled does not wait.
+  - Each bundle has a time limit, `EDGER_BUNDLE_TIMEOUT_MS` (chart `bundle.timeoutMs`, default `120000`), and a memory limit for the bundler processes together, `EDGER_BUNDLE_MEMORY_MB` (chart `bundle.memoryMb`, default `2048`, or half of the container memory limit when that is less; Linux only). At a limit, the bundler and its children are killed and the app fails with `DENO_BUNDLE_TIMEOUT` or `DENO_BUNDLE_MEMORY`. The next request tries again.
+  - The shutdown stops the bundle in progress instead of waiting for it. SIGTERM or SIGINT during the boot now also stops it and ends the process, with exit code 143 or 130.
+  - A request cancelled during a bundle that then failed no longer leaves the version answering `DENO_BUNDLE_WAIT_TIMEOUT` until a restart.
+  - A long bundler output in an error message is cut to its first and last 32 KiB.
+  - To avoid bundling a large server in EdgeR, deploy it already bundled in a single file.
+
 - WASM isolates share one process Engine and an eight-module SHA-256 LRU cache, so ephemeral (`ttl: 0`) workers reuse resident compilations while import policy, HTTP grants, secrets, env and guest state remain per execution.
 
 - Managed database backups use HTTP/1.0 with a bounded lexical completion check and aggregate SQLD fragments into byte-bounded 1 MiB messages and use `max(256 MiB, 4 × app quota)` from the ledger; size and deadline failures return static `SQLD_BACKUP_TOO_LARGE` (507) and `SQLD_BACKUP_TIMEOUT` (504). Failures before publication preserve prior copies; a deadline observed after successful `finish()` can return timeout after publishing the complete copy and running retention. Existing cancellation, deadlines, atomic publication and retention remain.
