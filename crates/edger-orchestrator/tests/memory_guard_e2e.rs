@@ -201,7 +201,10 @@ fn assert_memory_error(answer: &(u16, String), limit_mb: u32) {
         message.contains(&format!("its limit is {limit_mb} MB")),
         "{message}"
     );
-    assert!(message.contains("memoryMb"), "{message}");
+    assert_eq!(
+        message.contains("memoryMb"),
+        !message.contains("the server")
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -305,6 +308,23 @@ async fn a_response_already_streaming_is_cut_as_before() {
     assert_eq!(lab.events().await.len(), 1);
     drop(lab.guard);
     drop(lab.server);
+}
+
+/// Killed three times while it loads, for the memory of the container: the
+/// circuit breaker is for apps that fail by themselves.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_container_does_not_open_the_circuit_breaker_of_an_app() {
+    let source = format!("await new Promise((resolve) => setTimeout(resolve, 400));\n{NEIGHBOR}");
+    let lab = Lab::new(|root| app(root, "loading", 512, &source));
+    let cgroup = lab.root.path().join("cgroup");
+    fs::write(cgroup.join("memory.current"), (905 * MIB).to_string()).unwrap();
+    for _ in 0..5 {
+        let answer = lab.get("/loading").await;
+        assert_memory_error(&answer, 512);
+    }
+    fs::write(cgroup.join("memory.current"), (100 * MIB).to_string()).unwrap();
+    let answer = lab.get("/loading").await;
+    assert_eq!(answer.0, 200, "there is room again: {answer:?}");
 }
 
 struct Edger(Child);

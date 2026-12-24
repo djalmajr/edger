@@ -8,6 +8,7 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -113,7 +114,7 @@ impl Lab {
     /// Fill the container, and make room again as soon as one app falls.
     async fn pressure(&self) {
         let before = self.killed().len();
-        self.container_uses(self.limit_mb * MIB / 100 * 95);
+        self.container_uses(self.limit_mb * MIB / 1000 * 905);
         self.until_killed(before + 1).await;
         self.container_uses(self.limit_mb * MIB / 2);
         settle().await;
@@ -126,6 +127,17 @@ struct App {
 }
 
 impl App {
+    fn isolate_with_version(&self, lab: &Lab, version: &str) -> DenoProcessIsolate {
+        DenoProcessIsolate::new()
+            .with_per_worker_deno_cache_root(lab.root.path().join("deno-cache"))
+            .with_memory_guard(
+                Arc::clone(&lab.guard),
+                "slow",
+                version,
+                Some("@shop".into()),
+            )
+    }
+
     async fn call(&mut self, method: &str, uri: &str) -> Result<String, IsolationError> {
         let request = SerializedRequest {
             method: method.into(),
@@ -250,7 +262,7 @@ async fn a_process_killed_between_requests_is_replaced_without_an_error() {
     let lab = Lab::new(1000, 100);
     let mut app = lab.app("idle", 256);
     let first = app.hold(1).await;
-    lab.container_uses(950 * MIB);
+    lab.container_uses(905 * MIB);
     lab.until_killed(1).await;
     lab.container_uses(100 * MIB);
     assert!(!app.isolate.has_live_process());
@@ -335,18 +347,18 @@ async fn a_full_container_costs_one_process_the_closest_to_its_own_limit() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_in_progress_gets_the_reason_of_the_container() {
     let _serial = SERIAL.lock().await;
-    let lab = Lab::new(1000, 950);
+    let lab = Lab::new(1000, 905);
     let mut app = lab.app_with(
         "busy",
         256,
         "Deno.serve(async () => { await new Promise((r) => setTimeout(r, 60000)); return new Response('late'); });",
     );
     let error = app.call("GET", "/").await.unwrap_err();
-    assert_eq!(error.code, "WORKER_MEMORY_LIMIT", "{error}");
-    assert!(
-        error.message.contains("server was running out of memory"),
-        "{error}"
-    );
+    assert_eq!(error.code, "WORKER_MEMORY_LIMIT_CONTAINER", "{error}");
+    for part in ["server was running out of memory", "can be repeated", "log"] {
+        assert!(error.message.contains(part), "{part}: {error}");
+    }
+    assert!(!error.message.contains("memoryMb"), "{error}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -369,7 +381,7 @@ async fn ninety_percent_the_disk_cache_and_an_empty_server_kill_nothing() {
     assert!(lab.killed().is_empty());
     assert_eq!(app.pid().await, pid);
     // The control: without the cache, the same number kills.
-    lab.cgroup("memory.stat", "inactive_file 0");
+    lab.cgroup("memory.stat", format!("inactive_file {}", 85 * MIB));
     lab.until_killed(1).await;
 }
 
@@ -411,6 +423,123 @@ async fn a_neighbor_that_only_came_back_is_not_blamed_again() {
     assert_eq!(neighbor.pid().await, back);
 }
 
+static NO_ROOM: AtomicUsize = AtomicUsize::new(0);
+
+/// Counts the warnings that say that nothing was stopped.
+struct CountsNoRoom;
+
+impl tracing::field::Visit for CountsNoRoom {
+    fn record_debug(&mut self, _: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if format!("{value:?}").contains("none is stopped") {
+            NO_ROOM.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+impl tracing::Subscriber for CountsNoRoom {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        event.record(&mut CountsNoRoom);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+fn resident_mb(pid: &str) -> u64 {
+    let text = fs::read_to_string(format!("/proc/{pid}/statm")).unwrap_or_default();
+    let pages = text
+        .split(' ')
+        .nth(1)
+        .and_then(|pages| pages.parse::<u64>().ok());
+    pages.unwrap_or(0) * 4096 / MIB
+}
+
+/// `busy` never grows, but it uses more than a new process may. `slow` has two
+/// versions and leaks 2 MB at a time. The usage of the container follows them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_leak_does_not_cost_a_steady_neighbor_more_than_one_fall() {
+    let _serial = SERIAL.lock().await;
+    let lab = Lab::new(1000, 100);
+    let loaded = format!(
+        "for (let i = 0; i < 200; i++) held.push(new Uint8Array(1 << 20).fill(1));\n{}",
+        APP.replace("const held = [];", "")
+    );
+    let mut busy = lab.app_with("busy", 400, &format!("const held = [];\n{loaded}"));
+    let mut slow = [lab.app("slow", 3000), lab.app("slow", 3000)];
+    slow[1].isolate = slow[1].isolate_with_version(&lab, "2.0.0");
+    let mut pids = [
+        busy.pid().await,
+        slow[0].hold(60).await,
+        slow[1].hold(40).await,
+    ];
+    let base = 890 - pids.iter().map(|pid| resident_mb(pid)).sum::<u64>();
+    for step in 0..150 {
+        // A normal recycle of one of the versions, in the middle of it.
+        if step == 50 {
+            slow[0].isolate.terminate().await.unwrap();
+        }
+        // The leak does not stop at its first fall.
+        if let Ok(pid) = slow[step % 2].call("GET", "/?mb=2").await {
+            pids[1 + step % 2] = pid;
+        }
+        // Constant traffic to the neighbor.
+        if let Ok(pid) = busy.call("GET", "/").await {
+            pids[0] = pid;
+        }
+        let apps: u64 = pids.iter().map(|pid| resident_mb(pid)).sum();
+        lab.container_uses((base + apps) * MIB);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    let killed = lab.killed();
+    let falls = |name: &str| killed.iter().filter(|killed| *killed == name).count();
+    assert_eq!(
+        killed.first().map(String::as_str),
+        Some("busy"),
+        "{killed:?}"
+    );
+    assert_eq!(falls("busy"), 1, "{killed:?}");
+    assert!(falls("slow") >= 1, "{killed:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn memory_that_no_app_holds_costs_no_app() {
+    let _serial = SERIAL.lock().await;
+    let _ = tracing::subscriber::set_global_default(CountsNoRoom);
+    NO_ROOM.store(0, Ordering::SeqCst);
+    let lab = Lab::new(6000, 5500);
+    let mut app = lab.app("tiny", 512);
+    let pid = app.pid().await;
+    for _ in 0..20 {
+        assert_eq!(app.call("GET", "/").await.unwrap(), pid);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(lab.killed().is_empty());
+    assert_eq!(
+        NO_ROOM.load(Ordering::SeqCst),
+        1,
+        "one warning, not one a look"
+    );
+    lab.container_uses(1000 * MIB);
+    settle().await;
+    lab.container_uses(5500 * MIB);
+    settle().await;
+    assert_eq!(
+        NO_ROOM.load(Ordering::SeqCst),
+        2,
+        "one more, it is another time"
+    );
+    // The control: an app that does make room falls, maybe in this request.
+    let _ = app.call("GET", "/?mb=150").await;
+    lab.until_killed(1).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_running_bundle_falls_before_any_app() {
     let _serial = SERIAL.lock().await;
@@ -433,6 +562,15 @@ async fn the_running_bundle_falls_before_any_app() {
     let bundling = tokio::spawn(resolve_bundle(deno, dir));
     eventually("the bundler runs", || marker.exists()).await;
 
+    let score = |pid: &str| -> i32 {
+        let text = fs::read_to_string(format!("/proc/{pid}/oom_score_adj")).unwrap();
+        text.trim().parse().unwrap()
+    };
+    let (score, own_score) = (
+        score(fs::read_to_string(&marker).unwrap().trim()),
+        score("self"),
+    );
+
     lab.container_uses(950 * MIB);
     let error = match tokio::time::timeout(Duration::from_secs(10), bundling).await {
         Ok(result) => result.unwrap().unwrap_err(),
@@ -445,6 +583,7 @@ async fn the_running_bundle_falls_before_any_app() {
     let bundler = fs::read_to_string(&marker).unwrap();
     assert!(!Path::new("/proc").join(bundler.trim()).exists());
     assert!(lab.killed().is_empty(), "no app paid for it");
+    assert_eq!(score, own_score + 500, "the kernel chooses it before EdgeR");
     assert_eq!(app.pid().await, pid);
     // The control: with no bundle, an app falls.
     lab.pressure().await;

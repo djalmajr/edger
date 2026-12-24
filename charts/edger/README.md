@@ -600,23 +600,27 @@ An app that uses too much memory falls alone, on Linux:
   to be released and looks again. The disk cache, which the kernel frees by
   itself, does not count. A bundle in progress is stopped first
   (`DENO_BUNDLE_MEMORY`). Then comes the process closest to its own `memoryMb`.
-  If the memory fills again within an hour, the app that grew the most since
-  then falls instead, so that an app cannot make EdgeR stop its neighbors over
-  and over. Without a memory limit in the Pod this check is off.
+  For an hour after that, EdgeR compares each app with what it used at that
+  first stop: the one that grew falls, and an app that only came back to its
+  size is left alone, even when the other one leaks slowly. When stopping every
+  app would not make room, because something else holds the memory, none is
+  stopped and the log has a `warn`. Without a memory limit in the Pod this check
+  is off.
 
 A request in progress on that process gets a 500 with `WORKER_MEMORY_LIMIT`,
 which says how much the app used and its limit; a response that was already
 streaming is cut. The next request starts another process. The `warn` in the log
 and the `worker.memory_limit` event name the app, the version, the usage, the
-limit and the cause: `worker` (its own limit) or `container`.
+limit and the cause: `worker` (its own limit) or `container`. Only the first one
+counts as a failure of the app in the circuit breaker.
 
 The sum of `memoryMb` may be larger than the Pod's limit, but `container` events
 mean that the apps do not fit: raise `resources.limits.memory` or reduce them.
 WebAssembly apps run inside the EdgeR process: their memory counts for the
 container, and stopping a Deno process is the only thing EdgeR can do about it.
 
-App processes also start with a higher `oom_score_adj` than EdgeR, so the kernel
-chooses them first if the memory ends before EdgeR acts. This does not help in a
+App processes and the bundler also start with a higher `oom_score_adj` than
+EdgeR, so the kernel chooses them first if the memory ends before EdgeR acts. This does not help in a
 Pod of the BestEffort class, where EdgeR already has the maximum value, nor
 where the kubelet makes the kernel kill the whole container at once
 (`memory.oom.group`).

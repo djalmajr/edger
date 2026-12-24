@@ -1715,7 +1715,13 @@ fn worker_error_to_core(err: WorkerError) -> CoreError {
         WorkerError::WorkerQueueFull => CoreError::new("WORKER_QUEUE_FULL", err.to_string()),
         WorkerError::WorkerQueueTimeout => CoreError::new("WORKER_QUEUE_TIMEOUT", err.to_string()),
         WorkerError::CircuitOpen { .. } => CoreError::new("WORKER_CIRCUIT_OPEN", err.to_string()),
-        WorkerError::Isolation(err) if err.code == edger_isolation::MEMORY_LIMIT_CODE => {
+        WorkerError::Isolation(err)
+            if [
+                edger_isolation::MEMORY_LIMIT_CODE,
+                edger_isolation::CONTAINER_MEMORY_CODE,
+            ]
+            .contains(&err.code.as_str()) =>
+        {
             CoreError::new(edger_isolation::MEMORY_LIMIT_CODE, err.message)
         }
         _ => CoreError::new("WORKER_ERROR", err.to_string()),

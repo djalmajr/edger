@@ -14,11 +14,12 @@ All notable changes to EdgeR will be documented here.
   - To avoid bundling a large server in EdgeR, deploy it already bundled in a single file.
 
 - An app that fills the memory falls alone, instead of taking EdgeR and the other apps down (EDG-111, Linux only):
-  - Close to the memory limit of the container (above 90%, without the disk cache), EdgeR stops one app process at a time until there is room: a bundle in progress first, then the process closest to its own `memoryMb`. An app that fills the memory again is the one that falls, not its neighbors. Without a container limit this is off.
+  - Close to the memory limit of the container (above 90%, without the disk cache), EdgeR stops one app process at a time until there is room: a bundle in progress first, then the process closest to its own `memoryMb`. For an hour, the app that grew since the first stop is the one that falls, also with a slow leak; an app that only came back to its size is left alone. When stopping every app would not make room, none is stopped and the log has a `warn`. Without a container limit this is off.
   - The `memoryMb` of each process is checked every 50 ms (it was 500 ms) and from the start of the process, so a module that leaks while it loads is stopped too.
   - A request whose process was stopped for its memory answers 500 with the code `WORKER_MEMORY_LIMIT`, the usage and the limit. It was `WORKER_ERROR` with a transport error, and a `GET` was run a second time. A process stopped between two requests is replaced without an error.
   - New operational event `worker.memory_limit`, with the cause `worker` or `container`, and a `warn` in the log.
-  - App processes start with a higher `oom_score_adj` than EdgeR.
+  - A stop for the memory of the container does not count in the circuit breaker of the app; one for its own `memoryMb` does.
+  - App processes and the bundler start with a higher `oom_score_adj` than EdgeR.
 
 - WASM isolates share one process Engine and an eight-module SHA-256 LRU cache, so ephemeral (`ttl: 0`) workers reuse resident compilations while import policy, HTTP grants, secrets, env and guest state remain per execution.
 

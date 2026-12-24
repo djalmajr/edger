@@ -1527,18 +1527,27 @@ voltar antes de olhar de novo. A ordem é:
 
 . o empacotamento em andamento (`DENO_BUNDLE_MEMORY`);
 . o processo mais perto do próprio `memoryMb`;
-. se a memória encher de novo em até uma hora, o app que mais cresceu desde a
-  última queda. Se nenhum cresceu 5% do container, o maior processo. Assim, um
-  app com `memoryMb` alto não derruba os vizinhos em ciclo.
+. por uma hora a partir dessa primeira queda, o app que mais cresceu desde ela.
 
-Sem limite de memória no container, essa parte fica desligada.
+Nessa hora, a comparação é por app, não por processo ou versão, e a referência
+não muda: um vazamento lento se acumula, e reciclar ou trocar a versão não o
+esconde. Um app que só voltou ao tamanho que tinha antes de cair não cai de novo
+enquanto outro cresce. Ele volta a contar quando passa desse tamanho em 5% do
+container. Se ninguém novo cresceu, cai quem já tinha caído por crescer e
+continuou subindo; se nem isso houver, um app
+que ainda não caiu nessa hora.
+
+Se parar todos os apps não abriria espaço, porque outra coisa ocupa a memória, o
+EdgeR não para nenhum e registra um `warn`. Sem limite de memória no container,
+essa parte fica desligada.
 
 A requisição em andamento responde 500 com `WORKER_MEMORY_LIMIT`, o uso e o
 limite, e não é repetida. Uma resposta que já estava em stream é cortada. A
 requisição seguinte sobe outro processo. O `warn` no log e o evento
-`worker.memory_limit` trazem o app, a versão, o uso, o limite e a causa.
+`worker.memory_limit` trazem o app, a versão, o uso, o limite e a causa. Só a
+causa `worker` conta como falha do app no circuit breaker.
 
-Os processos de app também nascem com `oom_score_adj` maior que o do `edger`:
+Os processos de app e o empacotador nascem com `oom_score_adj` maior que o do `edger`:
 se a memória acabar antes, o kernel os escolhe primeiro.
 
 O WASM roda dentro do processo `edger`. A memória dele conta para o container,

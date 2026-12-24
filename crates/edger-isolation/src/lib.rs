@@ -20,6 +20,8 @@ pub mod limits;
 #[cfg(feature = "multiproc")]
 pub mod memory_guard;
 pub mod mock;
+#[cfg(any(feature = "deno", feature = "multiproc"))]
+mod oom;
 pub mod precompress;
 pub mod static_spa;
 pub mod wire;
@@ -47,7 +49,7 @@ pub mod wasm;
 pub use backend::{create_isolate, IsolationBackend};
 #[cfg(feature = "multiproc")]
 pub use deno_sandbox_policy::deno_cache_protection_roots;
-pub use error::IsolationBackendError;
+pub use error::{IsolationBackendError, CONTAINER_MEMORY_CODE, MEMORY_LIMIT_CODE};
 pub use fullstack::{
     dispatch_fullstack_buffered, dispatch_fullstack_stream, prepare_fullstack_request,
     try_serve_fullstack_asset,
@@ -69,7 +71,7 @@ pub use egress::{
 pub use guard_env::{is_reserved_guard_env, EGRESS_HOST_ENV, EGRESS_SOCKET_ENV};
 
 #[cfg(feature = "multiproc")]
-pub use memory_guard::{MemoryGuard, MemoryKill, MemoryKillCause, MEMORY_LIMIT_CODE};
+pub use memory_guard::{MemoryGuard, MemoryKill, MemoryKillCause};
 #[cfg(feature = "multiproc")]
 pub use multiproc::{
     AbandonDrain, ConsoleLogContext, ConsoleLogRecord, ConsoleLogSender, ConsoleStream,

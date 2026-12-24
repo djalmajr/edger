@@ -596,7 +596,7 @@ async fn main() -> anyhow::Result<()> {
         app_secrets,
         Arc::new(egress_guard),
         managed,
-        start_memory_guard(&server),
+        start_memory_guard(&server, ContainerMemory::default()),
     );
     // Only the multiproc backend wires the detach pipeline into the isolates
     // (and therefore feeds the shared budget's counters). With the legacy
@@ -883,9 +883,9 @@ fn reserved_hosts_from_env() -> anyhow::Result<ReservedHosts> {
 
 /// (EDG-111) Without a memory limit in the container only the limit of each
 /// app (`memoryMb`) applies.
-fn start_memory_guard(server: &ServerState) -> Arc<MemoryGuard> {
+fn start_memory_guard(server: &ServerState, container: ContainerMemory) -> Arc<MemoryGuard> {
     let events = server.operational_events();
-    let guard = MemoryGuard::new(ContainerMemory::default(), move |kill| {
+    let guard = MemoryGuard::new(container, move |kill| {
         events.record_memory_kill(kill);
     });
     match guard.start() {
@@ -1207,6 +1207,50 @@ fn wire_console_open_mode(
 mod tests {
     use super::*;
     use std::sync::{Mutex, OnceLock};
+
+    /// EDG-111: what the binary starts really watches the container and reports
+    /// to the events of the server.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_memory_guard_of_the_binary_watches_the_container() {
+        use edger_core::Isolate;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mb = |mb: u64| (mb * 1024 * 1024).to_string();
+        std::fs::write(dir.path().join("memory.max"), mb(1000)).unwrap();
+        std::fs::write(dir.path().join("memory.current"), mb(905)).unwrap();
+        std::fs::write(dir.path().join("memory.stat"), "").unwrap();
+        std::fs::write(
+            dir.path().join("index.ts"),
+            "Deno.serve(() => new Response('ok'));",
+        )
+        .unwrap();
+        let server = ServerState::new_unready();
+        let guard = start_memory_guard(&server, ContainerMemory::at(dir.path()));
+        let mut config = edger_core::parse_worker_config(&edger_core::WorkerManifest::default());
+        config.worker_dir = Some(dir.path().to_path_buf());
+        let mut app = DenoProcessIsolate::new()
+            .with_per_worker_deno_cache_root(dir.path().join("deno-cache"))
+            .with_memory_guard(guard, "app", "1.0.0", None);
+        // It may fall while it still loads.
+        let _ = app.prepare(&config).await;
+
+        let events = server.operational_events();
+        let killed = || {
+            let page = events.query(Default::default());
+            page.events.iter().any(|event| {
+                event.kind == "worker.memory_limit" && event.outcome.as_deref() == Some("container")
+            })
+        };
+        let started = std::time::Instant::now();
+        while !killed() {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "nobody watches the container"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
 
     fn env_lock() -> &'static Mutex<()> {
         static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
