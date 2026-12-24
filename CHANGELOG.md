@@ -11,6 +11,7 @@ All notable changes to EdgeR will be documented here.
 - **An API key restricted to some apps no longer brings a new host** (EDG-103). An app keeps the hosts it already owns, so a new version with the same `hosts:` installs as before. For a host the app does not own yet, the key needs `workers: ["*"]` or the new optional `hosts` list, with exact hosts, `*.example.com` (subdomains only) or `*`; an empty list allows no new host. Otherwise install (staged, force and MCP too) and files upload answer `403 HOST_NOT_ALLOWED` before anything is written, and a files delete answers that code for each path it keeps. Console users and OIDC follow their `workers`; root is not affected.
   - **To do after the update:** give a deploy key that brings new domains a `hosts` list. The list is set when the key is created, over the API, MCP or the console, and nobody grants more hosts than it may claim.
   - Existing keys keep working without a change. The `hosts` column is added to `api-keys.db` on boot; the previous version still opens the file, but applies no list.
+- A visit that arrives while the only process of an app with `minProcesses` is starting (after an install, a promote, an enable or a refill) is served as soon as the process is ready. Without `warmup` it waited in the queue until `WORKER_QUEUE_TIMEOUT` (EDG-119).
 
 - WASM isolates share one process Engine and an eight-module SHA-256 LRU cache, so ephemeral (`ttl: 0`) workers reuse resident compilations while import policy, HTTP grants, secrets, env and guest state remain per execution.
 

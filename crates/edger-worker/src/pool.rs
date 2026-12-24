@@ -774,8 +774,10 @@ impl WorkerPool {
 
         let mut spawned = 0;
         for instance in instances {
-            let dispatch_lock = instance.dispatch_lock();
-            let guard = dispatch_lock.lock_owned().await;
+            let guard = instance.dispatch_lock().lock_owned().await;
+            // Every way out of this turn wakes the queue (EDG-119): a visit
+            // that arrived while the process was starting waits in it.
+            let slot = DispatchSlot::new(Arc::clone(&instance), Arc::clone(&group), guard);
             if group.is_evicted()
                 || group.is_closed()
                 || self.inner.shutdown.load(Ordering::SeqCst)
@@ -806,7 +808,6 @@ impl WorkerPool {
                     || group.is_closed()
                     || self.inner.shutdown.load(Ordering::SeqCst)
                 {
-                    wake_waiters_after_warmup(&instance, &group, guard);
                     break;
                 }
                 if warmed {
@@ -816,7 +817,7 @@ impl WorkerPool {
             if instance.state() == WorkerState::Ready {
                 instance.set_state(WorkerState::Idle);
             }
-            wake_waiters_after_warmup(&instance, &group, guard);
+            drop(slot);
         }
         self.sync_worker_counts();
         Ok(spawned)
@@ -2066,8 +2067,9 @@ impl WorkerPool {
         };
         self.sync_worker_counts();
         for instance in &admitted {
-            let dispatch_lock = instance.dispatch_lock();
-            let guard = dispatch_lock.lock_owned().await;
+            let guard = instance.dispatch_lock().lock_owned().await;
+            // As in the prewarm: every way out wakes the queue (EDG-119).
+            let slot = DispatchSlot::new(Arc::clone(instance), Arc::clone(&group), guard);
             // (rev2 P2 #2) Re-validate after the wait: a close (shutdown /)
             // recycle or eviction that landed while the dispatch lock was
             // taken must not prepare an orphan OUTSIDE the drained set —
@@ -2108,21 +2110,19 @@ impl WorkerPool {
                     // the remaining placeholders — the close path drains
                     // them (they stay in the group's vector and in the
                     // close-time snapshot).
-                    wake_waiters_after_warmup(instance, &group, guard);
                     break;
                 }
                 if !warmed {
                     // The failed warmup already removed its instance and
                     // does not schedule a retry; continue this admitted
                     // batch so its other placeholders do not remain Creating.
-                    wake_waiters_after_warmup(instance, &group, guard);
                     continue;
                 }
             }
             if instance.state() == WorkerState::Ready {
                 instance.set_state(WorkerState::Idle);
             }
-            wake_waiters_after_warmup(instance, &group, guard);
+            drop(slot);
         }
         self.sync_worker_counts();
     }
@@ -2480,25 +2480,6 @@ fn is_health_check_request(request: &SerializedRequest) -> bool {
         .headers
         .iter()
         .any(|(name, _)| name.eq_ignore_ascii_case("x-edger-health-check"))
-}
-
-/// (EDG-15) End of the dispatch-lock hold that spanned a warmup: when the
-/// manifest declares `warmup`, the warmup held the instance's dispatch
-/// lock across the synthetic request — a raw lock guard (unlike
-/// `DispatchSlot`) does not wake the queue on drop, so wake it explicitly:
-/// a user request queued during the warmup must be served after it (never
-/// concurrently) and must not sit until its queue deadline. Inert without
-/// a `warmup` (the lock was then never held across a warmup await) and a
-/// no-op when the close paths already woke the whole queue.
-fn wake_waiters_after_warmup(
-    instance: &WorkerInstance,
-    group: &WorkerGroup,
-    guard: tokio::sync::OwnedMutexGuard<()>,
-) {
-    if instance.worker_ref.config.warmup.is_some() {
-        drop(guard);
-        group.notify_slot_released();
-    }
 }
 
 fn infer_recycle_cause(instance: &WorkerInstance) -> WorkerRecycleCause {
