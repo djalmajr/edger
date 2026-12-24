@@ -8,6 +8,9 @@ All notable changes to EdgeR will be documented here.
   - The whole version directory is checked before each new Deno process and before a WASM module is loaded. The request answers 500 with `WORKER_SYMLINK_OUTSIDE`, the app, the version and the path of the link, never its destination. Files that EdgeR serves itself (SPA and fullstack assets) are checked one by one: the file behind such a link is refused, the others are served.
   - At boot, that version is left out with a `warn` and the other apps load. A rescan is refused, as with an invalid manifest.
   - Links that end inside the version directory go on working, and the version directory can itself be reached through a link. A directory that cannot be read is refused.
+- **An API key restricted to some apps no longer brings a new host** (EDG-103). An app keeps the hosts it already owns, so a new version with the same `hosts:` installs as before. For a host the app does not own yet, the key needs `workers: ["*"]` or the new optional `hosts` list, with exact hosts, `*.example.com` (subdomains only) or `*`; an empty list allows no new host. Otherwise install (staged, force and MCP too) and files upload answer `403 HOST_NOT_ALLOWED` before anything is written, and a files delete answers that code for each path it keeps. Console users and OIDC follow their `workers`; root is not affected.
+  - **To do after the update:** give a deploy key that brings new domains a `hosts` list. The list is set when the key is created, over the API, MCP or the console, and nobody grants more hosts than it may claim.
+  - Existing keys keep working without a change. The `hosts` column is added to `api-keys.db` on boot; the previous version still opens the file, but applies no list.
 
 - WASM isolates share one process Engine and an eight-module SHA-256 LRU cache, so ephemeral (`ttl: 0`) workers reuse resident compilations while import policy, HTTP grants, secrets, env and guest state remain per execution.
 

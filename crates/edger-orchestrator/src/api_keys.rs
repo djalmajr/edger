@@ -18,8 +18,8 @@ use std::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use edger_core::{
-    validate_key_grant, AdminApiKeyCreatedResponse, AdminApiKeyInfo, ApiKeyPrincipal, ApiKeyStore,
-    CoreError, CreateApiKeyRequest, NewApiKey, PERMISSION_CATALOG,
+    normalize_host_scope, validate_key_grant, AdminApiKeyCreatedResponse, AdminApiKeyInfo,
+    ApiKeyPrincipal, ApiKeyStore, CoreError, CreateApiKeyRequest, NewApiKey, PERMISSION_CATALOG,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
@@ -97,13 +97,38 @@ impl SqliteApiKeyStore {
                 expires_at INTEGER,
                 created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),
                 last_used_at INTEGER,
-                revoked_at INTEGER
+                revoked_at INTEGER,
+                hosts TEXT
             );
             "#,
         )
         .map_err(db_err)?;
+        Self::add_hosts_column(conn)?;
         Self::migrate_permissions(conn)?;
         Ok(())
+    }
+
+    /// (EDG-103) `hosts` is added to a table from before it: nullable and
+    /// without a default, so an existing key stays without a list and the
+    /// previous binary, which names its columns, keeps reading and writing the
+    /// table. The check and the change share one write transaction, so two
+    /// processes opening the same file do not add it twice.
+    fn add_hosts_column(conn: &mut Connection) -> Result<(), CoreError> {
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        let present: bool = tx
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM pragma_table_info('api_keys') WHERE name = 'hosts')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(db_err)?;
+        if !present {
+            tx.execute_batch("ALTER TABLE api_keys ADD COLUMN hosts TEXT")
+                .map_err(db_err)?;
+        }
+        tx.commit().map_err(db_err)
     }
 
     /// Migração de dados para o catálogo v1 (PRAGMA user_version): as keys
@@ -208,10 +233,11 @@ type KeyRow = (
     i64,
     Option<i64>,
     Option<i64>,
+    Option<String>,
 );
 
 const KEY_COLUMNS: &str = "id, name, key_prefix, role, permissions, namespaces, workers, \
-     expires_at, created_at, last_used_at, revoked_at";
+     expires_at, created_at, last_used_at, revoked_at, hosts";
 
 fn map_key_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<KeyRow> {
     Ok((
@@ -226,6 +252,7 @@ fn map_key_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<KeyRow> {
         row.get(8)?,
         row.get(9)?,
         row.get(10)?,
+        row.get(11)?,
     ))
 }
 
@@ -242,6 +269,7 @@ fn info_from_row(row: KeyRow) -> Result<AdminApiKeyInfo, CoreError> {
         created_at,
         last_used_at,
         revoked_at,
+        hosts_json,
     ) = row;
     Ok(AdminApiKeyInfo {
         id,
@@ -251,6 +279,10 @@ fn info_from_row(row: KeyRow) -> Result<AdminApiKeyInfo, CoreError> {
         permissions: serde_json::from_str(&permissions_json).map_err(json_err)?,
         namespaces: serde_json::from_str(&namespaces_json).map_err(json_err)?,
         workers: serde_json::from_str(&workers_json).map_err(json_err)?,
+        hosts: hosts_json
+            .map(|hosts| serde_json::from_str(&hosts))
+            .transpose()
+            .map_err(json_err)?,
         created_at: created_at as u64,
         last_used_at: last_used_at.map(|v| v as u64),
         expires_at: expires_at.map(|v| v as u64),
@@ -285,6 +317,7 @@ impl ApiKeyStore for SqliteApiKeyStore {
             permissions: info.permissions,
             namespaces: info.namespaces,
             workers: info.workers,
+            hosts: info.hosts,
             is_root: false,
             expires_at: info.expires_at,
         }))
@@ -364,10 +397,15 @@ impl ApiKeyStore for SqliteApiKeyStore {
         let permissions_json = serde_json::to_string(new_key.permissions).map_err(json_err)?;
         let namespaces_json = serde_json::to_string(new_key.namespaces).map_err(json_err)?;
         let workers_json = serde_json::to_string(new_key.workers).map_err(json_err)?;
+        let hosts_json = new_key
+            .hosts
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(json_err)?;
         let conn = self.conn.lock().map_err(|_| lock_err())?;
         conn.execute(
-            "INSERT INTO api_keys (name, key_hash, key_prefix, role, permissions, namespaces, workers, expires_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO api_keys (name, key_hash, key_prefix, role, permissions, namespaces, workers, expires_at, hosts)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 new_key.name,
                 hash,
@@ -376,7 +414,8 @@ impl ApiKeyStore for SqliteApiKeyStore {
                 permissions_json,
                 namespaces_json,
                 workers_json,
-                new_key.expires_at.map(|v| v as i64)
+                new_key.expires_at.map(|v| v as i64),
+                hosts_json
             ],
         )
         .map_err(db_err)?;
@@ -570,11 +609,17 @@ impl ApiKeyService {
                 "name must be 1-80 characters",
             ));
         }
+        let hosts = request
+            .hosts
+            .as_deref()
+            .map(normalize_host_scope)
+            .transpose()?;
         validate_key_grant(
             creator,
             &request.permissions,
             &request.namespaces,
             &request.workers,
+            hosts.as_deref(),
         )?;
         if let Some(expires_at) = request.expires_at {
             if expires_at <= now_epoch()? {
@@ -593,6 +638,7 @@ impl ApiKeyService {
             permissions: &request.permissions,
             namespaces: &request.namespaces,
             workers: &request.workers,
+            hosts: hosts.as_deref(),
             expires_at: request.expires_at,
         })?;
         let key = self
@@ -623,6 +669,7 @@ impl ApiKeyService {
             &permissions,
             &existing.namespaces,
             &existing.workers,
+            existing.hosts.as_deref(),
         )?;
         let updated = self.store.update_key_permissions(id, &permissions)?;
         self.clear_cache();
@@ -713,6 +760,7 @@ mod tests {
             permissions: permissions.iter().map(|p| p.to_string()).collect(),
             namespaces: vec!["*".into()],
             workers: vec!["*".into()],
+            hosts: None,
             expires_at: None,
             role: None,
         }
@@ -742,6 +790,7 @@ mod tests {
                         permissions,
                         namespaces: &["*".to_string()],
                         workers: &["*".to_string()],
+                        hosts: None,
                         expires_at: None,
                     })
                     .unwrap();
@@ -988,5 +1037,120 @@ mod tests {
         req.expires_at = Some(1);
         let err = service.create(&root_principal(), req).unwrap_err();
         assert_eq!(err.code, "VALIDATION_ERROR");
+    }
+
+    /// The table and the statements of the binary before `hosts` (EDG-103),
+    /// frozen here: they are the contract with a file written by it, and with
+    /// a rollback to it.
+    const PREVIOUS_TABLE: &str = r#"
+        CREATE TABLE api_keys (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            key_hash TEXT NOT NULL UNIQUE,
+            key_prefix TEXT NOT NULL,
+            role TEXT NOT NULL DEFAULT 'operator',
+            permissions TEXT NOT NULL,
+            namespaces TEXT NOT NULL,
+            workers TEXT NOT NULL DEFAULT '["*"]',
+            expires_at INTEGER,
+            created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),
+            last_used_at INTEGER,
+            revoked_at INTEGER
+        );
+        PRAGMA user_version = 1;
+    "#;
+    const PREVIOUS_INSERT: &str = "INSERT INTO api_keys (name, key_hash, key_prefix, role, permissions, namespaces, workers, expires_at)
+             VALUES (?1, ?2, 'egk_', 'operator', '[\"workers:install\"]', '[\"*\"]', '[\"loja\"]', NULL)";
+    const PREVIOUS_LOOKUP: &str = "SELECT id, name, key_prefix, role, permissions, namespaces, workers, \
+             expires_at, created_at, last_used_at, revoked_at FROM api_keys WHERE key_hash = ?1 AND revoked_at IS NULL";
+
+    #[test]
+    fn a_store_from_before_the_hosts_column_keeps_its_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keys.db");
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch(PREVIOUS_TABLE).unwrap();
+        old.execute(
+            PREVIOUS_INSERT,
+            params!["antiga", SqliteApiKeyStore::hash_key("egk_antiga")],
+        )
+        .unwrap();
+        drop(old);
+
+        // Opening twice adds the column once.
+        for _ in 0..2 {
+            let service = ApiKeyService::open(&path).unwrap();
+            let principal = service.authenticate("egk_antiga").unwrap();
+            assert_eq!(principal.workers, vec!["loja"]);
+            assert_eq!(principal.hosts, None);
+            assert_eq!(service.list().unwrap()[0].hosts, None);
+        }
+    }
+
+    #[test]
+    fn the_previous_binary_still_reads_and_writes_the_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keys.db");
+        let service = ApiKeyService::open(&path).unwrap();
+        let mut req = request("nova", &["workers:install"]);
+        req.hosts = Some(vec!["*.loja.test".into()]);
+        let created = service.create(&root_principal(), req).unwrap();
+        drop(service);
+
+        let old = Connection::open(&path).unwrap();
+        let name: String = old
+            .query_row(
+                PREVIOUS_LOOKUP,
+                params![SqliteApiKeyStore::hash_key(&created.raw_key)],
+                |row| row.get(1),
+            )
+            .unwrap();
+        assert_eq!(name, "nova");
+        old.execute(
+            PREVIOUS_INSERT,
+            params!["antiga", SqliteApiKeyStore::hash_key("egk_antiga")],
+        )
+        .unwrap();
+        drop(old);
+
+        // Back to this version: the list is kept, and the key the previous
+        // binary created has none.
+        let service = ApiKeyService::open(&path).unwrap();
+        let hosts = |raw: &str| service.authenticate(raw).unwrap().hosts;
+        assert_eq!(hosts(&created.raw_key), Some(vec!["*.loja.test".into()]));
+        assert_eq!(hosts("egk_antiga"), None);
+    }
+
+    /// The second answer comes from the cache and carries the same list.
+    #[test]
+    fn a_cached_principal_keeps_the_absent_the_empty_and_the_filled_list() {
+        let service = ApiKeyService::in_memory().unwrap();
+        for hosts in [None, Some(vec![]), Some(vec!["loja.test".to_string()])] {
+            let mut req = request("cache", &["workers:install"]);
+            req.hosts = hosts.clone();
+            let created = service.create(&root_principal(), req).unwrap();
+            assert_eq!(created.key.hosts, hosts);
+            for _ in 0..2 {
+                let principal = service.authenticate(&created.raw_key).unwrap();
+                assert_eq!(principal.hosts, hosts);
+            }
+        }
+    }
+
+    /// A list that does not parse never becomes the absence of one.
+    #[test]
+    fn a_damaged_list_does_not_authenticate() {
+        let service = ApiKeyService::in_memory().unwrap();
+        let created = service
+            .create(&root_principal(), request("k", &["workers:install"]))
+            .unwrap();
+        let conn = service.store.conn.lock().unwrap();
+        conn.execute("UPDATE api_keys SET hosts = '[\"loja'", [])
+            .unwrap();
+        drop(conn);
+        assert_eq!(
+            service.try_authenticate(&created.raw_key).unwrap_err().code,
+            "STORE_ERROR"
+        );
     }
 }

@@ -1,5 +1,6 @@
 //! Pure security vocabulary and policy helpers.
 
+use crate::hosts::host_scope_covers;
 use crate::{ApiKeyPrincipal, CoreError};
 
 pub const INTERNAL_REQUEST_HEADER: &str = "x-edger-internal";
@@ -29,11 +30,14 @@ pub const PERMISSION_CATALOG: &[&str] = &[
 /// conjunto do criador; namespaces e workers concedidos exigem `"*"` do
 /// criador ou pertinência LITERAL na lista dele — sem subsunção de glob
 /// (decidir se "p-abc*" contém "p-abc-api*" é convite a bug de segurança).
+/// `hosts` chega normalizado (`normalize_host_scope`) e segue
+/// `validate_hosts_grant`.
 pub fn validate_key_grant(
     creator: &ApiKeyPrincipal,
     permissions: &[String],
     namespaces: &[String],
     workers: &[String],
+    hosts: Option<&[String]>,
 ) -> Result<(), CoreError> {
     if permissions.is_empty() {
         return Err(CoreError::new(
@@ -57,7 +61,37 @@ pub fn validate_key_grant(
     }
     validate_scope_grant(creator, "namespace", namespaces, &creator.namespaces)?;
     validate_scope_grant(creator, "worker", workers, &creator.workers)?;
-    Ok(())
+    validate_hosts_grant(creator, hosts)
+}
+
+/// (EDG-103) A creator gives only the hosts it may claim itself. One with a
+/// list never creates a key without one, which would follow the worker scope
+/// instead; one without a list gives hosts only when its workers are `"*"`.
+fn validate_hosts_grant(
+    creator: &ApiKeyPrincipal,
+    hosts: Option<&[String]>,
+) -> Result<(), CoreError> {
+    if creator.is_root {
+        return Ok(());
+    }
+    let denied = |detail: String| Err(CoreError::new("KEY_GRANT_DENIED", detail));
+    match (&creator.hosts, hosts) {
+        (Some(_), None) => {
+            denied("creator has a hosts list and cannot grant a key without one".into())
+        }
+        (_, None) => Ok(()),
+        (owned, Some(granted)) => {
+            let any_worker = creator.workers.iter().any(|entry| entry == "*");
+            let refused = granted.iter().find(|entry| match owned {
+                Some(owned) => !host_scope_covers(owned, entry),
+                None => !any_worker,
+            });
+            match refused {
+                Some(entry) => denied(format!("creator cannot grant host scope: {entry}")),
+                None => Ok(()),
+            }
+        }
+    }
 }
 
 /// Somente sessões de administradores do console delegam gestão de usuários.
@@ -105,14 +139,15 @@ pub fn validate_console_role(
     Ok(())
 }
 
-/// Mesmo validador de keys, com erro de autoridade sem revelar grants.
+/// Mesmo validador de keys, com erro de autoridade sem revelar grants. Um
+/// usuário do console não tem lista de hosts.
 pub fn validate_console_grant(
     actor: &ApiKeyPrincipal,
     permissions: &[String],
     namespaces: &[String],
     workers: &[String],
 ) -> Result<(), CoreError> {
-    validate_key_grant(actor, permissions, namespaces, workers).map_err(|err| {
+    validate_key_grant(actor, permissions, namespaces, workers, None).map_err(|err| {
         if err.code == "KEY_GRANT_DENIED" {
             CoreError::new("FORBIDDEN", "forbidden")
         } else {
@@ -239,6 +274,7 @@ mod tests {
             permissions: permissions.into_iter().map(str::to_string).collect(),
             namespaces: namespaces.into_iter().map(str::to_string).collect(),
             workers: vec!["*".into()],
+            hosts: None,
             is_root: false,
             expires_at: None,
         }
@@ -384,6 +420,7 @@ mod tests {
             &strings(&["workers:read"]),
             &strings(&["@acme"]),
             &strings(&["*"]), // criador tem workers ["*"]
+            None
         )
         .is_ok());
 
@@ -393,6 +430,7 @@ mod tests {
             &strings(&["workers:install"]),
             &strings(&["@acme"]),
             &strings(&["*"]),
+            None,
         )
         .unwrap_err();
         assert_eq!(err.code, "KEY_GRANT_DENIED");
@@ -403,6 +441,7 @@ mod tests {
             &strings(&["workers:read"]),
             &strings(&["@other"]),
             &strings(&["*"]),
+            None,
         )
         .unwrap_err();
         assert_eq!(err.code, "KEY_GRANT_DENIED");
@@ -413,6 +452,7 @@ mod tests {
             &strings(&["*"]),
             &strings(&["*"]),
             &strings(&["*"]),
+            None,
         )
         .unwrap_err();
         assert_eq!(err.code, "VALIDATION_ERROR");
@@ -423,12 +463,13 @@ mod tests {
             &strings(&["workers:install", "keys:manage"]),
             &strings(&["@qualquer"]),
             &strings(&["p-abc*"]),
+            None
         )
         .is_ok());
 
         // Listas vazias são inválidas.
-        let err =
-            validate_key_grant(&creator, &[], &strings(&["*"]), &strings(&["*"])).unwrap_err();
+        let err = validate_key_grant(&creator, &[], &strings(&["*"]), &strings(&["*"]), None)
+            .unwrap_err();
         assert_eq!(err.code, "VALIDATION_ERROR");
     }
 
@@ -443,6 +484,7 @@ mod tests {
             &strings(&["workers:invoke"]),
             &strings(&["*"]),
             &strings(&["hello"]),
+            None
         )
         .is_ok());
         assert!(validate_key_grant(
@@ -450,6 +492,7 @@ mod tests {
             &strings(&["workers:invoke"]),
             &strings(&["*"]),
             &strings(&["p-abc*"]),
+            None
         )
         .is_ok());
 
@@ -459,6 +502,7 @@ mod tests {
             &strings(&["workers:invoke"]),
             &strings(&["*"]),
             &strings(&["p-abc-api"]),
+            None,
         )
         .unwrap_err();
         assert_eq!(err.code, "KEY_GRANT_DENIED");
@@ -478,5 +522,54 @@ mod tests {
             assert!(is_sensitive_env_key(key), "{key} should be filtered");
         }
         assert!(!is_sensitive_env_key("PUBLIC_FLAG"));
+    }
+
+    #[test]
+    fn a_creator_grants_only_the_hosts_it_may_claim() {
+        let grant = |creator: &ApiKeyPrincipal, hosts: Option<&[&str]>| {
+            validate_key_grant(
+                creator,
+                &strings(&["workers:install"]),
+                &strings(&["*"]),
+                &creator.workers,
+                hosts.map(strings).as_deref(),
+            )
+            .map_err(|err| err.code)
+        };
+        let denied = Err("KEY_GRANT_DENIED".to_string());
+
+        // A list grants what it covers, and never the absence of a list.
+        let mut creator = scoped_principal(vec!["*"], vec!["workers:install"]);
+        creator.hosts = Some(strings(&["*.loja.test"]));
+        assert_eq!(grant(&creator, Some(&["a.loja.test"])), Ok(()));
+        assert_eq!(grant(&creator, Some(&["*.loja.test"])), Ok(()));
+        assert_eq!(grant(&creator, Some(&[])), Ok(()));
+        for hosts in [
+            &["loja.test"][..],
+            &["*"],
+            &["*.test"],
+            &["a.loja.test", "outra.test"],
+        ] {
+            assert_eq!(grant(&creator, Some(hosts)), denied, "{hosts:?}");
+        }
+        assert_eq!(grant(&creator, None), denied);
+        creator.hosts = Some(Vec::new());
+        assert_eq!(grant(&creator, Some(&[])), Ok(()));
+        assert_eq!(grant(&creator, Some(&["a.loja.test"])), denied);
+        assert_eq!(grant(&creator, None), denied);
+
+        // Without a list the worker scope decides.
+        creator.hosts = None;
+        assert_eq!(grant(&creator, Some(&["*"])), Ok(()));
+        assert_eq!(grant(&creator, None), Ok(()));
+        creator.workers = strings(&["loja"]);
+        assert_eq!(grant(&creator, None), Ok(()));
+        assert_eq!(grant(&creator, Some(&[])), Ok(()));
+        assert_eq!(grant(&creator, Some(&["a.loja.test"])), denied);
+
+        // Root grants anything.
+        let root = crate::principal::root_principal();
+        assert_eq!(grant(&root, Some(&["*"])), Ok(()));
+        assert_eq!(grant(&root, None), Ok(()));
     }
 }

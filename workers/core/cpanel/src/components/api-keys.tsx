@@ -75,6 +75,13 @@ function keyStatus(key: ApiKey): KeyStatus {
   return "active";
 }
 
+// Sem lista e lista vazia são regras diferentes no servidor, então a célula
+// nunca mostra as duas do mesmo jeito.
+function hostsLabel(key: ApiKey, t: ReturnType<typeof useI18n>["t"]) {
+  if (!key.hosts) return t("keys.hosts.absent");
+  return key.hosts.length ? key.hosts.join(", ") : t("keys.hosts.empty");
+}
+
 const EXPIRY_CHOICES = [
   { days: 0, key: "keys.create.never" },
   { days: 30, key: "keys.create.days30" },
@@ -89,6 +96,7 @@ const HIDEABLE_KEY_COLUMNS = [
   "keyPrefix",
   "permissions",
   "workers",
+  "hosts",
   "status",
   "lastUsedAt",
   "expiresAt",
@@ -193,6 +201,29 @@ export function ApiKeys({
             <code className="block truncate text-xs" title={workers}>
               {workers}
             </code>
+          );
+        },
+        size: 140,
+      },
+      {
+        accessorFn: (key) => hostsLabel(key, t),
+        id: "hosts",
+        header: ({ column }) => (
+          <DataGridColumnHeader column={column} label={t("keys.hosts")} />
+        ),
+        cell: ({ row }) => {
+          const hosts = hostsLabel(row.original, t);
+          return row.original.hosts?.length ? (
+            <code className="block truncate text-xs" title={hosts}>
+              {hosts}
+            </code>
+          ) : (
+            <span
+              className="block truncate text-xs text-muted-foreground"
+              title={hosts}
+            >
+              {hosts}
+            </span>
           );
         },
         size: 140,
@@ -316,6 +347,7 @@ export function ApiKeys({
       { id: "keyPrefix", label: t("keys.key") },
       { id: "permissions", label: t("keys.permissions") },
       { id: "workers", label: t("keys.workers") },
+      { id: "hosts", label: t("keys.hosts") },
       { id: "status", label: t("keys.status") },
       { id: "lastUsedAt", label: t("keys.lastUsed") },
       { id: "expiresAt", label: t("keys.expires") },
@@ -324,7 +356,7 @@ export function ApiKeys({
   );
 
   // Local, case-insensitive filter over the visible key fields (name, key
-  // prefix, namespaces, workers); the secret itself is never searched or
+  // prefix, namespaces, workers, hosts); the secret itself is never searched or
   // displayed. An empty term (or only whitespace) shows every key.
   const filteredKeys = React.useMemo(() => {
     const term = search.trim().toLowerCase();
@@ -336,6 +368,7 @@ export function ApiKeys({
         key.keyPrefix,
         key.namespaces.join(", "),
         key.workers.join(", "),
+        (key.hosts ?? []).join(", "),
       ].some((field) => field.toLowerCase().includes(term)),
     );
   }, [keysQuery.data, search]);
@@ -493,6 +526,7 @@ function CreateKeyDialog({
   ]);
   const [namespaces, setNamespaces] = React.useState("*");
   const [workers, setWorkers] = React.useState("*");
+  const [hosts, setHosts] = React.useState("");
   const [expiryDays, setExpiryDays] = React.useState(0);
 
   const create = useMutation({
@@ -507,6 +541,7 @@ function CreateKeyDialog({
       setPermissions(["workers:read"]);
       setNamespaces("*");
       setWorkers("*");
+      setHosts("");
       setExpiryDays(0);
       onCreated(created);
     },
@@ -601,6 +636,19 @@ function CreateKeyDialog({
             </div>
           </div>
           <div className="space-y-1.5">
+            <Label htmlFor="key-hosts">{t("keys.create.hosts")}</Label>
+            <Input
+              aria-describedby="key-hosts-help"
+              id="key-hosts"
+              onChange={(event) => setHosts(event.target.value)}
+              placeholder="app.example.com, *.example.com"
+              value={hosts}
+            />
+            <p className="text-xs text-muted-foreground" id="key-hosts-help">
+              {t("keys.create.hostsHelp")}
+            </p>
+          </div>
+          <div className="space-y-1.5">
             <Label>{t("keys.create.expiry")}</Label>
             <div className="flex gap-1.5">
               {EXPIRY_CHOICES.map((choice) => (
@@ -636,6 +684,7 @@ function CreateKeyDialog({
                 permissions,
                 namespaces: csv(namespaces).length ? csv(namespaces) : ["*"],
                 workers: csv(workers).length ? csv(workers) : ["*"],
+                ...(csv(hosts).length > 0 && { hosts: csv(hosts) }),
                 ...(expiryDays > 0 && {
                   expiresAt:
                     Math.floor(Date.now() / 1000) + expiryDays * 86_400,

@@ -4857,6 +4857,7 @@ pub(crate) fn map_error_status(err: &CoreError) -> StatusCode {
         | "KEY_GRANT_DENIED"
         | "USER_IMMUTABLE"
         | "HOST_RESERVED"
+        | "HOST_NOT_ALLOWED"
         | "CORE_REQUIRES_ROOT"
         | "RELEASE_REQUIRES_ROOT" => StatusCode::FORBIDDEN,
         "STATE_EXPORT_IN_PROGRESS" => StatusCode::CONFLICT,

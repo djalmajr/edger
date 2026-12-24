@@ -153,7 +153,7 @@ fn api_key_tool_descriptors() -> Vec<ToolDescriptor> {
         ToolDescriptor {
             name: "edger.create_api_key",
             description: "Create a scoped API key. The raw key is returned ONCE. A non-root \
-                caller can only grant a subset of its own permissions/namespaces/workers.",
+                caller can only grant a subset of its own permissions/namespaces/workers/hosts.",
             input_schema: create_api_key_schema(),
         },
         ToolDescriptor {
@@ -570,6 +570,14 @@ fn create_api_key_schema() -> Value {
                 "type": "array",
                 "items": {"type": "string"},
                 "description": "Worker names this key may touch: exact name or suffix glob like \"p-abc*\"; defaults to [\"*\"] when the creator can grant it."
+            }),
+        ),
+        (
+            "hosts",
+            json!({
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Hosts this key may give to an app that does not own them yet: exact host, \"*.example.com\" (any subdomain, not example.com itself) or \"*\". Omitted = only a key with workers [\"*\"] may claim new hosts; [] = no new host. A creator with a list must pass one covered by its own."
             }),
         ),
         (

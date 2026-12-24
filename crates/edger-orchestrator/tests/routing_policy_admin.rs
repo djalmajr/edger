@@ -207,6 +207,7 @@ fn build_app_with_worker_scoped_key(root: &std::path::Path) -> (axum::Router, St
                 permissions: vec!["workers:read".into()],
                 namespaces: vec!["*".into()],
                 workers: vec!["other".into()],
+                hosts: None,
                 expires_at: None,
                 role: None,
             },

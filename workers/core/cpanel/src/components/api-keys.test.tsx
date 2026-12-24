@@ -331,7 +331,7 @@ describe("ApiKeys permission editing", () => {
     expect(within(table).getByText("key-15")).toBeTruthy();
     expect(within(table).queryByText("key-00")).toBeNull();
     expect(table.style.tableLayout).toBe("fixed");
-    expect(table.style.minWidth).toBe("1184px");
+    expect(table.style.minWidth).toBe("1324px");
     const permissionCell = table.querySelector("tbody tr td:nth-child(3)")!;
     expect((permissionCell as HTMLElement).style.width).toBe("256px");
     const permissionList = permissionCell.querySelector<HTMLElement>(
@@ -362,7 +362,7 @@ describe("ApiKeys permission editing", () => {
     const nameCell = table.querySelector("tbody tr td:first-child") as HTMLElement;
     expect(nameCell.style.width).toBe("");
     const statusCell = table.querySelector(
-      "tbody tr td:nth-child(5)",
+      "tbody tr td:nth-child(6)",
     ) as HTMLElement;
     expect(statusCell.style.width).toBe("96px");
 
@@ -404,7 +404,7 @@ describe("ApiKeys permission editing", () => {
     expect(
       screen.getByRole("button", { name: "Edit permissions for studio-key" }),
     ).toBeTruthy();
-    expect(table.style.minWidth).toBe("928px");
+    expect(table.style.minWidth).toBe("1068px");
     expect(
       screen.getByRole("button", { name: "Show and hide columns" }),
     ).toBeTruthy();
@@ -422,7 +422,7 @@ describe("ApiKeys permission editing", () => {
       expect(
         within(table).getByRole("columnheader", { name: "Permissions" }),
       ).toBeTruthy();
-      expect(table.style.minWidth).toBe("1184px");
+      expect(table.style.minWidth).toBe("1324px");
       expect(
         JSON.parse(localStorage.getItem("edger.cpanel.columns.keys")!),
       ).toEqual({ permissions: true });
@@ -522,6 +522,78 @@ describe("ApiKeys permission editing", () => {
     );
     expect(screen.getByRole("dialog")).toBeTruthy();
     expect(screen.queryByText(/egk_SECRET_SHOULD_NOT_APPEAR/)).toBeNull();
+  });
+});
+
+describe("ApiKeys hosts", () => {
+  afterEach(() => {
+    cleanup();
+    fetchMock.mockReset();
+    globalThis.fetch = originalFetch;
+    localStorage.clear();
+    sessionStorage.clear();
+  });
+
+  it.each([
+    ["pt-BR", "Sem lista", "Nenhum host novo"],
+    ["en-US", "No list", "No new host"],
+    ["es-ES", "Sin lista", "Ningún host nuevo"],
+  ] as const)(
+    "tells an absent list, an empty one and a filled one apart in %s",
+    async (locale, absent, empty) => {
+      fetchMock.mockResolvedValue(
+        jsonResponse({
+          keys: [
+            makeKey({ hosts: null, id: 1, name: "without-list" }),
+            makeKey({ hosts: [], id: 2, name: "empty-list" }),
+            makeKey({
+              hosts: ["loja.test", "*.loja.test"],
+              id: 3,
+              name: "with-list",
+            }),
+          ],
+        }),
+      );
+      globalThis.fetch = fetchMock;
+      await renderKeys(rootPrincipal, locale);
+
+      // Permissions are hidden by default: name, key, workers, hosts.
+      const hostsOf = (name: string) =>
+        screen.getByText(name).closest("tr")!.querySelector("td:nth-child(4)")
+          ?.textContent;
+      await screen.findByText("without-list");
+      expect(hostsOf("without-list")).toBe(absent);
+      expect(hostsOf("empty-list")).toBe(empty);
+      expect(hostsOf("with-list")).toBe("loja.test, *.loja.test");
+    },
+  );
+
+  it.each([
+    ["", undefined],
+    [" loja.test , *.loja.test,", ["loja.test", "*.loja.test"]],
+  ] as const)("sends the hosts field %j as %j", async (typed, expected) => {
+    fetchMock.mockImplementation(async (_url, init) =>
+      init?.method === "POST"
+        ? jsonResponse({ key: makeKey(), rawKey: "fixture-secret" }, 201)
+        : jsonResponse({ keys: [] }),
+    );
+    globalThis.fetch = fetchMock;
+    await renderKeys(rootPrincipal, "pt-BR");
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Nova chave" }));
+    await user.type(screen.getByLabelText("Nome"), "ci");
+    if (typed) {
+      await user.type(screen.getByLabelText("Hosts (CSV, opcional)"), typed);
+    }
+    await user.click(screen.getByRole("button", { name: "Criar" }));
+
+    const post = fetchMock.mock.calls.find(
+      ([, init]) => init?.method === "POST",
+    )!;
+    const body = JSON.parse(String(post[1]?.body));
+    expect(body.hosts).toEqual(expected);
+    // Blank is the absence of a list, never an empty one.
+    expect("hosts" in body).toBe(expected !== undefined);
   });
 });
 

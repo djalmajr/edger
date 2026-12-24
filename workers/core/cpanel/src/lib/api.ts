@@ -109,6 +109,8 @@ export type ApiKey = {
   permissions: string[];
   namespaces: string[];
   workers: string[];
+  /** `null`/absent: no list (the worker scope decides); `[]`: no new host. */
+  hosts?: string[] | null;
   createdAt: number;
   lastUsedAt?: number | null;
   expiresAt?: number | null;
@@ -120,6 +122,8 @@ export type CreateKeyRequest = {
   permissions: string[];
   namespaces: string[];
   workers: string[];
+  /** Left out when the form is blank: an empty list means "no new host". */
+  hosts?: string[];
   expiresAt?: number;
 };
 

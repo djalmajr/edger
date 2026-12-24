@@ -105,6 +105,9 @@ pub struct AdminApiKeyInfo {
     pub permissions: Vec<String>,
     pub namespaces: Vec<String>,
     pub workers: Vec<String>,
+    /// `null` = key sem lista de hosts, diferente de lista vazia.
+    #[serde(default)]
+    pub hosts: Option<Vec<String>>,
     /// Epoch em segundos, como o resto do vocabulário do store.
     pub created_at: u64,
     pub last_used_at: Option<u64>,
@@ -127,6 +130,11 @@ pub struct CreateApiKeyRequest {
     pub namespaces: Vec<String>,
     #[serde(default = "star_scope")]
     pub workers: Vec<String>,
+    /// Hosts que a key pode dar a um app que ainda não é dono deles: exato,
+    /// `*.exemplo.com` ou `*`. Ausente ou `null` segue o escopo de `workers`;
+    /// vazia não permite nenhum host novo.
+    #[serde(default)]
+    pub hosts: Option<Vec<String>>,
     pub expires_at: Option<u64>,
     /// `operator` por default. A autorização vem das permissions, com UMA
     /// exceção viva: o health-check manual exige `role` igual a `admin` além de
