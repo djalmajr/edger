@@ -1541,6 +1541,34 @@ async fn concurrent_manual_put_inside_the_read_to_cas_window_wins_on_renewal() {
     env.finish().await;
 }
 
+/// EDG-115: two instances on one volume renew the token of the same app at the
+/// same time. The one that loses serves the token of the other.
+#[tokio::test]
+async fn a_renewal_by_another_instance_inside_the_window_is_used() {
+    let env = Env::new().await;
+    let o = app("a");
+    let resolver = env.svc().resolver_for(o.clone());
+    env.svc().ensure(&o, QUOTA).await.unwrap();
+    env.clock.set(T0 + 20 * HOUR);
+    let (vault, registry) = (env.vault(), env.registry());
+    let owner = o.clone();
+    env.clock.hook_on_call(3, move || {
+        let other = registry
+            .sign_scoped_token(&reg_owner(&owner), T0 + 20 * HOUR - 60, 12 * 3600)
+            .unwrap();
+        vault
+            .set(owner.worker(), SQLD_TOKEN_SECRET, other.expose_jwt())
+            .unwrap();
+    });
+    let served = resolver
+        .resolve_secret(o.worker(), SQLD_TOKEN_SECRET)
+        .await
+        .expect("the token of the other instance");
+    assert_eq!(claims_of(&served)["exp"], json!(T0 + 32 * HOUR - 60));
+    assert_eq!(env.token(&o), Some(served), "it was not overwritten");
+    env.finish().await;
+}
+
 #[tokio::test]
 async fn concurrent_manual_put_inside_the_seed_window_wins_over_ensure() {
     let env = Env::new().await;

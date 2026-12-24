@@ -1,0 +1,829 @@
+//! From one `edger` to the next on the same volume (EDG-115).
+//!
+//! [`BootRole::take`] decides at boot, before anything is written. A leader
+//! starts the cron right away. An instance on standby serves what it loaded and
+//! tries the lock every [`LOCK_POLL`]; when it gets it, it reads the whole state
+//! again, runs the pending `release` commands, and only then accepts changes and
+//! starts the cron.
+//!
+//! [`Handover::step_down`] is the other end: refuse new changes, wait for the
+//! ones in progress, stop the cron, release the lock. When any of them did not
+//! end in time, the lock stays with the process until it exits: something may
+//! still be writing.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Router;
+use edger_core::{CoreError, WorkerRef};
+use tokio::sync::{watch, Mutex};
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
+
+use crate::app_secrets::SecretMarks;
+use crate::cron::{CronScheduler, CronSchedulerConfig};
+use crate::deploy;
+use crate::leadership::{HeldLock, LeaderLock, Leadership, LeadershipRole, LockAttempt};
+use crate::manifest_index_stub::ManifestIndex;
+use crate::manifest_loader::load_manifests_at_takeover;
+use crate::pipeline::OrchestratorState;
+use crate::server::ServerState;
+use crate::sqld_provision::{
+    SqldOwner, SqldProvisionError, SqldProvisionMetadata, SQLD_TOKEN_SECRET,
+};
+use crate::sqld_registry::{SqldRegistryError, SqldRegistryState};
+
+/// How often an instance on standby tries the lock. One `flock` call.
+pub const LOCK_POLL: Duration = Duration::from_millis(250);
+
+/// How often an instance that may not open the lock file says so.
+const DENIED_WARN_EVERY: Duration = Duration::from_secs(60);
+
+const LOCK_DENIED: &str = "the leader lock is there and cannot be opened: another instance may be the leader; on standby until its permissions are fixed";
+
+/// The wait after a failed takeover, doubled on each failure up to the maximum.
+/// The lock is free meanwhile, for another instance on standby.
+const RETRY_MIN: Duration = Duration::from_secs(1);
+const RETRY_MAX: Duration = Duration::from_secs(30);
+
+/// What this instance is when it starts.
+#[derive(Debug)]
+pub enum BootRole {
+    /// `None` when the lock does not work here.
+    Leader(Option<HeldLock>),
+    Standby(LeaderLock),
+}
+
+impl BootRole {
+    /// Try the lock once, without waiting. A lock file that is there and cannot
+    /// be opened may be held, so the instance stands by. When the lock does not
+    /// work (no `flock` in the file system, nowhere to create it), it leads
+    /// without it, with a `warn`: that is how every instance ran before the lock,
+    /// and an instance alone must go on accepting changes.
+    pub fn take(worker_roots: &[PathBuf], leadership: &Leadership) -> Self {
+        let Some(lock) = LeaderLock::for_worker_roots(worker_roots) else {
+            tracing::warn!("no worker root to keep the leader lock in; leading without it");
+            return Self::Leader(None);
+        };
+        match lock.try_acquire() {
+            Ok(LockAttempt::Held(held)) => {
+                tracing::info!(lock = ?lock.path(), "this instance is the leader");
+                Self::Leader(Some(held))
+            }
+            Ok(LockAttempt::Busy) => {
+                tracing::info!(
+                    lock = ?lock.path(),
+                    "another instance is the leader; starting on standby"
+                );
+                leadership.set_role(LeadershipRole::Standby);
+                Self::Standby(lock)
+            }
+            Ok(LockAttempt::Denied(error)) => {
+                tracing::warn!(
+                    lock = ?lock.path(),
+                    %error,
+                    "{LOCK_DENIED}"
+                );
+                leadership.set_role(LeadershipRole::Standby);
+                Self::Standby(lock)
+            }
+            Err(error) => {
+                tracing::warn!(
+                    lock = ?lock.path(),
+                    %error,
+                    "the leader lock does not work here; leading without it: never run two instances on this volume"
+                );
+                Self::Leader(None)
+            }
+        }
+    }
+
+    pub fn is_standby(&self) -> bool {
+        matches!(self, Self::Standby(_))
+    }
+}
+
+/// What the processes of this instance start from and another instance can
+/// change meanwhile, as it was before the first of them started: a process then
+/// never runs anything older than what is recorded here.
+#[derive(Default)]
+pub struct LoadedState {
+    /// The revision of each version, by `(name, version)`.
+    revisions: Revisions,
+    /// `None` when it could not be read: then nothing is known to be the same.
+    outside: Option<OutsideState>,
+}
+
+type Revisions = HashMap<(String, String), Option<String>>;
+
+impl LoadedState {
+    /// Take it right after `index` was loaded, with the vault and the managed
+    /// database already registered in `server`, and before any process starts.
+    pub async fn read(index: &ManifestIndex, server: &ServerState) -> Self {
+        let outside = match OutsideState::read(index, server).await {
+            Ok(outside) => Some(outside),
+            Err(error) => {
+                tracing::warn!(
+                    code = %error.code,
+                    error = ?error.message,
+                    "cannot read the app secrets or the databases; every app process starts again if this instance leads"
+                );
+                None
+            }
+        };
+        let revisions = index
+            .worker_refs()
+            .into_iter()
+            .map(|worker| {
+                let revision = deploy::worker_revision(&worker.dir);
+                ((worker.name, worker.version), revision)
+            })
+            .collect();
+        Self { revisions, outside }
+    }
+}
+
+/// What a process gets at its start from outside its version directory and the
+/// index. Both stores are shared by the instances and no revision tells that
+/// they changed.
+struct OutsideState {
+    /// `None` without a vault.
+    secrets: Option<SecretMarks>,
+    /// By `(name, namespace)`; empty without the managed database.
+    databases: HashMap<(String, Option<String>), Database>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Database {
+    None,
+    Bound(SqldRegistryState),
+    /// The registry refuses this app: its record does not verify, or it takes no
+    /// such name. The app fails closed, now and after a restart; the others do
+    /// not wait for it.
+    Refused,
+}
+
+impl Database {
+    fn from_lookup(
+        app: &str,
+        found: Result<Option<SqldProvisionMetadata>, SqldProvisionError>,
+    ) -> Result<Self, CoreError> {
+        use SqldRegistryError::{Integrity, InvalidRbacNamespace, InvalidWorker};
+        match found {
+            Ok(None) => Ok(Self::None),
+            Ok(Some(metadata)) => Ok(Self::Bound(metadata.state)),
+            Err(SqldProvisionError::Registry(
+                error @ (Integrity | InvalidWorker | InvalidRbacNamespace),
+            )) => {
+                tracing::warn!(?app, %error, "the database record of an app cannot be used");
+                Ok(Self::Refused)
+            }
+            Err(error) => Err(CoreError::new(
+                "SQLD_UNAVAILABLE",
+                format!("the database records could not be read: {error}"),
+            )),
+        }
+    }
+}
+
+impl OutsideState {
+    /// An error means that a store cannot be read now, not that it is empty.
+    async fn read(index: &ManifestIndex, server: &ServerState) -> Result<Self, CoreError> {
+        let secrets = match server.app_secrets().cloned() {
+            None => None,
+            // It may wait for a write of the other instance.
+            Some(vault) => Some(
+                tokio::task::spawn_blocking(move || vault.store().write_marks())
+                    .await
+                    .map_err(|error| {
+                        CoreError::new(
+                            "STORE_ERROR",
+                            format!("the app secrets could not be read: {error}"),
+                        )
+                    })??,
+            ),
+        };
+        let mut databases = HashMap::new();
+        if let Some(service) = server.sqld_service() {
+            for worker in index.worker_refs() {
+                let owner = (worker.name, worker.namespace);
+                if !worker.kind.uses_process_backend() || databases.contains_key(&owner) {
+                    continue;
+                }
+                let found = service
+                    .metadata(&SqldOwner::new(owner.0.clone(), owner.1.clone()))
+                    .await;
+                let database = Database::from_lookup(&owner.0, found)?;
+                databases.insert(owner, database);
+            }
+        }
+        Ok(Self { secrets, databases })
+    }
+
+    fn database(&self, worker: &WorkerRef) -> Database {
+        self.databases
+            .get(&(worker.name.clone(), worker.namespace.clone()))
+            .copied()
+            .unwrap_or(Database::None)
+    }
+
+    fn secret(&self, worker: &WorkerRef, name: &str) -> Option<&Vec<u8>> {
+        self.secrets.as_ref()?.get(&worker.name)?.get(name)
+    }
+
+    /// Whether a process of `worker` started from `self` would get the same from
+    /// `now`. Only a process keeps it: a WASM app reads both at each execution.
+    fn same_for(&self, worker: &WorkerRef, now: &Self) -> bool {
+        if !worker.kind.uses_process_backend() {
+            return true;
+        }
+        let database = now.database(worker);
+        self.database(worker) == database
+            && worker.config.secrets.iter().all(|name| {
+                // The host guard uses the renewed token of a managed database,
+                // not the one in the process.
+                (name == SQLD_TOKEN_SECRET && database != Database::None)
+                    || self.secret(worker, name) == now.secret(worker, name)
+            })
+    }
+}
+
+/// What the leader holds, given back in this order: cron, then lock.
+#[derive(Default)]
+struct Duty {
+    cron: Option<CronScheduler>,
+    lock: Option<HeldLock>,
+}
+
+/// The task that waits for the lock, and what tells it to stop.
+struct Waiting {
+    stop: watch::Sender<bool>,
+    task: JoinHandle<Duty>,
+}
+
+pub struct Handover {
+    leadership: Leadership,
+    /// Emptied by the first `step_down`; a second one waits for it.
+    held: Mutex<Option<Held>>,
+}
+
+enum Held {
+    Leading(Duty),
+    Waiting(Waiting),
+}
+
+impl Handover {
+    /// Start the duties of `role`. `cron` is `None` when the cron is disabled.
+    pub async fn start(
+        role: BootRole,
+        loaded: LoadedState,
+        state: OrchestratorState,
+        app: Router,
+        cron: Option<CronSchedulerConfig>,
+    ) -> Self {
+        let leadership = state.server.leadership();
+        let successor = Successor {
+            state,
+            app,
+            cron,
+            loaded: Arc::new(loaded),
+        };
+        let held = match role {
+            BootRole::Leader(lock) => Held::Leading(Duty {
+                cron: successor.start_cron().await,
+                lock,
+            }),
+            BootRole::Standby(lock) => {
+                let (stop, stopped) = watch::channel(false);
+                let task = tokio::spawn(successor.lead_when_free(lock, stopped));
+                Held::Waiting(Waiting { stop, task })
+            }
+        };
+        Self {
+            leadership,
+            held: Mutex::new(Some(held)),
+        }
+    }
+
+    /// Stop leading, or waiting to. New changes are refused from the first
+    /// moment; the ones in progress, or the `release` of a takeover, have
+    /// `limit` to end (`None`: as long as they take, while somebody waits for
+    /// them; see [`Leadership::changes_ended`]). Then the cron stops within
+    /// its own limits and the lock is released.
+    pub async fn step_down(&self, limit: Option<Duration>) {
+        let deadline = limit.map(|limit| Instant::now() + limit);
+        self.leadership.set_role(LeadershipRole::Stopping);
+        let mut held = self.held.lock().await;
+        let (mut duty, mut clean) = match held.take() {
+            None => return,
+            Some(Held::Leading(duty)) => (duty, true),
+            Some(Held::Waiting(Waiting { stop, task })) => {
+                if !task.is_finished() {
+                    deploy::stop_releases();
+                }
+                let released = within(deadline, deploy::boot_release_ended()).await;
+                let _ = stop.send(true);
+                (task.await.unwrap_or_default(), released)
+            }
+        };
+        if !self.leadership.changes_ended(deadline).await {
+            tracing::warn!("changes still in progress at the shutdown deadline");
+            clean = false;
+        }
+        if let Some(mut cron) = duty.cron.take() {
+            clean &= cron.shutdown().await;
+        }
+        match duty.lock.take() {
+            None => {}
+            Some(lock) if clean => {
+                drop(lock);
+                tracing::info!("leader lock released");
+            }
+            Some(lock) => {
+                // The kernel releases it when the process ends.
+                std::mem::forget(lock);
+                tracing::warn!("the leader lock stays with this process until it exits");
+            }
+        }
+    }
+}
+
+/// Whether `work` ended by `deadline`.
+async fn within(deadline: Option<Instant>, work: impl Future<Output = ()>) -> bool {
+    match deadline {
+        None => {
+            work.await;
+            true
+        }
+        Some(deadline) => tokio::time::timeout_at(deadline, work).await.is_ok(),
+    }
+}
+
+/// An instance that is not the leader yet.
+struct Successor {
+    state: OrchestratorState,
+    app: Router,
+    cron: Option<CronSchedulerConfig>,
+    loaded: Arc<LoadedState>,
+}
+
+impl Successor {
+    async fn start_cron(&self) -> Option<CronScheduler> {
+        let config = self.cron.clone()?;
+        Some(
+            CronScheduler::start(
+                config,
+                self.state.index.clone(),
+                self.app.clone(),
+                self.state.server.cron_metrics(),
+            )
+            .await,
+        )
+    }
+
+    /// Wait for the lock, take over and return the duties. Told to stop, it
+    /// returns none, except after the last step of the takeover.
+    async fn lead_when_free(self, lock: LeaderLock, mut stop: watch::Receiver<bool>) -> Duty {
+        let mut retry = RETRY_MIN;
+        let mut warned = false;
+        // The boot already said it.
+        let mut warn_denied_at = Instant::now() + DENIED_WARN_EVERY;
+        loop {
+            tokio::select! {
+                _ = stop.changed() => return Duty::default(),
+                () = tokio::time::sleep(LOCK_POLL) => {}
+            }
+            let held = match lock.try_acquire() {
+                Ok(LockAttempt::Held(held)) => held,
+                Ok(LockAttempt::Busy) => {
+                    warn_denied_at = Instant::now();
+                    continue;
+                }
+                Ok(LockAttempt::Denied(error)) => {
+                    if Instant::now() >= warn_denied_at {
+                        tracing::warn!(lock = ?lock.path(), %error, "{LOCK_DENIED}");
+                        warn_denied_at = Instant::now() + DENIED_WARN_EVERY;
+                    }
+                    continue;
+                }
+                Err(error) => {
+                    // There was a leader, so this is not the case of an instance
+                    // alone: go on waiting.
+                    if !warned {
+                        tracing::warn!(%error, "cannot try the leader lock; still on standby");
+                        warned = true;
+                    }
+                    continue;
+                }
+            };
+            tracing::info!("the leader left; reading the state again");
+            let taken = tokio::select! {
+                biased;
+                cut_release = async {
+                    let _ = stop.changed().await;
+                    deploy::boot_release_running()
+                } => {
+                    if cut_release {
+                        // Only its shell gets killed, so what it started may
+                        // still be writing.
+                        std::mem::forget(held);
+                    }
+                    return Duty::default();
+                }
+                taken = self.take_over() => taken,
+            };
+            match taken {
+                Ok(()) => {
+                    if !self
+                        .state
+                        .server
+                        .leadership()
+                        .set_role(LeadershipRole::Leader)
+                    {
+                        return Duty::default();
+                    }
+                    let duty = Duty {
+                        cron: self.start_cron().await,
+                        lock: Some(held),
+                    };
+                    deploy::prewarm_in_background(
+                        &self.state.index,
+                        &self.state.pool,
+                        &self.state.server.operational_events(),
+                    );
+                    return duty;
+                }
+                Err(error) => {
+                    drop(held);
+                    tracing::warn!(
+                        code = %error.code,
+                        error = ?error.message,
+                        retry_ms = retry.as_millis() as u64,
+                        "cannot read the state again; still on standby with the apps already loaded"
+                    );
+                    tokio::select! {
+                        _ = stop.changed() => return Duty::default(),
+                        () = tokio::time::sleep(retry) => {}
+                    }
+                    retry = (retry * 2).min(RETRY_MAX);
+                }
+            }
+        }
+    }
+
+    /// Put in service what the last leader left on the volume. Nothing changes
+    /// in this instance when it cannot be read.
+    async fn take_over(&self) -> Result<(), CoreError> {
+        let live = &self.state.index;
+        let serving = live.clone();
+        // Nobody else changes them any more: this instance has the lock.
+        let now = OutsideState::read(live, &self.state.server).await?;
+        let loaded = Arc::clone(&self.loaded);
+        let (fresh, stale) = tokio::task::spawn_blocking(move || {
+            let fresh = load_manifests_at_takeover(&serving)?;
+            let stale = stale_versions(&serving, &loaded, &fresh, &now);
+            Ok::<_, CoreError>((fresh, stale))
+        })
+        .await
+        .map_err(|error| {
+            CoreError::new(
+                "DEPLOY_INTERNAL",
+                format!("the state could not be read again: {error}"),
+            )
+        })??;
+
+        // The apps of the last leader do not wait for the releases: only the
+        // versions that need one do.
+        let first = fresh.detached()?;
+        let releases = deploy::hold_versions_to_release(&first);
+        live.replace_with(&first)?;
+        self.recycle(stale).await;
+        if releases {
+            deploy::run_releases_at_takeover(&fresh, &self.state.server.operational_events()).await;
+            live.replace_with(&fresh)?;
+        }
+        if let Some(keys) = self.state.auth.key_service() {
+            keys.clear_cache();
+        }
+        Ok(())
+    }
+
+    /// Take the processes of `versions` out of service now, and let them end
+    /// their visits in the background.
+    async fn recycle(&self, versions: Vec<(String, String)>) {
+        for (name, version) in versions {
+            let pool = self.state.pool.clone();
+            let mut recycle =
+                Box::pin(async move { pool.recycle_worker(&name, Some(&version)).await });
+            // The first poll already takes them out of the pool.
+            let drained =
+                std::future::poll_fn(|cx| std::task::Poll::Ready(recycle.as_mut().poll(cx))).await;
+            if drained.is_pending() {
+                tokio::spawn(recycle);
+            }
+        }
+    }
+}
+
+/// The versions of `serving` whose processes must not go on: removed, turned
+/// off, or with another configuration, other files, other secrets or another
+/// database.
+fn stale_versions(
+    serving: &ManifestIndex,
+    loaded: &LoadedState,
+    fresh: &ManifestIndex,
+    now: &OutsideState,
+) -> Vec<(String, String)> {
+    let fresh = fresh
+        .worker_refs()
+        .into_iter()
+        .map(|worker| ((worker.name.clone(), worker.version.clone()), worker))
+        .collect::<HashMap<_, _>>();
+    serving
+        .worker_refs()
+        .into_iter()
+        .filter_map(|old| {
+            let key = (old.name.clone(), old.version.clone());
+            let same = fresh.get(&key).is_some_and(|new| {
+                new.dir == old.dir
+                    && new.kind == old.kind
+                    && new.config == old.config
+                    && loaded.revisions.get(&key) == Some(&deploy::worker_revision(&new.dir))
+                    && loaded
+                        .outside
+                        .as_ref()
+                        .is_some_and(|then| then.same_for(new, now))
+            });
+            (!same).then_some(key)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app_secrets::AppSecretVault;
+    use crate::manifest_loader::load_manifests_from_dirs;
+    use std::path::Path;
+    use zeroize::Zeroizing;
+
+    fn write_app(root: &Path, name: &str, manifest: &str) -> PathBuf {
+        let dir = root.join(name.replace(['@', '/'], "-"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = format!("name: \"{name}\"\nversion: 1.0.0\n{manifest}");
+        std::fs::write(dir.join("manifest.yaml"), manifest).unwrap();
+        std::fs::write(dir.join("index.ts"), "").unwrap();
+        dir
+    }
+
+    const PROCESS: &str = "kind: fetch\nentrypoint: index.ts\nsecrets: [TOKEN]\n";
+
+    fn vault(root: &tempfile::TempDir) -> AppSecretVault {
+        let key = Zeroizing::new([7; 32]);
+        AppSecretVault::open(root.path().join("vault.db"), key).unwrap()
+    }
+
+    fn outside(vault: &AppSecretVault, databases: &[(&str, Database)]) -> OutsideState {
+        OutsideState {
+            secrets: Some(vault.store().write_marks().unwrap()),
+            databases: databases
+                .iter()
+                .map(|(name, database)| {
+                    let (namespace, _) = edger_core::worker_ref::parse_namespaced_name(name);
+                    ((name.to_string(), namespace), *database)
+                })
+                .collect(),
+        }
+    }
+
+    /// The names of the versions to recycle, sorted.
+    fn stale(root: &Path, then: Option<OutsideState>, now: &OutsideState) -> Vec<String> {
+        let serving = load_manifests_from_dirs(&[root.to_path_buf()]).unwrap();
+        stale_after(root, &serving, revisions(&serving), then, now)
+    }
+
+    fn revisions(index: &ManifestIndex) -> Revisions {
+        index
+            .worker_refs()
+            .into_iter()
+            .map(|worker| {
+                let revision = deploy::worker_revision(&worker.dir);
+                ((worker.name, worker.version), revision)
+            })
+            .collect()
+    }
+
+    fn stale_after(
+        root: &Path,
+        serving: &ManifestIndex,
+        revisions: Revisions,
+        then: Option<OutsideState>,
+        now: &OutsideState,
+    ) -> Vec<String> {
+        let fresh = load_manifests_from_dirs(&[root.to_path_buf()]).unwrap();
+        let loaded = LoadedState {
+            revisions,
+            outside: then,
+        };
+        let mut names: Vec<_> = stale_versions(serving, &loaded, &fresh, now)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn only_the_apps_whose_secrets_changed_start_again() {
+        let root = tempfile::tempdir().unwrap();
+        let apps = [
+            "swapped",
+            "twice",
+            "created",
+            "removed",
+            "untouched",
+            "@a/app",
+            "@b/app",
+        ];
+        for name in apps {
+            write_app(root.path(), name, PROCESS);
+        }
+        write_app(
+            root.path(),
+            "wasm",
+            "kind: wasm\nentrypoint: index.wasm\nsecrets: [TOKEN]\n",
+        );
+        let vault = vault(&root);
+        for name in apps.iter().filter(|name| **name != "created") {
+            vault.set(name, "TOKEN", "old").unwrap();
+        }
+        vault.set("wasm", "TOKEN", "old").unwrap();
+        // Most likely within one second, the resolution of the dates in the vault.
+        vault.set("twice", "TOKEN", "first").unwrap();
+        let then = outside(&vault, &[]);
+        assert!(stale(root.path(), Some(outside(&vault, &[])), &then).is_empty());
+
+        for (name, value) in [("swapped", "new"), ("twice", "second"), ("created", "new")] {
+            vault.set(name, "TOKEN", value).unwrap();
+        }
+        vault.set("@a/app", "TOKEN", "new").unwrap();
+        vault.set("wasm", "TOKEN", "new").unwrap();
+        // Not one the app declares.
+        vault.set("untouched", "OTHER", "new").unwrap();
+        vault.delete("removed", "TOKEN").unwrap();
+        assert_eq!(
+            stale(root.path(), Some(then), &outside(&vault, &[])),
+            ["@a/app", "created", "removed", "swapped", "twice"]
+        );
+    }
+
+    #[test]
+    fn a_database_that_changed_starts_its_app_again() {
+        use SqldRegistryState::{Conflict, Intent, Ready};
+        let root = tempfile::tempdir().unwrap();
+        for name in ["bound", "broken", "@a/app", "@b/app", "kept"] {
+            write_app(root.path(), name, PROCESS);
+        }
+        let vault = vault(&root);
+        let then = outside(
+            &vault,
+            &[
+                ("broken", Database::Bound(Ready)),
+                ("@a/app", Database::Bound(Intent)),
+                ("@b/app", Database::Bound(Conflict)),
+                ("kept", Database::Refused),
+            ],
+        );
+        let now = outside(
+            &vault,
+            &[
+                ("bound", Database::Bound(Ready)),
+                ("broken", Database::Refused),
+                ("@a/app", Database::Bound(Ready)),
+                ("@b/app", Database::Bound(Conflict)),
+                ("kept", Database::Refused),
+            ],
+        );
+        assert_eq!(
+            stale(root.path(), Some(then), &now),
+            ["@a/app", "bound", "broken"]
+        );
+    }
+
+    /// [persist]: one bad record stays with its app; a registry that cannot be
+    /// read is an error, so the takeover waits for it.
+    #[test]
+    fn a_bad_record_is_not_a_registry_that_cannot_be_read() {
+        use SqldRegistryError::{Integrity, InvalidRbacNamespace, InvalidWorker, Storage};
+        let lookup = |error| Database::from_lookup("app", Err(SqldProvisionError::Registry(error)));
+        for error in [Integrity, InvalidWorker, InvalidRbacNamespace] {
+            assert!(matches!(lookup(error), Ok(Database::Refused)), "{error:?}");
+        }
+        assert!(lookup(Storage).is_err());
+        assert!(Database::from_lookup("app", Err(SqldProvisionError::Unavailable)).is_err());
+        assert!(matches!(
+            Database::from_lookup("app", Ok(None)),
+            Ok(Database::None)
+        ));
+    }
+
+    /// The host renews the token of a managed database every few hours; a token
+    /// the operator wrote is a secret like the others.
+    #[test]
+    fn a_renewed_database_token_does_not_start_the_app_again() {
+        let root = tempfile::tempdir().unwrap();
+        let manifest = PROCESS.replace("TOKEN", SQLD_TOKEN_SECRET);
+        for name in ["managed", "manual"] {
+            write_app(root.path(), name, &manifest);
+        }
+        let vault = vault(&root);
+        let bound = [("managed", Database::Bound(SqldRegistryState::Ready))];
+        let write = |value: &str| {
+            for name in ["managed", "manual"] {
+                vault.set(name, SQLD_TOKEN_SECRET, value).unwrap();
+            }
+        };
+        write("old");
+        let then = outside(&vault, &bound);
+        write("new");
+        assert_eq!(
+            stale(root.path(), Some(then), &outside(&vault, &bound)),
+            ["manual"]
+        );
+    }
+
+    #[test]
+    fn without_the_state_of_the_boot_every_process_starts_again() {
+        let root = tempfile::tempdir().unwrap();
+        write_app(root.path(), "process", PROCESS);
+        write_app(
+            root.path(),
+            "page",
+            "kind: static-spa\nentrypoint: index.ts\n",
+        );
+        // `page` has no process: taking it out of the pool costs nothing.
+        assert_eq!(
+            stale(root.path(), None, &outside(&vault(&root), &[])),
+            ["page", "process"]
+        );
+    }
+
+    /// The other inputs of a process: its files and its manifest.
+    #[test]
+    fn another_revision_or_another_config_starts_the_app_again() {
+        let root = tempfile::tempdir().unwrap();
+        for name in ["files", "config", "kept"] {
+            write_app(root.path(), name, PROCESS);
+        }
+        let serving = load_manifests_from_dirs(&[root.path().to_path_buf()]).unwrap();
+        let before = revisions(&serving);
+        deploy::bump_worker_revision(&root.path().join("files")).unwrap();
+        write_app(
+            root.path(),
+            "config",
+            &format!("{PROCESS}env:\n  MODE: new\n"),
+        );
+        let same = outside(&vault(&root), &[]);
+        assert_eq!(
+            stale_after(
+                root.path(),
+                &serving,
+                before,
+                Some(outside(&vault(&root), &[])),
+                &same
+            ),
+            ["config", "files"]
+        );
+    }
+
+    /// F2: with `EDGER_HTTP_DRAIN_MS=0`, work that nobody waits for and that does
+    /// not end leaves the lock with the process, and the exit goes on.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn an_exit_without_a_limit_does_not_wait_forever_and_keeps_the_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let lock = LeaderLock::for_worker_roots(&[root.path().to_path_buf()]).unwrap();
+        let LockAttempt::Held(held) = lock.try_acquire().unwrap() else {
+            panic!("nobody holds it");
+        };
+        let leadership = Leadership::default();
+        let handover = Handover {
+            leadership: leadership.clone(),
+            held: Mutex::new(Some(Held::Leading(Duty {
+                cron: None,
+                lock: Some(held),
+            }))),
+        };
+        let _orphan = leadership.begin_change().unwrap();
+        let started = Instant::now();
+        let day = Duration::from_secs(24 * 3600);
+        tokio::time::timeout(day, handover.step_down(None))
+            .await
+            .expect("the exit waits forever");
+        assert_eq!(started.elapsed().as_secs(), 300);
+        assert!(matches!(lock.try_acquire().unwrap(), LockAttempt::Busy));
+    }
+}

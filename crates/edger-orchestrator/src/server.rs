@@ -21,9 +21,9 @@ use uuid::Uuid;
 use crate::compression::CompressionConfig;
 use crate::cron::CronMetrics;
 use crate::metrics::{
-    cron_metrics_prometheus, http_metrics_prometheus, pool_metrics_prometheus,
-    stream_detach_metrics_prometheus, tenant_routing_metrics_prometheus, CompressionMetrics,
-    HttpMetrics, TenantRoutingMetrics,
+    cron_metrics_prometheus, http_metrics_prometheus, leadership_metrics_prometheus,
+    pool_metrics_prometheus, stream_detach_metrics_prometheus, tenant_routing_metrics_prometheus,
+    CompressionMetrics, HttpMetrics, TenantRoutingMetrics,
 };
 
 /// Listener configuration (addr from `PORT` env in the binary).
@@ -94,6 +94,8 @@ struct ServerStateInner {
     /// `SSE_UNAVAILABLE`, as rotas `publish` descartam as diretivas e o
     /// `/metrics` sai sem as linhas `edger_sse_*`.
     sse_broker: std::sync::OnceLock<std::sync::Arc<crate::sse_broker::SseBroker>>,
+    /// (EDG-115) Whether this instance may change the shared state.
+    leadership: crate::leadership::Leadership,
 }
 
 /// Shared application state for health/readiness and future pipeline wiring.
@@ -124,6 +126,7 @@ impl ServerState {
                 sqld_managed: std::sync::OnceLock::new(),
                 egress_metrics: std::sync::OnceLock::new(),
                 sse_broker: std::sync::OnceLock::new(),
+                leadership: crate::leadership::Leadership::default(),
             }),
         }
     }
@@ -338,6 +341,11 @@ impl ServerState {
         self.inner.worker_errors.clone()
     }
 
+    /// (EDG-115) The leader, unless the binary put this instance on standby.
+    pub fn leadership(&self) -> crate::leadership::Leadership {
+        self.inner.leadership.clone()
+    }
+
     pub fn operational_events(&self) -> crate::observability::OperationalStore {
         self.inner.operational_events.clone()
     }
@@ -365,6 +373,7 @@ async fn ready(State(state): State<ServerState>) -> impl IntoResponse {
 async fn metrics(State(state): State<ServerState>) -> impl IntoResponse {
     let metrics = state.pool_metrics().unwrap_or_default();
     let mut body = pool_metrics_prometheus(&metrics);
+    body.push_str(&leadership_metrics_prometheus(&state.leadership()));
     body.push_str(&cron_metrics_prometheus(&state.cron_metrics()));
     body.push_str(&http_metrics_prometheus(&state.http_metrics()));
     body.push_str(&crate::metrics::compression_metrics_prometheus(

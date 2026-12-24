@@ -997,7 +997,9 @@ impl SqldProvisionService {
         .await
         .map_err(|_| SqldProvisionError::Busy)?
         .map_err(|_| SqldProvisionError::Internal)?;
+        let change = crate::leadership::current_change();
         tokio::task::spawn_blocking(move || {
+            let _change = change;
             let _permit = permit;
             job()
         })
@@ -1053,11 +1055,18 @@ impl SqldTokenResolver {
         match service.read_token_state(owner, &record).await.ok()? {
             TokenState::Fresh(token) => Some((*token).clone()),
             TokenState::Missing | TokenState::Foreign => None,
-            TokenState::Renew(old) => service
-                .mint_and_store(owner, Some(old))
-                .await
-                .ok()
-                .map(|token| (*token).clone()),
+            TokenState::Renew(old) => match service.mint_and_store(owner, Some(old)).await {
+                Ok(token) => Some((*token).clone()),
+                // The other instance on this volume renewed it first (EDG-115):
+                // its token serves, read once more and never overwritten.
+                Err(SqldProvisionError::TokenConflict) => {
+                    match service.read_token_state(owner, &record).await.ok()? {
+                        TokenState::Fresh(token) => Some((*token).clone()),
+                        _ => None,
+                    }
+                }
+                Err(_) => None,
+            },
         }
     }
 }

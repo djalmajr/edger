@@ -610,7 +610,19 @@ impl SqliteConsoleStore {
     /// capacidade) — e SOMENTE o registro `username='root'` recebe o estado
     /// completo de root (role admin, permissões `"*"`); nenhum outro registro
     /// é promovido.
+    ///
+    /// Uma transação de escrita cobre a leitura das colunas e o `ALTER`, para
+    /// que duas instâncias abrindo o mesmo arquivo não adicionem a mesma
+    /// coluna (EDG-115).
     fn migrate_users(conn: &mut Connection) -> Result<(), CoreError> {
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(store_err)?;
+        Self::migrate_users_in(&tx)?;
+        tx.commit().map_err(store_err)
+    }
+
+    fn migrate_users_in(conn: &Connection) -> Result<(), CoreError> {
         let mut columns = HashSet::new();
         {
             let mut stmt = conn
@@ -915,20 +927,23 @@ impl SqliteConsoleStore {
         Ok(users)
     }
 
-    fn insert_root(&self, password: &str) -> Result<(), CoreError> {
+    /// `false` when another process sharing the store seeded it first.
+    fn insert_root(&self, password: &str) -> Result<bool, CoreError> {
         let hash = hash_password(password)?;
         let now = now_epoch()? as i64;
         let all = json_array(&["*".to_string()])?;
         let conn = self.conn.lock().map_err(|_| lock_err())?;
-        conn.execute(
-            "INSERT INTO console_users
+        let inserted = conn
+            .execute(
+                "INSERT INTO console_users
              (username, password_hash, active, role, is_root, permissions, namespaces, workers,
               created_at, updated_at, password_changed_at)
-             VALUES (?1, ?2, 1, 'admin', 1, ?3, ?3, ?3, ?4, ?4, ?4)",
-            params![ROOT_USERNAME, hash, all, now],
-        )
-        .map_err(store_err)?;
-        Ok(())
+             VALUES (?1, ?2, 1, 'admin', 1, ?3, ?3, ?3, ?4, ?4, ?4)
+             ON CONFLICT (username) DO NOTHING",
+                params![ROOT_USERNAME, hash, all, now],
+            )
+            .map_err(store_err)?;
+        Ok(inserted > 0)
     }
 
     /// Criação transacional com papel/grants validados pelo ator atual:
@@ -1583,8 +1598,7 @@ impl ConsoleAuthService {
             return Ok(false);
         };
         validate_password_policy(password)?;
-        self.store.insert_root(password)?;
-        Ok(true)
+        self.store.insert_root(password)
     }
 
     /// Existe usuário `root` no store (a semente do boot fechou o gate de
@@ -2115,7 +2129,7 @@ fn parse_scopes(raw: &str) -> Result<Vec<String>, CoreError> {
 /// Adiciona a coluna à `console_users` apenas se ausente (migração
 /// idempotente — reabrir não repete o ALTER).
 fn ensure_column(
-    conn: &mut Connection,
+    conn: &Connection,
     columns: &HashSet<String>,
     name: &str,
     ddl: &str,

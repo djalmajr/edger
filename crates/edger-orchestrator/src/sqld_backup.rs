@@ -916,7 +916,9 @@ mod unix_fs {
     pub(super) fn spawn_job(args: JobArgs) -> JobHandle {
         let (tx, rx) = mpsc::channel(CHANNEL_DEPTH);
         let (done_tx, done) = oneshot::channel();
+        let change = crate::leadership::current_change();
         tokio::task::spawn_blocking(move || {
+            let _change = change;
             // O permit só sai com o job: cancelar o chamador não o libera.
             let JobArgs {
                 permit,

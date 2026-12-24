@@ -179,7 +179,64 @@ pub fn router(state: OrchestratorState) -> Router<OrchestratorState> {
         .route("/api/admin/sessions", get(list_sessions_route))
         .route("/api/admin/sessions/{id}", delete(revoke_session_route))
         .route("/api/admin/settings", get(settings_route))
-        .route_layer(axum::middleware::from_fn_with_state(state, guard_core_apps))
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            guard_core_apps,
+        ))
+        // The last one added runs first.
+        .route_layer(axum::middleware::from_fn_with_state(
+            state,
+            guard_leadership,
+        ))
+}
+
+/// Routes with a write method that an instance on standby answers, besides
+/// [`APP_CALL_ROUTES`]: they write only the session of who calls, in a SQLite
+/// file both instances share, and the console needs them to show anything.
+const SESSION_ROUTES: [&str; 2] = ["/api/admin/login", "/api/admin/logout"];
+
+/// Reads that need the leader: an export is consistent only because it holds
+/// back the changes, and an instance holds back only its own.
+const LEADER_READ_ROUTES: [&str; 1] = ["/api/admin/state/export"];
+
+/// (EDG-115) Only the leader changes the shared state. Every route of this
+/// router with a write method is refused by the others, before anything else
+/// runs, so a new route is covered without doing anything. MCP comes through
+/// here too. On the leader, the request counts as a change in progress until
+/// its handler ends, and what the handler leaves running keeps it
+/// (`leadership::current_change`).
+async fn guard_leadership(
+    State(state): State<OrchestratorState>,
+    route: MatchedPath,
+    request: Request<axum::body::Body>,
+    next: axum::middleware::Next,
+) -> Response {
+    let reads = matches!(
+        *request.method(),
+        Method::GET | Method::HEAD | Method::OPTIONS
+    );
+    let route = route.as_str();
+    let free = if reads {
+        !LEADER_READ_ROUTES.contains(&route)
+    } else {
+        APP_CALL_ROUTES.contains(&route) || SESSION_ROUTES.contains(&route)
+    };
+    if free {
+        return next.run(request).await;
+    }
+    match state.server.leadership().begin_change() {
+        Ok(change) => change.cover(next.run(request)).await,
+        Err(err) => {
+            let mut response =
+                admin_error(StatusCode::SERVICE_UNAVAILABLE, &err, request.headers());
+            response.headers_mut().insert(
+                axum::http::header::RETRY_AFTER,
+                crate::leadership::STANDBY_RETRY_AFTER_SECS.into(),
+            );
+            // The database routes answer `no-store` in every case.
+            sqld_no_store(response).await
+        }
+    }
 }
 
 /// Routes that carry an app name and accept a write method without changing

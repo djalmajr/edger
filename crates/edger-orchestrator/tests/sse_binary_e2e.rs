@@ -2976,7 +2976,7 @@ fn http_drain_with_a_stalled_client(backend: Backend) {
         assert!(status.contains("HTTP drain deadline reached"), "{status}");
         // The sequence went on past the deadline: cron and pool.
         assert!(
-            status.contains("HTTP server stopped; shutting down cron scheduler and worker pool"),
+            status.contains("HTTP server stopped; shutting down the worker pool"),
             "{status}"
         );
         eprintln!("OBSERVED {backend:?} drain with a stopped client: exit after {took:?}");

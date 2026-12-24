@@ -2401,11 +2401,34 @@ impl Stack {
 
     /// A second EdgeR process over the same directories, ledger and SQLD,
     /// on its own port. It loads the workers installed so far.
+    /// The arrangement of an update: the same roots, so this one stands by.
+    fn start_standby_edger(&mut self) -> u16 {
+        self.start_another_edger(None)
+    }
+
+    /// Both lead: with the same first root the extra EdgeR would refuse the
+    /// changes these tests race (EDG-115).
     fn start_extra_edger(&mut self) -> u16 {
+        let own = self
+            .root
+            .path()
+            .join(format!("extra-root-{}", self.extras.len() + 1));
+        std::fs::create_dir(&own).expect("the first root of the extra EdgeR");
+        self.start_another_edger(Some(own))
+    }
+
+    fn start_another_edger(&mut self, own_root: Option<PathBuf>) -> u16 {
         let port = free_port();
         let label = format!("edger-extra-{}", self.extras.len() + 1);
         let mut command = self.edger_command();
-        command.env("PORT", port.to_string());
+        let workers = self.root.path().join("workers");
+        let roots = match own_root {
+            Some(own) => format!("{}:{}", own.display(), workers.display()),
+            None => workers.display().to_string(),
+        };
+        command
+            .env("PORT", port.to_string())
+            .env("RUNTIME_WORKER_DIRS", roots);
         let mut tree = SubreaperTree::start(&command, self.root.path(), &label)
             .expect("start the extra EdgeR under a subreaper");
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -4018,6 +4041,62 @@ fn two_edger_processes_race_for_the_last_budget_slot() {
         stack.recycle(winner);
         assert!(stack.sql(winner, "CREATE TABLE won (v TEXT)").ok());
         assert_eq!(stack.ledger_rows().len(), 1);
+    });
+}
+
+/// EDG-115 F1: a database bound on the leader while the other instance stands by
+/// on the same roots. The process it already had started without the binding.
+#[test]
+#[ignore = "requires the real edger binary, SQLD 0.24.32 (EDGER_SQLD_BIN) and Deno 2.9.8 (EDGER_DENO_BIN)"]
+fn a_database_bound_during_the_standby_reaches_the_new_leader() {
+    scenario(64 * MIB, |stack| {
+        for name in ["before", "during", "never"] {
+            stack.install_deno(name, "[]", "");
+        }
+        stack.provision("before", QUOTA);
+        assert!(stack.sql("before", "CREATE TABLE kept (v TEXT)").ok());
+        assert!(stack.sql("before", "INSERT INTO kept VALUES ('one')").ok());
+
+        let second = stack.start_standby_edger();
+        let bound = |stack: &Stack, port, name: &str| {
+            let reply = stack.app_call(port, "GET", name, "state");
+            assert_eq!(reply.status, 200, "{name}: {}", reply.text());
+            reply.json()
+        };
+        assert_eq!(
+            stack.sql_on(second, "before", "SELECT v FROM kept").cell(),
+            "one"
+        );
+        let unbound = bound(stack, second, "during");
+        assert_eq!(unbound["url"], "");
+        let never = bound(stack, second, "never");
+        let refused = put_async(second, "during", QUOTA).join().unwrap().unwrap();
+        assert_eq!(refused.status, 503, "{}", refused.text());
+        assert_eq!(refused.json()["code"], "EDGER_STANDBY");
+
+        stack.provision("during", QUOTA);
+        assert!(stack.sql("during", "CREATE TABLE late (v TEXT)").ok());
+        assert!(stack.sql("during", "INSERT INTO late VALUES ('two')").ok());
+        assert_eq!(bound(stack, second, "during"), unbound);
+
+        stack.stop_edger();
+        stack.port = second;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !stack
+            .root_call("GET", "/metrics", "")
+            .text()
+            .contains("\nedger_leader 1\n")
+        {
+            assert!(Instant::now() < deadline, "the standby did not lead");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(stack.sql("during", "SELECT v FROM late").cell(), "two");
+        assert_eq!(stack.sql("before", "SELECT v FROM kept").cell(), "one");
+        // The same process: nothing changed for this app.
+        assert_eq!(bound(stack, second, "never"), never);
+        // The new leader changes databases too.
+        stack.provision("never", QUOTA);
+        assert!(stack.sql("never", "CREATE TABLE own (v TEXT)").ok());
     });
 }
 

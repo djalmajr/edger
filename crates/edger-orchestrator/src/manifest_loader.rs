@@ -56,7 +56,7 @@ pub fn load_manifests_from_roots(
         core_overlay_root,
         user_roots,
         ReservedHosts::default(),
-        true,
+        OnWorkerError::Fail,
     )
 }
 
@@ -84,8 +84,47 @@ pub fn load_manifests_at_boot(
         core_overlay_root,
         user_roots,
         reserved_hosts,
-        false,
+        OnWorkerError::LeaveOut { serving: None },
     )
+}
+
+/// (EDG-115) The whole index again, from the roots and the reserved hosts of
+/// `serving`, for an instance that is about to lead: another one may have
+/// changed anything since `serving` was loaded, including a version replaced in
+/// place, which a rescan does not see. It follows the rules of
+/// [`load_manifests_at_boot`] and writes nothing. An app that `serving` has and
+/// that no longer loads stays as it is there, with a `warn`: it must not go
+/// down because another instance left.
+pub(crate) fn load_manifests_at_takeover(
+    serving: &ManifestIndex,
+) -> Result<ManifestIndex, CoreError> {
+    let roots_of = |wanted: WorkerOrigin| {
+        serving
+            .all_roots()
+            .into_iter()
+            .filter(|(_, origin)| *origin == wanted)
+            .map(|(root, _)| root)
+            .collect::<Vec<_>>()
+    };
+    load_index(
+        &roots_of(WorkerOrigin::CoreBundled),
+        roots_of(WorkerOrigin::CoreOverlay).first(),
+        &roots_of(WorkerOrigin::User),
+        serving.reserved_hosts(),
+        OnWorkerError::LeaveOut {
+            serving: Some(serving),
+        },
+    )
+}
+
+/// What a worker directory that cannot be loaded does to the others.
+#[derive(Clone, Copy)]
+enum OnWorkerError<'a> {
+    Fail,
+    /// Left out with a `warn`, or kept as `serving` has it.
+    LeaveOut {
+        serving: Option<&'a ManifestIndex>,
+    },
 }
 
 fn load_index(
@@ -93,7 +132,7 @@ fn load_index(
     core_overlay_root: Option<&PathBuf>,
     user_roots: &[PathBuf],
     reserved_hosts: ReservedHosts,
-    fail_on_worker_error: bool,
+    on_worker_error: OnWorkerError<'_>,
 ) -> Result<ManifestIndex, CoreError> {
     let mut index = ManifestIndex::with_reserved_hosts(reserved_hosts);
 
@@ -115,10 +154,9 @@ fn load_index(
                 (worker_dir, manifest)
             })
             .collect();
-        let installed = if fail_on_worker_error {
-            HashMap::new()
-        } else {
-            installed_versions(&scanned)
+        let installed = match on_worker_error {
+            OnWorkerError::Fail => HashMap::new(),
+            OnWorkerError::LeaveOut { .. } => installed_versions(&scanned),
         };
         for (worker_dir, manifest) in scanned {
             let loaded = manifest.and_then(|manifest| match manifest {
@@ -127,14 +165,23 @@ fn load_index(
                 }
                 None => Ok(()),
             });
-            match loaded {
-                Err(error) if !fail_on_worker_error => tracing::warn!(
-                    dir = ?worker_dir,
-                    code = %error.code,
-                    error = ?error.message,
-                    "worker directory left out of this boot; the other workers load"
-                ),
-                loaded => loaded?,
+            match (loaded, on_worker_error) {
+                (Ok(()), _) => {}
+                (Err(error), OnWorkerError::Fail) => return Err(error),
+                (Err(error), OnWorkerError::LeaveOut { serving }) => {
+                    let kept = serving.is_some_and(|serving| index.adopt(serving, &worker_dir));
+                    tracing::warn!(
+                        dir = ?worker_dir,
+                        code = %error.code,
+                        error = ?error.message,
+                        "{}",
+                        if kept {
+                            "worker directory cannot be read again; its app stays as this instance already serves it"
+                        } else {
+                            "worker directory left out of this boot; the other workers load"
+                        }
+                    );
+                }
             }
         }
     }
@@ -836,7 +883,7 @@ fn operational_root_for_source(index: &ManifestIndex, source: &Path) -> Result<P
         })
 }
 
-fn pointer_root_for_configured_root(root: &Path) -> Option<PathBuf> {
+pub(crate) fn pointer_root_for_configured_root(root: &Path) -> Option<PathBuf> {
     if is_worker_dir(root) {
         root.parent().map(Path::to_path_buf)
     } else {
