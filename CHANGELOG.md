@@ -4,16 +4,6 @@ All notable changes to EdgeR will be documented here.
 
 ## [Unreleased]
 
-- **Two instances can share one volume while one replaces the other** (EDG-115). One of them, the leader, holds a kernel lock on `<first worker root>/.edger/leader.lock`; it alone changes the disk, runs `release` commands and runs the cron. The other one stands by, ready and serving, and takes over when the leader leaves or dies:
-  - On standby, every admin route that changes something answers `503 EDGER_STANDBY` with `Retry-After`, over HTTP and MCP. Reads, console login and logout, `invoke` and `health-check` go on; the state export needs the leader.
-  - On a shutdown signal the leader refuses new changes, waits for the ones in progress (`EDGER_HTTP_DRAIN_MS`), stops the cron, releases the lock and only then stops accepting connections. The 36 s ceiling of the default limits does not change. With `EDGER_HTTP_DRAIN_MS=0`, changes whose client left have 300 s; after that the lock stays with the process until it exits.
-  - An instance that may not open an existing lock file stands by, with a `warn` every 60 s, instead of leading.
-  - Before it accepts changes, the new leader reads apps, defaults, markers and routing policies again, recycles the processes of the versions that changed and runs the pending releases. A version also changed when a secret it declares was written or removed, or its managed database was bound, while the instance stood by. A `recycle` asked on the old leader is not repeated.
-  - `/metrics` has `edger_leader` and `edger_leader_changed_timestamp_seconds`.
-  - An instance alone works as before, also where the lock does not work (a `warn` tells). Earlier versions do not know the lock: **the update to this version must still stop the old instance first**.
-  - The chart has `updateStrategy`: `Recreate` (default, the same render as before) or `RollingUpdate`, which starts the new pod on standby before it stops the old one, so the apps go on answering. Use it from the second update on, with both pods on the same node for a `ReadWriteOnce` volume; see "Update without downtime" in the chart README. `replicaCount` other than 1 and the HPA are still refused.
-- Visits waiting in the queue of an app are no longer answered with `500 WORKER_ERROR: pool is shut down` when the version is recycled, replaced, disabled, deleted or retired: each one that no process received yet is resolved again and gets what a new visit would, within the same queue deadline (EDG-121). A close or an eviction right before a visit starts to wait no longer leaves it there until that deadline (EDG-120).
-
 - WASM isolates share one process Engine and an eight-module SHA-256 LRU cache, so ephemeral (`ttl: 0`) workers reuse resident compilations while import policy, HTTP grants, secrets, env and guest state remain per execution.
 
 - Managed database backups use HTTP/1.0 with a bounded lexical completion check and aggregate SQLD fragments into byte-bounded 1 MiB messages and use `max(256 MiB, 4 × app quota)` from the ledger; size and deadline failures return static `SQLD_BACKUP_TOO_LARGE` (507) and `SQLD_BACKUP_TIMEOUT` (504). Failures before publication preserve prior copies; a deadline observed after successful `finish()` can return timeout after publishing the complete copy and running retention. Existing cancellation, deadlines, atomic publication and retention remain.
@@ -1058,6 +1048,18 @@ zero-downtime host switch, 21/21 probes 200 across four promotes).
   `OTEL_*` variables. Upstream change kept: the OTLP exporters now retry a
   failed export up to 3 times with backoff (off the request path, in the
   batch processor).
+
+## [0.3.2-rc.37]
+
+- **Two instances can share one volume while one replaces the other** (EDG-115). One of them, the leader, holds a kernel lock on `<first worker root>/.edger/leader.lock`; it alone changes the disk, runs `release` commands and runs the cron. The other one stands by, ready and serving, and takes over when the leader leaves or dies:
+  - On standby, every admin route that changes something answers `503 EDGER_STANDBY` with `Retry-After`, over HTTP and MCP. Reads, console login and logout, `invoke` and `health-check` go on; the state export needs the leader.
+  - On a shutdown signal the leader refuses new changes, waits for the ones in progress (`EDGER_HTTP_DRAIN_MS`), stops the cron, releases the lock and only then stops accepting connections. The 36 s ceiling of the default limits does not change. With `EDGER_HTTP_DRAIN_MS=0`, changes whose client left have 300 s; after that the lock stays with the process until it exits.
+  - An instance that may not open an existing lock file stands by, with a `warn` every 60 s, instead of leading.
+  - Before it accepts changes, the new leader reads apps, defaults, markers and routing policies again, recycles the processes of the versions that changed and runs the pending releases. A version also changed when a secret it declares was written or removed, or its managed database was bound, while the instance stood by. A `recycle` asked on the old leader is not repeated.
+  - `/metrics` has `edger_leader` and `edger_leader_changed_timestamp_seconds`.
+  - An instance alone works as before, also where the lock does not work (a `warn` tells). Earlier versions do not know the lock: **the update to this version must still stop the old instance first**.
+  - The chart has `updateStrategy`: `Recreate` (default, the same render as before) or `RollingUpdate`, which starts the new pod on standby before it stops the old one, so the apps go on answering. Use it from the second update on, with both pods on the same node for a `ReadWriteOnce` volume; see "Update without downtime" in the chart README. `replicaCount` other than 1 and the HPA are still refused.
+- Visits waiting in the queue of an app are no longer answered with `500 WORKER_ERROR: pool is shut down` when the version is recycled, replaced, disabled, deleted or retired: each one that no process received yet is resolved again and gets what a new visit would, within the same queue deadline (EDG-121). A close or an eviction right before a visit starts to wait no longer leaves it there until that deadline (EDG-120).
 
 ## [0.3.2-rc.36]
 
