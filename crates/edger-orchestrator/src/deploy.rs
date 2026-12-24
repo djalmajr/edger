@@ -19,7 +19,7 @@ use tokio::sync::watch;
 use crate::manifest_index_stub::{is_core_app, require_core_root, ManifestIndex, ManifestOwner};
 use crate::manifest_loader::{
     clear_persisted_default_version, load_worker_manifest_with_name_fallback,
-    read_persisted_routing_policies, refuse_package_claims, release_on_disk,
+    read_persisted_routing_policies, refuse_outside_links, refuse_package_claims, release_on_disk,
     reload_persisted_default_versions_except, reload_routing_policies_for_rescan,
     scan_worker_manifests,
 };
@@ -1160,6 +1160,7 @@ pub fn rescan_workers(index: &ManifestIndex, dry_run: bool) -> Result<RescanRepo
     let mut disk_keys = BTreeSet::new();
     for (root, origin) in roots {
         for (dir, manifest) in scan_worker_manifests(std::slice::from_ref(&root))? {
+            refuse_outside_links(&dir, &manifest, origin)?;
             let worker = create_worker_ref(dir.clone(), manifest.clone())?;
             let key = format!("{}@{}", worker.name, worker.version);
             disk_keys.insert(key.clone());
@@ -1244,7 +1245,16 @@ async fn rescan_and_prewarm(
     events: Option<&OperationalStore>,
     dry_run: bool,
 ) -> Result<RescanReport, CoreError> {
-    let report = rescan_workers(index, dry_run)?;
+    // It reads every version directory: off the runtime threads.
+    let scanned = index.clone();
+    let report = tokio::task::spawn_blocking(move || rescan_workers(&scanned, dry_run))
+        .await
+        .map_err(|err| {
+            CoreError::new(
+                "DEPLOY_INTERNAL",
+                format!("the rescan did not complete: {err}"),
+            )
+        })??;
     if !dry_run {
         let (_, mut failures) = run_releases(index, events, None).await;
         let (_, prewarm_failures) = prewarm_workers(index, pool, events, &failures).await;

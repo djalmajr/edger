@@ -14,6 +14,8 @@ use edger_core::{
     SerializedResponse, WorkerConfig, WorkerResponse,
 };
 
+use crate::outside_links::refuse_outside_path;
+
 pub async fn dispatch_fullstack_buffered<I: Isolate + ?Sized>(
     isolate: &mut I,
     req: SerializedRequest,
@@ -95,8 +97,9 @@ pub fn try_serve_fullstack_asset(
         if is_tanstack_server_path(&decoded) {
             return Ok(None);
         }
-        let client_root = resolve_client_root(config, client_dir)?;
-        let Some(file_path) = resolve_fullstack_asset(&client_root, relative, &fullstack.adapter)
+        let (root, client_root) = resolve_client_root(config, client_dir)?;
+        let Some(file_path) =
+            resolve_fullstack_asset(&root, &client_root, relative, &fullstack.adapter)?
         else {
             return Ok(None);
         };
@@ -131,8 +134,8 @@ pub fn try_serve_fullstack_asset(
         return Ok(Some(text_response(404, "not found")));
     }
 
-    let client_root = resolve_client_root(config, client_dir)?;
-    let file_path = resolve_fullstack_asset(&client_root, relative, &fullstack.adapter)
+    let (root, client_root) = resolve_client_root(config, client_dir)?;
+    let file_path = resolve_fullstack_asset(&root, &client_root, relative, &fullstack.adapter)?
         .unwrap_or_else(|| client_root.join("__not_found__"));
     if !file_path.is_file() {
         return Ok(Some(text_response(404, "not found")));
@@ -270,7 +273,12 @@ pub fn prepare_fullstack_request(
     Ok((req, config))
 }
 
-fn resolve_fullstack_asset(client_root: &Path, relative: &str, adapter: &str) -> Option<PathBuf> {
+fn resolve_fullstack_asset(
+    root: &Path,
+    client_root: &Path,
+    relative: &str,
+    adapter: &str,
+) -> Result<Option<PathBuf>, IsolationError> {
     let candidate = client_root.join(relative);
     let candidates = if adapter == "lume" {
         vec![
@@ -281,15 +289,24 @@ fn resolve_fullstack_asset(client_root: &Path, relative: &str, adapter: &str) ->
     } else {
         vec![candidate]
     };
-    candidates.into_iter().find_map(|candidate| {
-        candidate
+    for candidate in candidates {
+        refuse_outside_path(root, &candidate)?;
+        let found = candidate
             .canonicalize()
             .ok()
-            .filter(|path| path.starts_with(client_root) && path.is_file())
-    })
+            .filter(|path| path.starts_with(client_root) && path.is_file());
+        if found.is_some() {
+            return Ok(found);
+        }
+    }
+    Ok(None)
 }
 
-fn resolve_client_root(config: &WorkerConfig, client_dir: &str) -> Result<PathBuf, IsolationError> {
+/// The canonical worker directory and the client directory inside it.
+fn resolve_client_root(
+    config: &WorkerConfig,
+    client_dir: &str,
+) -> Result<(PathBuf, PathBuf), IsolationError> {
     let worker_dir = config.worker_dir.as_ref().ok_or_else(|| {
         IsolationError::new(
             "FULLSTACK_WORKER_DIR_MISSING",
@@ -309,6 +326,7 @@ fn resolve_client_root(config: &WorkerConfig, client_dir: &str) -> Result<PathBu
             "clientDir must stay inside worker_dir",
         ));
     }
+    refuse_outside_path(&worker_root, &worker_root.join(relative))?;
     let client_root = worker_root.join(relative).canonicalize().map_err(|err| {
         IsolationError::new(
             "FULLSTACK_CLIENT_DIR_INVALID",
@@ -321,7 +339,7 @@ fn resolve_client_root(config: &WorkerConfig, client_dir: &str) -> Result<PathBu
             "clientDir must stay inside worker_dir",
         ));
     }
-    Ok(client_root)
+    Ok((worker_root, client_root))
 }
 
 fn is_tanstack_server_path(path: &str) -> bool {

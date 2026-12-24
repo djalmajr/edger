@@ -22,6 +22,7 @@ pub mod memory_guard;
 pub mod mock;
 #[cfg(any(feature = "deno", feature = "multiproc"))]
 mod oom;
+mod outside_links;
 pub mod precompress;
 pub mod static_spa;
 pub mod wire;
@@ -49,7 +50,9 @@ pub mod wasm;
 pub use backend::{create_isolate, IsolationBackend};
 #[cfg(feature = "multiproc")]
 pub use deno_sandbox_policy::deno_cache_protection_roots;
-pub use error::{IsolationBackendError, CONTAINER_MEMORY_CODE, MEMORY_LIMIT_CODE};
+pub use error::{
+    IsolationBackendError, CONTAINER_MEMORY_CODE, MEMORY_LIMIT_CODE, OUTSIDE_SYMLINK_CODE,
+};
 pub use fullstack::{
     dispatch_fullstack_buffered, dispatch_fullstack_stream, prepare_fullstack_request,
     try_serve_fullstack_asset,
@@ -58,6 +61,7 @@ pub use isolate::Isolate;
 pub use kinds::dispatch_execution;
 pub use limits::{execute_with_limits, CpuTimer, LimitGuard, ResourceLimits};
 pub use mock::MockIsolate;
+pub use outside_links::refuse_outside_links;
 pub use wire::{decode_frame, encode_frame, validate_request};
 
 #[cfg(feature = "deno")]

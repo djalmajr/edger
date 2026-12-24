@@ -361,6 +361,31 @@ Pendências:
 * hardening adicional de SO, como seccomp/landlock/cgroups em produção;
 * métricas de uso de cache Deno por worker ainda podem ser detalhadas.
 
+==== Links simbólicos na pasta da versão
+
+Uma versão de app só inicia se todo link simbólico da própria pasta terminar
+dentro dela (EDG-106). O app não consegue criar links; um link para fora só
+chega por quem escreve no volume, por exemplo em uma restauração.
+
+* Antes de cada processo Deno novo (persistente ou bridge) e antes de carregar
+  um módulo WASM, o EdgeR percorre a pasta inteira, sem pular nenhum nome, fora
+  das threads do runtime. Um link para fora, existente ou quebrado, responde
+  500 com `WORKER_SYMLINK_OUTSIDE`: a mensagem traz o app, a versão e o caminho
+  do link, nunca o destino. Um diretório ilegível também é recusado.
+* Nos arquivos que o próprio EdgeR serve (SPA e assets de fullstack) não há
+  processo. A checagem é feita no caminho de cada arquivo pedido: o arquivo
+  atrás do link é recusado e os outros continuam no ar.
+* Na partida, a versão fica de fora com um `warn` e as outras carregam. O rescan
+  é recusado por inteiro, como em um manifesto inválido.
+* Links que terminam dentro da pasta valem, inclusive relativos, em cadeia e
+  para diretório. A pasta da versão pode ser ela mesma alcançada por um link.
+* Os apps do core que vêm com o EdgeR não passam pela checagem da carga: em um
+  checkout, o `bun install` liga o `node_modules` deles ao workspace.
+
+A checagem e a leitura não são um passo atômico: quem escreve no volume pode
+criar um link entre as duas. Um processo que já está no ar não é checado de
+novo; o próximo é.
+
 ==== Isolamento Wasm
 
 Wasm usa `wasmtime` standalone. A ABI v2 é deny-by-default no host:

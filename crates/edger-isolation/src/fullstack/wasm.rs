@@ -24,6 +24,8 @@ use edger_core::{
     WorkerConfig,
 };
 
+use crate::outside_links::refuse_outside_path;
+
 use super::{
     absolute_uri_parts, base_href, path_has_dotfile_components, path_has_forbidden_components,
     percent_decode, resolve_base_path, text_response,
@@ -186,6 +188,7 @@ fn serve_static(
             "clientDir must stay inside worker_dir",
         ));
     }
+    refuse_outside_path(&worker_root, &worker_root.join(client_dir))?;
     let client_root = worker_root.join(client_dir).canonicalize().map_err(|_| {
         static_error(
             "FULLSTACK_CLIENT_DIR_INVALID",
@@ -203,6 +206,7 @@ fn serve_static(
     }
     // The canonical index.html must be a file directly in the public root: a
     // symlink to another directory would move the root the SPA helper serves.
+    refuse_outside_path(&worker_root, &client_root.join("index.html"))?;
     let index = client_root.join("index.html").canonicalize().map_err(|_| {
         static_error(
             "FULLSTACK_INDEX_INVALID",
@@ -233,6 +237,7 @@ fn serve_static(
 
     let mut spa_path = String::from("/");
     if !relative.is_empty() {
+        refuse_outside_path(&worker_root, &client_root.join(relative))?;
         if let Ok(canonical) = client_root.join(relative).canonicalize() {
             if !canonical.starts_with(&client_root) {
                 return Ok(text_response(404, "not found"));

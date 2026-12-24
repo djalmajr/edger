@@ -12,6 +12,8 @@ use bytes::Bytes;
 use edger_core::{is_sensitive_env_key, IsolationError, SerializedResponse, WorkerConfig};
 use sha2::{Digest, Sha256};
 
+use crate::outside_links::refuse_outside_path;
+
 /// Cache-control for fingerprinted assets shared by every serving path: a
 /// weak ETag identifies the entity across identity/br/gzip variants, so the
 /// policy is the same for all of them.
@@ -38,7 +40,7 @@ pub fn serve_static_spa_encoded(
     accept_encoding: Option<&str>,
     config: &WorkerConfig,
 ) -> Result<SerializedResponse, IsolationError> {
-    let entrypoint = resolve_spa_entrypoint(config)?;
+    let (root, entrypoint) = resolve_spa_entrypoint(config)?;
     let base_dir = entrypoint
         .parent()
         .ok_or_else(|| {
@@ -48,7 +50,7 @@ pub fn serve_static_spa_encoded(
             )
         })?
         .to_path_buf();
-    let requested = resolve_static_request_path(&base_dir, &entrypoint, request_path)?;
+    let requested = resolve_static_request_path(&root, &base_dir, &entrypoint, request_path)?;
     let file_path = if requested.is_file() {
         requested
     } else {
@@ -310,7 +312,8 @@ fn cache_control_for(path: &Path) -> &'static str {
     }
 }
 
-fn resolve_spa_entrypoint(config: &WorkerConfig) -> Result<PathBuf, IsolationError> {
+/// The canonical worker directory and the entrypoint inside it.
+fn resolve_spa_entrypoint(config: &WorkerConfig) -> Result<(PathBuf, PathBuf), IsolationError> {
     let worker_dir = config.worker_dir.as_ref().ok_or_else(|| {
         IsolationError::new("SPA_WORKER_DIR_MISSING", "worker_dir is required for SPA")
     })?;
@@ -327,6 +330,7 @@ fn resolve_spa_entrypoint(config: &WorkerConfig) -> Result<PathBuf, IsolationErr
             "entrypoint must stay inside worker_dir",
         ));
     }
+    refuse_outside_path(&base, &base.join(entry))?;
     let entrypoint = base.join(entry).canonicalize().map_err(|err| {
         IsolationError::new(
             "SPA_ENTRYPOINT_INVALID",
@@ -339,10 +343,11 @@ fn resolve_spa_entrypoint(config: &WorkerConfig) -> Result<PathBuf, IsolationErr
             "entrypoint must stay inside worker_dir",
         ));
     }
-    Ok(entrypoint)
+    Ok((base, entrypoint))
 }
 
 fn resolve_static_request_path(
+    root: &Path,
     base_dir: &Path,
     entrypoint: &Path,
     request_path: &str,
@@ -364,6 +369,7 @@ fn resolve_static_request_path(
         ));
     }
     let candidate = base_dir.join(relative);
+    refuse_outside_path(root, &candidate)?;
     if candidate.exists() {
         let canonical = candidate.canonicalize().map_err(|err| {
             IsolationError::new("SPA_PATH_INVALID", format!("invalid static path: {err}"))

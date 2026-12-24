@@ -663,12 +663,14 @@ mod symlinks {
         symlink(root.join("dist/.hidden"), root.join("dist/shown.txt")).unwrap();
         symlink(root.join("dist/plain.txt"), root.join("dist/alias.txt")).unwrap();
         let config = config(root);
-        for uri in [
-            "/in-app.txt",
-            "/out.txt",
-            "/linkdir/secret.txt",
-            "/shown.txt",
-        ] {
+        // Outside the version directory: refused with the link named (EDG-106).
+        let error =
+            dispatch_fullstack_buffered(&mut Spy::default(), request("GET", "/out.txt"), &config)
+                .await
+                .unwrap_err();
+        assert_eq!(error.code, "WORKER_SYMLINK_OUTSIDE");
+        assert!(error.message.contains("\"dist/out.txt\""), "{error}");
+        for uri in ["/in-app.txt", "/linkdir/secret.txt", "/shown.txt"] {
             let res = get(&config, "GET", uri).await;
             assert_eq!(res.status, 404, "{uri}");
             assert!(!body_text(&res).contains(SECRET), "{uri}");
@@ -778,7 +780,7 @@ mod symlinks {
         let err = dispatch_fullstack_buffered(&mut isolate, request("GET", "/"), &config)
             .await
             .unwrap_err();
-        assert_eq!(err.code, "FULLSTACK_CLIENT_DIR_DENIED");
+        assert_eq!(err.code, "WORKER_SYMLINK_OUTSIDE");
     }
 }
 

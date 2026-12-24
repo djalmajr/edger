@@ -63,8 +63,9 @@ pub fn load_manifests_from_roots(
 /// [`load_manifests_from_roots`] for the boot. A version that declares one of
 /// the operator's reserved hosts is indexed without it (EDG-103). A worker
 /// directory that cannot be loaded (invalid manifest, unreadable file or
-/// marker, `name` reserved for a core app, `name@version` or host already
-/// taken) is left out with a `warn`, and the others load. For a repeated `name@version`,
+/// marker, symbolic link that leaves the directory, `name` reserved for a core
+/// app, `name@version` or host already taken) is left out with a `warn`, and
+/// the others load. For a repeated `name@version`,
 /// the directory an install of that version uses wins over one whose manifest
 /// was edited later; otherwise the first in path order does. An unreadable
 /// worker root and an invalid routing policy still fail: they are not the
@@ -107,14 +108,26 @@ fn load_index(
         ),
         (user_roots, WorkerOrigin::User),
     ] {
-        let worker_dirs = discover_worker_dirs(roots)?;
+        let scanned: Vec<_> = discover_worker_dirs(roots)?
+            .into_iter()
+            .map(|worker_dir| {
+                let manifest = scan_checked_worker_dir(&worker_dir, origin);
+                (worker_dir, manifest)
+            })
+            .collect();
         let installed = if fail_on_worker_error {
             HashMap::new()
         } else {
-            installed_versions(&worker_dirs)
+            installed_versions(&scanned)
         };
-        for worker_dir in worker_dirs {
-            match load_worker_dir(&mut index, &worker_dir, origin, &installed) {
+        for (worker_dir, manifest) in scanned {
+            let loaded = manifest.and_then(|manifest| match manifest {
+                Some(manifest) => {
+                    load_worker_dir(&mut index, &worker_dir, manifest, origin, &installed)
+                }
+                None => Ok(()),
+            });
+            match loaded {
                 Err(error) if !fail_on_worker_error => tracing::warn!(
                     dir = ?worker_dir,
                     code = %error.code,
@@ -138,13 +151,15 @@ fn load_index(
 
 /// `(name, version)` of every directory named as an install names it
 /// (`<name>` or `<name>@<version>`), with that directory.
-fn installed_versions(worker_dirs: &[PathBuf]) -> HashMap<(String, String), PathBuf> {
+fn installed_versions(
+    scanned: &[(PathBuf, Result<Option<WorkerManifest>, CoreError>)],
+) -> HashMap<(String, String), PathBuf> {
     let mut installed = HashMap::new();
-    for worker_dir in worker_dirs {
-        let Ok(Some(manifest)) = scan_worker_dir(worker_dir) else {
+    for (worker_dir, manifest) in scanned {
+        let Ok(Some(manifest)) = manifest else {
             continue;
         };
-        let Ok(worker) = edger_core::create_worker_ref(worker_dir.clone(), manifest) else {
+        let Ok(worker) = edger_core::create_worker_ref(worker_dir.clone(), manifest.clone()) else {
             continue;
         };
         let base = crate::deploy::sanitize_dir_name(&worker.name);
@@ -158,17 +173,15 @@ fn installed_versions(worker_dirs: &[PathBuf]) -> HashMap<(String, String), Path
     installed
 }
 
-/// Parse one worker directory and add it to the index, unless `installed`
+/// Add one parsed worker directory to the index, unless `installed`
 /// gives its `name@version` to another directory.
 fn load_worker_dir(
     index: &mut ManifestIndex,
     worker_dir: &Path,
+    manifest: WorkerManifest,
     origin: WorkerOrigin,
     installed: &HashMap<(String, String), PathBuf>,
 ) -> Result<(), CoreError> {
-    let Some(manifest) = scan_worker_dir(worker_dir)? else {
-        return Ok(());
-    };
     if !installed.is_empty() {
         let worker = edger_core::create_worker_ref(worker_dir.to_path_buf(), manifest.clone())?;
         let identity = (worker.name, worker.version);
@@ -1398,6 +1411,40 @@ pub fn scan_worker_manifests(
         }
     }
     Ok(manifests)
+}
+
+/// [`scan_worker_dir`], refusing a version with a symbolic link that leaves its
+/// directory (EDG-106).
+fn scan_checked_worker_dir(
+    worker_dir: &Path,
+    origin: WorkerOrigin,
+) -> Result<Option<WorkerManifest>, CoreError> {
+    let manifest = scan_worker_dir(worker_dir)?;
+    if let Some(manifest) = &manifest {
+        refuse_outside_links(worker_dir, manifest, origin)?;
+    }
+    Ok(manifest)
+}
+
+/// The bundled core apps are not checked: they come with EdgeR, are served as
+/// static files (each one checked when it is read) and, in a checkout of this
+/// repository, `bun install` links their `node_modules` to the workspace.
+pub(crate) fn refuse_outside_links(
+    worker_dir: &Path,
+    manifest: &WorkerManifest,
+    origin: WorkerOrigin,
+) -> Result<(), CoreError> {
+    if origin == WorkerOrigin::CoreBundled {
+        return Ok(());
+    }
+    edger_isolation::refuse_outside_links(worker_dir).map_err(|error| {
+        let app = edger_core::create_worker_ref(worker_dir.to_path_buf(), manifest.clone())
+            .map_or_else(
+                |_| manifest.name.clone(),
+                |worker| format!("{}@{}", worker.name, worker.version),
+            );
+        CoreError::new(&error.code, format!("{app}: {}", error.message))
+    })
 }
 
 /// The manifest of one worker directory, or `None` when it is disabled.
