@@ -674,6 +674,12 @@ Escopo da key:
 | Escopo de recurso por worker, default `["*"]`. Casa nome exato ou glob de
   sufixo (`p-abc*`) e é ortogonal a namespaces: uma key pode enxergar o
   tenant inteiro e tocar somente os workers do app dela.
+
+| `hosts`
+| Opcional. Hosts que a key pode dar a um app que ainda não é dono deles: exato,
+  `*.example.com` (só subdomínios) ou `*`. Sem o campo, só uma key com
+  `workers: ["*"]` dá host novo; `[]` não permite nenhum. Recusa:
+  `403 HOST_NOT_ALLOWED`.
 |===
 
 O escopo por worker vale no choke point que monta o inventário

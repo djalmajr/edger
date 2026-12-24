@@ -15,6 +15,7 @@ pub mod config;
 pub mod egress;
 pub mod error;
 pub mod execution;
+pub mod hosts;
 pub mod isolate;
 pub mod manifest;
 pub mod mcp;
@@ -41,6 +42,9 @@ pub use config::{
 pub use egress::{classify_egress_ip, parse_egress_host, EgressBlock, EgressCidr, EgressHost};
 pub use error::{CoreError, IsolationError};
 pub use execution::{normalize_fullstack_adapter, ExecutionKind, SUPPORTED_FULLSTACK_ADAPTERS};
+pub use hosts::{
+    is_dns_name, normalize_host_alias, normalize_host_scope, principal_can_claim_host,
+};
 pub use isolate::{Isolate, TerminationOutcome, TerminationReport};
 pub use manifest::{
     CronJob, DenoCacheMode, DurationValue, EgressManifest, LogPathMode, WorkerHealthCheck,

@@ -250,6 +250,7 @@ impl OidcValidator {
             // OIDC não escopa por worker: o boundary dele é o namespace do
             // claim. "*" preserva o comportamento anterior ao campo.
             workers: vec!["*".into()],
+            hosts: None,
             is_root,
             expires_at: None,
         })
@@ -539,6 +540,8 @@ mod tests {
         assert_eq!(principal.role, "oidc");
         assert!(principal.permissions.is_empty());
         assert_eq!(principal.namespaces, vec!["@acme"]);
+        // (EDG-103) No list of hosts: the rule without a list applies.
+        assert_eq!(principal.hosts, None);
     }
 
     #[tokio::test]

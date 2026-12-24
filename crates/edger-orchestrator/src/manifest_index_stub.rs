@@ -7,10 +7,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 use edger_core::{
-    create_worker_ref, parse_namespaced_name, principal_can_access_optional_namespace,
-    principal_can_access_worker, AdminWorkerHealthCheckInfo, AdminWorkerInfo, ApiKeyPrincipal,
-    CoreError, CronJob, WorkerHealthCheckMode, WorkerManifest, WorkerOrigin, WorkerRef,
-    WorkerVisibility,
+    create_worker_ref, is_dns_name, normalize_host_alias, parse_namespaced_name,
+    principal_can_access_optional_namespace, principal_can_access_worker, principal_can_claim_host,
+    AdminWorkerHealthCheckInfo, AdminWorkerInfo, ApiKeyPrincipal, CoreError, CronJob,
+    WorkerHealthCheckMode, WorkerManifest, WorkerOrigin, WorkerRef, WorkerVisibility,
 };
 
 use crate::router::{PathParser, PluginRef};
@@ -203,6 +203,10 @@ pub struct ManifestIndex {
     /// before it claims the mutation slots; same per-instance rule as above.
     #[cfg(test)]
     retirement_claim_hook: std::sync::Mutex<Option<PersistApplyHook>>,
+    /// (EDG-103 test hook) one-shot callback run by an install between the
+    /// last check of the claims and the index insertion; same rule as above.
+    #[cfg(test)]
+    install_insert_hook: std::sync::Mutex<Option<PersistApplyHook>>,
 }
 
 impl Clone for ManifestIndex {
@@ -213,6 +217,8 @@ impl Clone for ManifestIndex {
             persist_enabled_apply_hook: std::sync::Mutex::new(None),
             #[cfg(test)]
             retirement_claim_hook: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            install_insert_hook: std::sync::Mutex::new(None),
         }
     }
 }
@@ -231,6 +237,8 @@ impl Default for ManifestIndex {
             persist_enabled_apply_hook: std::sync::Mutex::new(None),
             #[cfg(test)]
             retirement_claim_hook: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            install_insert_hook: std::sync::Mutex::new(None),
         }
     }
 }
@@ -261,6 +269,22 @@ impl ManifestIndex {
             .retirement_claim_hook
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(hook);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_install_before_insert_for_test(&self, hook: PersistApplyHook) {
+        *self
+            .install_insert_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(hook);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_install_before_insert_hook(&self) -> Option<PersistApplyHook> {
+        self.install_insert_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
     }
 
     #[cfg(test)]
@@ -345,7 +369,8 @@ impl ManifestIndex {
 
     /// (EDG-109) The single rule for what a version-root manifest may claim:
     /// the identity of the app it belongs to, no console path and no reserved
-    /// host, no host of another app, and a `release` command only from root.
+    /// host, no host of another app, no new host the principal may not claim
+    /// (EDG-103) and a `release` command only from root.
     /// Install, files upload and files delete apply it to every manifest they
     /// bring or put in effect. `identity` is the one the load would give it.
     pub(crate) fn refuse_manifest_claims(
@@ -364,15 +389,17 @@ impl ManifestIndex {
         }
         owner.refuse_other_identity(identity)?;
         self.refuse_reserved_claims(manifest, owner.origin)?;
-        self.refuse_hosts_of_other_apps(owner.name, manifest)
+        self.refuse_hosts(owner, manifest)
     }
 
-    /// (EDG-107) Refuse a manifest of the app `name` that declares a host
-    /// registered by another app, with the rule of the index insertion. An
-    /// alias that does not normalize is left for the index validation.
-    fn refuse_hosts_of_other_apps(
+    /// Refuse a manifest that declares a host registered by another app
+    /// (EDG-107), with the rule of the index insertion, or a host the app does
+    /// not own yet and the principal may not claim (EDG-103). Every version of
+    /// the app counts as the owner, a disabled or a staged one too. An alias
+    /// that does not normalize is left for the index validation.
+    fn refuse_hosts(
         &self,
-        name: &str,
+        owner: &ManifestOwner,
         manifest: &WorkerManifest,
     ) -> Result<(), CoreError> {
         let hosts: Vec<String> = manifest
@@ -381,7 +408,28 @@ impl ManifestIndex {
             .filter_map(|host| normalize_host_alias(host).ok().flatten())
             .collect();
         let state = self.inner.read().map_err(|_| lock_err())?;
-        refuse_taken_hosts(&state, name, &hosts)
+        refuse_taken_hosts(&state, owner.name, &hosts)?;
+        let owned = |host: &String| {
+            state
+                .host_routes
+                .get(host)
+                .is_some_and(|name| name == owner.name)
+        };
+        // The code is repeated in the message because an MCP tool failure
+        // carries only the status and the message.
+        match hosts
+            .iter()
+            .find(|host| !owned(host) && !principal_can_claim_host(owner.principal, host))
+        {
+            Some(host) => Err(CoreError::new(
+                "HOST_NOT_ALLOWED",
+                format!(
+                    "{} does not own the host and the credential may not claim it (HOST_NOT_ALLOWED): {host}",
+                    owner.name
+                ),
+            )),
+            None => Ok(()),
+        }
     }
 
     pub fn with_homepage(self, worker: WorkerRef) -> Self {
@@ -1883,16 +1931,6 @@ fn percent_decode_fully(raw: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Dot-separated, non-empty labels of ASCII letters, digits, `-` and `_`.
-fn is_dns_name(host: &str) -> bool {
-    host.split('.').all(|label| {
-        !label.is_empty()
-            && label
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-    })
-}
-
 /// (EDG-103) The single rule for the hosts an indexed version may own: the
 /// normalized aliases of the manifest minus the reserved ones, returned apart.
 /// Every path that indexes a manifest takes its hosts from here. The worker's
@@ -1939,43 +1977,6 @@ fn normalize_host_aliases(hosts: &[String]) -> Result<Vec<String>, CoreError> {
         }
     }
     Ok(aliases)
-}
-
-fn normalize_host_alias(host: &str) -> Result<Option<String>, CoreError> {
-    // A porta sai antes do ponto final de DNS (D20): `ZERO.EXAMPLE.:443`
-    // precisa resolver como `zero.example`.
-    let without_port = strip_host_port(host.trim()).trim_end_matches('.');
-    if without_port.is_empty() {
-        return Ok(None);
-    }
-    if without_port.contains("://")
-        || without_port
-            .chars()
-            .any(|ch| ch.is_whitespace() || matches!(ch, '/' | '\\' | '*' | '[' | ']' | '@'))
-    {
-        return Err(CoreError::new(
-            "VALIDATION_ERROR",
-            format!("invalid host route: {host}"),
-        ));
-    }
-    if without_port.contains(':') {
-        return Err(CoreError::new(
-            "VALIDATION_ERROR",
-            format!("invalid host route: {host}"),
-        ));
-    }
-    Ok(Some(without_port.to_ascii_lowercase()))
-}
-
-fn strip_host_port(host: &str) -> &str {
-    let Some((name, port)) = host.rsplit_once(':') else {
-        return host;
-    };
-    if !name.is_empty() && port.chars().all(|ch| ch.is_ascii_digit()) {
-        name
-    } else {
-        host
-    }
 }
 
 fn lock_err() -> CoreError {

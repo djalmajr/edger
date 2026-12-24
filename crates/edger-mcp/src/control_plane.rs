@@ -319,6 +319,7 @@ pub struct CreateApiKeyArgs {
     pub namespaces: Vec<String>,
     #[serde(default = "star_scope")]
     pub workers: Vec<String>,
+    pub hosts: Option<Vec<String>>,
     pub expires_at: Option<u64>,
 }
 
@@ -346,6 +347,7 @@ pub fn create_api_key(ctx: &McpContext, args: CreateApiKeyArgs) -> Result<Value>
         "permissions": args.permissions,
         "namespaces": args.namespaces,
         "workers": args.workers,
+        "hosts": args.hosts,
         "expiresAt": args.expires_at,
     });
     admin.json(

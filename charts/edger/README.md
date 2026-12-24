@@ -331,7 +331,13 @@ In the Rancher form, write them separated by commas.
   promote, enable, disable, delete, recycle, secrets, database, routing
   policy) answers `403 CORE_REQUIRES_ROOT` to any other credential, a console
   user with the `admin` role and a key with every permission included.
-- Names match exactly, ignoring case, port and trailing dot. A subdomain is
+- The other hosts are held by the API key: an app keeps the hosts it owns, and a
+  new one needs a key whose `hosts` list covers it or, without a list, a key with
+  `workers: ["*"]`. Anything else answers `403 HOST_NOT_ALLOWED`; root is never
+  held by this rule. The boot adds a nullable `hosts` column to `api-keys.db`:
+  existing keys stay without a list, and a rollback to the previous version still
+  opens the file, but that version applies no list.
+- Reserved names match exactly, ignoring case, port and trailing dot. A subdomain is
   another host. Write an internationalized name in its punycode (`xn--`) form.
 - A malformed entry stops the boot with an error that names it. A misspelled
   but well-formed host is accepted and protects nothing: check the value.

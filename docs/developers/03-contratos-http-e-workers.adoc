@@ -125,7 +125,7 @@ estado operacional explícito, não um `404` mentiroso.
 | `GET`
 | `/api/admin/keys`
 | Metadata de todas as keys: id, nome, preview, role, permissions,
-  namespaces, workers e os epochs de criação, último uso, expiração e
+  namespaces, workers, hosts (`null` = sem lista) e os epochs de criação, último uso, expiração e
   revogação. Nunca devolve segredo nem hash.
 
 | `POST`
@@ -153,9 +153,9 @@ estado operacional explícito, não um `404` mentiroso.
   `KEY_NOT_REVOKED`.
 |===
 
-No `PATCH`, `name`, `role`, `namespaces`, `workers`, `expiresAt` e o segredo
+No `PATCH`, `name`, `role`, `namespaces`, `workers`, `hosts`, `expiresAt` e o segredo
 não são alterados. A validação compara as novas permissions com o catálogo e
-com as permissões do editor, considerando também os namespaces e workers já
+com as permissões do editor, considerando também os namespaces, workers e hosts já
 associados à key. Após a gravação, o cache de autenticação é invalidado.
 
 Corpo do create:
@@ -167,6 +167,7 @@ Corpo do create:
   "permissions": ["workers:install", "workers:promote"],
   "namespaces": ["@acme"],
   "workers": ["p-abc*"],
+  "hosts": ["*.abc.example.com"],
   "expiresAt": 1893456000,
   "role": "operator"
 }
@@ -180,6 +181,14 @@ estar no futuro, e omiti-lo deixa a key sem expiração; `role` é rótulo,
 `admin` além de `workers:read`. Permission fora do catálogo do runtime
 responde `400` com `VALIDATION_ERROR`. O escopo `workers` é ortogonal ao de
 `namespaces`: casa `"*"`, o nome exato ou um glob de sufixo como `p-abc*`.
+
+`hosts` é opcional e lista os hosts que a key pode dar a um app que ainda não é
+dono deles: host exato, `*.example.com` (subdomínios, nunca o próprio
+`example.com`) ou `*`. Omitido ou `null`, só uma key com `workers: ["*"]` dá um
+host novo; `[]` não permite nenhum. Item inválido responde `400` com
+`VALIDATION_ERROR`. O install, o upload e a exclusão de arquivos que dariam ao
+app um host fora disso são recusados com `HOST_NOT_ALLOWED`: `403` no install e
+no upload, e por path no corpo `200` da exclusão.
 
 O `201` é a única vez que o segredo existe fora do hash. A key crua é `egk_`
 seguido de 64 hex; o store guarda `sha256("edger-auth-v1:" || raw)` em hex e
@@ -200,6 +209,8 @@ Quem cria só concede o que tem. As permissions pedidas precisam pertencer ao
 catálogo e ao conjunto do criador, e cada namespace ou worker concedido exige
 `"*"` no criador ou pertinência literal na lista dele — não há subsunção de
 glob, então um criador restrito a `p-abc*` não emite key para `p-abc-api`.
+Em `hosts`, um criador com lista só concede o que ela cobre e não cria key sem
+lista; sem lista, ele precisa de `workers: ["*"]` para conceder hosts.
 Concessão acima do próprio escopo responde `403` com `KEY_GRANT_DENIED`.
 `"*"` não é permission armazenável: a key sai sempre com o conjunto
 enumerado.

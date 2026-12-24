@@ -127,8 +127,18 @@ name or suffix glob such as `p-abc*`, default `["*"]`). A non-root key
 outside its scope gets `403 FORBIDDEN` on install and `404 NOT_FOUND` on
 list/delete/promote/enable/disable and the file routes. Writes on the core
 apps `cpanel` and `webide` are root only, whatever the permissions and the
-scope: `403 CORE_REQUIRES_ROOT`. A deploy key is
-created with
+scope: `403 CORE_REQUIRES_ROOT`.
+
+An optional `hosts` list says which hosts the key may give to an app that does
+not own them yet: an exact host, `*.example.com` (any subdomain, never
+`example.com` itself) or `*`. Without the field, only a key with
+`workers: ["*"]` may bring a new host; an empty list allows none. An app always
+keeps the hosts it already owns, so a key scoped to it installs new versions
+with the same `hosts:` as before. Anything else answers `403 HOST_NOT_ALLOWED`
+and writes nothing. The host is free again when the last version that declares
+it is deleted: reinstalling then needs a key that may claim it.
+
+A deploy key is created with
 `POST /api/admin/keys` (needs `keys:manage`); the raw `egk_` key is returned
 once.
 

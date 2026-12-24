@@ -152,6 +152,9 @@ serializado antes do campo continue valendo; o validador OIDC grava o mesmo
   prefixo não vazio — `p-abc*` casa `p-abc-api`.
 |===
 
+O campo opcional `hosts` não filtra recurso nenhum: ele diz quais hosts a key
+pode dar a um app que ainda não é dono deles. Ver <<hosts-de-um-app>>.
+
 O enforcement tem uma fonte só: `admin_workers_for_principal` filtra o index
 pelos dois escopos. `require_visible_worker` consulta essa lista antes de
 delete, promote, enable/disable, invoke e a leitura de erros recentes; a
@@ -209,16 +212,22 @@ não tem.
 | Liberados quando o criador é root ou tem `"*"` no escopo correspondente;
   fora disso, exigem pertinência literal na lista do criador.
 
+| `hosts` concedido na criação
+| Item inválido responde `400` `VALIDATION_ERROR`. Um criador com lista só passa
+  hosts cobertos por ela e não cria key sem lista. Um criador sem lista passa
+  hosts quando tem `"*"` em `workers`; com `workers` restrito, só cria key sem
+  lista ou com lista vazia. Root passa qualquer host.
+
 | Permissions editadas em uma key
 | Precisam pertencer ao catálogo e ao conjunto do editor. A validação também
-  considera os `namespaces` e `workers` existentes na key; o PATCH não altera
-  esses escopos.
+  considera os `namespaces`, `workers` e `hosts` existentes na key; o PATCH não
+  altera esses escopos.
 
 | Lista de permissions, namespaces ou workers vazia
 | `400` `VALIDATION_ERROR`; escopo amplo se escreve explicitamente como `"*"`.
 |===
 
-Não há subsunção de glob: um criador com `workers: ["p-abc*"]` concede
+Em `workers` não há subsunção de glob: um criador com `["p-abc*"]` concede
 `p-abc*` de novo, mas não `p-abc-api`. Decidir por comparação de strings se um
 glob contém outro é a esperteza que vira bug de segurança, e recusar custa
 apenas uma entrada a mais na lista.
@@ -267,6 +276,49 @@ As regras moram em `claimable_host_aliases` e `claimable_base`, no
 `ManifestIndex`: todo caminho que indexa um manifesto obtém delas os hosts e a
 `base` da versão. A proteção não depende do ingress.
 
+[[hosts-de-um-app]]
+==== Quem pode dar um host a um app
+
+Um host pertence ao nome completo do app que o registrou, com o namespace. Toda
+versão do app conta, também a desabilitada e a que está em preparação
+(`staged`). O host fica livre quando a última versão que o declara é apagada.
+Revogar a key que o trouxe não muda o dono.
+
+Para quem não é root, cada host do manifesto precisa de uma destas condições;
+senão a chamada responde `403` `HOST_NOT_ALLOWED` antes de gravar:
+
+* o app já é o dono registrado do host;
+* a key não tem lista `hosts` e tem `"*"` em `workers`;
+* a lista `hosts` da key cobre o host.
+
+[cols="1,3",options="header"]
+|===
+| `hosts` da key | Hosts novos que ela pode dar
+
+| ausente ou `null`
+| Qualquer host livre com `"*"` em `workers`; nenhum com `workers` restrito.
+
+| `[]`
+| Nenhum, mesmo com `"*"` em `workers`.
+
+| `loja.example.com`
+| Só esse host.
+
+| `*.example.com`
+| Qualquer subdomínio, em qualquer nível. Nunca o próprio `example.com`.
+
+| `*`
+| Qualquer host livre.
+|===
+
+Os itens são gravados normalizados, sem porta, sem ponto final e em minúsculas,
+e o host do manifesto é comparado na mesma forma. A lista não abre host reservado
+nem host de outro app. Sessão do console e OIDC não têm lista: seguem `workers`.
+
+A coluna `hosts` do store é aditiva. As keys que já existiam ficam sem lista. O
+binário anterior abre o mesmo arquivo e autentica, mas não conhece a coluna:
+enquanto ele estiver no ar, nenhuma lista é aplicada.
+
 ==== Apps do core e identidade do app
 
 Só root altera `cpanel` e `webide`. Install (também staged e draft), upload e
@@ -300,11 +352,14 @@ Todo manifesto na raiz de uma versão segue uma regra só, `refuse_manifest_clai
 | não declara host registrado por outro app
 | `409` `COLLISION`
 
+| não declara host novo que a credencial não pode dar
+| `403` `HOST_NOT_ALLOWED`
+
 | só declara `release` quando quem envia é root
 | `403` `RELEASE_REQUIRES_ROOT`
 |===
 
-Fora o `release`, a regra vale também para a root key. A identidade é completada
+Fora o `release` e o host novo, a regra vale também para a root key. A identidade é completada
 como a carga faz: `package.json`, nome do diretório e versão `latest`. O
 `package.json` só conta onde a carga o usa.
 

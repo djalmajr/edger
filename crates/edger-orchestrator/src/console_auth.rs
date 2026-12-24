@@ -453,6 +453,7 @@ fn user_principal(record: &UserRecord) -> ApiKeyPrincipal {
         permissions: record.permissions.clone(),
         namespaces: record.namespaces.clone(),
         workers: record.workers.clone(),
+        hosts: None,
         is_root: false,
         expires_at: None,
     }
@@ -1326,6 +1327,7 @@ impl SqliteConsoleStore {
                 permissions: parse_scopes(&permissions)?,
                 namespaces: parse_scopes(&namespaces)?,
                 workers: parse_scopes(&workers)?,
+                hosts: None,
                 expires_at: None,
             };
             let own = caller_token_hash.is_some_and(|caller| caller == token_hash);

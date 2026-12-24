@@ -532,7 +532,7 @@ fn control_plane_tools_emit_admin_http_contracts() {
     call_success("edger.list_api_keys", json!({}));
     call_success(
         "edger.create_api_key",
-        json!({"name": "ci", "permissions": ["workers:read"], "workers": ["demo"]}),
+        json!({"name": "ci", "permissions": ["workers:read"], "workers": ["demo"], "hosts": ["*.demo.test"]}),
     );
     call_success("edger.revoke_api_key", json!({"id": 7}));
 
@@ -571,5 +571,6 @@ fn control_plane_tools_emit_admin_http_contracts() {
     assert!(requests[9].starts_with("GET /api/admin/keys "));
     assert!(requests[10].starts_with("POST /api/admin/keys "));
     assert!(requests[10].contains("\"permissions\":[\"workers:read\"]"));
+    assert!(requests[10].contains("\"hosts\":[\"*.demo.test\"]"));
     assert!(requests[11].starts_with("POST /api/admin/keys/7/revoke "));
 }

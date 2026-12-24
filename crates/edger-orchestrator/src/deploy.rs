@@ -907,6 +907,10 @@ pub fn install_worker_from_zip(
             return Err(error);
         }
         manifest.enabled = Some(false);
+        #[cfg(test)]
+        if let Some(hook) = index.take_install_before_insert_hook() {
+            hook(index);
+        }
         let mut mutable_index = index.clone();
         if let Err(error) =
             mutable_index.insert_with_origin(target.clone(), manifest.clone(), origin)
@@ -2833,5 +2837,56 @@ mod extract_zip_tests {
                 error.message
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod host_race_tests {
+    use super::*;
+    use edger_core::root_principal;
+
+    fn package(name: &str) -> Vec<u8> {
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default();
+        let manifest = format!(
+            "name: {name}\nversion: \"1.0.0\"\nentrypoint: index.ts\nkind: fetch\nhosts: [\"livre.test\"]\n"
+        );
+        for (file, contents) in [("manifest.yaml", manifest.as_str()), ("index.ts", "")] {
+            writer.start_file(file, options).unwrap();
+            writer.write_all(contents.as_bytes()).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    fn install(index: &ManifestIndex, name: &str) -> Result<InstallTransaction, CoreError> {
+        let mut key = root_principal();
+        key.is_root = false;
+        key.workers = vec![name.to_string()];
+        key.hosts = Some(vec!["livre.test".to_string()]);
+        install_worker_from_zip(index, &key, &package(name), None, false, false, None)
+    }
+
+    /// Both keys may claim the free host and both installs pass the check;
+    /// the second one to reach the index loses and leaves no file.
+    #[test]
+    fn two_installs_that_pass_the_check_for_one_host_leave_a_single_owner() {
+        let _plane = TEST_MUTATION_PLANE_LOCK.blocking_lock();
+        let root = tempfile::tempdir().unwrap();
+        let index =
+            crate::manifest_loader::load_manifests_from_dirs(&[root.path().to_path_buf()]).unwrap();
+        index.set_install_before_insert_for_test(Box::new(|index| {
+            install(index, "segundo").unwrap();
+        }));
+
+        let error = install(&index, "primeiro").unwrap_err();
+        assert_eq!(error.code, "COLLISION");
+        assert_eq!(index.host_owner("livre.test").as_deref(), Some("segundo"));
+        assert_eq!(index.worker_refs().len(), 1);
+        let left: Vec<_> = fs::read_dir(root.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert!(left[0].starts_with("segundo"), "{left:?}");
     }
 }

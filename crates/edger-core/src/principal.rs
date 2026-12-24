@@ -20,6 +20,11 @@ pub struct ApiKeyPrincipal {
     /// acesso total, que era o comportamento antes do campo existir.
     #[serde(default = "star_vec")]
     pub workers: Vec<String>,
+    /// (EDG-103) Hosts the principal may give to an app that does not own them
+    /// yet: exact, `*.example.com` or `*`. `None` (no list) is not `Some` of an
+    /// empty list: see `principal_can_claim_host`.
+    #[serde(default)]
+    pub hosts: Option<Vec<String>>,
     pub is_root: bool,
     pub expires_at: Option<u64>,
 }
@@ -68,6 +73,7 @@ pub fn root_principal() -> ApiKeyPrincipal {
         permissions: vec!["*".into()],
         namespaces: vec!["*".into()],
         workers: vec!["*".into()],
+        hosts: None,
         is_root: true,
         expires_at: None,
     }
@@ -86,6 +92,7 @@ mod tests {
             permissions: vec!["workers:read".into()],
             namespaces: vec!["*".into()],
             workers: workers.into_iter().map(str::to_string).collect(),
+            hosts: None,
             is_root: false,
             expires_at: None,
         }
@@ -111,5 +118,6 @@ mod tests {
         });
         let principal: ApiKeyPrincipal = serde_json::from_value(old).unwrap();
         assert_eq!(principal.workers, vec!["*".to_string()]);
+        assert_eq!(principal.hosts, None);
     }
 }

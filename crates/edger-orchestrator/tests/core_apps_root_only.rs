@@ -1192,7 +1192,21 @@ async fn package_json_is_the_identity_where_the_load_uses_it() {
 #[tokio::test]
 async fn an_upload_that_declares_the_host_of_another_app_is_refused_before_any_write() {
     let fixture = boot();
-    let callers = upload_callers(&fixture.app, &["site"]).await;
+    // A key scoped to the app claims a free host only through its list.
+    let scoped = json!({
+        "name": "scoped",
+        "permissions": edger_core::security::PERMISSION_CATALOG,
+        "workers": ["site"],
+        "hosts": ["site.example"],
+    });
+    let (status, scoped) =
+        call_json(&fixture.app, ROOT_KEY, "POST", "/api/admin/keys", scoped).await;
+    assert_eq!(status, StatusCode::CREATED, "{scoped}");
+    let callers = [
+        ROOT_KEY.to_string(),
+        key(&fixture.app, &["*"]).await,
+        scoped["rawKey"].as_str().unwrap().to_string(),
+    ];
     let with_hosts = |hosts: &str| manifest("site", "1.0.0", &format!("hosts: {hosts}\n"));
     let good = with_hosts(r#"["site.example"]"#);
     let before = fixture.tree();

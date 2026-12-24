@@ -15,6 +15,8 @@ pub struct NewApiKey<'a> {
     pub permissions: &'a [String],
     pub namespaces: &'a [String],
     pub workers: &'a [String],
+    /// `None` is stored as no list, which is not an empty one.
+    pub hosts: Option<&'a [String]>,
     pub expires_at: Option<u64>,
 }
 

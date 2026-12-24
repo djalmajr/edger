@@ -99,6 +99,7 @@ impl ExportHarness {
                     permissions: vec!["workers:read".into()],
                     namespaces: vec!["*".into()],
                     workers: vec!["*".into()],
+                    hosts: None,
                     expires_at: None,
                     role: None,
                 },
