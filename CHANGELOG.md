@@ -6,7 +6,7 @@ All notable changes to EdgeR will be documented here.
 
 - `EDGER_RESERVED_HOSTS` (chart `reservedHosts`, empty by default) lists hosts no app may declare in `hosts:`. **Reserve the console host.** Installing a package that declares one, or uploading such a manifest, is refused with `403 HOST_RESERVED` before anything is written, for the root key and staged installs too. A version already on disk is indexed without the reserved host, with a `warn`, and keeps its other hosts. An invalid entry stops the boot (EDG-103).
 
-- A user app may no longer declare a `base:` at or below `/cpanel` or `/webide` in any spelling (trailing or double slash, `.` and `..`, percent escapes, `@version`); before, only the exact paths were refused. Install and files upload answer `400 CORE_NAME_RESERVED` before anything is written, and a version already on disk is indexed without that `base:`, with a `warn`, instead of failing the boot. A files upload by the root key now follows the manifest limits the other keys already had (1 MiB in total, UTF-8) (EDG-103).
+- A user app may no longer declare a `base:` at or below `/cpanel` or `/webide`, in any spelling. Install and files upload answer `400 CORE_NAME_RESERVED` before anything is written, and a version already on disk is indexed without that `base:`, with a `warn`, instead of failing the boot. A files upload by the root key now follows the manifest limits the other keys already had (1 MiB in total, UTF-8) (EDG-103).
 
 - WASM isolates share one process Engine and an eight-module SHA-256 LRU cache, so ephemeral (`ttl: 0`) workers reuse resident compilations while import policy, HTTP grants, secrets, env and guest state remain per execution.
 
