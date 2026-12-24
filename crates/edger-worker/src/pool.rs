@@ -330,6 +330,13 @@ pub struct WorkerPool {
     inner: Arc<WorkerPoolInner>,
 }
 
+/// (EDG-108) The spawn failed because ANOTHER app was being bundled: it says
+/// nothing about this one, so it must not open its circuit breaker. The code is
+/// the one of `edger-isolation`, which this crate uses without the Deno backend.
+fn is_wait_for_the_bundler(err: &WorkerError) -> bool {
+    matches!(err, WorkerError::Isolation(err) if err.code == "DENO_BUNDLE_BUSY")
+}
+
 impl WorkerPool {
     pub fn new(
         max_size: usize,
@@ -565,7 +572,9 @@ impl WorkerPool {
                 Ok(())
             }
             Err(err) => {
-                self.record_spawn_failure(&instance.worker_ref);
+                if !is_wait_for_the_bundler(&err) {
+                    self.record_spawn_failure(&instance.worker_ref);
+                }
                 // (EDG-10 review P2 #1) a placeholder whose SPAWN failed is
                 // removed with the explicit `SpawnFailed` policy: it never
                 // schedules another replenishment attempt, whatever the

@@ -137,7 +137,9 @@ impl DenoCliBundler {
         wait: Duration,
         cancel: BundleCancel,
     ) -> Result<ModuleBundle, IsolationError> {
-        let run = BundleRun::new(worker_dir, self.limits(), cancel);
+        // This process runs one Deno, so its version tells nothing apart here.
+        let key = worker_bundle_key(worker_dir, "")?;
+        let run = BundleRun::new(worker_dir, self.limits(), cancel).with_key(key);
         let _turn = take_turn_blocking(&run, wait)?;
         // The origin signal (EDG-30) is dropped here: these callers never
         // publish to the per-version cache.
@@ -1577,6 +1579,7 @@ impl DenoCliBundler {
             };
             return self
                 .fallback_bundle(
+                    &key,
                     &canonical_worker_dir,
                     &entrypoint,
                     &fallback_dir,
@@ -1631,6 +1634,7 @@ impl DenoCliBundler {
                 Err(err) if err.code == BUNDLE_ROOT_LOST_CODE => {
                     return self
                         .fallback_bundle(
+                            &key,
                             &canonical_worker_dir,
                             &entrypoint,
                             &fallback_dir,
@@ -1649,7 +1653,7 @@ impl DenoCliBundler {
         // waiters and the next spawns, so the cancellation of the request that
         // started it does not stop it. The limits bound it.
         let builder = BuilderJob {
-            key,
+            key: key.clone(),
             job,
             finished: false,
         };
@@ -1669,6 +1673,7 @@ impl DenoCliBundler {
             // spawn still succeeds.
             Ok(Err(err)) if err.code == BUNDLE_ROOT_LOST_CODE => {
                 self.fallback_bundle(
+                    &key,
                     &canonical_worker_dir,
                     &entrypoint,
                     &fallback_dir,
@@ -1701,7 +1706,7 @@ impl DenoCliBundler {
         // This task is dropped before its end only when the runtime goes away.
         let cancel = BundleCancel::default();
         let _cancel_build = cancel.on_drop();
-        let run = BundleRun::new(&worker_dir, self.limits(), cancel);
+        let run = BundleRun::new(&worker_dir, self.limits(), cancel).with_key(builder.key.clone());
         let turn = match take_turn(&run, timeout).await {
             Ok(turn) => turn,
             Err(err) => {
@@ -1849,6 +1854,7 @@ impl DenoCliBundler {
     /// tempdir that no other spawn may read. Counted as `uncached`.
     async fn fallback_bundle(
         &self,
+        key: &str,
         worker_dir: &Path,
         entrypoint: &Path,
         fallback_dir: &Path,
@@ -1859,7 +1865,7 @@ impl DenoCliBundler {
         // Nobody else can use this bundle: a cancelled request stops it.
         let cancel = BundleCancel::default();
         let _cancel_build = cancel.on_drop();
-        let run = BundleRun::new(worker_dir, self.limits(), cancel);
+        let run = BundleRun::new(worker_dir, self.limits(), cancel).with_key(key.to_string());
         let turn = take_turn(&run, timeout)
             .await
             .inspect_err(|_err| record_bundle_outcome(BundleOutcome::Error))?;
@@ -2956,6 +2962,7 @@ export default () => new Response(message);
         let before_stats = bundle_cache_stats();
         let entry = bundler
             .fallback_bundle(
+                "key",
                 &worker,
                 &entrypoint,
                 root.path(),

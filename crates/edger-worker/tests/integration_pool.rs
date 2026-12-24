@@ -75,6 +75,8 @@ impl IsolateFactory for NumberedSlowFactory {
 struct FailingPrepareFactory {
     created: AtomicUsize,
     prepare_attempts: Arc<AtomicUsize>,
+    /// Error code of the failure; `UDS_WORKER_FAILED` when unset.
+    code: Option<&'static str>,
 }
 
 impl FailingPrepareFactory {
@@ -92,22 +94,21 @@ impl IsolateFactory for FailingPrepareFactory {
         self.created.fetch_add(1, Ordering::SeqCst);
         Box::new(FailingPrepareIsolate {
             prepare_attempts: Arc::clone(&self.prepare_attempts),
+            code: self.code.unwrap_or("UDS_WORKER_FAILED"),
         })
     }
 }
 
 struct FailingPrepareIsolate {
     prepare_attempts: Arc<AtomicUsize>,
+    code: &'static str,
 }
 
 #[async_trait]
 impl Isolate for FailingPrepareIsolate {
     async fn prepare(&mut self, _config: &WorkerConfig) -> Result<(), IsolationError> {
         self.prepare_attempts.fetch_add(1, Ordering::SeqCst);
-        Err(IsolationError::new(
-            "UDS_WORKER_FAILED",
-            "ready handshake failed",
-        ))
+        Err(IsolationError::new(self.code, "ready handshake failed"))
     }
 
     async fn execute_fetch(
@@ -666,6 +667,31 @@ async fn story20_circuit_breaker_opens_after_configured_spawn_failures() {
         "open breaker must fail fast without respawning"
     );
     assert_eq!(factory.prepare_count(), 2);
+}
+
+/// (EDG-108) The spawn waited too long for ANOTHER app to be bundled.
+#[tokio::test]
+async fn waiting_for_the_bundler_does_not_open_the_circuit_breaker() {
+    let factory = Arc::new(FailingPrepareFactory {
+        code: Some("DENO_BUNDLE_BUSY"),
+        ..Default::default()
+    });
+    let pool = WorkerPool::with_factory(default_pool_config(), factory.clone());
+    let worker_ref = circuit_breaker_worker_ref(2, "5s");
+    for attempt in 1..=5 {
+        let result = pool
+            .fetch_worker(
+                &worker_ref,
+                serialized_get("/"),
+                Some(ExecutionKind::FetchHandler),
+            )
+            .await;
+        assert!(
+            matches!(&result, Err(WorkerError::Isolation(err)) if err.code == "DENO_BUNDLE_BUSY"),
+            "attempt {attempt}: {result:?}"
+        );
+        assert_eq!(factory.prepare_count(), attempt, "every request spawns");
+    }
 }
 
 // Mutation captured: forgetting to map isolation=oneshot to maxRequests=1

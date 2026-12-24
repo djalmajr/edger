@@ -55,7 +55,6 @@
 
 use anyhow::Context;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -69,7 +68,9 @@ use edger_isolation::{
     DenoProcessIsolate, StreamDetachBudget,
 };
 use edger_orchestrator::compression::{CompressionConfig, MIN_COMPRESSIBLE_BYTES};
-use edger_orchestrator::deploy::release_and_prewarm_at_boot;
+use edger_orchestrator::deploy::{
+    boot_release_ended, finish_boot, release_and_prewarm_at_boot, stop_boot,
+};
 use edger_orchestrator::observability::{
     OperationalEventInput, OperationalEventLevel, OperationalEventSource, OperationalStore,
 };
@@ -370,20 +371,22 @@ impl Drop for StopBundlingOnExit {
 }
 
 /// Listen for the shutdown signal from the start of the boot. The receiver
-/// resolves on a signal that arrives once `serving` is set. Before that there
-/// is nothing to drain: the running bundle is killed, because its process group
-/// does not get the signal of the terminal or of the container, and the process
-/// ends as the signal alone would end it.
-fn listen_for_shutdown(serving: Arc<AtomicBool>) -> tokio::sync::oneshot::Receiver<()> {
+/// resolves on a signal that arrives after the boot. During it there is nothing
+/// to drain: the running bundle is killed, because its process group does not
+/// get the signal of the terminal or of the container, a `release` command in
+/// progress has a bounded time to end, and the process exits with the code of a
+/// death by that signal.
+fn listen_for_shutdown() -> tokio::sync::oneshot::Receiver<()> {
     let (signalled, receiver) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
         let exit_code = shutdown_signal().await;
-        if serving.load(Ordering::SeqCst) {
+        if !stop_boot() {
             let _ = signalled.send(());
             return;
         }
         tracing::info!("the signal arrived during the boot; exiting");
         stop_bundling(BUNDLE_STOP_WAIT);
+        boot_release_ended().await;
         std::process::exit(exit_code);
     });
     receiver
@@ -393,8 +396,7 @@ fn listen_for_shutdown(serving: Arc<AtomicBool>) -> tokio::sync::oneshot::Receiv
 async fn main() -> anyhow::Result<()> {
     let _tracing = init_tracing_from_env()?;
     let _stop_bundling = StopBundlingOnExit;
-    let serving = Arc::new(AtomicBool::new(false));
-    let shutdown = listen_for_shutdown(Arc::clone(&serving));
+    let shutdown = listen_for_shutdown();
     // Read now so an invalid value is reported at boot, not at the first bundle.
     BundleLimits::from_env();
     let auth = ControlAuth::from_env()?;
@@ -724,7 +726,7 @@ async fn main() -> anyhow::Result<()> {
     // e as conexões restantes morrem com o processo.
     let sse_shutdown = Arc::clone(&sse_broker);
     let (signalled_tx, signalled_rx) = tokio::sync::oneshot::channel::<()>();
-    serving.store(true, Ordering::SeqCst);
+    finish_boot().await;
     let serve_future = serve(config, app, async move {
         if shutdown.await.is_err() {
             std::future::pending::<()>().await;

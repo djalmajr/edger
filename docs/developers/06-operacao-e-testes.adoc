@@ -1483,8 +1483,13 @@ O empacotador roda ao lado de todos os apps, por isso tem limites (EDG-108):
 |===
 
 No limite, o empacotador e os processos que ele abriu são mortos. A falha fica
-no app: os outros continuam, e a próxima requisição dele tenta de novo, sem
-repetição automática. O `warn` no log traz o app e o limite.
+no app: os outros continuam, e não há repetição automática. O `warn` no log traz
+o app e o limite.
+
+Depois de `DENO_BUNDLE_TIMEOUT` ou `DENO_BUNDLE_MEMORY`, a mesma versão responde
+o mesmo erro na hora por 60 s, sem entrar na fila, para não atrasar os outros
+apps. Uma requisição depois disso tenta de novo. Mudar um arquivo do app libera
+a tentativa antes. Um erro comum do `deno bundle` não tem essa pausa.
 
 *A saída simples para um servidor grande* é empacotar no seu build e enviar um
 arquivo só. Um app com 20 MB de saída já pede cerca de 1,3 GB para empacotar:

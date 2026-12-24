@@ -6,8 +6,9 @@ All notable changes to EdgeR will be documented here.
 
 - Bundling a worker can no longer take EdgeR and the other apps down (EDG-108):
   - Only one bundle runs at a time in the whole process. The others wait for at most their worker `timeout` and then fail with `DENO_BUNDLE_BUSY`. A version that is already bundled does not wait.
-  - Each bundle has a time limit, `EDGER_BUNDLE_TIMEOUT_MS` (chart `bundle.timeoutMs`, default `120000`), and a memory limit for the bundler processes together, `EDGER_BUNDLE_MEMORY_MB` (chart `bundle.memoryMb`, default `2048`, or half of the container memory limit when that is less; Linux only). At a limit, the bundler and its children are killed and the app fails with `DENO_BUNDLE_TIMEOUT` or `DENO_BUNDLE_MEMORY`. The next request tries again.
-  - The shutdown stops the bundle in progress instead of waiting for it. SIGTERM or SIGINT during the boot now also stops it and ends the process, with exit code 143 or 130.
+  - Each bundle has a time limit, `EDGER_BUNDLE_TIMEOUT_MS` (chart `bundle.timeoutMs`, default `120000`), and a memory limit for the bundler processes together, `EDGER_BUNDLE_MEMORY_MB` (chart `bundle.memoryMb`, default `2048`, or half of the container memory limit when that is less; Linux only). At a limit, the bundler and its children are killed and the app fails with `DENO_BUNDLE_TIMEOUT` or `DENO_BUNDLE_MEMORY`. For 60 s that version answers the same error at once, without holding the others back; a later request, or one after a file of the app changes, tries again.
+  - Waiting for another app's bundle (`DENO_BUNDLE_BUSY`) does not open the circuit breaker of the app that waited.
+  - The shutdown stops the bundle in progress instead of waiting for it. SIGTERM or SIGINT during the boot now also stops it, waits up to 30 s for a `release` command in progress, starts nothing new and ends the process, with exit code 143 or 130. A `release` that does not end in that time is killed and runs again at the next boot. Before, the image ignored both signals during the boot.
   - A request cancelled during a bundle that then failed no longer leaves the version answering `DENO_BUNDLE_WAIT_TIMEOUT` until a restart.
   - A long bundler output in an error message is cut to its first and last 32 KiB.
   - To avoid bundling a large server in EdgeR, deploy it already bundled in a single file.
