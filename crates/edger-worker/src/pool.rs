@@ -15,7 +15,7 @@ use edger_core::{
 };
 use edger_isolation::{
     dispatch_fullstack_stream, execute_with_limits, try_serve_fullstack_asset, validate_request,
-    ResourceLimits,
+    ResourceLimits, CONTAINER_MEMORY_CODE,
 };
 use tracing::Instrument;
 use uuid::Uuid;
@@ -330,11 +330,13 @@ pub struct WorkerPool {
     inner: Arc<WorkerPoolInner>,
 }
 
-/// (EDG-108) The spawn failed because ANOTHER app was being bundled: it says
-/// nothing about this one, so it must not open its circuit breaker. The code is
-/// the one of `edger-isolation`, which this crate uses without the Deno backend.
-fn is_wait_for_the_bundler(err: &WorkerError) -> bool {
-    matches!(err, WorkerError::Isolation(err) if err.code == "DENO_BUNDLE_BUSY")
+/// The spawn failed because ANOTHER app was being bundled (EDG-108) or because
+/// the container was running out of memory (EDG-111): it says nothing about this
+/// app, so it must not open its circuit breaker. The first code is private to
+/// the Deno backend of `edger-isolation`, which this crate does not enable.
+fn is_not_about_the_app(err: &WorkerError) -> bool {
+    matches!(err, WorkerError::Isolation(err)
+        if ["DENO_BUNDLE_BUSY", CONTAINER_MEMORY_CODE].contains(&err.code.as_str()))
 }
 
 impl WorkerPool {
@@ -572,7 +574,7 @@ impl WorkerPool {
                 Ok(())
             }
             Err(err) => {
-                if !is_wait_for_the_bundler(&err) {
+                if !is_not_about_the_app(&err) {
                     self.record_spawn_failure(&instance.worker_ref);
                 }
                 // (EDG-10 review P2 #1) a placeholder whose SPAWN failed is

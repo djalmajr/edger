@@ -570,6 +570,8 @@ pub(super) fn run_bounded(command: &mut Command, run: &BundleRun) -> Result<Outp
         .stderr(Stdio::piped())
         .spawn()
         .map_err(RunError::Spawn)?;
+    // esbuild, which it starts later, inherits it.
+    crate::oom::prefer_for_oom_kill(child.id());
     let mut group = Group { child, ended: None };
     let mut stdout = group.child.stdout.take().map(Pipe::new).transpose();
     let mut stderr = group.child.stderr.take().map(Pipe::new).transpose();

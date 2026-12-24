@@ -42,7 +42,8 @@ use crate::egress::{
     EGRESS_HOST_ENV, EGRESS_SOCKET_ENV,
 };
 use crate::guard_env::is_reserved_guard_env;
-use crate::memory_guard::{prefer_for_oom_kill, MemoryGuard, WatchedChild};
+use crate::memory_guard::{MemoryGuard, WatchedChild};
+use crate::oom::prefer_for_oom_kill;
 
 const MAX_FRAME_BYTES: u32 = 16 * 1024 * 1024;
 pub const CONSOLE_LINE_MAX_BYTES: usize = 4 * 1024;

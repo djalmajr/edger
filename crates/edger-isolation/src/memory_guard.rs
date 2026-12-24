@@ -11,7 +11,6 @@
 
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
-use std::path::Path;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -21,13 +20,11 @@ use tokio::sync::Notify;
 
 use crate::cgroup::{ContainerMemory, ContainerUsage};
 use crate::deno_bundle::{evict_running_bundle, EvictedBundle};
+use crate::error::{CONTAINER_MEMORY_CODE, MEMORY_LIMIT_CODE};
 use crate::limits::{
     monitor_process, LimitBreach, ProcFsSampler, ProcessSampler, ProcessUsage, ResourceLimits,
 };
 use crate::multiproc::ConsoleLogContext;
-
-/// The error of a request whose process was killed for its memory.
-pub const MEMORY_LIMIT_CODE: &str = "WORKER_MEMORY_LIMIT";
 
 const MIB: u64 = 1024 * 1024;
 /// How often a process, and the container, are looked at.
@@ -35,15 +32,16 @@ pub const CHECK_INTERVAL: Duration = Duration::from_millis(50);
 /// How long a killed process may take to release its memory before another one
 /// can be chosen.
 const RELEASE_WAIT: Duration = Duration::from_secs(5);
-/// How long the guard remembers its last kill to tell who fills the memory.
-const REFILL_WINDOW: Duration = Duration::from_secs(60 * 60);
-/// What a process may use just for running, which is not filling the memory.
+/// How long the guard remembers a kill to tell who fills the memory.
+const HISTORY_WINDOW: Duration = Duration::from_secs(60 * 60);
+/// How long an app that is back after a fall has to load what it needs. What it
+/// adds after that is growth.
+const SETTLE: Duration = Duration::from_secs(1);
+/// How often to look whether an app that fell is back.
+const BACK_CHECK: Duration = Duration::from_millis(250);
+/// What an app that came after the first kill of the window may use before it
+/// counts as growing.
 const START_ALLOWANCE: u64 = 128 * MIB;
-/// What the app processes add to the `oom_score_adj` of EdgeR: for the kernel,
-/// half of the machine's memory.
-const OOM_SCORE_STEP: i32 = 500;
-const OOM_SCORE_MAX: i32 = 1000;
-
 /// Which limit killed the process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemoryKillCause {
@@ -83,13 +81,17 @@ impl MemoryKill {
                 "the process of this app was stopped: it used {used} MB of memory and its limit is {limit} MB; raise memoryMb in the manifest or reduce the memory the app uses"
             ),
             MemoryKillCause::Container(_) => format!(
-                "the process of this app was stopped because the server was running out of memory: it used {used} MB and its limit is {limit} MB; reduce the memory the app uses, or raise memoryMb in the manifest if it needs more"
+                "the server was running out of memory and the process of this app was stopped to make room (it used {used} MB and its limit is {limit} MB); the request can be repeated, and the operator should look at the log of the server"
             ),
         }
     }
 
     fn error(&self) -> IsolationError {
-        IsolationError::new(MEMORY_LIMIT_CODE, self.message())
+        let code = match self.cause {
+            MemoryKillCause::Worker => MEMORY_LIMIT_CODE,
+            MemoryKillCause::Container(_) => CONTAINER_MEMORY_CODE,
+        };
+        IsolationError::new(code, self.message())
     }
 
     fn log(&self) {
@@ -107,7 +109,7 @@ impl MemoryKill {
             limit_mb = self.limit_bytes / MIB,
             container_used_mb = container.map(|usage| usage.used_bytes / MIB),
             container_limit_mb = container.map(|usage| usage.limit_bytes / MIB),
-            "edger: an app process was killed for its memory. Raise memoryMb in the manifest or reduce the memory the app uses"
+            "edger: an app process was killed for its memory. With the cause `worker`, raise memoryMb in the manifest or reduce the memory the app uses; with `container`, the apps do not fit in the memory of the container"
         );
     }
 }
@@ -300,41 +302,14 @@ impl WatchedChild {
     }
 }
 
-/// Make the kernel choose this app process before EdgeR when the memory ends.
-/// Raising the value needs no privilege. A failure does not stop the app.
-pub(crate) fn prefer_for_oom_kill(pid: u32) {
-    #[cfg(target_os = "linux")]
-    if let Err(err) = raise_oom_score(Path::new("/proc"), pid) {
-        static WARNED: std::sync::Once = std::sync::Once::new();
-        WARNED.call_once(|| {
-            tracing::warn!(
-                error = %err,
-                "edger: oom_score_adj of an app process could not be raised; when the memory ends the kernel may choose EdgeR first"
-            );
-        });
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = pid;
-}
-
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn raise_oom_score(proc: &Path, pid: u32) -> std::io::Result<()> {
-    let own = std::fs::read_to_string(proc.join("self/oom_score_adj"))?;
-    let own: i32 = own.trim().parse().map_err(std::io::Error::other)?;
-    let score = (own + OOM_SCORE_STEP).min(OOM_SCORE_MAX);
-    // No `create`: the file exists while the process does.
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .open(proc.join(pid.to_string()).join("oom_score_adj"))?;
-    std::io::Write::write_all(&mut file, score.to_string().as_bytes())
-}
-
 /// Watches the memory of the container: one per `edger` process.
 pub struct MemoryGuard {
     container: ContainerMemory,
     observer: KillObserver,
     /// `Weak`: the guard never keeps a process, or its isolate, alive.
     processes: Mutex<Vec<Weak<WatchedProcess>>>,
+    /// Held for one look, choice and kill included, and never while waiting.
+    pressure: Mutex<Pressure>,
 }
 
 impl MemoryGuard {
@@ -348,6 +323,7 @@ impl MemoryGuard {
             container,
             observer: Arc::new(observer),
             processes: Mutex::new(Vec::new()),
+            pressure: Mutex::default(),
         })
     }
 
@@ -362,9 +338,8 @@ impl MemoryGuard {
         std::thread::Builder::new()
             .name("edger-memory".into())
             .spawn(move || {
-                let mut pressure = Pressure::default();
                 while let Some(guard) = guard.upgrade() {
-                    guard.check(&mut pressure);
+                    guard.check(Instant::now());
                     drop(guard);
                     std::thread::sleep(CHECK_INTERVAL);
                 }
@@ -379,62 +354,75 @@ impl MemoryGuard {
     }
 
     /// One look at the container. At most one process, or bundle, is stopped.
-    fn check(&self, pressure: &mut Pressure) {
-        if let Some((victim, since)) = &pressure.victim {
-            if !victim.is_gone() && since.elapsed() < RELEASE_WAIT {
-                return;
+    fn check(&self, now: Instant) {
+        let mut pressure = self.pressure.lock().expect("memory pressure lock");
+        let pressure = &mut *pressure;
+        if pressure
+            .history
+            .as_ref()
+            .is_some_and(|history| history.is_over(now))
+        {
+            pressure.history = None;
+        }
+        if let Some(history) = &mut pressure.history {
+            if history.has_to_settle(now) {
+                history.settle(now, &usage_by_app(&self.candidates()));
             }
-            // The kernel's count follows the end of the process: look at it in
-            // the next round.
-            pressure.victim = None;
+        }
+        if let Some((victim, since)) = &pressure.victim {
+            if victim.is_gone() || now.duration_since(*since) >= RELEASE_WAIT {
+                // The kernel's count follows the end of the process: look at
+                // it in the next round.
+                pressure.victim = None;
+            }
             return;
         }
         let Some(usage) = self.container.usage() else {
             return;
         };
         if !usage.above_threshold() {
-            if std::mem::take(&mut pressure.killed_app) {
-                pressure.relieved = Some(Relieved {
-                    at: Instant::now(),
-                    used: self
-                        .candidates()
-                        .into_iter()
-                        .map(|candidate| (candidate.process.process_id.clone(), candidate.used))
-                        .collect(),
-                });
+            if let Some(history) = &mut pressure.history {
+                history.relieved = true;
             }
             pressure.warned = false;
             return;
         }
         if let Some(bundle) = evict_running_bundle() {
-            pressure.victim = Some((Victim::Bundle(bundle), Instant::now()));
+            pressure.victim = Some((Victim::Bundle(bundle), now));
             return;
         }
         let candidates = self.candidates();
-        let refill = pressure
-            .relieved
-            .as_ref()
-            .filter(|last| !pressure.killed_app && last.at.elapsed() < REFILL_WINDOW);
-        let chosen = match refill {
-            Some(last) => who_refilled(&candidates, last, usage.limit_bytes),
-            None => closest_to_its_limit(&candidates),
+        let room: u64 = candidates.iter().map(|candidate| candidate.frees).sum();
+        let without_apps = ContainerUsage {
+            used_bytes: usage.used_bytes.saturating_sub(room),
+            ..usage
         };
-        let Some(chosen) = chosen else {
+        if without_apps.above_threshold() {
             if !std::mem::replace(&mut pressure.warned, true) {
                 tracing::warn!(
                     container_used_mb = usage.used_bytes / MIB,
                     container_limit_mb = usage.limit_bytes / MIB,
-                    "edger: the container is running out of memory and there is no app process to stop"
+                    apps_mb = room / MIB,
+                    "edger: the container is running out of memory and stopping every app process would not make room; none is stopped"
                 );
             }
+            return;
+        }
+        let history = pressure
+            .history
+            .get_or_insert_with(|| History::open(now, &candidates));
+        let Some(chosen) = history.choose(&candidates, usage.limit_bytes) else {
             return;
         };
         if chosen
             .process
             .kill(Some((chosen.used, MemoryKillCause::Container(usage))))
         {
-            pressure.killed_app = true;
-            pressure.victim = Some((Victim::App(Arc::clone(&chosen.process)), Instant::now()));
+            history.fell(chosen, &candidates, now);
+            pressure.victim = Some((Victim::App(Arc::clone(&chosen.process)), now));
+        } else if history.apps.values().all(|app| app.falls == 0) {
+            // It ended by itself: the window opens with a kill.
+            pressure.history = None;
         }
     }
 
@@ -453,6 +441,7 @@ impl MemoryGuard {
             .filter_map(|process| {
                 Some(Candidate {
                     used: ProcFsSampler { cpu: false }.sample(process.pid)?.rss_bytes,
+                    frees: anonymous_bytes(process.pid)?,
                     limit: process.limit_bytes?.max(1),
                     process,
                 })
@@ -462,15 +451,23 @@ impl MemoryGuard {
     }
 }
 
+/// What the end of a process gives back for sure. The rest of its resident
+/// memory is of files, which the usage of the container leaves out, or shared.
+fn anonymous_bytes(pid: u32) -> Option<u64> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let value = status
+        .lines()
+        .find_map(|line| line.strip_prefix("RssAnon:"))?;
+    let kib: u64 = value.split_whitespace().next()?.parse().ok()?;
+    Some(kib * 1024)
+}
+
 /// What the guard remembers from one look to the next.
 #[derive(Default)]
 struct Pressure {
     /// What was stopped and has not released its memory yet, and since when.
     victim: Option<(Victim, Instant)>,
-    /// An app process was killed since the usage went above the threshold.
-    killed_app: bool,
-    /// The last time a kill brought the usage back below the threshold.
-    relieved: Option<Relieved>,
+    history: Option<History>,
     warned: bool,
 }
 
@@ -488,60 +485,201 @@ impl Victim {
     }
 }
 
-struct Relieved {
-    at: Instant,
-    /// What each process that was left used, by process id.
-    used: HashMap<String, u64>,
-}
-
 struct Candidate {
     process: Arc<WatchedProcess>,
     used: u64,
+    /// The part of `used` that the container gets back.
+    frees: u64,
     limit: u64,
 }
 
+/// Namespace and name: a new version or a recycled process is the same app.
+type App = (Option<String>, String);
+
+impl Candidate {
+    fn app(&self) -> App {
+        let owner = &self.process.owner;
+        (owner.namespace.clone(), owner.worker.clone())
+    }
+}
+
+fn usage_by_app(candidates: &[Candidate]) -> HashMap<App, u64> {
+    let mut apps = HashMap::new();
+    for candidate in candidates {
+        *apps.entry(candidate.app()).or_default() += candidate.used;
+    }
+    apps
+}
+
+/// Who fills the container, for `HISTORY_WINDOW` from its first kill.
+///
+/// The first kill follows the share of the own limit. After that, by the share
+/// alone, an app with a large `memoryMb` could fill the container again and
+/// again while its neighbors, closer to their small limits, die for it. So the
+/// usage of each APP is compared with what it was at the first kill. That
+/// reference stays the same for the whole window: a slow leak adds up in it,
+/// and an app that only came back to its size shows no growth.
+struct History {
+    opened: Instant,
+    /// The usage has been below the threshold since the first kill.
+    relieved: bool,
+    /// The apps of the first kill, and the ones that fell later.
+    apps: HashMap<App, AppHistory>,
+}
+
+#[derive(Default, Clone, Copy)]
+struct AppHistory {
+    /// What the app used at the first kill of the window.
+    reference: u64,
+    /// The most it used when it fell.
+    before_fall: u64,
+    falls: u32,
+    fell_at: Option<Instant>,
+    /// It fell at least once for growing.
+    grew: bool,
+    /// What it used once it was back from the last fall and loaded.
+    settled: Option<u64>,
+    /// When to look at it for `settled`, and whether it was running last time.
+    settles: Option<(Instant, bool)>,
+}
+
+impl AppHistory {
+    /// The growth since the last fall. One that only came back stays flat after
+    /// it loads, and one that leaks goes on.
+    fn climb(&self, used: u64) -> u64 {
+        used.saturating_sub(self.settled.unwrap_or(self.reference))
+    }
+
+    fn settle(&mut self, now: Instant, used: u64) {
+        match self.settles {
+            Some((at, _)) if now < at => {}
+            Some((_, true)) if used > 0 => {
+                self.settled = Some(used);
+                self.settles = None;
+            }
+            Some(_) if used > 0 => self.settles = Some((now + SETTLE, true)),
+            Some(_) => self.settles = Some((now + BACK_CHECK, false)),
+            None => {}
+        }
+    }
+}
+
+impl History {
+    fn open(now: Instant, candidates: &[Candidate]) -> Self {
+        let app = |(app, reference)| {
+            let history = AppHistory {
+                reference,
+                ..AppHistory::default()
+            };
+            (app, history)
+        };
+        Self {
+            opened: now,
+            relieved: false,
+            apps: usage_by_app(candidates).into_iter().map(app).collect(),
+        }
+    }
+
+    fn is_over(&self, now: Instant) -> bool {
+        now.duration_since(self.opened) >= HISTORY_WINDOW
+    }
+
+    fn has_to_settle(&self, now: Instant) -> bool {
+        let due = |app: &AppHistory| app.settles.is_some_and(|(at, _)| now >= at);
+        self.apps.values().any(due)
+    }
+
+    fn settle(&mut self, now: Instant, used: &HashMap<App, u64>) {
+        for (app, history) in &mut self.apps {
+            history.settle(now, used.get(app).copied().unwrap_or(0));
+        }
+    }
+
+    fn app(&self, app: &App) -> AppHistory {
+        self.apps.get(app).copied().unwrap_or(AppHistory {
+            reference: START_ALLOWANCE,
+            ..AppHistory::default()
+        })
+    }
+
+    fn choose<'a>(
+        &self,
+        candidates: &'a [Candidate],
+        container_limit: u64,
+    ) -> Option<&'a Candidate> {
+        if !self.relieved {
+            // Still the first episode. An app that already fell in it goes last.
+            let falls = |candidate: &Candidate| self.app(&candidate.app()).falls;
+            let fewest = candidates.iter().map(falls).min()?;
+            return closest_to_its_limit(
+                candidates
+                    .iter()
+                    .filter(|candidate| falls(candidate) == fewest),
+            );
+        }
+        let app = self.who_fills(&usage_by_app(candidates), container_limit)?;
+        candidates
+            .iter()
+            .filter(|candidate| candidate.app() == app)
+            .max_by_key(|candidate| candidate.used)
+    }
+
+    /// 1. The app that grew the most since the first kill. One that already
+    ///    fell counts only from 5% of the container above what it used then:
+    ///    below that it just came back.
+    /// 2. With no such app, among the ones that fell for growing and are back,
+    ///    the one that grew the most since it came back.
+    /// 3. With none either, an app that did not fall yet; else the one that
+    ///    climbed the most, then the last that fell (the memory was enough until
+    ///    it came back), then the largest.
+    fn who_fills(&self, apps: &HashMap<App, u64>, container_limit: u64) -> Option<App> {
+        let app = |found: (&App, AppHistory, u64)| found.0.clone();
+        let apps = || apps.iter().map(|(app, used)| (app, self.app(app), *used));
+        apps()
+            .filter(|(_, history, used)| {
+                let came_back =
+                    history.falls > 0 && *used < history.before_fall + container_limit / 20;
+                *used > history.reference && !came_back
+            })
+            .max_by_key(|(_, history, used)| used.saturating_sub(history.reference))
+            .or_else(|| {
+                apps()
+                    .filter(|(_, history, used)| history.grew && *used >= history.before_fall / 2)
+                    .max_by_key(|(_, history, used)| history.climb(*used))
+            })
+            .or_else(|| {
+                apps().max_by_key(|(_, history, used)| {
+                    let climb = history.climb(*used);
+                    (history.falls == 0, climb, history.fell_at, *used)
+                })
+            })
+            .map(app)
+    }
+
+    /// `candidates` is what there was before the kill.
+    fn fell(&mut self, chosen: &Candidate, candidates: &[Candidate], now: Instant) {
+        let app = chosen.app();
+        let used = usage_by_app(candidates).remove(&app).unwrap_or(chosen.used);
+        let mut history = self.app(&app);
+        history.falls += 1;
+        history.before_fall = history.before_fall.max(used);
+        history.grew |= used > history.reference || history.climb(used) > 0;
+        history.fell_at = Some(now);
+        history.settled = None;
+        history.settles = Some((now + BACK_CHECK, false));
+        self.apps.insert(app, history);
+    }
+}
+
 /// The process with the largest usage for its own limit.
-fn closest_to_its_limit(candidates: &[Candidate]) -> Option<&Candidate> {
-    candidates.iter().max_by(|a, b| {
+fn closest_to_its_limit<'a>(
+    candidates: impl Iterator<Item = &'a Candidate>,
+) -> Option<&'a Candidate> {
+    candidates.max_by(|a, b| {
         let a_share = u128::from(a.used) * u128::from(b.limit);
         let b_share = u128::from(b.used) * u128::from(a.limit);
         a_share.cmp(&b_share).then(a.used.cmp(&b.used))
     })
-}
-
-/// The memory is full again after a kill. By share of the own limit, an app
-/// with a large `memoryMb` could fill the container again and again while its
-/// neighbors, closer to their small limits, die for it. So the one that falls
-/// is the largest process of the app that grew the most since then. When no
-/// app grew by 5% of the container, what is there simply does not fit, and it
-/// is the largest process of all.
-fn who_refilled<'a>(
-    candidates: &'a [Candidate],
-    last: &Relieved,
-    container_limit: u64,
-) -> Option<&'a Candidate> {
-    fn app(candidate: &Candidate) -> (&Option<String>, &String) {
-        let owner = &candidate.process.owner;
-        (&owner.namespace, &owner.worker)
-    }
-    let mut grown: HashMap<_, u64> = HashMap::new();
-    for candidate in candidates {
-        let before = last
-            .used
-            .get(&candidate.process.process_id)
-            .copied()
-            .unwrap_or(START_ALLOWANCE);
-        *grown.entry(app(candidate)).or_default() += candidate.used.saturating_sub(before);
-    }
-    let filler = grown
-        .into_iter()
-        .max_by_key(|(_, bytes)| *bytes)
-        .filter(|(_, bytes)| *bytes >= container_limit / 20)
-        .map(|(app, _)| app);
-    candidates
-        .iter()
-        .filter(|candidate| filler.is_none_or(|filler| filler == app(candidate)))
-        .max_by_key(|candidate| candidate.used)
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -610,19 +748,18 @@ mod tests {
         guard.register(&process(&neighbor));
         // As if its end took long: it was chosen and it still runs.
         let mut victim = watched("exec sleep 60", |_| {});
-        let mut pressure = Pressure {
-            victim: Some((Victim::App(process(&victim)), Instant::now())),
-            ..Pressure::default()
-        };
+        let now = Instant::now();
+        guard.pressure.lock().unwrap().victim = Some((Victim::App(process(&victim)), now));
         for _ in 0..3 {
-            guard.check(&mut pressure);
+            guard.check(now);
             assert!(!neighbor.was_killed());
         }
         victim.watch = None;
         // The round that sees it gone does not choose: the count of the
         // container may be older than that.
-        guard.check(&mut pressure);
+        guard.check(now);
         assert!(!neighbor.was_killed());
+        let pressure = guard.pressure.lock().unwrap();
         assert!(pressure.victim.is_none(), "the next round may choose");
     }
 
@@ -659,24 +796,346 @@ mod tests {
         assert_eq!(kills.load(Ordering::SeqCst), 1);
         let message = child.memory_error().unwrap().message;
         assert_eq!(
-            message.contains("server was running out of memory"),
+            message.contains("the server was running out of memory"),
             killed[1],
             "the reason is the one of the limit that killed it: {message}"
         );
     }
 
-    #[test]
-    fn a_score_that_cannot_be_written_is_only_reported() {
-        let proc = tempfile::tempdir().unwrap();
-        std::fs::create_dir(proc.path().join("self")).unwrap();
-        std::fs::write(proc.path().join("self/oom_score_adj"), "900\n").unwrap();
-        assert!(raise_oom_score(proc.path(), 7).is_err());
-        prefer_for_oom_kill(u32::MAX);
+    /// The memory of a container in MB, with the rules of the guard and the
+    /// clock and the sizes chosen by the test.
+    struct Container {
+        now: Instant,
+        /// The time between two looks; the leaks are per look.
+        look_every: Duration,
+        history: Option<History>,
+        apps: Vec<SimulatedApp>,
+        fallen: Vec<&'static str>,
+    }
 
-        std::fs::create_dir(proc.path().join("7")).unwrap();
-        std::fs::write(proc.path().join("7/oom_score_adj"), "").unwrap();
-        raise_oom_score(proc.path(), 7).unwrap();
-        let written = std::fs::read_to_string(proc.path().join("7/oom_score_adj")).unwrap();
-        assert_eq!(written, "1000", "never above what the kernel accepts");
+    #[derive(Clone, Copy)]
+    struct SimulatedApp {
+        namespace: Option<&'static str>,
+        name: &'static str,
+        limit: u64,
+        /// What a process has right after it starts.
+        start: u64,
+        leak: u64,
+        /// How far a steady usage goes up and down, as with a garbage collector.
+        noise: u64,
+        used: u64,
+    }
+
+    fn steady(name: &'static str, limit: u64, used: u64) -> SimulatedApp {
+        SimulatedApp {
+            namespace: None,
+            name,
+            limit,
+            start: used,
+            leak: 0,
+            noise: 0,
+            used,
+        }
+    }
+
+    fn leaking(name: &'static str, limit: u64, used: u64, leak: u64) -> SimulatedApp {
+        SimulatedApp {
+            start: 60,
+            leak,
+            ..steady(name, limit, used)
+        }
+    }
+
+    impl Container {
+        fn new(apps: &[SimulatedApp]) -> Self {
+            Self {
+                now: Instant::now(),
+                look_every: Duration::from_secs(1),
+                history: None,
+                apps: apps.to_vec(),
+                fallen: Vec::new(),
+            }
+        }
+
+        fn candidates(&self) -> Vec<Candidate> {
+            let candidate = |(id, app): (usize, &SimulatedApp)| Candidate {
+                process: Arc::new(WatchedProcess {
+                    pid: u32::MAX,
+                    process_id: id.to_string(),
+                    owner: ConsoleLogContext {
+                        namespace: app.namespace.map(str::to_string),
+                        worker: app.name.into(),
+                        version: format!("{id}.0.0"),
+                    },
+                    limit_bytes: Some(app.limit * MIB),
+                    state: Mutex::new(ProcessState::Running),
+                    killed: Notify::new(),
+                    observer: None,
+                }),
+                used: app.used * MIB,
+                frees: app.used * MIB,
+                limit: app.limit * MIB,
+            };
+            self.apps.iter().enumerate().map(candidate).collect()
+        }
+
+        /// 900 MB for the apps, one look at a time.
+        fn run(&mut self, looks: u64) {
+            for look in 0..looks {
+                self.now += self.look_every;
+                for (id, app) in self.apps.iter_mut().enumerate() {
+                    app.used += app.leak;
+                    if app.noise > 0 {
+                        let step = look * 7919 + id as u64 * 31;
+                        app.used = app.start + step % (app.noise + 1);
+                    }
+                }
+                self.look();
+            }
+        }
+
+        fn look(&mut self) {
+            if self.history.as_ref().is_some_and(|h| h.is_over(self.now)) {
+                self.history = None;
+            }
+            let used = usage_by_app(&self.candidates());
+            if let Some(history) = &mut self.history {
+                history.settle(self.now, &used);
+            }
+            loop {
+                let candidates = self.candidates();
+                let used: u64 = self.apps.iter().map(|app| app.used).sum();
+                if used <= 900 {
+                    if let Some(history) = &mut self.history {
+                        history.relieved = true;
+                    }
+                    break;
+                }
+                let history = self
+                    .history
+                    .get_or_insert_with(|| History::open(self.now, &candidates));
+                let chosen = history.choose(&candidates, 1000 * MIB).unwrap();
+                history.fell(chosen, &candidates, self.now);
+                let id: usize = chosen.process.process_id.parse().unwrap();
+                self.fallen.push(self.apps[id].name);
+                self.apps[id].used = 0;
+            }
+            // Constant traffic: who fell is back before the next look.
+            for app in &mut self.apps {
+                app.used = app.used.max(app.start);
+            }
+        }
+
+        fn falls(&self, name: &str) -> usize {
+            self.fallen.iter().filter(|fallen| **fallen == name).count()
+        }
+    }
+
+    #[test]
+    fn a_slow_leak_costs_each_neighbor_one_fall_at_most() {
+        for leak in [1, 2, 7, 90] {
+            let mut container = Container::new(&[
+                steady("busy", 400, 250),
+                leaking("slow", 3000, 100, leak),
+                steady("large", 2000, 480),
+            ]);
+            container.run(3500);
+            assert_eq!(
+                container.falls("busy"),
+                1,
+                "{leak}: the first, by its share"
+            );
+            assert_eq!(
+                container.falls("large"),
+                0,
+                "{leak}: {:?}",
+                container.fallen
+            );
+            assert!(
+                container.falls("slow") >= 10,
+                "{leak}: {:?}",
+                container.fallen
+            );
+        }
+    }
+
+    #[test]
+    fn usage_that_goes_up_and_down_is_not_a_leak() {
+        for (noise, leak) in [(5, 1), (10, 2), (20, 1), (5, 10)] {
+            let mut container = Container::new(&[
+                SimulatedApp {
+                    noise,
+                    ..steady("busy", 400, 250)
+                },
+                leaking("slow", 3000, 100, leak),
+                SimulatedApp {
+                    noise,
+                    ..steady("large", 2000, 450)
+                },
+            ]);
+            container.run(3500);
+            assert!(container.falls("busy") <= 1, "{:?}", container.fallen);
+            assert!(container.falls("large") <= 1, "{:?}", container.fallen);
+            assert!(container.falls("slow") >= 10, "{:?}", container.fallen);
+        }
+    }
+
+    #[test]
+    fn two_leaks_at_once_never_cost_a_neighbor_a_second_fall() {
+        let mut container = Container::new(&[
+            steady("busy", 400, 250),
+            leaking("slow", 3000, 100, 1),
+            steady("large", 2000, 300),
+            leaking("slower", 2500, 150, 3),
+        ]);
+        container.run(3500);
+        for name in ["busy", "large"] {
+            assert!(container.falls(name) <= 1, "{name} {:?}", container.fallen);
+        }
+        for name in ["slow", "slower"] {
+            assert!(container.falls(name) >= 5, "{name} {:?}", container.fallen);
+        }
+    }
+
+    #[test]
+    fn a_recycle_or_another_version_does_not_clear_the_history_of_a_leak() {
+        // Two processes of each: the app is the sum of them.
+        let mut container = Container::new(&[
+            steady("busy", 400, 170),
+            steady("busy", 400, 160),
+            leaking("slow", 3000, 110, 1),
+            leaking("slow", 3000, 100, 2),
+            steady("large", 2000, 330),
+        ]);
+        for round in 0..40 {
+            container.run(80);
+            // One of the leaking processes, then one of the neighbor.
+            let id = [2, 3, 0][round % 3];
+            container.apps[id].used = container.apps[id].start;
+        }
+        assert!(container.falls("busy") <= 1, "{:?}", container.fallen);
+        assert!(container.falls("large") <= 1, "{:?}", container.fallen);
+        assert!(container.falls("slow") >= 5, "{:?}", container.fallen);
+    }
+
+    #[test]
+    fn the_window_ends_one_hour_after_its_first_kill() {
+        let mut container =
+            Container::new(&[steady("busy", 400, 250), leaking("slow", 3000, 649, 2)]);
+        container.run(1);
+        assert_eq!(container.fallen, ["busy"]);
+        let opened = container.history.as_ref().unwrap().opened;
+        let history = container.history.as_ref().unwrap();
+        assert!(!history.is_over(opened + HISTORY_WINDOW - Duration::from_millis(1)));
+        assert!(history.is_over(opened + HISTORY_WINDOW));
+        assert_eq!(
+            history.apps.len(),
+            2,
+            "only apps, whatever the number of falls"
+        );
+        container.run(3000);
+        assert_eq!(container.history.as_ref().unwrap().apps.len(), 2);
+    }
+
+    fn opened(apps: &[(App, AppHistory)]) -> History {
+        History {
+            opened: Instant::now(),
+            relieved: true,
+            apps: apps.iter().cloned().collect(),
+        }
+    }
+
+    fn named(namespace: Option<&str>, name: &str) -> App {
+        (namespace.map(str::to_string), name.to_string())
+    }
+
+    #[test]
+    fn who_came_back_falls_again_only_from_five_percent_above() {
+        let fell = AppHistory {
+            reference: 200,
+            before_fall: 200,
+            falls: 1,
+            ..AppHistory::default()
+        };
+        let stayed = AppHistory {
+            reference: 300,
+            ..AppHistory::default()
+        };
+        let (back, other) = (named(None, "back"), named(None, "other"));
+        let history = opened(&[(back.clone(), fell), (other.clone(), stayed)]);
+        let chosen = |used: u64| {
+            let apps = HashMap::from([(back.clone(), used), (other.clone(), 301)]);
+            history.who_fills(&apps, 1000).unwrap()
+        };
+        assert_eq!(chosen(249), other);
+        assert_eq!(chosen(250), back);
+    }
+
+    #[test]
+    fn an_app_without_a_history_has_an_allowance_and_a_namespace_is_another_app() {
+        let stayed = AppHistory {
+            reference: 300 * MIB,
+            ..AppHistory::default()
+        };
+        let known = named(Some("@a"), "shop");
+        let same_name = named(Some("@b"), "shop");
+        let history = opened(&[(known.clone(), stayed)]);
+        let chosen = |known_mb: u64, new_mb: u64| {
+            let apps = HashMap::from([
+                (known.clone(), known_mb * MIB),
+                (same_name.clone(), new_mb * MIB),
+            ]);
+            history.who_fills(&apps, 1000 * MIB).unwrap()
+        };
+        assert_eq!(chosen(301, 128), known);
+        assert_eq!(chosen(301, 130), same_name);
+
+        let in_namespace = |namespace| SimulatedApp {
+            namespace: Some(namespace),
+            ..steady("shop", 400, 100)
+        };
+        let container = Container::new(&[in_namespace("@a"), in_namespace("@b")]);
+        assert_eq!(usage_by_app(&container.candidates()).len(), 2);
+    }
+
+    #[test]
+    fn a_leak_that_shrank_a_little_before_its_fall_is_still_the_one_that_leaks() {
+        // `slow` falls without being above its reference. When it is back and
+        // leaks up to there, before or after it settles, `busy` is not to blame.
+        for seconds in [1, 60] {
+            let now = Instant::now();
+            let mut container =
+                Container::new(&[steady("busy", 400, 250), steady("slow", 3000, 160)]);
+            let mut history = History::open(now, &container.candidates());
+            let mut fall = |container: &Container, now| {
+                let candidates = container.candidates();
+                let chosen = history.choose(&candidates, 1000 * MIB).unwrap();
+                history.fell(chosen, &candidates, now);
+                history.relieved = true;
+                chosen.app().1
+            };
+            assert_eq!(fall(&container, now), "busy");
+            container.apps[1].used = 158;
+            let now = now + Duration::from_millis(100);
+            assert_eq!(fall(&container, now), "slow");
+            for round in 1..=5 {
+                let now = now + Duration::from_secs(round * seconds);
+                container.apps[1].used = 159;
+                assert_eq!(fall(&container, now), "slow", "{seconds} {round}");
+            }
+        }
+    }
+
+    #[test]
+    fn who_fell_in_the_first_episode_goes_last_until_there_is_room() {
+        let mut container = Container::new(&[steady("back", 300, 290), steady("other", 900, 400)]);
+        let candidates = container.candidates();
+        let mut history = History::open(container.now, &candidates);
+        let first = history.choose(&candidates, 1000 * MIB).unwrap();
+        assert_eq!(first.app(), named(None, "back"));
+        history.fell(first, &candidates, container.now);
+        let second = history.choose(&candidates, 1000 * MIB).unwrap();
+        assert_eq!(second.app(), named(None, "other"));
+        container.apps.clear();
     }
 }

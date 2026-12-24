@@ -669,16 +669,14 @@ async fn story20_circuit_breaker_opens_after_configured_spawn_failures() {
     assert_eq!(factory.prepare_count(), 2);
 }
 
-/// (EDG-108) The spawn waited too long for ANOTHER app to be bundled.
-#[tokio::test]
-async fn waiting_for_the_bundler_does_not_open_the_circuit_breaker() {
+async fn spawn_failures_before_the_breaker_opens(code: &'static str) -> usize {
     let factory = Arc::new(FailingPrepareFactory {
-        code: Some("DENO_BUNDLE_BUSY"),
+        code: Some(code),
         ..Default::default()
     });
     let pool = WorkerPool::with_factory(default_pool_config(), factory.clone());
     let worker_ref = circuit_breaker_worker_ref(2, "5s");
-    for attempt in 1..=5 {
+    for _ in 0..5 {
         let result = pool
             .fetch_worker(
                 &worker_ref,
@@ -686,12 +684,30 @@ async fn waiting_for_the_bundler_does_not_open_the_circuit_breaker() {
                 Some(ExecutionKind::FetchHandler),
             )
             .await;
-        assert!(
-            matches!(&result, Err(WorkerError::Isolation(err)) if err.code == "DENO_BUNDLE_BUSY"),
-            "attempt {attempt}: {result:?}"
-        );
-        assert_eq!(factory.prepare_count(), attempt, "every request spawns");
+        match &result {
+            Err(WorkerError::Isolation(err)) => assert_eq!(err.code, code),
+            Err(WorkerError::CircuitOpen { .. }) => {}
+            other => panic!("{other:?}"),
+        }
     }
+    factory.prepare_count()
+}
+
+/// (EDG-108) The spawn waited too long for ANOTHER app to be bundled.
+#[tokio::test]
+async fn waiting_for_the_bundler_does_not_open_the_circuit_breaker() {
+    let spawns = spawn_failures_before_the_breaker_opens("DENO_BUNDLE_BUSY").await;
+    assert_eq!(spawns, 5, "every request spawns");
+}
+
+/// (EDG-111) The memory of the container says nothing about the app; its own
+/// limit does.
+#[tokio::test]
+async fn only_the_own_memory_limit_opens_the_circuit_breaker() {
+    let container = edger_isolation::CONTAINER_MEMORY_CODE;
+    assert_eq!(spawn_failures_before_the_breaker_opens(container).await, 5);
+    let own = edger_isolation::MEMORY_LIMIT_CODE;
+    assert_eq!(spawn_failures_before_the_breaker_opens(own).await, 2);
 }
 
 // Mutation captured: forgetting to map isolation=oneshot to maxRequests=1

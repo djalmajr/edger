@@ -2,6 +2,13 @@
 
 use edger_core::IsolationError as CoreIsolationError;
 
+/// The error of a request whose process was killed for its memory.
+pub const MEMORY_LIMIT_CODE: &str = "WORKER_MEMORY_LIMIT";
+/// The same, inside EdgeR, when the limit was the container's: it says nothing
+/// about the app, so the pool does not count it in the circuit breaker. The
+/// HTTP answer has [`MEMORY_LIMIT_CODE`] for both.
+pub const CONTAINER_MEMORY_CODE: &str = "WORKER_MEMORY_LIMIT_CONTAINER";
+
 /// Backend-specific isolation errors for mock and future embedders.
 #[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
 pub enum IsolationBackendError {
