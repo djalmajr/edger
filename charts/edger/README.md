@@ -296,6 +296,36 @@ deleted.
 Set `autoDisableOldVersions: false` to keep every version enabled. An invalid
 value of the variable logs a warning and falls back to `on`.
 
+## Reserved hosts
+
+An app claims a domain by declaring it in `hosts:`, and then receives every
+path of that domain. `reservedHosts` (empty by default, mapped to
+`EDGER_RESERVED_HOSTS`, read once at boot) lists the hosts no app may claim.
+**Reserve the console host**, and any other host EdgeR itself answers:
+
+```yaml
+reservedHosts:
+  - edger.example.com
+```
+
+In the Rancher form, write them separated by commas.
+
+- Installing a package that declares a reserved host is refused with
+  `403 HOST_RESERVED`, for the root key and for `staged=true` too, before
+  anything is written. A files upload that replaces the manifest is refused
+  the same way.
+- A version already on disk with a reserved host (found at boot or on a
+  rescan) is indexed without that host and keeps its other hosts, with one
+  `warn` line naming the worker, the version and the host. The boot goes on.
+  A version left with no host does not start to answer on `/<name>/`.
+- Requests to a reserved host are served as on any host without an owner:
+  the console and `/api/admin` answer. As on any such host, `/` still belongs
+  to the app installed with `base: /`, when there is one.
+- Names match exactly, ignoring case, port and trailing dot. A subdomain is
+  another host. Write an internationalized name in its punycode (`xn--`) form.
+- A malformed entry stops the boot with an error that names it. A misspelled
+  but well-formed host is accepted and protects nothing: check the value.
+
 ## SSE, WASM guests and the managed database
 
 These features are implemented in PR #179 (EDG-52 to EDG-56) and not yet

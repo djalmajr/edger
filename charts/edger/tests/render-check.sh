@@ -27,6 +27,17 @@ require 'terminationGracePeriodSeconds: 45' "$tmp/default.yaml"
 require 'EDGER_AUTO_DISABLE_OLD_VERSIONS: "on"' "$tmp/default.yaml"
 render --set autoDisableOldVersions=false >"$tmp/keep-versions.yaml"
 require 'EDGER_AUTO_DISABLE_OLD_VERSIONS: "off"' "$tmp/keep-versions.yaml"
+render --set-string reservedHosts= >"$tmp/reserved-empty.yaml"
+for file in default reserved-empty; do
+  if grep -F 'EDGER_RESERVED_HOSTS' "$tmp/$file.yaml"; then
+    echo 'FAIL: EDGER_RESERVED_HOSTS present without reserved hosts' >&2
+    exit 1
+  fi
+done
+render --set 'reservedHosts={console.example,admin.example}' >"$tmp/reserved.yaml"
+require 'EDGER_RESERVED_HOSTS: "console.example,admin.example"' "$tmp/reserved.yaml"
+render --set-string 'reservedHosts=console.example\,admin.example' >"$tmp/reserved-text.yaml"
+require 'EDGER_RESERVED_HOSTS: "console.example,admin.example"' "$tmp/reserved-text.yaml"
 cat >"$tmp/managed.yaml" <<'YAML'
 appSecrets:
   enabled: true
@@ -72,4 +83,4 @@ for name in EDGER_SSE_MAX_CONNECTIONS EDGER_SSE_MAX_CONNECTIONS_PER_APP EDGER_SS
 done
 require 'value: "0"' "$tmp/tuning.yaml"
 require 'terminationGracePeriodSeconds: 60' "$tmp/tuning.yaml"
-echo 'RENDER_CHECK_PASS: default, managed, existingClaim, partial, vault, SSE and shutdown'
+echo 'RENDER_CHECK_PASS: default, reserved hosts, managed, existingClaim, partial, vault, SSE and shutdown'
