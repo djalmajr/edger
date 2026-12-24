@@ -23,8 +23,8 @@ use edger_core::{
     Isolate, IsolationError, SerializedRequest, SerializedResponse, WorkerConfig, WorkerRef,
 };
 use edger_orchestrator::{
-    build_pipeline, load_manifests_with_reserved_hosts, ApiKeyService, ConsoleAuthService,
-    ControlAuth, OrchestratorState, ReservedHosts, ServerState,
+    build_pipeline, load_manifests_at_boot, ApiKeyService, ConsoleAuthService, ControlAuth,
+    OrchestratorState, ReservedHosts, ServerState,
 };
 use edger_worker::{IsolateFactory, PoolConfig, WorkerPool};
 use serde_json::{json, Value};
@@ -116,7 +116,7 @@ struct Fixture {
     seen: Seen,
 }
 
-/// The production load (`load_manifests_with_reserved_hosts`, as in
+/// The production load (`load_manifests_at_boot`, as in
 /// `bin/edger.rs`) over `root`, with a real console login.
 fn boot(root: &Path, reserved: &str) -> Fixture {
     boot_with_core(&[], None, root, reserved)
@@ -137,7 +137,7 @@ fn boot_with_core(
     server.mark_ready(pool.clone());
     let console = Arc::new(ConsoleAuthService::in_memory().unwrap());
     console.seed_root_if_empty(Some(PASSWORD)).unwrap();
-    let index = load_manifests_with_reserved_hosts(
+    let index = load_manifests_at_boot(
         bundled,
         overlay,
         &[root.to_path_buf()],

@@ -61,14 +61,14 @@ use edger_isolation::{
     DenoProcessIsolate, StreamDetachBudget,
 };
 use edger_orchestrator::compression::{CompressionConfig, MIN_COMPRESSIBLE_BYTES};
+use edger_orchestrator::deploy::release_and_prewarm_at_boot;
 use edger_orchestrator::observability::{
     OperationalEventInput, OperationalEventLevel, OperationalEventSource, OperationalStore,
 };
 use edger_orchestrator::tenant_identity::TenantIdentityClient;
 use edger_orchestrator::{
     assemble_wasm_isolate, bind_ip_from_env, build_pipeline, init_tracing_from_env,
-    load_manifests_with_reserved_hosts, parse_runtime_worker_dirs, port_from_env,
-    prewarm_min_process_workers, run_pending_releases_with_events, serve, ControlAuth,
+    load_manifests_at_boot, parse_runtime_worker_dirs, port_from_env, serve, ControlAuth,
     CronScheduler, CronSchedulerConfig, OrchestratorState, ReservedHosts, ServerConfig,
     ServerState,
 };
@@ -468,7 +468,7 @@ async fn main() -> anyhow::Result<()> {
         server.set_app_secrets(std::sync::Arc::clone(vault));
     }
     let core_overlay_dir = core_overlay_dir_from_env();
-    let index = load_manifests_with_reserved_hosts(
+    let index = load_manifests_at_boot(
         std::slice::from_ref(&core_worker_dir),
         Some(&core_overlay_dir),
         &worker_dirs,
@@ -559,9 +559,9 @@ async fn main() -> anyhow::Result<()> {
         pool_index.is_worker_enabled(&worker.name, &worker.version)
     });
     server.mark_ready(pool.clone());
-    // Run each worker's release command (migrations) once per version before serving.
-    run_pending_releases_with_events(&index, &server.operational_events()).await?;
-    prewarm_min_process_workers(&index, &pool).await?;
+    // Run each worker's release command (migrations) once per version before
+    // serving, then prewarm. The failure of one app stays in that app (EDG-105).
+    release_and_prewarm_at_boot(&index, &pool, &server.operational_events()).await;
 
     // Console por senha (root user + sessões `ses-` persistentes): mesmo
     // arquivo de banco das api-keys. A semente vem de EDGER_ROOT_PASSWORD_FILE
