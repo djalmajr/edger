@@ -2,6 +2,7 @@
 {{- $hasRootKey := or .Values.rootKey.value .Values.rootKey.existingSecret }}
 {{- $tenantEnabled := .Values.tenantRouting.enabled }}
 {{- $appSecretsEnabled := .Values.appSecrets.enabled }}
+{{- $rolling := include "edger.rollingUpdate" . }}
 {{- $extraEnv := .Values.extraEnv }}
 {{- if kindIs "string" $extraEnv }}
 {{- $parsed := fromYamlArray $extraEnv }}
@@ -17,7 +18,15 @@ metadata:
   labels:
     {{- include "edger.labels" . | nindent 4 }}
 spec:
-  {{- if or .Values.userWorkers.persistence.enabled .Values.managedDatabase.enabled }}
+  {{- if eq $rolling "true" }}
+  # The new pod gets ready, on standby, before the old one stops: they share the
+  # volume only meanwhile, and one of them leads.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  {{- else if or .Values.userWorkers.persistence.enabled .Values.managedDatabase.enabled }}
   # A single-writer RWO PVC cannot be attached safely to old and new pods
   # during a rolling update, and each pod owns an independent in-memory index.
   strategy:
@@ -45,7 +54,14 @@ spec:
       serviceAccountName: {{ .Values.serviceAccount.name }}
       {{- end }}
       securityContext:
+        {{- if eq $rolling "true" }}
+        # Without it, some storage drivers open the mode of every file of the
+        # volume for the new pod, and EdgeR refuses a ledger that is not 0600:
+        # the leader would lose its database API until the init container ends.
+        {{- toYaml (merge (dict) (default (dict) .Values.podSecurityContext) (dict "fsGroupChangePolicy" "OnRootMismatch")) | nindent 8 }}
+        {{- else }}
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
+        {{- end }}
       {{- if .Values.managedDatabase.enabled }}
       initContainers:
         - name: managed-database-directories
@@ -68,6 +84,14 @@ spec:
             - name: http
               containerPort: {{ .Values.service.port }}
               protocol: TCP
+          {{- if eq $rolling "true" }}
+          lifecycle:
+            preStop:
+              # The signal comes only after the Service had time to stop sending
+              # visits here. EdgeR goes on serving, and leading, meanwhile.
+              exec:
+                command: ["sleep", {{ include "edger.preStopSeconds" . | quote }}]
+          {{- end }}
           envFrom:
             - configMapRef:
                 name: {{ include "edger.fullname" . }}

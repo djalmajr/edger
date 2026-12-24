@@ -392,10 +392,8 @@ drenagem tem limite de tempo, contado a partir do sinal:
 - Vale para **todas** as conexões HTTP, não só as do SSE: um cliente parado que
   segura uma conexão não impede mais o encerramento além do limite.
 
-Os prazos padrão do encerramento somam a drenagem HTTP (até 10 s), o cron (7 s: 5
-de graça, 1 de abort e 1 de margem) e o pool (até 15 s): 32 s. Essa soma não é um
-teto garantido: depois de abortar o supervisor do cron, o processo espera ele
-terminar sem prazo. Veja
+Os prazos padrão do encerramento somam a drenagem HTTP (até 10 s), o cron (até 8 s),
+o empacotamento em curso (até 3 s) e o pool (até 15 s): 36 s. Veja
 [deployment-k8s.md](deployment-k8s.md#sse-wasm-e-banco-gerenciado) sobre o
 `terminationGracePeriodSeconds`.
 

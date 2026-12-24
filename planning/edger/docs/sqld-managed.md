@@ -308,7 +308,7 @@ desse PVC. O init não troca donos: arquivos existentes devem pertencer ao UID
 do processo, e o driver precisa honrar `fsGroup` para permitir criar os diretórios.
 O ledger é `/var/lib/edger-managed/registry/registry.db` e os backups ficam em
 `/var/lib/edger-managed/backups`. A raiz do container permanece somente leitura;
-a estratégia é Recreate. Preserve backup consistente do ledger e sua master.
+a estratégia é a de `updateStrategy` (padrão `Recreate`). Preserve backup consistente do ledger e sua master.
 Veja
 [deployment-k8s.md](deployment-k8s.md).
 

@@ -89,4 +89,75 @@ for name in EDGER_BUNDLE_TIMEOUT_MS EDGER_BUNDLE_MEMORY_MB; do
 done
 require 'value: "90000"' "$tmp/bundle.yaml"
 require 'value: "1024"' "$tmp/bundle.yaml"
-echo 'RENDER_CHECK_PASS: default, reserved hosts, managed, existingClaim, partial, vault, SSE, shutdown and bundle limits'
+# Update strategy (EDG-115).
+reject() {
+  if grep -E -- "$1" "$2"; then
+    echo "FAIL: unexpected $1 in $(basename "$2")" >&2
+    exit 1
+  fi
+}
+refuse() {
+  message=$1
+  shift
+  if render "$@" >"$tmp/refused.txt" 2>&1; then
+    echo "FAIL: accepted $*" >&2
+    exit 1
+  fi
+  require "$message" "$tmp/refused.txt"
+}
+rolling() { render --set updateStrategy=RollingUpdate "$@"; }
+render --set updateStrategy=Recreate >"$tmp/recreate.yaml"
+render --set updateStrategy=null >"$tmp/old-values.yaml"
+for file in recreate old-values; do
+  cmp "$tmp/default.yaml" "$tmp/$file.yaml" || { echo "FAIL: $file is not the default render" >&2; exit 1; }
+done
+for file in default managed-rendered; do
+  require 'type: Recreate' "$tmp/$file.yaml"
+  reject 'RollingUpdate|maxSurge|preStop|fsGroupChangePolicy' "$tmp/$file.yaml"
+done
+rolling >"$tmp/rolling.yaml"
+rolling -f "$tmp/managed.yaml" >"$tmp/rolling-managed.yaml"
+rolling --set userWorkers.persistence.enabled=false >"$tmp/rolling-no-volume.yaml"
+for file in rolling rolling-managed rolling-no-volume; do
+  for text in 'type: RollingUpdate' 'maxSurge: 1' 'maxUnavailable: 0' 'replicas: 1' 'preStop:' 'command: ["sleep", "5"]' 'fsGroupChangePolicy: OnRootMismatch' 'fsGroup: 10001'; do
+    require "$text" "$tmp/$file.yaml"
+  done
+  reject 'type: Recreate' "$tmp/$file.yaml"
+done
+bash "$(dirname -- "$0")/managed-modes-check.sh" "$tmp/rolling-managed.yaml"
+rolling --set podSecurityContext.fsGroupChangePolicy=Always >"$tmp/rolling-policy.yaml"
+require 'fsGroupChangePolicy: Always' "$tmp/rolling-policy.yaml"
+refuse 'updateStrategy deve ser Recreate ou RollingUpdate; recebido: "foo"' --set updateStrategy=foo
+refuse 'recebido: "rollingupdate"' --set updateStrategy=rollingupdate
+rolling --set podSecurityContext=null >"$tmp/rolling-no-context.yaml"
+require 'fsGroupChangePolicy: OnRootMismatch' "$tmp/rolling-no-context.yaml"
+refuse 'exige userWorkers.persistence.enabled' --set updateStrategy=RollingUpdate -f "$tmp/managed.yaml" --set userWorkers.persistence.enabled=false
+render -f "$tmp/managed.yaml" --set userWorkers.persistence.enabled=false >"$tmp/managed-only.yaml"
+require 'type: Recreate' "$tmp/managed-only.yaml"
+refuse 'use httpDrainMs em vez de' --set updateStrategy=RollingUpdate --set 'extraEnv[0].name=EDGER_HTTP_DRAIN_MS' --set-string 'extraEnv[0].value=60000'
+refuse 'use httpDrainMs em vez de' --set updateStrategy=RollingUpdate --set-string 'extraEnv=- name: EDGER_HTTP_DRAIN_MS'
+for value in ' 60000 ' 060000 20s; do
+  refuse 'httpDrainMs deve ser um inteiro' --set updateStrategy=RollingUpdate --set-string "httpDrainMs=$value"
+done
+for mode in Recreate RollingUpdate; do
+  for replicas in 0 2; do
+    refuse 'Duas instâncias só convivem durante uma atualização' --set updateStrategy=$mode --set replicaCount=$replicas
+  done
+  refuse 'hpa.enabled deve ser false' --set updateStrategy=$mode --set hpa.enabled=true
+  require 'Duas instâncias só convivem durante uma atualização' "$tmp/refused.txt"
+done
+# preStop (5 s) + HTTP drain (10 s, or more when configured) + 26 s. At the
+# limit it renders; one second less is refused.
+grace_limit() {
+  limit=$1
+  shift
+  rolling --set terminationGracePeriodSeconds="$limit" "$@" >/dev/null
+  refuse "terminationGracePeriodSeconds deve ser pelo menos $limit " --set updateStrategy=RollingUpdate --set terminationGracePeriodSeconds=$((limit - 1)) "$@"
+}
+grace_limit 41
+grace_limit 41 --set httpDrainMs=0
+grace_limit 41 --set httpDrainMs=2000
+grace_limit 51 --set httpDrainMs=20000
+grace_limit 52 --set-string httpDrainMs=20001
+render --set terminationGracePeriodSeconds=30 >/dev/null
+echo 'RENDER_CHECK_PASS: default, reserved hosts, managed, existingClaim, partial, vault, SSE, shutdown, bundle limits and update strategy'

@@ -6,8 +6,8 @@ pela Story 17.F (`planning/edger/epics/17-edger-minimalista/06-deployment-k8s.md
 O chart vive em `charts/edger/` e segue o formato Rancher Apps & Marketplace com
 `questions.yaml`. Usa Deployment, Service, ConfigMap, Secrets opcionais (inclusive
 o cofre de segredos de apps, `appSecrets`), Ingress e HPA opcionais. Com `userWorkers.persistence.enabled`, os workers e o SQLite
-do plano de controle ficam no PVC RWO; o Deployment usa `Recreate` e uma
-réplica. Sem persistência, o estado local não sobrevive à substituição do Pod.
+do plano de controle ficam no PVC RWO; o Deployment tem uma réplica e usa
+`Recreate` por padrão (`updateStrategy: RollingUpdate` atualiza sem parada, EDG-115). Sem persistência, o estado local não sobrevive à substituição do Pod.
 
 ## Auth
 
@@ -129,7 +129,7 @@ chaves fora dos workers; `managedDatabase.persistence` cria PVC RWO ou usa
 `existingClaim`. O init, no mesmo UID do processo, deixa `registry` e `backups`
 em `0700` sem bits especiais e restaura `0600` nos arquivos regulares existentes,
 sem seguir symlinks. Ledger e backups ficam em `/var/lib/edger-managed`, com
-raiz do container somente leitura e estratégia Recreate. O driver deve honrar
+raiz do container somente leitura e a estratégia de `updateStrategy` (padrão `Recreate`). O driver deve honrar
 `fsGroup`; arquivos existentes precisam pertencer ao UID do processo.
 `deploy/production/sqld.yaml` expõe admin em `0.0.0.0:9090` pelo Service ClusterIP
 `sqld-admin`, com NetworkPolicy permitindo essa porta apenas ao pod EdgeR da
