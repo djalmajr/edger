@@ -24,6 +24,8 @@ use std::time::{Duration, Instant};
 use edger_core::IsolationError;
 use tokio::sync::{Semaphore, SemaphorePermit};
 
+use crate::cgroup::ContainerMemory;
+
 /// Time limit of ONE bundle, all of its subprocesses included.
 pub const BUNDLE_TIMEOUT_VAR: &str = "EDGER_BUNDLE_TIMEOUT_MS";
 /// Resident memory limit of the bundler process group.
@@ -89,7 +91,7 @@ impl BundleLimits {
             let timeout = read(BUNDLE_TIMEOUT_VAR);
             let memory = read(BUNDLE_MEMORY_VAR);
             let default = Self {
-                memory_bytes: default_memory_bytes(container_memory_limit()),
+                memory_bytes: default_memory_bytes(ContainerMemory::default().limit_bytes()),
                 ..Self::default()
             };
             let (limits, invalid) = default.parse(timeout.as_deref(), memory.as_deref());
@@ -132,18 +134,6 @@ fn default_memory_bytes(container: Option<u64>) -> u64 {
     container.map_or(DEFAULT_MEMORY_BYTES, |limit| {
         DEFAULT_MEMORY_BYTES.min((limit / 2).max(MIB))
     })
-}
-
-/// The memory limit of the cgroup this process sees as its root: version 2,
-/// then version 1. `None` outside a container or without a limit (`max`).
-fn container_memory_limit() -> Option<u64> {
-    [
-        "/sys/fs/cgroup/memory.max",
-        "/sys/fs/cgroup/memory/memory.limit_in_bytes",
-    ]
-    .iter()
-    .find_map(|path| std::fs::read_to_string(path).ok())
-    .and_then(|raw| raw.trim().parse().ok())
 }
 
 /// Asks a running bundle to stop when nobody can use its result anymore.
@@ -275,6 +265,13 @@ impl BundleRun {
                 "used more than {} MB of memory ({BUNDLE_MEMORY_VAR})",
                 self.limits.memory_bytes / MIB
             ),
+        )
+    }
+
+    fn container_error(&self) -> IsolationError {
+        self.own_limit_error(
+            CODE_MEMORY,
+            "was stopped because the container was running out of memory".into(),
         )
     }
 
@@ -432,19 +429,58 @@ pub fn stop_bundling(wait: Duration) -> bool {
     true
 }
 
-struct RunningGuard;
+struct RunningGuard {
+    evicted: Arc<AtomicBool>,
+}
 
 impl RunningGuard {
-    fn new() -> Self {
+    fn new(run: &BundleRun) -> Self {
         RUNNING.fetch_add(1, Ordering::SeqCst);
-        Self
+        let evicted = Arc::new(AtomicBool::new(false));
+        if run.key.is_some() {
+            *EVICTABLE.lock().expect("running bundle lock") = Some(Arc::clone(&evicted));
+        }
+        Self { evicted }
     }
 }
 
 impl Drop for RunningGuard {
     fn drop(&mut self) {
+        let mut evictable = EVICTABLE.lock().expect("running bundle lock");
+        if evictable
+            .as_ref()
+            .is_some_and(|running| Arc::ptr_eq(running, &self.evicted))
+        {
+            *evictable = None;
+        }
+        drop(evictable);
         RUNNING.fetch_sub(1, Ordering::SeqCst);
     }
+}
+
+/// The subprocess of the one bundle that has the turn (EDG-111). Set to `true`
+/// to stop it; `None` when there is none. A version probe is not here.
+static EVICTABLE: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
+
+/// A bundle told to stop because the container is running out of memory.
+#[cfg(feature = "multiproc")]
+pub(crate) struct EvictedBundle(std::sync::Weak<AtomicBool>);
+
+#[cfg(feature = "multiproc")]
+impl EvictedBundle {
+    /// Its process group is gone, and the memory with it.
+    pub(crate) fn is_gone(&self) -> bool {
+        self.0.strong_count() == 0
+    }
+}
+
+/// Stop the running bundle, if there is one, to free memory of the container.
+#[cfg(feature = "multiproc")]
+pub(crate) fn evict_running_bundle() -> Option<EvictedBundle> {
+    let evictable = EVICTABLE.lock().expect("running bundle lock");
+    let running = evictable.as_ref()?;
+    running.store(true, Ordering::Release);
+    Some(EvictedBundle(Arc::downgrade(running)))
 }
 
 pub(super) enum RunError {
@@ -515,7 +551,7 @@ pub(super) fn run_bounded(command: &mut Command, run: &BundleRun) -> Result<Outp
 
     // Counted BEFORE the check: `stop_bundling` closes the turn and then
     // counts, so a group it does not see is never started.
-    let _running = RunningGuard::new();
+    let running = RunningGuard::new(run);
     if let Some(err) = run.interrupted() {
         return Err(RunError::Limit(err));
     }
@@ -570,6 +606,9 @@ pub(super) fn run_bounded(command: &mut Command, run: &BundleRun) -> Result<Outp
         }
         if let Some(err) = run.interrupted() {
             return Err(RunError::Limit(err));
+        }
+        if running.evicted.load(Ordering::Acquire) {
+            return Err(RunError::Limit(run.container_error()));
         }
         if run.started.elapsed() >= run.limits.timeout {
             return Err(RunError::Limit(run.time_error()));

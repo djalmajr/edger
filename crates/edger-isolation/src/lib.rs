@@ -5,6 +5,8 @@
 //! - `cargo check -p edger-isolation --features wasm` — WasmIsolate skeleton
 
 pub mod backend;
+#[cfg(any(feature = "deno", feature = "multiproc"))]
+pub mod cgroup;
 #[cfg(any(test, feature = "multiproc"))]
 mod deno_sandbox_policy;
 #[cfg(feature = "multiproc")]
@@ -15,6 +17,8 @@ pub mod guard_env;
 pub mod isolate;
 pub mod kinds;
 pub mod limits;
+#[cfg(feature = "multiproc")]
+pub mod memory_guard;
 pub mod mock;
 pub mod precompress;
 pub mod static_spa;
@@ -64,6 +68,8 @@ pub use egress::{
 };
 pub use guard_env::{is_reserved_guard_env, EGRESS_HOST_ENV, EGRESS_SOCKET_ENV};
 
+#[cfg(feature = "multiproc")]
+pub use memory_guard::{MemoryGuard, MemoryKill, MemoryKillCause, MEMORY_LIMIT_CODE};
 #[cfg(feature = "multiproc")]
 pub use multiproc::{
     AbandonDrain, ConsoleLogContext, ConsoleLogRecord, ConsoleLogSender, ConsoleStream,

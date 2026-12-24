@@ -13,6 +13,13 @@ All notable changes to EdgeR will be documented here.
   - A long bundler output in an error message is cut to its first and last 32 KiB.
   - To avoid bundling a large server in EdgeR, deploy it already bundled in a single file.
 
+- An app that fills the memory falls alone, instead of taking EdgeR and the other apps down (EDG-111, Linux only):
+  - Close to the memory limit of the container (above 90%, without the disk cache), EdgeR stops one app process at a time until there is room: a bundle in progress first, then the process closest to its own `memoryMb`. An app that fills the memory again is the one that falls, not its neighbors. Without a container limit this is off.
+  - The `memoryMb` of each process is checked every 50 ms (it was 500 ms) and from the start of the process, so a module that leaks while it loads is stopped too.
+  - A request whose process was stopped for its memory answers 500 with the code `WORKER_MEMORY_LIMIT`, the usage and the limit. It was `WORKER_ERROR` with a transport error, and a `GET` was run a second time. A process stopped between two requests is replaced without an error.
+  - New operational event `worker.memory_limit`, with the cause `worker` or `container`, and a `warn` in the log.
+  - App processes start with a higher `oom_score_adj` than EdgeR.
+
 - WASM isolates share one process Engine and an eight-module SHA-256 LRU cache, so ephemeral (`ttl: 0`) workers reuse resident compilations while import policy, HTTP grants, secrets, env and guest state remain per execution.
 
 - Managed database backups use HTTP/1.0 with a bounded lexical completion check and aggregate SQLD fragments into byte-bounded 1 MiB messages and use `max(256 MiB, 4 × app quota)` from the ledger; size and deadline failures return static `SQLD_BACKUP_TOO_LARGE` (507) and `SQLD_BACKUP_TIMEOUT` (504). Failures before publication preserve prior copies; a deadline observed after successful `finish()` can return timeout after publishing the complete copy and running retention. Existing cancellation, deadlines, atomic publication and retention remain.

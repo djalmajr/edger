@@ -26,7 +26,7 @@ use tempfile::TempDir;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::UnixListener;
-use tokio::process::{Child, Command};
+use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant as TokioInstant;
 
@@ -42,6 +42,7 @@ use crate::egress::{
     EGRESS_HOST_ENV, EGRESS_SOCKET_ENV,
 };
 use crate::guard_env::is_reserved_guard_env;
+use crate::memory_guard::{prefer_for_oom_kill, MemoryGuard, WatchedChild};
 
 const MAX_FRAME_BYTES: u32 = 16 * 1024 * 1024;
 pub const CONSOLE_LINE_MAX_BYTES: usize = 4 * 1024;
@@ -812,7 +813,8 @@ struct ReadyFrame {
 
 /// A spawned, connected, module-loaded Deno worker process.
 pub struct DenoWorkerProcess {
-    child: Child,
+    /// With its CPU/memory monitor, which ends before the process is reaped.
+    child: WatchedChild,
     /// Shared write half (EDG-9 slice 2): the request writer, the shutdown
     /// writer and the abandon drain (which writes the cancel control frame
     /// from the reader task) all serialize on this mutex.
@@ -828,9 +830,6 @@ pub struct DenoWorkerProcess {
     _bundle_dir: Option<TempDir>,
     // Keeps the socket/harness dir alive for the process lifetime.
     _workdir: TempDir,
-    // CPU/RSS limit sampler task (Linux only; no-op elsewhere). Self-terminates
-    // when the process pid disappears, so no explicit abort is required.
-    _limit_monitor: Option<tokio::task::JoinHandle<()>>,
     _console_tasks: Vec<tokio::task::JoinHandle<()>>,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
     process_id: String,
@@ -868,6 +867,7 @@ impl DenoWorkerProcess {
             None,
             None,
             None,
+            None,
         )
         .await
     }
@@ -896,6 +896,7 @@ impl DenoWorkerProcess {
             None,
             deno_cache_root,
             DenoCacheMode::default(),
+            None,
             None,
             None,
             None,
@@ -932,6 +933,7 @@ impl DenoWorkerProcess {
             Some(console_sender),
             Some(console_context),
             None,
+            None,
         )
         .await
     }
@@ -952,7 +954,10 @@ impl DenoWorkerProcess {
         console_sender: Option<ConsoleLogSender>,
         console_context: Option<ConsoleLogContext>,
         egress: Option<EgressSpawn>,
+        memory: Option<MemoryBinding>,
     ) -> Result<Self, IsolationError> {
+        let (memory_guard, memory_owner) =
+            memory.map(|memory| (memory.guard, memory.owner)).unzip();
         let worker_dir = worker_dir.canonicalize().map_err(|err| {
             IsolationError::new("UDS_WORKER_DIR", format!("invalid worker_dir: {err}"))
         })?;
@@ -1116,6 +1121,27 @@ impl DenoWorkerProcess {
             child.id().unwrap_or_default(),
             PROCESS_SEQUENCE.fetch_add(1, Ordering::Relaxed)
         );
+        if let Some(pid) = child.id() {
+            prefer_for_oom_kill(pid);
+        }
+        let (stderr, stdout) = (child.stderr.take(), child.stdout.take());
+        // Watched from the start: a module can also leak while it loads.
+        let child = match caps {
+            Some(caps) => WatchedChild::watch(
+                child,
+                &process_id,
+                memory_owner
+                    .or_else(|| console_context.clone())
+                    .unwrap_or_else(|| ConsoleLogContext {
+                        namespace: None,
+                        worker: worker_dir.display().to_string(),
+                        version: String::new(),
+                    }),
+                caps,
+                memory_guard.as_deref(),
+            ),
+            None => WatchedChild::unwatched(child),
+        };
         // (EDG-38) Start the guard service now that the process id exists.
         // The task is owned by this local until the process struct takes it:
         // any spawn failure below drops (aborts) it with the listener.
@@ -1125,7 +1151,7 @@ impl DenoWorkerProcess {
         });
         let stderr_tail = Arc::new(Mutex::new(VecDeque::with_capacity(20)));
         let mut console_tasks = Vec::new();
-        if let Some(stderr) = child.stderr.take() {
+        if let Some(stderr) = stderr {
             console_tasks.push(tokio::spawn(drain_console(
                 stderr,
                 ConsoleStream::Stderr,
@@ -1135,7 +1161,7 @@ impl DenoWorkerProcess {
                 Some(Arc::clone(&stderr_tail)),
             )));
         }
-        if let Some(stdout) = child.stdout.take() {
+        if let Some(stdout) = stdout {
             console_tasks.push(tokio::spawn(drain_console(
                 stdout,
                 ConsoleStream::Stdout,
@@ -1147,7 +1173,13 @@ impl DenoWorkerProcess {
         }
 
         // Accept the harness connection and read the ready handshake.
-        let stream = match tokio::time::timeout(timeout, listener.accept()).await {
+        let accepted = tokio::select! {
+            accepted = tokio::time::timeout(timeout, listener.accept()) => accepted,
+            () = child.killed() => {
+                return Err(spawn_error(child, "killed by a limit".into(), stderr_tail).await);
+            }
+        };
+        let stream = match accepted {
             Ok(Ok((stream, _))) => stream,
             Ok(Err(err)) => {
                 return Err(spawn_error(child, format!("accept failed: {err}"), stderr_tail).await);
@@ -1171,7 +1203,6 @@ impl DenoWorkerProcess {
             timeout,
             _bundle_dir: bundle_dir,
             _workdir: workdir,
-            _limit_monitor: None,
             _console_tasks: console_tasks,
             stderr_tail,
             process_id,
@@ -1195,42 +1226,6 @@ impl DenoWorkerProcess {
                 .error
                 .unwrap_or_else(|| "worker failed to start".into());
             return Err(process.fail(detail).await);
-        }
-
-        // Start the CPU/RSS limit monitor once the process is ready. On Linux
-        // it samples /proc and SIGKILLs the process on a hard breach (the pool
-        // then respawns it); on other platforms the sampler yields nothing and
-        // the task exits immediately.
-        if let Some(caps) = caps {
-            if caps.has_process_caps() {
-                if let Some(pid) = process.child.id() {
-                    let handle = tokio::spawn(async move {
-                        crate::limits::monitor_process(
-                            pid,
-                            caps,
-                            crate::limits::ProcFsSampler,
-                            Duration::from_millis(500),
-                            |breach| {
-                                eprintln!(
-                                    "[edger] worker pid {pid} soft resource limit reached: {breach:?}"
-                                );
-                            },
-                            move |breach| {
-                                eprintln!(
-                                    "[edger] worker pid {pid} hard resource limit exceeded ({breach:?}); killing"
-                                );
-                                #[cfg(unix)]
-                                // SAFETY: SIGKILL to a child pid we spawned.
-                                unsafe {
-                                    libc::kill(pid as libc::pid_t, libc::SIGKILL);
-                                }
-                            },
-                        )
-                        .await;
-                    });
-                    process._limit_monitor = Some(handle);
-                }
-            }
         }
 
         Ok(process)
@@ -2707,6 +2702,9 @@ impl DenoWorkerProcess {
     /// Kill the process, surfacing any stderr as an error message.
     async fn fail(mut self, context: String) -> IsolationError {
         let _ = self.child.start_kill();
+        if let Some(err) = self.child.memory_error() {
+            return err;
+        }
         tokio::time::sleep(Duration::from_millis(20)).await;
         let stderr = stderr_tail_text(&self.stderr_tail);
         IsolationError::new("UDS_WORKER_FAILED", format!("{context}: {stderr}"))
@@ -2714,11 +2712,14 @@ impl DenoWorkerProcess {
 }
 
 async fn spawn_error(
-    mut child: Child,
+    mut child: WatchedChild,
     context: String,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
 ) -> IsolationError {
     let _ = child.start_kill();
+    if let Some(err) = child.memory_error() {
+        return err;
+    }
     tokio::time::sleep(Duration::from_millis(20)).await;
     let stderr = stderr_tail_text(&stderr_tail);
     IsolationError::new("UDS_WORKER_FAILED", format!("{context}: {stderr}"))
@@ -3029,6 +3030,12 @@ pub trait DenoSpawnValidator: Send + Sync {
     async fn validate(&self, config: &WorkerConfig) -> Result<(), IsolationError>;
 }
 
+#[derive(Clone)]
+struct MemoryBinding {
+    guard: Arc<MemoryGuard>,
+    owner: ConsoleLogContext,
+}
+
 /// `Isolate` backed by a persistent Deno worker process (the durable JS runtime).
 ///
 /// The process is spawned lazily on the first fetch/routes call and reused
@@ -3067,6 +3074,8 @@ pub struct DenoProcessIsolate {
     managed_database: Option<ManagedDatabaseBinding>,
     /// Host fence run on every cold spawn (see [`DenoSpawnValidator`]).
     spawn_validator: Option<Arc<dyn DenoSpawnValidator>>,
+    /// Guard of the container's memory (EDG-111), with the name of this worker.
+    memory: Option<MemoryBinding>,
     /// Host-held mark (EDG-55): a buffered call (`dispatch`) collected a body
     /// the harness cut at `EDGER_STREAM_MAX_BYTES`. It comes from the end
     /// frame the harness writes after its own byte cap, read by the Rust
@@ -3139,9 +3148,42 @@ impl DenoProcessIsolate {
     }
 
     /// Whether a worker process currently exists. The managed-database
-    /// setters refuse to change state while it does.
+    /// setters refuse to change state while it does. A process that a limit
+    /// killed between two requests does not count: the next request, which
+    /// never reached it, spawns another.
     pub fn has_live_process(&self) -> bool {
-        self.process.is_some()
+        self.process
+            .as_ref()
+            .is_some_and(|process| !process.child.was_killed())
+    }
+
+    /// (EDG-111) Watch the processes of this worker with the guard of the
+    /// container, under this name in the log and in the events.
+    pub fn with_memory_guard(
+        mut self,
+        guard: Arc<MemoryGuard>,
+        worker: impl Into<String>,
+        version: impl Into<String>,
+        namespace: Option<String>,
+    ) -> Self {
+        self.memory = Some(MemoryBinding {
+            guard,
+            owner: ConsoleLogContext {
+                namespace,
+                worker: worker.into(),
+                version: version.into(),
+            },
+        });
+        self
+    }
+
+    /// The process failed a request: drop it, so that the next one respawns,
+    /// and say so when the reason was its memory.
+    fn discard_failed(&mut self, err: IsolationError) -> IsolationError {
+        self.process
+            .take()
+            .and_then(|process| process.child.memory_error())
+            .unwrap_or(err)
     }
 
     /// Host setter of the cold-spawn fence ([`DenoSpawnValidator`]); `None`
@@ -3151,7 +3193,7 @@ impl DenoProcessIsolate {
         &mut self,
         validator: Option<Arc<dyn DenoSpawnValidator>>,
     ) -> Result<(), IsolationError> {
-        if self.process.is_some() {
+        if self.has_live_process() {
             return Err(spawn_binding_live());
         }
         self.spawn_validator = validator;
@@ -3166,7 +3208,7 @@ impl DenoProcessIsolate {
         worker: String,
         resolver: std::sync::Arc<dyn edger_core::AppSecretResolver>,
     ) -> Result<(), IsolationError> {
-        if self.process.is_some() {
+        if self.has_live_process() {
             return Err(spawn_binding_live());
         }
         self.app_secrets = Some((worker, resolver));
@@ -3189,7 +3231,7 @@ impl DenoProcessIsolate {
         namespace: Option<String>,
         origin: impl Into<String>,
     ) -> Result<(), IsolationError> {
-        if self.process.is_some() {
+        if self.has_live_process() {
             return Err(IsolationError::new(
                 "UDS_MANAGED_DATABASE_LIVE",
                 "managed database egress cannot change while a worker process is live",
@@ -3210,7 +3252,7 @@ impl DenoProcessIsolate {
     /// Disarm the managed-database socket for the next spawn. Same live
     /// process rule as the setter; state is untouched on error.
     pub fn clear_managed_database_egress(&mut self) -> Result<(), IsolationError> {
-        if self.process.is_some() {
+        if self.has_live_process() {
             return Err(IsolationError::new(
                 "UDS_MANAGED_DATABASE_LIVE",
                 "managed database egress cannot change while a worker process is live",
@@ -3269,7 +3311,8 @@ impl DenoProcessIsolate {
 
     async fn ensure_process(&mut self, config: &WorkerConfig) -> Result<(), IsolationError> {
         self.shutdown_grace = Duration::from_millis(config.shutdown_grace_ms);
-        if self.process.is_none() {
+        if !self.has_live_process() {
+            self.process = None;
             let worker_dir = config.worker_dir.as_ref().ok_or_else(|| {
                 IsolationError::new("UDS_WORKER_DIR", "worker_dir is required for Deno process")
             })?;
@@ -3381,6 +3424,7 @@ impl DenoProcessIsolate {
                 self.console_sender.clone(),
                 self.console_context.clone(),
                 egress,
+                self.memory.clone(),
             )
             .await?;
             self.process = Some(process);
@@ -3407,8 +3451,7 @@ impl DenoProcessIsolate {
             }
             Err(err) => {
                 // Drop the (possibly dead) process so the next request respawns.
-                self.process = None;
-                Err(err)
+                Err(self.discard_failed(err))
             }
         }
     }
@@ -3447,8 +3490,7 @@ impl DenoProcessIsolate {
                 // Drop the (possibly dead/poisoned) process so the next request
                 // respawns. Mid-STREAM failures are handled by the pool, which
                 // recycles the whole instance.
-                self.process = None;
-                Err(err)
+                Err(self.discard_failed(err))
             }
         }
     }
@@ -3723,6 +3765,7 @@ mod stream_detach_tests {
         QueueItem, StreamDetach, StreamDetachBudget, StreamDuration, StreamProductionState,
         TAG_CHUNK, TAG_END,
     };
+    use crate::memory_guard::WatchedChild;
     use bytes::Bytes;
     use edger_core::Isolate;
     use std::sync::Arc;
@@ -5018,14 +5061,13 @@ mod stream_detach_tests {
         let (stream_a, stream_b) = tokio::net::UnixStream::pair().unwrap();
         let (_read_a, write_a) = stream_a.into_split();
         let process = DenoWorkerProcess {
-            child,
+            child: WatchedChild::unwatched(child),
             write_half: Arc::new(tokio::sync::Mutex::new(write_a)),
             read_half,
             restore_rx,
             timeout: Duration::from_secs(5),
             _bundle_dir: None,
             _workdir: tempfile::tempdir().unwrap(),
-            _limit_monitor: None,
             _console_tasks: Vec::new(),
             stderr_tail: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
             process_id: "test-classified-terminate".into(),
@@ -5045,6 +5087,7 @@ mod stream_detach_tests {
             managed_database: None,
             spawn_validator: None,
             response_truncated: false,
+            memory: None,
         };
         (isolate, stream_b)
     }
@@ -5159,14 +5202,13 @@ mod stream_detach_tests {
         let (stream_a, stream_b) = tokio::net::UnixStream::pair().unwrap();
         let (read_a, write_a) = stream_a.into_split();
         let process = DenoWorkerProcess {
-            child,
+            child: WatchedChild::unwatched(child),
             write_half: Arc::new(tokio::sync::Mutex::new(write_a)),
             read_half: Some(read_a),
             restore_rx: None,
             timeout: Duration::from_secs(5),
             _bundle_dir: None,
             _workdir: tempfile::tempdir().unwrap(),
-            _limit_monitor: None,
             _console_tasks: Vec::new(),
             stderr_tail: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
             process_id: "test-idle-socket".into(),
@@ -5186,6 +5228,7 @@ mod stream_detach_tests {
             managed_database: None,
             spawn_validator: None,
             response_truncated: false,
+            memory: None,
         };
         (isolate, stream_b)
     }

@@ -62,10 +62,11 @@ use std::time::Duration;
 mod managed_database_boot;
 
 use edger_core::ExecutionKind;
+use edger_isolation::cgroup::ContainerMemory;
 use edger_isolation::deno::{stop_bundling, BundleLimits};
 use edger_isolation::{
     ConsoleLogContext, ConsoleLogSender, ConsoleStream, DenoFacade, DenoIsolate,
-    DenoProcessIsolate, StreamDetachBudget,
+    DenoProcessIsolate, MemoryGuard, StreamDetachBudget,
 };
 use edger_orchestrator::compression::{CompressionConfig, MIN_COMPRESSIBLE_BYTES};
 use edger_orchestrator::deploy::{
@@ -112,6 +113,9 @@ struct RuntimeIsolateFactory {
     /// the `edger_http_v1.fetch` import (EDG-52 07c).
     egress_guard: Arc<edger_orchestrator::EgressGuard>,
     managed: Option<edger_orchestrator::sqld_managed_config::SqldManagedEnabled>,
+    /// (EDG-111) ONE for the whole `edger` process: it chooses among all the
+    /// Deno processes when the container is running out of memory.
+    memory_guard: Arc<MemoryGuard>,
 }
 
 /// `EDGER_STREAM_DETACH_MAX_BYTES` default: 8 MiB per-response buffered tail.
@@ -177,6 +181,7 @@ impl RuntimeIsolateFactory {
         app_secrets: Option<Arc<edger_orchestrator::app_secrets::AppSecretVault>>,
         egress_guard: Arc<edger_orchestrator::EgressGuard>,
         managed: Option<edger_orchestrator::sqld_managed_config::SqldManagedEnabled>,
+        memory_guard: Arc<MemoryGuard>,
     ) -> Self {
         let js_uses_process = std::env::var("EDGER_JS_RUNTIME")
             .map(|value| !value.trim().eq_ignore_ascii_case("bridge"))
@@ -216,6 +221,7 @@ impl RuntimeIsolateFactory {
                 .map(|vault| -> Arc<dyn edger_core::AppSecretResolver> { vault }),
             egress_guard,
             managed,
+            memory_guard,
         }
     }
 }
@@ -296,6 +302,12 @@ impl IsolateFactory for RuntimeIsolateFactory {
                     worker_ref.namespace.clone(),
                 );
                 let isolate = isolate
+                    .with_memory_guard(
+                        Arc::clone(&self.memory_guard),
+                        worker_ref.name.clone(),
+                        worker_ref.version.clone(),
+                        worker_ref.namespace.clone(),
+                    )
                     .with_stream_detach(
                         self.stream_detach_max_bytes,
                         Arc::clone(&self.stream_detach_budget),
@@ -584,6 +596,7 @@ async fn main() -> anyhow::Result<()> {
         app_secrets,
         Arc::new(egress_guard),
         managed,
+        start_memory_guard(&server),
     );
     // Only the multiproc backend wires the detach pipeline into the isolates
     // (and therefore feeds the shared budget's counters). With the legacy
@@ -866,6 +879,24 @@ fn reserved_hosts_from_env() -> anyhow::Result<ReservedHosts> {
             anyhow::bail!("{}: invalid value {raw:?}: not UTF-8", ReservedHosts::VAR)
         }
     }
+}
+
+/// (EDG-111) Without a memory limit in the container only the limit of each
+/// app (`memoryMb`) applies.
+fn start_memory_guard(server: &ServerState) -> Arc<MemoryGuard> {
+    let events = server.operational_events();
+    let guard = MemoryGuard::new(ContainerMemory::default(), move |kill| {
+        events.record_memory_kill(kill);
+    });
+    match guard.start() {
+        Ok(true) => tracing::info!("watching the memory of the container"),
+        Ok(false) => tracing::info!("the container has no memory limit to watch"),
+        Err(err) => tracing::warn!(
+            error = %err,
+            "the memory of the container is not watched: the thread did not start"
+        ),
+    }
+    guard
 }
 
 fn start_console_capture(server: &ServerState) -> Option<ConsoleLogSender> {
