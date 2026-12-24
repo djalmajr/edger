@@ -1597,29 +1597,57 @@ fn manifest_in_effect(files: &Path, removed: impl Fn(&Path) -> bool) -> Option<P
         .find(|path| path.is_file() && !removed(path))
 }
 
-fn parse_manifest(path: &Path) -> Option<WorkerManifest> {
-    let text = fs::read_to_string(path).ok()?;
-    serde_saphyr::from_str_with_options(&text, manifest_yaml_options()).ok()
+fn parse_manifest(path: &Path) -> Result<WorkerManifest, CoreError> {
+    let bytes = fs::read(path).map_err(|error| {
+        CoreError::new(
+            "MANIFEST_IO",
+            format!("failed to read {}: {error}", path.display()),
+        )
+    })?;
+    let unparsable =
+        |error: String| CoreError::parse(format!("failed to parse {}: {error}", path.display()));
+    let text = std::str::from_utf8(&bytes).map_err(|error| unparsable(error.to_string()))?;
+    serde_saphyr::from_str_with_options(text, manifest_yaml_options())
+        .map_err(|error| unparsable(error.to_string()))
+}
+
+/// Whether the manifest in effect in `dir` declares a `release` command. One
+/// that does not parse declares nothing: the load refuses it, and the manifest
+/// that replaces it is judged on its own. A failed read is an error.
+pub(crate) fn release_on_disk(dir: &Path) -> Result<Option<String>, CoreError> {
+    let Some(path) = manifest_in_effect(dir, |_| false) else {
+        return Ok(None);
+    };
+    match parse_manifest(&path) {
+        Ok(manifest) => Ok(manifest.release),
+        Err(error) if error.code == "MANIFEST_IO" => Err(error),
+        Err(_) => Ok(None),
+    }
 }
 
 /// The files in `dir` named as a version-root manifest, in any spelling a file
 /// system may take for it (`is_root_manifest_name`).
-fn root_manifest_files(dir: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut found: Vec<PathBuf> = entries
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(is_root_manifest_name)
-                && path.is_file()
+fn root_manifest_files(dir: &Path) -> Result<Vec<PathBuf>, CoreError> {
+    let mut found = fs::read_dir(dir)
+        .and_then(|entries| {
+            entries
+                .map(|entry| entry.map(|entry| entry.path()))
+                .collect::<Result<Vec<_>, _>>()
         })
-        .collect();
+        .map_err(|error| {
+            CoreError::new(
+                "MANIFEST_IO",
+                format!("failed to list {}: {error}", dir.display()),
+            )
+        })?;
+    found.retain(|path| {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(is_root_manifest_name)
+            && path.is_file()
+    });
     found.sort();
-    found
+    Ok(found)
 }
 
 /// EDG-24 (G2/G3): the version-root manifest names, compared by Unicode
@@ -1653,12 +1681,16 @@ pub(crate) fn refuse_package_claims(
     target: &Path,
     name_fallback: Option<&str>,
 ) -> Result<(), CoreError> {
-    let files = root_manifest_files(package_dir);
+    let files = root_manifest_files(package_dir)?;
     let package = read_package_json(package_dir);
-    let mut manifests: Vec<_> = files
-        .iter()
-        .filter_map(|path| parse_manifest(path))
-        .collect();
+    let mut manifests = Vec::new();
+    let mut unparsable = None;
+    for path in &files {
+        match parse_manifest(path) {
+            Ok(manifest) => manifests.push(manifest),
+            Err(error) => unparsable = Some(error),
+        }
+    }
     if manifest_in_effect(package_dir, |_| false).is_none() {
         manifests.push(WorkerManifest::default());
     }
@@ -1666,7 +1698,8 @@ pub(crate) fn refuse_package_claims(
         let identity = identity_of(owner, target, manifest, &package, name_fallback);
         index.refuse_manifest_claims(owner, manifest, &identity)?;
     }
-    refuse_two_manifests(files.iter())
+    refuse_two_manifests(files.iter())?;
+    unparsable.map_or(Ok(()), Err)
 }
 
 /// (EDG-109) Refuse a files upload to the version root `worker_dir` that breaks
@@ -1677,7 +1710,8 @@ pub(crate) fn refuse_package_claims(
 /// An uploaded `package.json` counts where the load uses it, that is, for what
 /// the manifest in effect leaves out. When that manifest was already on disk,
 /// the upload does not change its other claims and only the identity is
-/// compared. What does not parse is left for the index load, which refuses it.
+/// compared, so it has to parse. An uploaded manifest that does not parse is
+/// left for the index load, which refuses it.
 pub(crate) fn refuse_upload_claims(
     index: &ManifestIndex,
     owner: &ManifestOwner,
@@ -1703,7 +1737,7 @@ pub(crate) fn refuse_upload_claims(
         let kept = match in_effect {
             // Already in `uploaded`, or it does not parse.
             Some(path) if path.starts_with(staging) => None,
-            Some(path) => parse_manifest(&path),
+            Some(path) => Some(parse_manifest(&path)?),
             None => Some(WorkerManifest::default()),
         };
         if let Some(manifest) = kept {
@@ -1712,18 +1746,19 @@ pub(crate) fn refuse_upload_claims(
             ))?;
         }
     }
-    let brought = root_manifest_files(staging);
+    let brought = root_manifest_files(staging)?;
     if brought.is_empty() {
         return Ok(());
     }
-    refuse_two_manifests(brought.iter().chain(&root_manifest_files(worker_dir)))
+    refuse_two_manifests(brought.iter().chain(&root_manifest_files(worker_dir)?))
 }
 
 /// (EDG-107) Judge a files delete by the state it leaves, when all of `targets`
 /// are removed: a manifest that takes effect has to follow
 /// `refuse_manifest_claims`, even one that was already on disk, and the one
 /// that stays has to keep the identity. Returns the error for the targets that
-/// hold a file of the identity (`holds_identity`). `files` is the canonical
+/// hold a file of the identity (`holds_identity`), also when the manifest that
+/// would be in effect does not parse and cannot be judged. `files` is the canonical
 /// version directory and `worker_dir` the indexed path of it, whose name is the
 /// last fallback.
 pub(crate) fn removal_error(
@@ -1739,24 +1774,32 @@ pub(crate) fn removal_error(
             Some(path) => parse_manifest(path)?,
             None => WorkerManifest::default(),
         };
-        let package = Ok(if package {
-            read_package_json(files).ok()?
+        // `identity_of` takes a `package.json` that does not parse.
+        let package = if package {
+            read_package_json(files)
         } else {
-            None
-        });
+            Ok(None)
+        };
         let identity = identity_of(owner, worker_dir, &manifest, &package, None);
-        Some((manifest, identity))
+        Ok::<_, CoreError>((manifest, identity))
     };
     let before = manifest_in_effect(files, |_| false);
     let after = manifest_in_effect(files, removed);
-    // `None` does not parse, and the load refuses it.
-    let (manifest, identity) = loaded(after.as_ref(), !removed(&files.join("package.json")))?;
+    let package = files.join("package.json");
+    let package_removed = package.is_file() && removed(&package);
+    if after == before && !package_removed {
+        return None;
+    }
+    let (manifest, identity) = match loaded(after.as_ref(), !package_removed) {
+        Ok(state) => state,
+        Err(error) => return Some(error),
+    };
     if after != before {
         return index
             .refuse_manifest_claims(owner, &manifest, &identity)
             .err();
     }
-    if loaded(before.as_ref(), true).is_some_and(|(_, before)| before == identity) {
+    if loaded(before.as_ref(), true).is_ok_and(|(_, before)| before == identity) {
         return None;
     }
     owner.refuse_other_identity(&identity).err()

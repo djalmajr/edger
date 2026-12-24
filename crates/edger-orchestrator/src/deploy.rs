@@ -18,7 +18,7 @@ use serde::Serialize;
 use crate::manifest_index_stub::{is_core_app, require_core_root, ManifestIndex, ManifestOwner};
 use crate::manifest_loader::{
     clear_persisted_default_version, load_worker_manifest_with_name_fallback,
-    read_persisted_routing_policies, refuse_package_claims,
+    read_persisted_routing_policies, refuse_package_claims, release_on_disk,
     reload_persisted_default_versions_except, reload_routing_policies_for_rescan,
     scan_worker_manifests,
 };
@@ -1658,6 +1658,37 @@ fn has_pending_release(worker: &WorkerRef) -> bool {
         .as_deref()
         .is_some_and(|command| !command.trim().is_empty())
         && !worker.dir.join(RELEASE_FILE).exists()
+}
+
+/// (EDG-109) While the release of a version is pending, its files are what the
+/// command will run on, outside the Deno sandbox: only root changes them. Both
+/// the indexed manifest (a rescan runs that one) and the one on disk (the next
+/// boot runs that one) count. Call it with the mutation slot of the version
+/// held, as every release run does.
+pub(crate) fn refuse_change_before_release(
+    index: &ManifestIndex,
+    principal: &ApiKeyPrincipal,
+    name: &str,
+    version: &str,
+) -> Result<(), CoreError> {
+    if principal.is_root {
+        return Ok(());
+    }
+    let mut worker = index
+        .worker_refs()
+        .into_iter()
+        .find(|worker| worker.name == name && worker.version == version)
+        .ok_or_else(|| CoreError::new("NOT_FOUND", format!("worker {name} not found")))?;
+    let mut pending = has_pending_release(&worker);
+    worker.config.release_command = release_on_disk(&worker.dir)?;
+    pending |= has_pending_release(&worker);
+    if !pending {
+        return Ok(());
+    }
+    Err(CoreError::new(
+        "RELEASE_REQUIRES_ROOT",
+        "the release command of this version has not finished yet; until it does, only root may change its files",
+    ))
 }
 
 /// Runs the release lifecycle for one exact deployment candidate.

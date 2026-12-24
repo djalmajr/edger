@@ -324,8 +324,14 @@ O install e o upload também recusam, com `400` `DEPLOY_INVALID_PACKAGE`, deixar
 
 As checagens rodam na própria chamada. Uma edição feita direto no disco não passa
 por elas, nem o rollback, que devolve o que havia antes. O manifesto que não
-interpreta é gravado pelo upload e recusado pela próxima carga. O host é comparado
-com os que estão indexados naquele momento.
+interpreta é gravado pelo upload e recusado pela próxima carga, e a exclusão não o
+põe em vigor. O host é comparado com os que estão indexados naquele momento.
+
+Enquanto o `release` de uma versão está pendente (declarado no manifesto indexado
+ou no do disco, sem o marcador `.edger-release`), só root altera os arquivos dela.
+O upload e a exclusão de outra credencial, em qualquer caminho, respondem `403`
+`RELEASE_REQUIRES_ROOT` sem alterar nada. A checagem roda com o slot de mutação da
+versão, que a execução do comando também segura.
 
 ==== Isolamento JS/TS
 
