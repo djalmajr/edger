@@ -19,7 +19,7 @@ use bytes::Bytes;
 use edger_core::{
     Isolate, IsolationError, SerializedRequest, SerializedResponse, WorkerConfig, WorkerRef,
 };
-use edger_orchestrator::deploy::release_and_prewarm_at_boot;
+use edger_orchestrator::deploy::{release_and_prewarm_at_boot, BOOT_APPS_BUDGET};
 use edger_orchestrator::manifest_loader::load_manifests_at_boot;
 use edger_orchestrator::observability::{OperationalEvent, OperationalEventQuery};
 use edger_orchestrator::ReservedHosts;
@@ -297,6 +297,15 @@ async fn a_start_that_hangs_holds_the_boot_for_its_own_timeout() {
     for (name, extra) in [
         ("a", "timeout: 4s\nminProcesses: 1\n"),
         ("b", "timeout: 4s\nminProcesses: 2\nmaxProcesses: 2\n"),
+        // The warmup adds its own budget, never more than the `timeout`.
+        (
+            "b1",
+            "timeout: 4s\nminProcesses: 1\nwarmup: {path: /, timeout: 3s}\n",
+        ),
+        (
+            "b2",
+            "timeout: 4s\nminProcesses: 1\nwarmup: {path: /, timeout: 9s}\n",
+        ),
     ] {
         write_app(root.path(), name, "1.0.0", "hang", extra);
     }
@@ -307,7 +316,7 @@ async fn a_start_that_hangs_holds_the_boot_for_its_own_timeout() {
         .expect("the boot waited without a limit");
     let waited = started.elapsed();
     assert!(
-        (Duration::from_secs(12)..Duration::from_secs(13)).contains(&waited),
+        (Duration::from_secs(27)..Duration::from_secs(28)).contains(&waited),
         "{waited:?}"
     );
     assert_eq!(boot.live(), set(&["c@1.0.0"]));
@@ -464,6 +473,330 @@ async fn a_core_overlay_that_fails_its_release_gives_way_to_the_bundled_version(
     assert!(!failed.join(".edger-enabled").exists());
 }
 
+// [F2] A core app does not go back to a version whose release never ran while
+// there is one that needs none; without such a version, not to the one that
+// just failed.
+#[tokio::test]
+async fn a_core_app_goes_back_to_a_released_version_first() {
+    const PENDING: &str = "minProcesses: 1\nrelease: 'true'\n";
+    for (bundled, expected) in [(true, "1.0.0"), (false, "2.0.0")] {
+        let root = tempfile::tempdir().unwrap();
+        let (core, overlay) = (root.path().join("core"), root.path().join("overlay"));
+        fs::create_dir(&core).unwrap();
+        if bundled {
+            write_app(&core, "cpanel", "1.0.0", "ok", FLOOR);
+        }
+        write_app(&overlay, "cpanel", "2.0.0", "ok", PENDING);
+        write_app(&overlay, "cpanel", "3.0.0", "ok", BAD_RELEASE);
+        let index =
+            load_manifests_at_boot(&[core], Some(&overlay), &[], ReservedHosts::default()).unwrap();
+        let boot = boot_index(index).await;
+        assert_eq!(
+            boot.live(),
+            set(&[&format!("cpanel@{expected}")]),
+            "bundled: {bundled}"
+        );
+        assert!(!boot.state.index.is_worker_enabled("cpanel", "3.0.0"));
+    }
+
+    // Two failures in the same boot, the operator having turned 1.0.0 off:
+    // the second one does not bring the first back.
+    let root = tempfile::tempdir().unwrap();
+    let (core, overlay) = (root.path().join("core"), root.path().join("overlay"));
+    write_app(&core, "webide", "1.0.0", "ok", FLOOR);
+    for version in ["2.0.0", "3.0.0"] {
+        write_app(&overlay, "webide", version, "ok", BAD_RELEASE);
+    }
+    let index =
+        load_manifests_at_boot(&[core], Some(&overlay), &[], ReservedHosts::default()).unwrap();
+    index
+        .set_worker_enabled("webide", Some("1.0.0"), false)
+        .unwrap();
+    let boot = boot_index(index).await;
+    assert_eq!(boot.live(), set(&["webide@1.0.0"]));
+    for version in ["2.0.0", "3.0.0"] {
+        assert!(!boot.state.index.is_worker_enabled("webide", version));
+    }
+}
+
+const HUNG_RELEASE: &str = "minProcesses: 1\nrelease: echo $$ >> pid; exec sleep 1000\n";
+
+/// The command is gone (or is a zombie that nobody has collected yet).
+#[cfg(target_os = "linux")]
+fn is_dead(pid: &str) -> bool {
+    fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |stat| {
+        stat.rsplit_once(')')
+            .is_some_and(|(_, tail)| tail.trim_start().starts_with('Z'))
+    })
+}
+
+// [F1] [boundary] [shared] [identity] Three hung releases: 120 s each, and the
+// third finds the budget spent exactly at the end of the second. It does not
+// start, its version is off like the other two, and the healthy apps answer.
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn hung_releases_take_no_more_than_the_boot_budget() {
+    let root = tempfile::tempdir().unwrap();
+    let a = write_app(root.path(), "a", "1.0.0", "ok", HUNG_RELEASE);
+    let b = write_app(root.path(), "b", "1.0.0", "ok", HUNG_RELEASE);
+    write_app(root.path(), "c", "1.0.0", "ok", FLOOR);
+    let c = write_app(root.path(), "c", "2.0.0", "ok", HUNG_RELEASE);
+    // Already released: it needs no time and stays in service.
+    let d = write_app(root.path(), "d", "1.0.0", "ok", HUNG_RELEASE);
+    fs::write(d.join(".edger-release"), "released\n").unwrap();
+
+    let started = tokio::time::Instant::now();
+    // The commands are real processes: a blocking task holds the paused clock
+    // until each one is running.
+    let until_running = async {
+        for (dir, start) in [(a.clone(), 0), (b.clone(), 120_001)] {
+            tokio::time::sleep_until(started + Duration::from_millis(start)).await;
+            tokio::task::spawn_blocking(move || {
+                let limit = std::time::Instant::now() + Duration::from_secs(10);
+                while !fs::read_to_string(dir.join("pid")).is_ok_and(|pid| pid.ends_with('\n')) {
+                    assert!(std::time::Instant::now() < limit, "{dir:?} did not start");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            })
+            .await
+            .unwrap();
+        }
+    };
+    let ((boot, waited), ()) = tokio::join!(
+        async { (boot(root.path()).await, started.elapsed()) },
+        until_running
+    );
+    assert!(
+        (Duration::from_secs(240)..Duration::from_secs(241)).contains(&waited),
+        "{waited:?}"
+    );
+    assert!(!c.join("pid").exists(), "started without time left");
+    let mut failed = boot.events("release.failed");
+    failed.reverse();
+    assert_eq!(
+        failed
+            .iter()
+            .map(|event| (event.worker.as_deref(), event.code.as_deref()))
+            .collect::<Vec<_>>(),
+        ["a", "b", "c"].map(|name| (Some(name), Some("RELEASE_TIMEOUT")))
+    );
+    assert!(boot
+        .events("release.started")
+        .iter()
+        .all(|event| event.worker.as_deref() != Some("c")));
+    assert!(!boot.state.index.is_worker_enabled("c", "2.0.0"));
+    assert!(!c.join(".edger-enabled").exists());
+    assert_eq!(boot.get("/a/").await.0, StatusCode::NOT_FOUND);
+    assert_eq!(boot.get("/c@2.0.0/").await.0, StatusCode::NOT_FOUND);
+    assert_eq!(boot.get("/c/").await.1, "c@1.0.0");
+    assert_eq!(boot.get("/d/").await.1, "d@1.0.0");
+    // The slot of the version that did not start is free.
+    let disabled = boot
+        .app
+        .clone()
+        .oneshot(
+            Request::post("/api/admin/workers/c/disable?version=2.0.0")
+                .header("authorization", format!("Bearer {ROOT_KEY}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(disabled.status(), StatusCode::OK);
+
+    tokio::time::resume();
+    for dir in [a, b] {
+        let pid = fs::read_to_string(dir.join("pid")).unwrap();
+        let limit = std::time::Instant::now() + Duration::from_secs(5);
+        while !is_dead(pid.trim()) {
+            assert!(std::time::Instant::now() < limit, "{pid} still runs");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+}
+
+// [F1] A release that needs 100 s at boot is within the limit.
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn a_release_of_100_seconds_completes_at_boot() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = write_app(
+        root.path(),
+        "a",
+        "1.0.0",
+        "ok",
+        "minProcesses: 1\nrelease: until [ -e go ]; do sleep 0.01; done\n",
+    );
+    let started = tokio::time::Instant::now();
+    let finish = async {
+        tokio::time::sleep(Duration::from_secs(100)).await;
+        // The command is a real process: let it end in real time.
+        tokio::time::resume();
+        fs::write(dir.join("go"), "").unwrap();
+    };
+    let (boot, ()) = tokio::join!(boot(root.path()), finish);
+    assert!(started.elapsed() >= Duration::from_secs(100));
+    assert!(dir.join(".edger-release").exists());
+    assert_eq!(
+        boot.get("/a/").await,
+        (StatusCode::OK, "a@1.0.0".to_string())
+    );
+}
+
+// [F1] [boundary] [lifetime] Many hung starts, with and without warmup: the
+// boot leaves at the budget, the rest goes on one version at a time, and the
+// shutdown ends the queue.
+#[tokio::test(start_paused = true)]
+async fn prewarms_past_the_boot_budget_go_on_one_at_a_time() {
+    let root = tempfile::tempdir().unwrap();
+    // 35 s each, so the budget ends in the middle of the seventh.
+    for number in 0..10 {
+        let extra = if number % 2 == 0 {
+            "timeout: 35s\nminProcesses: 1\n"
+        } else {
+            "timeout: 20s\nminProcesses: 1\nwarmup: {path: /, timeout: 15s}\n"
+        };
+        write_app(root.path(), &format!("a{number}"), "1.0.0", "hang", extra);
+    }
+    write_app(root.path(), "b", "1.0.0", "ok", FLOOR);
+    let gone = write_app(root.path(), "a8", "1.0.0", "hang", FLOOR);
+    let started = tokio::time::Instant::now();
+    let boot = boot(root.path()).await;
+    let waited = started.elapsed();
+    assert!(
+        (Duration::from_secs(240)..Duration::from_secs(241)).contains(&waited),
+        "{waited:?}"
+    );
+    assert_eq!(boot.starts().len(), 7);
+    assert_eq!(boot.get("/health").await.0, StatusCode::OK);
+
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(boot.starts().len(), 8);
+    // Turned off while it waits for its turn: skipped.
+    boot.state
+        .index
+        .set_worker_enabled("a8", Some("1.0.0"), false)
+        .unwrap();
+    assert!(gone.exists());
+    tokio::time::sleep(Duration::from_secs(35)).await;
+    assert_eq!(boot.starts().last().unwrap(), "a9@1.0.0");
+    assert_eq!(boot.starts().len(), 9);
+
+    let _ = boot.state.server.shutdown_pool();
+    tokio::time::sleep(Duration::from_secs(600)).await;
+    assert_eq!(boot.starts().len(), 9, "started after the shutdown");
+}
+
+// [F1] The kubelet gives the boot more time than the apps can take from it.
+#[test]
+fn the_startup_probe_allows_more_than_the_boot_budget() {
+    let values = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../charts/edger/values.yaml"),
+    )
+    .unwrap();
+    let values: serde_json::Value = serde_saphyr::from_str(&values).unwrap();
+    let probe = &values["probes"]["startup"];
+    let allowed =
+        probe["periodSeconds"].as_u64().unwrap() * probe["failureThreshold"].as_u64().unwrap();
+    assert!(
+        Duration::from_secs(allowed) > BOOT_APPS_BUDGET,
+        "startupProbe allows {allowed} s"
+    );
+}
+
+thread_local! {
+    static CAPTURED: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Runs `work` and returns what `tracing` wrote on this thread meanwhile. One
+/// subscriber for the whole test binary: one per test would race with the
+/// other tests on the interest `tracing` caches for each call site.
+async fn logged<T>(work: impl std::future::Future<Output = T>) -> (T, String) {
+    struct ToThread;
+    impl std::io::Write for ToThread {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            CAPTURED.with_borrow_mut(|log| log.extend_from_slice(bytes));
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    static SUBSCRIBER: std::sync::Once = std::sync::Once::new();
+    SUBSCRIBER.call_once(|| {
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(|| ToThread)
+            .init();
+    });
+    CAPTURED.take();
+    let output = work.await;
+    (output, String::from_utf8(CAPTURED.take()).unwrap())
+}
+
+// [D1] What the release command printed is in the log of a boot, and only in
+// the HTTP answer of a rescan.
+#[tokio::test]
+async fn the_text_of_a_failed_release_is_logged_at_boot_only() {
+    const LOUD: &str = "release: echo release-said-this >&2; exit 3\n";
+    let root = tempfile::tempdir().unwrap();
+    let empty = boot(root.path()).await;
+    write_app(root.path(), "a", "1.0.0", "ok", LOUD);
+
+    let (response, text) = logged(
+        empty.app.clone().oneshot(
+            Request::post("/api/admin/workers/rescan")
+                .header("authorization", format!("Bearer {ROOT_KEY}"))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"dryRun":false}"#))
+                .unwrap(),
+        ),
+    )
+    .await;
+    let body = axum::body::to_bytes(response.unwrap().into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("release-said-this"));
+    assert!(text.contains("release command failed"), "{text}");
+    assert!(text.contains("RELEASE_FAILED"), "{text}");
+    assert!(!text.contains("release-said-this"), "{text}");
+
+    let (_, text) = logged(boot(root.path())).await;
+    assert!(text.contains("release-said-this"), "{text}");
+}
+
+// [F3] The warning of a host conflict names the host and both apps.
+#[tokio::test]
+async fn a_host_conflict_at_boot_names_both_apps() {
+    let root = tempfile::tempdir().unwrap();
+    write_app(
+        root.path(),
+        "owner",
+        "1.0.0",
+        "ok",
+        "hosts: [x.example.com]\n",
+    );
+    write_app(
+        root.path(),
+        "refused",
+        "2.0.0",
+        "ok",
+        "hosts: [free.example.com, x.example.com]\n",
+    );
+    let (boot, text) = logged(boot(root.path())).await;
+    let line = text
+        .lines()
+        .find(|line| line.contains("left out of this boot"))
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(line.contains("WARN"), "{line}");
+    assert!(
+        line.contains("x.example.com belongs to owner, refused to refused@2.0.0"),
+        "{line}"
+    );
+    assert_eq!(boot.state.index.host_owner("free.example.com"), None);
+}
+
 // [A3] The rescan warms every app and still answers the first error.
 #[tokio::test]
 async fn a_rescan_attempts_every_app_and_still_answers_an_error() {
@@ -584,15 +917,23 @@ fn a_directory_that_cannot_be_loaded_is_left_out_of_the_boot() {
 // comes first in path order.
 #[tokio::test]
 async fn an_uploaded_manifest_with_a_refused_identity_leaves_out_only_its_app() {
-    for (name, code) in [
-        ("cpanel", "CORE_NAME_RESERVED"),
-        ("webide", "CORE_NAME_RESERVED"),
-        ("'  '", "VALIDATION_ERROR"),
-        ("victim", "COLLISION"),
+    // The first install of an app uses `<name>`, the next ones
+    // `<name>@<version>`.
+    for (name, code, victim_dir) in [
+        ("cpanel", "CORE_NAME_RESERVED", "victim@1.0.0"),
+        ("webide", "CORE_NAME_RESERVED", "victim@1.0.0"),
+        ("'  '", "VALIDATION_ERROR", "victim@1.0.0"),
+        ("victim", "COLLISION", "victim@1.0.0"),
+        ("victim", "COLLISION", "victim"),
     ] {
         let root = tempfile::tempdir().unwrap();
         let edited = write_app(root.path(), "aaa", "1.0.0", "ok", FLOOR);
-        let victim = write_app(root.path(), "victim", "1.0.0", "ok", FLOOR);
+        let victim = root.path().join(victim_dir);
+        fs::rename(
+            write_app(root.path(), "victim", "1.0.0", "ok", FLOOR),
+            &victim,
+        )
+        .unwrap();
         let running = boot(root.path()).await;
 
         let mut package = std::io::Cursor::new(Vec::new());

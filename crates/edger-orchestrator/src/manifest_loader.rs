@@ -69,6 +69,9 @@ pub fn load_manifests_from_roots(
 /// was edited later; otherwise the first in path order does. An unreadable
 /// worker root and an invalid routing policy still fail: they are not the
 /// failure of one app.
+///
+/// The hosts of an app left out have no owner until it loads again: another
+/// app can take them meanwhile.
 pub fn load_manifests_at_boot(
     core_bundled_roots: &[PathBuf],
     core_overlay_root: Option<&PathBuf>,
@@ -204,7 +207,25 @@ fn load_worker_dir(
             return Ok(());
         }
     }
-    index.insert_with_origin(worker_dir.to_path_buf(), manifest, origin)
+    let hosts = manifest.hosts.clone();
+    let refused = edger_core::create_worker_ref(worker_dir.to_path_buf(), manifest.clone())?;
+    index
+        .insert_with_origin(worker_dir.to_path_buf(), manifest, origin)
+        .map_err(|mut error| {
+            if error.code == "COLLISION" {
+                let taken = hosts.iter().find_map(|host| {
+                    let owner = index.host_owner(host)?;
+                    (owner != refused.name).then_some((host, owner))
+                });
+                if let Some((host, owner)) = taken {
+                    error.message = format!(
+                        "duplicate host route: {host} belongs to {owner}, refused to {}@{}",
+                        refused.name, refused.version
+                    );
+                }
+            }
+            error
+        })
 }
 
 const DEFAULT_VERSIONS_DIR: &str = ".edger-defaults";

@@ -30,7 +30,10 @@ L1 é configurado no manifesto de cada worker, não no chart global:
   install, o promote e o enable pré-aquecem o piso em segundo plano (a
   resposta dessas rotas não espera o prewarm e informa `prewarm:
   "scheduled" | "not_configured"`); o startup e o rescan com `dryRun: false`
-  também pré-aquecem, mas esperam o prewarm (o boot e a resposta do rescan).
+  também pré-aquecem. A resposta do rescan espera o prewarm. O boot espera
+  até um limite: por versão, o `timeout` mais o `warmup` de cada processo do
+  piso e, no total, 240 s somados aos comandos `release`; o que faltar
+  continua em segundo plano, uma versão por vez.
 - Aquecimento (`warmup`): campo opcional do manifesto que, logo depois do
   spawn feito pelo prewarm ou pela reposição do piso — e antes de o processo
   ficar `Idle` — envia **uma** requisição sintética `GET` (sempre `GET`, não

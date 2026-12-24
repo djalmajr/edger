@@ -1252,7 +1252,7 @@ async fn rescan_and_prewarm(
 ) -> Result<RescanReport, CoreError> {
     let report = rescan_workers(index, dry_run)?;
     if !dry_run {
-        let (_, mut failures) = run_releases(index, events, OnReleaseTimeout::Detach).await;
+        let (_, mut failures) = run_releases(index, events, None).await;
         let (_, prewarm_failures) = prewarm_workers(index, pool, events, &failures).await;
         failures.extend(prewarm_failures);
         first_failure(failures)?;
@@ -1269,24 +1269,58 @@ async fn rescan_and_prewarm(
 /// - a version whose prewarm failed stays enabled, and the next request
 ///   spawns it through the ordinary path.
 ///
-/// Apps are handled one at a time, so the wait is at most the sum of the
-/// limits of each one: `RELEASE_TIMEOUT` per pending release plus
-/// [`prewarm_wait_limit`] per prewarmed version.
+/// The apps share [`BOOT_APPS_BUDGET`]. A release that finds no time left does
+/// not start, and counts as failed. The prewarms that find no time left go on
+/// in the background, still one at a time, and the boot does not wait.
 pub async fn release_and_prewarm_at_boot(
     index: &ManifestIndex,
     pool: &WorkerPool,
     events: &OperationalStore,
 ) {
-    let (_, unreleased) = run_releases(index, Some(events), OnReleaseTimeout::Kill).await;
+    let deadline = tokio::time::Instant::now() + BOOT_APPS_BUDGET;
+    let (_, unreleased) = run_releases(index, Some(events), Some(deadline)).await;
     for failure in &unreleased {
-        hold_unreleased_version(index, &failure.worker);
+        hold_unreleased_version(index, &failure.worker, &unreleased);
     }
-    for worker in floored_workers(index, &unreleased) {
+    let versions = floored_workers(index, &unreleased)
+        .into_iter()
+        .map(|worker| (worker.name, worker.version))
+        .collect::<Vec<_>>();
+    // A task, so that giving up the wait does not cancel the prewarms.
+    let prewarms = tokio::spawn(prewarm_in_turn(
+        index.clone(),
+        pool.clone(),
+        events.clone(),
+        versions,
+    ));
+    if tokio::time::timeout_at(deadline, prewarms).await.is_err() {
+        tracing::warn!(
+            budget_ms = BOOT_APPS_BUDGET.as_millis() as u64,
+            "the boot time for apps is over; the remaining min-processes prewarms go on in the background"
+        );
+    }
+}
+
+/// Prewarm the versions one at a time, waiting for each one no longer than
+/// [`prewarm_wait_limit`]. A spawn that outlives its wait goes on, and reports
+/// its own failure.
+async fn prewarm_in_turn(
+    index: ManifestIndex,
+    pool: WorkerPool,
+    events: OperationalStore,
+    versions: Vec<(String, String)>,
+) {
+    for (name, version) in versions {
+        // Read again: the boot may be over, and the version turned off,
+        // removed or reinstalled since.
+        let Some(worker) = floored_workers(&index, &[])
+            .into_iter()
+            .find(|worker| worker.name == name && worker.version == version)
+        else {
+            continue;
+        };
         let limit = prewarm_wait_limit(&worker.config);
-        let (name, version) = (worker.name.clone(), worker.version.clone());
         let (pool, events) = (pool.clone(), events.clone());
-        // A task, so that giving up the wait does not cancel the spawn: it
-        // goes on in the background and reports its own failure.
         let prewarm =
             tokio::spawn(async move { prewarm_or_report(worker, &pool, Some(&events)).await });
         if tokio::time::timeout(limit, prewarm).await.is_err() {
@@ -1294,13 +1328,13 @@ pub async fn release_and_prewarm_at_boot(
                 worker = ?name,
                 version = ?version,
                 waited_ms = limit.as_millis() as u64,
-                "min-processes prewarm is still running; the boot goes on without it"
+                "min-processes prewarm is still running; the next one starts without it"
             );
         }
     }
 }
 
-/// How long the boot waits for the prewarm of one version: the worker
+/// How long the prewarm of one version holds the next one: the worker
 /// `timeout`, plus the warmup budget when there is one, per floor process.
 /// The spawn alone is not bounded by it, because the first `deno bundle` of
 /// a version has no time limit.
@@ -1324,7 +1358,7 @@ fn prewarm_wait_limit(config: &WorkerConfig) -> Duration {
 /// The unversioned route then follows the rule of any unavailable default:
 /// the highest enabled semver, or not found when there is none. The `warn`
 /// names what it serves now.
-fn hold_unreleased_version(index: &ManifestIndex, worker: &WorkerRef) {
+fn hold_unreleased_version(index: &ManifestIndex, worker: &WorkerRef, unreleased: &[AppFailure]) {
     let (name, version) = (worker.name.as_str(), worker.version.as_str());
     let mut held = index.set_worker_enabled(name, Some(version), false);
     if held
@@ -1332,8 +1366,8 @@ fn hold_unreleased_version(index: &ManifestIndex, worker: &WorkerRef) {
         .is_err_and(|error| error.code == "CORE_DEFAULT_REQUIRED")
     {
         // A core app keeps one enabled version. The others may be off only
-        // because this one was the active cPanel: bring back the highest.
-        if let Some(other) = highest_other_version(index, worker) {
+        // because this one was the active cPanel: bring back another.
+        if let Some(other) = core_fallback_version(index, worker, unreleased) {
             held = index
                 .set_worker_enabled(name, Some(&other), true)
                 .and_then(|info| {
@@ -1362,16 +1396,29 @@ fn hold_unreleased_version(index: &ManifestIndex, worker: &WorkerRef) {
     }
 }
 
-fn highest_other_version(index: &ManifestIndex, worker: &WorkerRef) -> Option<String> {
+/// The version a core app goes back to: the highest one without a pending
+/// release or, when all have one, the highest whose release did not just fail.
+fn core_fallback_version(
+    index: &ManifestIndex,
+    worker: &WorkerRef,
+    unreleased: &[AppFailure],
+) -> Option<String> {
     index
-        .admin_workers()
+        .worker_refs()
         .into_iter()
         .filter(|other| {
-            other.name == worker.name && other.version != worker.version && !other.staged
+            other.name == worker.name
+                && !unreleased.iter().any(|failure| {
+                    failure.worker.name == other.name && failure.worker.version == other.version
+                })
+                && worker_is_staged(&other.dir).is_ok_and(|staged| !staged)
         })
-        .filter_map(|other| Some((semver::Version::parse(&other.version).ok()?, other.version)))
+        .filter_map(|other| {
+            let semver = semver::Version::parse(&other.version).ok()?;
+            Some((!has_pending_release(&other), semver, other.version))
+        })
         .max()
-        .map(|(_, version)| version)
+        .map(|(_, _, version)| version)
 }
 
 /// One app that failed its release or its prewarm.
@@ -1514,6 +1561,14 @@ fn prewarm_error(name: &str, version: &str, err: WorkerError) -> CoreError {
 /// deploy forever.
 const RELEASE_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// (EDG-105) All the time the apps can take from the boot, releases and
+/// prewarms together. The server answers no probe before that, so the chart
+/// `startupProbe` must allow more than this.
+pub const BOOT_APPS_BUDGET: Duration = Duration::from_secs(240);
+
+/// Release timeout at boot, within [`BOOT_APPS_BUDGET`].
+const BOOT_RELEASE_TIMEOUT: Duration = Duration::from_secs(120);
+
 /// Runs each worker's `release` command once per deployed version, before it
 /// serves — the place for migrations (edger owns the WHEN, the app owns the HOW).
 /// The versioned worker dir plus a `.edger-release` marker make it idempotent per
@@ -1522,7 +1577,7 @@ const RELEASE_TIMEOUT: Duration = Duration::from_secs(300);
 ///
 /// Every version is attempted; the first failure is returned at the end.
 pub async fn run_pending_releases(index: &ManifestIndex) -> Result<usize, CoreError> {
-    let (ran, failures) = run_releases(index, None, OnReleaseTimeout::Detach).await;
+    let (ran, failures) = run_releases(index, None, None).await;
     first_failure(failures)?;
     Ok(ran)
 }
@@ -1531,15 +1586,21 @@ pub async fn run_pending_releases_with_events(
     index: &ManifestIndex,
     events: &OperationalStore,
 ) -> Result<usize, CoreError> {
-    let (ran, failures) = run_releases(index, Some(events), OnReleaseTimeout::Detach).await;
+    let (ran, failures) = run_releases(index, Some(events), None).await;
     first_failure(failures)?;
     Ok(ran)
 }
 
+/// `boot_deadline` is set only at boot: the release is then cut at
+/// `BOOT_RELEASE_TIMEOUT` or at the deadline, whichever comes first, and
+/// killed, because the process goes on serving the other apps and the next
+/// boot runs the same command again. Only the shell is signalled, not what it
+/// left in the background. Without it (install and rescan) the limit is
+/// `RELEASE_TIMEOUT` and the command keeps running.
 async fn run_releases(
     index: &ManifestIndex,
     events: Option<&OperationalStore>,
-    on_timeout: OnReleaseTimeout,
+    boot_deadline: Option<tokio::time::Instant>,
 ) -> (usize, Vec<AppFailure>) {
     let mut ran = 0;
     let mut failures = Vec::new();
@@ -1569,18 +1630,20 @@ async fn run_releases(
             }
         };
         let released = match events {
-            Some(events) => run_release_for_worker(&worker, events, on_timeout).await,
-            None => run_release(&worker.dir, &worker.config, on_timeout).await,
+            Some(events) => run_release_for_worker(&worker, events, boot_deadline).await,
+            None => run_release(&worker.dir, &worker.config, boot_deadline).await,
         };
         match released {
             Ok(true) => ran += 1,
             Ok(false) => {}
             Err(error) => {
+                // The text of the command goes to the log only at boot: the
+                // rescan already answers it to its caller.
                 tracing::warn!(
                     worker = ?worker.name,
                     version = ?worker.version,
                     code = %error.code,
-                    error = ?error.message,
+                    error = boot_deadline.is_some().then_some(error.message.as_str()),
                     "release command failed"
                 );
                 failures.push(AppFailure { worker, error });
@@ -1601,17 +1664,6 @@ fn has_pending_release(worker: &WorkerRef) -> bool {
         && !worker.dir.join(RELEASE_FILE).exists()
 }
 
-/// What happens to a release command that outlives `RELEASE_TIMEOUT`.
-#[derive(Clone, Copy)]
-enum OnReleaseTimeout {
-    /// It keeps running (install and rescan).
-    Detach,
-    /// It is killed (boot): the process goes on serving the other apps, and
-    /// the next boot runs the same command again. Only the shell is
-    /// signalled, not what it left in the background.
-    Kill,
-}
-
 /// Runs the release lifecycle for one exact deployment candidate.
 ///
 /// Unlike [`run_pending_releases_with_events`], this intentionally accepts a
@@ -1621,13 +1673,13 @@ pub async fn run_worker_release_with_events(
     worker: &WorkerRef,
     events: &OperationalStore,
 ) -> Result<bool, CoreError> {
-    run_release_for_worker(worker, events, OnReleaseTimeout::Detach).await
+    run_release_for_worker(worker, events, None).await
 }
 
 async fn run_release_for_worker(
     worker: &WorkerRef,
     events: &OperationalStore,
-    on_timeout: OnReleaseTimeout,
+    boot_deadline: Option<tokio::time::Instant>,
 ) -> Result<bool, CoreError> {
     let Some(command) = worker.config.release_command.as_deref() else {
         return Ok(false);
@@ -1636,17 +1688,21 @@ async fn run_release_for_worker(
         return Ok(false);
     }
 
-    record_release_event(
-        events,
-        worker,
-        "release.started",
-        OperationalEventLevel::Info,
-        Some("started"),
-        None,
-        None,
-    );
+    let no_time_left =
+        boot_deadline.is_some_and(|deadline| deadline <= tokio::time::Instant::now());
+    if !(no_time_left && has_pending_release(worker)) {
+        record_release_event(
+            events,
+            worker,
+            "release.started",
+            OperationalEventLevel::Info,
+            Some("started"),
+            None,
+            None,
+        );
+    }
     let started = Instant::now();
-    match run_release(&worker.dir, &worker.config, on_timeout).await {
+    match run_release(&worker.dir, &worker.config, boot_deadline).await {
         Ok(true) => {
             record_release_event(
                 events,
@@ -1732,7 +1788,7 @@ fn record_release_event(
 async fn run_release(
     dir: &Path,
     config: &WorkerConfig,
-    on_timeout: OnReleaseTimeout,
+    boot_deadline: Option<tokio::time::Instant>,
 ) -> Result<bool, CoreError> {
     let Some(command) = config.release_command.as_deref() else {
         return Ok(false);
@@ -1744,6 +1800,19 @@ async fn run_release(
     if marker.exists() {
         return Ok(false); // already released for this version
     }
+    let limit = match boot_deadline {
+        None => RELEASE_TIMEOUT,
+        Some(deadline) => {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                return Err(CoreError::new(
+                    "RELEASE_TIMEOUT",
+                    "release command not started: the boot has no time left for it",
+                ));
+            }
+            left.min(BOOT_RELEASE_TIMEOUT)
+        }
+    };
 
     let mut cmd = tokio::process::Command::new("sh");
     cmd.arg("-c").arg(command).current_dir(dir).env_clear();
@@ -1755,13 +1824,13 @@ async fn run_release(
             cmd.env(var, value);
         }
     }
-    cmd.kill_on_drop(matches!(on_timeout, OnReleaseTimeout::Kill));
+    cmd.kill_on_drop(boot_deadline.is_some());
     cmd.envs(&config.env) // manifest env on top of the clean inherited env
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let output = match tokio::time::timeout(RELEASE_TIMEOUT, cmd.output()).await {
+    let output = match tokio::time::timeout(limit, cmd.output()).await {
         Ok(Ok(output)) => output,
         Ok(Err(err)) => {
             return Err(CoreError::new(
@@ -1772,7 +1841,7 @@ async fn run_release(
         Err(_) => {
             return Err(CoreError::new(
                 "RELEASE_TIMEOUT",
-                format!("release command exceeded {}s", RELEASE_TIMEOUT.as_secs()),
+                format!("release command exceeded {}s", limit.as_secs()),
             ));
         }
     };
@@ -2170,7 +2239,7 @@ mod release_tests {
         .unwrap();
         let events = crate::observability::OperationalStore::default();
 
-        let error = run_release_for_worker(&worker, &events, OnReleaseTimeout::Detach)
+        let error = run_release_for_worker(&worker, &events, None)
             .await
             .unwrap_err();
         assert_eq!(error.code, "RELEASE_FAILED");
@@ -2207,16 +2276,12 @@ mod release_tests {
         .unwrap();
         let events = crate::observability::OperationalStore::default();
 
-        assert!(
-            run_release_for_worker(&worker, &events, OnReleaseTimeout::Detach)
-                .await
-                .unwrap()
-        );
-        assert!(
-            !run_release_for_worker(&worker, &events, OnReleaseTimeout::Detach)
-                .await
-                .unwrap()
-        );
+        assert!(run_release_for_worker(&worker, &events, None)
+            .await
+            .unwrap());
+        assert!(!run_release_for_worker(&worker, &events, None)
+            .await
+            .unwrap());
         assert!(dir.path().join(RELEASE_FILE).exists());
 
         let page = events.query(crate::observability::OperationalEventQuery {
@@ -2256,16 +2321,12 @@ mod release_tests {
         let config = parse_worker_config(&manifest);
 
         // First run executes the command and writes the marker.
-        assert!(run_release(dir.path(), &config, OnReleaseTimeout::Detach)
-            .await
-            .unwrap());
+        assert!(run_release(dir.path(), &config, None).await.unwrap());
         assert!(dir.path().join("out.txt").exists());
         assert!(dir.path().join(RELEASE_FILE).exists());
 
         // Second run is a no-op (marker present) — once per version.
-        assert!(!run_release(dir.path(), &config, OnReleaseTimeout::Detach)
-            .await
-            .unwrap());
+        assert!(!run_release(dir.path(), &config, None).await.unwrap());
     }
 
     #[tokio::test]
@@ -2275,9 +2336,7 @@ mod release_tests {
             name: "no-rel".into(),
             ..Default::default()
         });
-        assert!(!run_release(dir.path(), &config, OnReleaseTimeout::Detach)
-            .await
-            .unwrap());
+        assert!(!run_release(dir.path(), &config, None).await.unwrap());
     }
 
     #[tokio::test]
@@ -2289,21 +2348,57 @@ mod release_tests {
             ..Default::default()
         };
         let config = parse_worker_config(&manifest);
-        assert!(run_release(dir.path(), &config, OnReleaseTimeout::Detach)
-            .await
-            .is_err());
+        assert!(run_release(dir.path(), &config, None).await.is_err());
         // No marker on failure — the deploy must not be considered released.
         assert!(!dir.path().join(RELEASE_FILE).exists());
     }
 
-    /// Dropping the future is what `RELEASE_TIMEOUT` does to the command.
+    /// 300 s for install and rescan; at boot 120 s or what is left of it.
+    #[tokio::test(start_paused = true)]
+    async fn the_release_limit_is_shorter_at_boot() {
+        for (left, expected) in [(None, 300), (Some(240), 120), (Some(50), 50)] {
+            let dir = tempfile::tempdir().unwrap();
+            let config = parse_worker_config(&WorkerManifest {
+                name: "hung".into(),
+                release: Some("exec sleep 5".into()),
+                ..Default::default()
+            });
+            let started = tokio::time::Instant::now();
+            let deadline = left.map(|left| started + Duration::from_secs(left));
+            let error = run_release(dir.path(), &config, deadline)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, "RELEASE_TIMEOUT");
+            assert_eq!(started.elapsed().as_secs(), expected, "{left:?}");
+        }
+    }
+
+    /// The directory does not exist, so trying to start the command would
+    /// answer `RELEASE_SPAWN_FAILED`.
+    #[tokio::test(start_paused = true)]
+    async fn a_release_without_time_left_is_not_even_spawned() {
+        let dir = tempfile::tempdir().unwrap().path().join("missing");
+        let config = parse_worker_config(&WorkerManifest {
+            name: "late".into(),
+            release: Some("true".into()),
+            ..Default::default()
+        });
+        let now = tokio::time::Instant::now();
+        for (left, code) in [(0, "RELEASE_TIMEOUT"), (1, "RELEASE_SPAWN_FAILED")] {
+            let deadline = now + Duration::from_secs(left);
+            let error = run_release(&dir, &config, Some(deadline))
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, code);
+        }
+    }
+
+    /// Dropping the future is what the time limit does to the command.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn boot_release_past_the_limit_is_killed_and_the_install_one_is_not() {
-        for (on_timeout, survives) in [
-            (OnReleaseTimeout::Kill, false),
-            (OnReleaseTimeout::Detach, true),
-        ] {
+        let deadline = tokio::time::Instant::now() + BOOT_APPS_BUDGET;
+        for (boot_deadline, survives) in [(Some(deadline), false), (None, true)] {
             let dir = tempfile::tempdir().unwrap();
             let config = parse_worker_config(&WorkerManifest {
                 name: "slow".into(),
@@ -2312,7 +2407,7 @@ mod release_tests {
             });
             let pid_file = dir.path().join("pid");
             tokio::select! {
-                result = run_release(dir.path(), &config, on_timeout) => {
+                result = run_release(dir.path(), &config, boot_deadline) => {
                     panic!("the command ended by itself: {result:?}")
                 }
                 () = async {
