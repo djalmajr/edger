@@ -12,7 +12,7 @@ use edger_core::{
     effective_max_body_size_bytes_usize, ApiKeyPrincipal, CoreError, ExecutionKind, LogPathMode,
     SerializedRequest, SerializedResponse, WorkerRef, WorkerResponse, INTERNAL_REQUEST_HEADER,
 };
-use edger_worker::{CompletedResponse, WorkerError, WorkerPool};
+use edger_worker::{CompletedResponse, Visit, WorkerError, WorkerPool};
 use serde_json::json;
 use tower_http::compression::predicate::Predicate;
 use tower_http::trace::TraceLayer;
@@ -307,11 +307,74 @@ async fn pipeline_handler(
     }
 }
 
+/// One request from its arrival to the delivery to a process (EDG-121). When
+/// the pool answers `Recycled`, no process received the request: it is built
+/// again as it arrived and goes through the whole resolution, so it gets what a
+/// request that arrives now would get.
+struct PendingRequest {
+    head: axum::http::request::Parts,
+    visit: Visit,
+    /// Start of the first dispatch: the telemetry counts the whole wait.
+    started: Option<std::time::Instant>,
+    /// App whose rate limit already counted this request.
+    rate_counted: Option<String>,
+    /// The retry of `fetch_with_retry` happens once per request.
+    transport_retried: bool,
+}
+
+impl PendingRequest {
+    /// Call it before resolving the app (see `WorkerPool::visit`).
+    fn new(state: &OrchestratorState, req: Request<Body>) -> (Self, Body) {
+        let (head, body) = req.into_parts();
+        let pending = Self {
+            head,
+            visit: state.pool.visit(),
+            started: None,
+            rate_counted: None,
+            transport_retried: false,
+        };
+        (pending, body)
+    }
+
+    fn request(&self, body: Body) -> Request<Body> {
+        Request::from_parts(self.head.clone(), body)
+    }
+}
+
+enum DispatchError {
+    /// Nothing received the request, and this is its body: resolve it again.
+    Recycled(bytes::Bytes),
+    Core(CoreError),
+}
+
+impl From<CoreError> for DispatchError {
+    fn from(err: CoreError) -> Self {
+        Self::Core(err)
+    }
+}
+
 async fn handle_request(
     state: &OrchestratorState,
     req: Request<Body>,
     request_id: String,
 ) -> Result<Response<Body>, CoreError> {
+    let (mut pending, mut body) = PendingRequest::new(state, req);
+    loop {
+        let req = pending.request(body);
+        match route_request(state, req, request_id.clone(), &mut pending).await {
+            Ok(response) => return Ok(response),
+            Err(DispatchError::Core(err)) => return Err(err),
+            Err(DispatchError::Recycled(bytes)) => body = Body::from(bytes),
+        }
+    }
+}
+
+async fn route_request(
+    state: &OrchestratorState,
+    req: Request<Body>,
+    request_id: String,
+    pending: &mut PendingRequest,
+) -> Result<Response<Body>, DispatchError> {
     let path = req.uri().path().to_string();
     tracing::debug!(request_id = %request_id, path = %path, method = %req.method(), "http request pipeline");
     let allow_internal = if header_is_true(req.headers(), INTERNAL_REQUEST_HEADER) {
@@ -335,15 +398,27 @@ async fn handle_request(
             route,
             allow_internal,
             host.as_deref(),
+            pending,
         )
         .await;
     }
 
     let route = resolve_route_with_internal(&path, None, &state.index, allow_internal)?;
 
-    dispatch_resolved_route(state, req, request_id, &path, route, allow_internal, None).await
+    dispatch_resolved_route(
+        state,
+        req,
+        request_id,
+        &path,
+        route,
+        allow_internal,
+        None,
+        pending,
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_resolved_route(
     state: &OrchestratorState,
     req: Request<Body>,
@@ -352,7 +427,8 @@ async fn dispatch_resolved_route(
     route: ResolvedRoute,
     allow_internal: bool,
     route_host: Option<&str>,
-) -> Result<Response<Body>, CoreError> {
+    pending: &mut PendingRequest,
+) -> Result<Response<Body>, DispatchError> {
     // Data plane is OPEN (Epic 17): the edger does not authenticate worker
     // requests. The worker receives the raw request (Authorization intact)
     // and owns its own auth. Only the control plane (`/api/admin/*`) is
@@ -376,7 +452,7 @@ async fn dispatch_resolved_route(
     let mut route = route;
     loop {
         match route {
-            ResolvedRoute::Reserved { kind } => return handle_reserved(kind),
+            ResolvedRoute::Reserved { kind } => return Ok(handle_reserved(kind)?),
             ResolvedRoute::PluginBase { plugin, remainder } => {
                 let worker = state.index.resolve_plugin_worker(&plugin)?;
                 let base = plugin.base.clone();
@@ -404,7 +480,7 @@ async fn dispatch_resolved_route(
                         )?;
                         continue;
                     }
-                    Err(PrepareWorkerError::Core(err)) => return Err(err),
+                    Err(PrepareWorkerError::Core(err)) => return Err(err.into()),
                     Ok((worker, trusted_tenant, cohort_cookie)) => {
                         let kind_hint = worker.kind.clone();
                         return dispatch_worker(
@@ -422,6 +498,7 @@ async fn dispatch_resolved_route(
                                 owned_host: None,
                                 allow_sse: true,
                             },
+                            pending,
                         )
                         .await;
                     }
@@ -461,6 +538,7 @@ async fn dispatch_resolved_route(
                         owned_host: None,
                         allow_sse: true,
                     },
+                    pending,
                 )
                 .await;
             }
@@ -508,6 +586,7 @@ async fn dispatch_resolved_route(
                         owned_host,
                         allow_sse: true,
                     },
+                    pending,
                 )
                 .await;
             }
@@ -835,30 +914,40 @@ pub(crate) async fn invoke_worker(
     rewritten_path: String,
     principal: ApiKeyPrincipal,
 ) -> Result<Response<Body>, CoreError> {
-    let worker = state.index.resolve_worker(name, version)?;
-    let kind_hint = worker.kind.clone();
     req.headers_mut().remove(ADMIN_CONTROL_AUTH_HEADER);
     req.headers_mut().remove(ADMIN_WORKER_VERSION_HEADER);
     req.headers_mut().remove(INTERNAL_REQUEST_HEADER);
-    dispatch_worker(
-        state,
-        req,
-        DispatchParams {
-            request_id,
-            worker,
-            rewritten_path,
-            kind_hint: Some(kind_hint),
-            principal: Some(principal),
-            base_path: Some(format!("/{}", name.trim_end_matches('/'))),
-            trusted_tenant: None,
-            cohort_cookie: None,
-            // Control-plane invoke is not a vhost dispatch: the worker
-            // keeps the relative URI (EDG-33).
-            owned_host: None,
-            allow_sse: false,
-        },
-    )
-    .await
+    let (mut pending, mut body) = PendingRequest::new(state, req);
+    loop {
+        let req = pending.request(body);
+        let worker = state.index.resolve_worker(name, version)?;
+        let kind_hint = worker.kind.clone();
+        let result = dispatch_worker(
+            state,
+            req,
+            DispatchParams {
+                request_id: request_id.clone(),
+                worker,
+                rewritten_path: rewritten_path.clone(),
+                kind_hint: Some(kind_hint),
+                principal: Some(principal.clone()),
+                base_path: Some(format!("/{}", name.trim_end_matches('/'))),
+                trusted_tenant: None,
+                cohort_cookie: None,
+                // Control-plane invoke is not a vhost dispatch: the worker
+                // keeps the relative URI (EDG-33).
+                owned_host: None,
+                allow_sse: false,
+            },
+            &mut pending,
+        )
+        .await;
+        match result {
+            Ok(response) => return Ok(response),
+            Err(DispatchError::Core(err)) => return Err(err),
+            Err(DispatchError::Recycled(bytes)) => body = Body::from(bytes),
+        }
+    }
 }
 
 #[tracing::instrument(
@@ -875,7 +964,8 @@ async fn dispatch_worker(
     state: &OrchestratorState,
     mut req: Request<Body>,
     params: DispatchParams,
-) -> Result<Response<Body>, CoreError> {
+    pending: &mut PendingRequest,
+) -> Result<Response<Body>, DispatchError> {
     let trace_id = trace_id_from_headers(req.headers());
     #[cfg(feature = "otel")]
     attach_remote_trace_parent(req.headers());
@@ -942,16 +1032,23 @@ async fn dispatch_worker(
     // Per-worker admission ceiling (Epic 20.08): protects an individual worker
     // from a single abusive caller exhausting its queue/slots before the pool's
     // backpressure engages. Ops-of-runtime; the worker still owns app auth.
-    if let Some(rps) = worker.config.rate_limit_rps {
+    // A request that comes back after a recycle was already counted.
+    if let Some(rps) = worker
+        .config
+        .rate_limit_rps
+        .filter(|_| pending.rate_counted.as_deref() != Some(worker.name.as_str()))
+    {
         if !crate::rate_limit::allow(&worker.name, rps) {
             return Err(CoreError::new(
                 "RATE_LIMITED",
                 format!("worker '{}' rate limit exceeded ({rps}/s)", worker.name),
-            ));
+            )
+            .into());
         }
+        pending.rate_counted = Some(worker.name.clone());
     }
 
-    let started = std::time::Instant::now();
+    let started = *pending.started.get_or_insert_with(std::time::Instant::now);
     tracing::info!(
         request_id = %request_id,
         worker_name = %worker.name,
@@ -1039,14 +1136,35 @@ async fn dispatch_worker(
     } else {
         SseMode::Off
     };
+    let body = serialized.body.clone();
     let worker_result = match sse_mode {
-        SseMode::Off => fetch_with_retry(state, &worker, serialized, kind_hint, &request_id)
+        SseMode::Off => fetch_with_retry(state, &worker, serialized, kind_hint, pending)
             .await
             .map(Produced::Worker),
         SseMode::Subscribe | SseMode::Publish => {
-            run_sse_execution(state, &worker, serialized, kind_hint, sse_mode, &request_id).await
+            run_sse_execution(
+                state,
+                &worker,
+                serialized,
+                kind_hint,
+                sse_mode,
+                &request_id,
+                pending,
+            )
+            .await
         }
     };
+    if matches!(worker_result, Err(WorkerError::Recycled))
+        && state.pool.renew_visit(&mut pending.visit)
+    {
+        tracing::info!(
+            request_id = %request_id,
+            worker_name = %worker.name,
+            worker_version = %worker.version,
+            "worker recycled before the request reached a process; resolving it again"
+        );
+        return Err(DispatchError::Recycled(body.unwrap_or_default()));
+    }
 
     let produced = match worker_result.map_err(worker_error_to_core) {
         Ok(Produced::Reply(response)) => return Ok(response),
@@ -1098,7 +1216,7 @@ async fn dispatch_worker(
                 started.elapsed().as_millis() as u64,
                 status,
             );
-            return Err(err);
+            return Err(err.into());
         }
     };
 
@@ -1336,17 +1454,22 @@ async fn fetch_with_retry(
     worker: &WorkerRef,
     serialized: SerializedRequest,
     kind_hint: Option<ExecutionKind>,
-    request_id: &str,
+    pending: &mut PendingRequest,
 ) -> Result<WorkerResponse, WorkerError> {
+    let request_id = serialized.request_id.clone();
     let retry_request = serialized.clone();
     let retry_kind_hint = kind_hint.clone();
     let request_method = serialized.method.clone();
     let first_attempt = state
         .pool
-        .fetch_worker_stream(worker, serialized, kind_hint)
+        .fetch_visit_stream(worker, serialized, kind_hint, &mut pending.visit)
         .await;
     match first_attempt {
-        Err(err) if should_retry_worker_transport(&request_method, &err) => {
+        Err(err)
+            if !pending.transport_retried
+                && should_retry_worker_transport(&request_method, &err) =>
+        {
+            pending.transport_retried = true;
             tracing::warn!(
                 request_id = %request_id,
                 worker_name = %worker.name,
@@ -1356,7 +1479,7 @@ async fn fetch_with_retry(
             );
             state
                 .pool
-                .fetch_worker_stream(worker, retry_request, retry_kind_hint)
+                .fetch_visit_stream(worker, retry_request, retry_kind_hint, &mut pending.visit)
                 .await
         }
         result => result,
@@ -1372,9 +1495,10 @@ async fn run_sse_execution(
     kind_hint: Option<ExecutionKind>,
     mode: SseMode,
     request_id: &str,
+    pending: &mut PendingRequest,
 ) -> Result<Produced, WorkerError> {
     let Some(sse) = worker.config.sse.clone() else {
-        return fetch_with_retry(state, worker, serialized, kind_hint, request_id)
+        return fetch_with_retry(state, worker, serialized, kind_hint, pending)
             .await
             .map(Produced::Worker);
     };
@@ -1389,10 +1513,20 @@ async fn run_sse_execution(
     let fallback_kind_hint = kind_hint.clone();
     let first_attempt = state
         .pool
-        .fetch_worker_completed(worker, serialized, kind_hint, max_body_bytes)
+        .fetch_visit_completed(
+            worker,
+            serialized,
+            kind_hint,
+            max_body_bytes,
+            &mut pending.visit,
+        )
         .await;
     let result = match first_attempt {
-        Err(err) if should_retry_worker_transport(&request_method, &err) => {
+        Err(err)
+            if !pending.transport_retried
+                && should_retry_worker_transport(&request_method, &err) =>
+        {
+            pending.transport_retried = true;
             tracing::warn!(
                 request_id = %request_id,
                 worker_name = %worker.name,
@@ -1402,7 +1536,13 @@ async fn run_sse_execution(
             );
             state
                 .pool
-                .fetch_worker_completed(worker, retry_request, retry_kind_hint, max_body_bytes)
+                .fetch_visit_completed(
+                    worker,
+                    retry_request,
+                    retry_kind_hint,
+                    max_body_bytes,
+                    &mut pending.visit,
+                )
                 .await
         }
         result => result,
@@ -1416,15 +1556,9 @@ async fn run_sse_execution(
         // The answer is served by the host (an asset): no guest ran, so
         // there are no directives; the normal path serves it.
         Err(WorkerError::CompletedNotGuest) => {
-            return fetch_with_retry(
-                state,
-                worker,
-                fallback_request,
-                fallback_kind_hint,
-                request_id,
-            )
-            .await
-            .map(Produced::Worker);
+            return fetch_with_retry(state, worker, fallback_request, fallback_kind_hint, pending)
+                .await
+                .map(Produced::Worker);
         }
         Err(WorkerError::CompletedBodyTooLarge { .. }) => {
             return Ok(Produced::Reply(match mode {

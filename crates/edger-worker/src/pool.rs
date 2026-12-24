@@ -32,6 +32,7 @@ use crate::metrics::{
 use crate::state::{transition, WorkerEvent, WorkerState};
 use crate::supervisor::{Supervisor, TtlFloorDecision};
 use crate::types::{PoolConfig, WorkerCacheKey};
+use crate::visit::{RecycleLog, Visit};
 
 /// (EDG-10 review P2 #1) Whether a removal may trigger a min-processes
 /// replenishment attempt. Explicit on the removal itself — never inferred
@@ -190,6 +191,12 @@ struct WorkerPoolInner {
     /// it is seen by the admission's `closed`/`shutdown` checks. No `await`
     /// is ever held under this lock.
     close_admission: Mutex<()>,
+    /// (EDG-121) Written under `close_admission`, before the groups of the
+    /// recycled version leave the cache.
+    recycles: RecycleLog,
+    /// (EDG-120) Test seam between the look at the slots and the wait.
+    #[cfg(feature = "test-hooks")]
+    queue_wait_seam: AdmissionSectionSeam,
     /// (EDG-10 rev3) Test seam for the admission section (see
     /// [`AdmissionSectionSeam`]); not compiled without `test-hooks`.
     #[cfg(feature = "test-hooks")]
@@ -419,6 +426,9 @@ impl WorkerPool {
                 shutdown: AtomicBool::new(false),
                 ttl_decision: Mutex::new(()),
                 close_admission: Mutex::new(()),
+                recycles: RecycleLog::default(),
+                #[cfg(feature = "test-hooks")]
+                queue_wait_seam: AdmissionSectionSeam::default(),
                 #[cfg(feature = "test-hooks")]
                 admission_seam: AdmissionSectionSeam::default(),
                 lifecycle_events,
@@ -1002,16 +1012,128 @@ impl WorkerPool {
             .ok_or(WorkerError::Retired)
     }
 
+    /// Start of a visit: call it before resolving the app.
+    pub fn visit(&self) -> Visit {
+        Visit::new(self.inner.recycles.epoch())
+    }
+
+    /// After `WorkerError::Recycled`: `true` when the caller may resolve the
+    /// app again (after this call) and repeat, `false` when the visit used all
+    /// its retries.
+    pub fn renew_visit(&self, visit: &mut Visit) -> bool {
+        visit.renew(self.inner.recycles.epoch())
+    }
+
+    /// The version was recycled after the visit resolved it. A pool that is
+    /// shutting down is not a recycle: nothing would serve the visit again.
+    fn recycled_since(&self, worker_ref: &WorkerRef, visit: &Visit) -> bool {
+        !self.inner.shutdown.load(Ordering::SeqCst)
+            && self.inner.recycles.recycled_since(
+                &worker_ref.name,
+                &worker_ref.version,
+                visit.epoch,
+            )
+    }
+
+    /// Why a closed group refuses the visit.
+    fn closed_error(&self) -> WorkerError {
+        if self.inner.shutdown.load(Ordering::SeqCst) {
+            WorkerError::Shutdown
+        } else {
+            WorkerError::Recycled
+        }
+    }
+
+    /// The group of a visit. The check and the insertion share the lock of the
+    /// recycle: a reference older than the last recycle never creates a group,
+    /// which would keep the replaced configuration in the cache.
+    fn group_for_visit(
+        &self,
+        worker_ref: &WorkerRef,
+        visit: &Visit,
+    ) -> Result<Arc<WorkerGroup>, WorkerError> {
+        let _admission = self
+            .inner
+            .close_admission
+            .lock()
+            .expect("close/admission lock");
+        if self.recycled_since(worker_ref, visit) {
+            return Err(WorkerError::Recycled);
+        }
+        self.get_or_create_group(worker_ref)
+    }
+
+    /// A slot with a process that can take the request. `Recycled` means that
+    /// no process received it: a recycle that lands before the slot, during the
+    /// start of the process or right after it sends the visit back.
+    async fn acquire_ready_slot(
+        &self,
+        worker_ref: &WorkerRef,
+        visit: &mut Visit,
+    ) -> Result<DispatchSlot, WorkerError> {
+        // Concurrent requests to the same worker share one cached instance and
+        // queue on its dispatch lock. An ephemeral instance (ttl_ms == 0) is
+        // terminated after each request, so a queued dispatcher can wake up
+        // holding a lock on an already-terminated instance. When that happens,
+        // re-resolve a fresh instance instead of failing the request.
+        const MAX_RESOLVE_ATTEMPTS: usize = 32;
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let dispatch_slot = match self.acquire_dispatch_slot(worker_ref, visit).await {
+                Ok(slot) => slot,
+                Err(WorkerError::Retired | WorkerError::Evicted)
+                    if attempt < MAX_RESOLVE_ATTEMPTS =>
+                {
+                    tokio::task::yield_now().await;
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            let instance = Arc::clone(&dispatch_slot.instance);
+
+            // Before the start: a version that was turned off gets no process.
+            if self.recycled_since(worker_ref, visit) {
+                return Err(WorkerError::Recycled);
+            }
+            if instance.state() == WorkerState::Creating {
+                let spawned = self.spawn_instance(&instance).await;
+                // The start takes long, and its failure may come from files
+                // that the recycle replaced.
+                if self.recycled_since(worker_ref, visit) {
+                    return Err(WorkerError::Recycled);
+                }
+                spawned?;
+            }
+
+            if crate::state::accepts_dispatch(instance.state()) {
+                visit.delivered();
+                return Ok(dispatch_slot);
+            }
+
+            // A concurrent ephemeral dispatch terminated this shared instance
+            // while we waited on its lock; drop it and resolve a fresh one.
+            drop(dispatch_slot);
+            if attempt >= MAX_RESOLVE_ATTEMPTS {
+                return Err(WorkerError::NotReady);
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
     async fn acquire_dispatch_slot(
         &self,
         worker_ref: &WorkerRef,
+        visit: &mut Visit,
     ) -> Result<DispatchSlot, WorkerError> {
         self.ensure_circuit_closed(worker_ref)?;
         if worker_ref.config.ttl_ms == 0 {
-            return self.acquire_ephemeral_dispatch_slot(worker_ref).await;
+            return self
+                .acquire_ephemeral_dispatch_slot(worker_ref, visit)
+                .await;
         }
 
-        let group = self.get_or_create_group(worker_ref)?;
+        let group = self.group_for_visit(worker_ref, visit)?;
         let max_processes = worker_ref.config.max_processes.max(1);
 
         match group.reserve_slot_with_min(max_processes, worker_ref.config.min_processes, || {
@@ -1029,12 +1151,10 @@ impl WorkerPool {
                 Ok(DispatchSlot::new(instance, Arc::clone(&group), guard))
             }
             ReservedSlot::Wait(_) => {
-                self.acquire_queued_dispatch_slot(worker_ref, group, max_processes)
+                self.acquire_queued_dispatch_slot(worker_ref, group, max_processes, visit)
                     .await
             }
-            ReservedSlot::Unavailable if self.inner.shutdown.load(Ordering::SeqCst) => {
-                Err(WorkerError::Shutdown)
-            }
+            ReservedSlot::Unavailable if group.is_closed() => Err(self.closed_error()),
             ReservedSlot::Unavailable => Err(WorkerError::Retired),
         }
     }
@@ -1042,8 +1162,9 @@ impl WorkerPool {
     async fn acquire_ephemeral_dispatch_slot(
         &self,
         worker_ref: &WorkerRef,
+        visit: &Visit,
     ) -> Result<DispatchSlot, WorkerError> {
-        let group = self.get_or_create_group(worker_ref)?;
+        let group = self.group_for_visit(worker_ref, visit)?;
 
         match group.reserve_slot(usize::MAX, || {
             let spawn_start = Instant::now();
@@ -1063,9 +1184,7 @@ impl WorkerPool {
                 let guard = instance.dispatch_lock().lock_owned().await;
                 Ok(DispatchSlot::new(instance, group, guard))
             }
-            ReservedSlot::Unavailable if self.inner.shutdown.load(Ordering::SeqCst) => {
-                Err(WorkerError::Shutdown)
-            }
+            ReservedSlot::Unavailable if group.is_closed() => Err(self.closed_error()),
             ReservedSlot::Unavailable => Err(WorkerError::Retired),
         }
     }
@@ -1075,6 +1194,7 @@ impl WorkerPool {
         worker_ref: &WorkerRef,
         group: Arc<WorkerGroup>,
         max_processes: usize,
+        visit: &mut Visit,
     ) -> Result<DispatchSlot, WorkerError> {
         let _waiter = match group.try_enter_queue(
             worker_ref.config.queue_limit,
@@ -1087,7 +1207,7 @@ impl WorkerPool {
                     .record_worker_group_queue_enqueued(worker_ref, group.queued_waiters() as u64);
                 waiter
             }
-            QueueEnterResult::Closed => return Err(WorkerError::Shutdown),
+            QueueEnterResult::Closed => return Err(self.closed_error()),
             QueueEnterResult::Full => {
                 self.inner.metrics.record_worker_queue_rejected();
                 self.inner
@@ -1102,16 +1222,20 @@ impl WorkerPool {
         self.inner.metrics.record_worker_queue_enqueued();
         let queued_start = Instant::now();
 
-        let deadline =
-            tokio::time::Instant::now() + Duration::from_millis(worker_ref.config.queue_timeout_ms);
+        let deadline = *visit.queue_deadline.get_or_insert_with(|| {
+            tokio::time::Instant::now() + Duration::from_millis(worker_ref.config.queue_timeout_ms)
+        });
         loop {
+            // Before any look at the group: a close or an eviction from here on
+            // wakes this visit (EDG-120).
+            let released = group.wait_for_slot_release();
             if self.inner.shutdown.load(Ordering::SeqCst) || group.is_closed() {
                 self.inner.metrics.record_worker_group_queue_wait(
                     worker_ref,
                     group.queued_waiters().saturating_sub(1) as u64,
                     queued_start.elapsed().as_millis() as u64,
                 );
-                return Err(WorkerError::Shutdown);
+                return Err(self.closed_error());
             }
 
             match group.reserve_slot_with_min(
@@ -1138,13 +1262,13 @@ impl WorkerPool {
                     return Ok(DispatchSlot::new(instance, Arc::clone(&group), guard));
                 }
                 ReservedSlot::Wait(_) => {}
-                ReservedSlot::Unavailable if self.inner.shutdown.load(Ordering::SeqCst) => {
+                ReservedSlot::Unavailable if group.is_closed() => {
                     self.inner.metrics.record_worker_group_queue_wait(
                         worker_ref,
                         group.queued_waiters().saturating_sub(1) as u64,
                         queued_start.elapsed().as_millis() as u64,
                     );
-                    return Err(WorkerError::Shutdown);
+                    return Err(self.closed_error());
                 }
                 ReservedSlot::Unavailable => {
                     self.inner.metrics.record_worker_group_queue_wait(
@@ -1169,10 +1293,9 @@ impl WorkerPool {
                 return Err(WorkerError::WorkerQueueTimeout);
             }
 
-            if tokio::time::timeout_at(deadline, group.wait_for_slot_release())
-                .await
-                .is_err()
-            {
+            #[cfg(feature = "test-hooks")]
+            self.inner.queue_wait_seam.hold_section_if_armed();
+            if tokio::time::timeout_at(deadline, released).await.is_err() {
                 self.inner.metrics.record_worker_queue_timeout();
                 self.inner.metrics.record_worker_group_queue_timeout(
                     worker_ref,
@@ -1231,7 +1354,7 @@ impl WorkerPool {
             worker_version = %worker_ref.version,
             worker_namespace = worker_ref.namespace.as_deref().unwrap_or("")
         );
-        self.fetch_worker_inner(worker_ref, req, kind_hint)
+        self.fetch_worker_inner_mode(worker_ref, req, kind_hint, false, &mut self.visit())
             .instrument(span)
             .await
             .map_err(|err| name_refused_version(worker_ref, err))
@@ -1248,6 +1371,20 @@ impl WorkerPool {
         req: SerializedRequest,
         kind_hint: Option<ExecutionKind>,
     ) -> Result<WorkerResponse, WorkerError> {
+        self.fetch_visit_stream(worker_ref, req, kind_hint, &mut self.visit())
+            .await
+    }
+
+    /// `fetch_worker_stream` for a caller that can resolve the app again: on
+    /// `WorkerError::Recycled` no process received the request, and the caller
+    /// repeats with a new resolution while `renew_visit` allows it (EDG-121).
+    pub async fn fetch_visit_stream(
+        &self,
+        worker_ref: &WorkerRef,
+        req: SerializedRequest,
+        kind_hint: Option<ExecutionKind>,
+        visit: &mut Visit,
+    ) -> Result<WorkerResponse, WorkerError> {
         let span = tracing::info_span!(
             "pool.fetch_stream",
             request_id = %req.request_id,
@@ -1255,7 +1392,7 @@ impl WorkerPool {
             worker_version = %worker_ref.version,
             worker_namespace = worker_ref.namespace.as_deref().unwrap_or("")
         );
-        self.fetch_worker_stream_inner(worker_ref, req, kind_hint, None)
+        self.fetch_worker_stream_inner(worker_ref, req, kind_hint, None, visit)
             .instrument(span)
             .await
             .map_err(|err| name_refused_version(worker_ref, err))
@@ -1290,6 +1427,25 @@ impl WorkerPool {
         kind_hint: Option<ExecutionKind>,
         max_body_bytes: usize,
     ) -> Result<CompletedResponse, WorkerError> {
+        self.fetch_visit_completed(
+            worker_ref,
+            req,
+            kind_hint,
+            max_body_bytes,
+            &mut self.visit(),
+        )
+        .await
+    }
+
+    /// `fetch_worker_completed` with the contract of `fetch_visit_stream`.
+    pub async fn fetch_visit_completed(
+        &self,
+        worker_ref: &WorkerRef,
+        req: SerializedRequest,
+        kind_hint: Option<ExecutionKind>,
+        max_body_bytes: usize,
+        visit: &mut Visit,
+    ) -> Result<CompletedResponse, WorkerError> {
         let span = tracing::info_span!(
             "pool.fetch_completed",
             request_id = %req.request_id,
@@ -1297,7 +1453,7 @@ impl WorkerPool {
             worker_version = %worker_ref.version,
             worker_namespace = worker_ref.namespace.as_deref().unwrap_or("")
         );
-        self.fetch_worker_completed_inner(worker_ref, req, kind_hint, max_body_bytes)
+        self.fetch_worker_completed_inner(worker_ref, req, kind_hint, max_body_bytes, visit)
             .instrument(span)
             .await
             .map_err(|err| name_refused_version(worker_ref, err))
@@ -1309,11 +1465,12 @@ impl WorkerPool {
         req: SerializedRequest,
         kind_hint: Option<ExecutionKind>,
         max_body_bytes: usize,
+        visit: &mut Visit,
     ) -> Result<CompletedResponse, WorkerError> {
         let (release, released) = StreamRelease::new();
         let outcome = Arc::clone(&release.outcome);
         let response = self
-            .fetch_worker_stream_inner(worker_ref, req, kind_hint, Some(release))
+            .fetch_worker_stream_inner(worker_ref, req, kind_hint, Some(release), visit)
             .await?;
         let streamed = match response {
             // Buffered backends (WASM, `ttl: 0`, no streaming support) run
@@ -1406,6 +1563,7 @@ impl WorkerPool {
         req: SerializedRequest,
         kind_hint: Option<ExecutionKind>,
         release: Option<StreamRelease>,
+        visit: &mut Visit,
     ) -> Result<WorkerResponse, WorkerError> {
         let kind = kind_hint
             .clone()
@@ -1416,7 +1574,7 @@ impl WorkerPool {
         // cannot travel inside a 'static body stream — they stay buffered.
         if !streamable || worker_ref.config.ttl_ms == 0 {
             return self
-                .fetch_worker_inner_mode(worker_ref, req, kind_hint, release.is_some())
+                .fetch_worker_inner_mode(worker_ref, req, kind_hint, release.is_some(), visit)
                 .await
                 .map(WorkerResponse::Buffered);
         }
@@ -1442,36 +1600,7 @@ impl WorkerPool {
             }
         }
 
-        const MAX_RESOLVE_ATTEMPTS: usize = 32;
-        let mut attempt = 0;
-        let dispatch_slot = loop {
-            attempt += 1;
-            let dispatch_slot = match self.acquire_dispatch_slot(&worker_ref).await {
-                Ok(slot) => slot,
-                Err(WorkerError::Retired | WorkerError::Evicted)
-                    if attempt < MAX_RESOLVE_ATTEMPTS =>
-                {
-                    tokio::task::yield_now().await;
-                    continue;
-                }
-                Err(err) => return Err(err),
-            };
-            let instance = Arc::clone(&dispatch_slot.instance);
-
-            if instance.state() == WorkerState::Creating {
-                self.spawn_instance(&instance).await?;
-            }
-
-            if crate::state::accepts_dispatch(instance.state()) {
-                break dispatch_slot;
-            }
-
-            drop(dispatch_slot);
-            if attempt >= MAX_RESOLVE_ATTEMPTS {
-                return Err(WorkerError::NotReady);
-            }
-            tokio::task::yield_now().await;
-        };
+        let dispatch_slot = self.acquire_ready_slot(&worker_ref, visit).await?;
         let instance = Arc::clone(&dispatch_slot.instance);
 
         Supervisor::on_request_start(&instance).await?;
@@ -1640,16 +1769,6 @@ impl WorkerPool {
         }
     }
 
-    async fn fetch_worker_inner(
-        &self,
-        worker_ref: &WorkerRef,
-        req: SerializedRequest,
-        kind_hint: Option<ExecutionKind>,
-    ) -> Result<SerializedResponse, WorkerError> {
-        self.fetch_worker_inner_mode(worker_ref, req, kind_hint, false)
-            .await
-    }
-
     /// `guest_only` (EDG-55 completed execution): an answer the host would
     /// serve itself (`static-spa`, fullstack asset) is `CompletedNotGuest`
     /// instead of a response, without executing the guest.
@@ -1659,6 +1778,7 @@ impl WorkerPool {
         req: SerializedRequest,
         kind_hint: Option<ExecutionKind>,
         guest_only: bool,
+        visit: &mut Visit,
     ) -> Result<SerializedResponse, WorkerError> {
         self.ensure_active()?;
         let started = Instant::now();
@@ -1707,43 +1827,7 @@ impl WorkerPool {
             None
         };
 
-        // Concurrent requests to the same worker share one cached instance and
-        // queue on its dispatch lock. An ephemeral instance (ttl_ms == 0) is
-        // terminated after each request, so a queued dispatcher can wake up
-        // holding a lock on an already-terminated instance. When that happens,
-        // re-resolve a fresh instance instead of failing the request.
-        const MAX_RESOLVE_ATTEMPTS: usize = 32;
-        let mut attempt = 0;
-        let dispatch_slot = loop {
-            attempt += 1;
-            let dispatch_slot = match self.acquire_dispatch_slot(&worker_ref).await {
-                Ok(slot) => slot,
-                Err(WorkerError::Retired | WorkerError::Evicted)
-                    if attempt < MAX_RESOLVE_ATTEMPTS =>
-                {
-                    tokio::task::yield_now().await;
-                    continue;
-                }
-                Err(err) => return Err(err),
-            };
-            let instance = Arc::clone(&dispatch_slot.instance);
-
-            if instance.state() == WorkerState::Creating {
-                self.spawn_instance(&instance).await?;
-            }
-
-            if crate::state::accepts_dispatch(instance.state()) {
-                break dispatch_slot;
-            }
-
-            // A concurrent ephemeral dispatch terminated this shared instance
-            // while we waited on its lock; drop it and resolve a fresh one.
-            drop(dispatch_slot);
-            if attempt >= MAX_RESOLVE_ATTEMPTS {
-                return Err(WorkerError::NotReady);
-            }
-            tokio::task::yield_now().await;
-        };
+        let dispatch_slot = self.acquire_ready_slot(&worker_ref, visit).await?;
         let instance = Arc::clone(&dispatch_slot.instance);
         let _dispatch_slot = dispatch_slot;
 
@@ -2331,6 +2415,7 @@ impl WorkerPool {
                 .close_admission
                 .lock()
                 .expect("close/admission lock");
+            self.inner.recycles.record(name, version);
             let removed = self.inner.cache.remove_worker_groups(name, version);
             let mut instances: Vec<Arc<WorkerInstance>> = Vec::new();
             for (_, group) in &removed {
@@ -2448,6 +2533,14 @@ impl WorkerPool {
     #[doc(hidden)]
     pub fn admission_section_seam(&self) -> &AdmissionSectionSeam {
         &self.inner.admission_seam
+    }
+
+    /// (EDG-120) Pauses a queued visit after its look at the slots, before it
+    /// waits. Compiled only with `test-hooks`.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn queue_wait_seam(&self) -> &AdmissionSectionSeam {
+        &self.inner.queue_wait_seam
     }
 
     pub fn worker_stats(&self) -> Vec<WorkerStats> {

@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use lru::LruCache;
+use tokio::sync::futures::Notified;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
@@ -64,7 +65,7 @@ pub struct WorkerGroup {
     /// outside the cache), and queued waiters wake up to re-resolve the
     /// identity against the current generation. Distinct from `closed`
     /// (recycle/shutdown), which is terminal for the queue and maps to
-    /// `Shutdown`; eviction is a retryable `Retired`, never `Shutdown`.
+    /// `Recycled` or `Shutdown`; eviction is a retryable `Retired`.
     evicted: AtomicBool,
     /// (EDG-13) Creation-time identity and capacity (see [`GroupOrigin`]).
     origin: Option<GroupOrigin>,
@@ -157,8 +158,11 @@ impl WorkerGroup {
         self.closed.load(Ordering::SeqCst) != 0
     }
 
-    pub async fn wait_for_slot_release(&self) {
-        self.queue_notify.notified().await;
+    /// The next wake-up of the queue. Create it BEFORE looking at the state of
+    /// the group and await it after: `notify_waiters` (close, eviction) keeps
+    /// no permit and only reaches the futures that already exist (EDG-120).
+    pub fn wait_for_slot_release(&self) -> Notified<'_> {
+        self.queue_notify.notified()
     }
 
     pub fn try_enter_queue(

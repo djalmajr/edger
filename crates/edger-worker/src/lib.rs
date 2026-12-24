@@ -12,6 +12,7 @@ pub mod pool;
 pub mod state;
 pub mod supervisor;
 pub mod types;
+pub mod visit;
 
 pub use ephemeral::EphemeralGate;
 pub use error::WorkerError;
@@ -25,3 +26,4 @@ pub use pool::{
 pub use state::{transition, WorkerEvent, WorkerState};
 pub use supervisor::Supervisor;
 pub use types::{PoolConfig, WorkerCacheKey};
+pub use visit::Visit;
