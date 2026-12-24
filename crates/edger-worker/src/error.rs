@@ -30,6 +30,12 @@ pub enum WorkerError {
     // retirement (that path terminates + removes without surfacing an error).
     #[error("worker unavailable (no idle instance and process capacity reached)")]
     Retired,
+    /// (EDG-121) The version was recycled before this visit was delivered to
+    /// a process: nothing executed it. The caller resolves the visit again
+    /// from the current index; repeating with the same `WorkerRef` would
+    /// bring the replaced configuration back.
+    #[error("worker recycled before the request reached a process")]
+    Recycled,
     #[error("completed execution refused: response not produced by the guest")]
     CompletedNotGuest,
     #[error("completed execution body exceeds the size limit")]
