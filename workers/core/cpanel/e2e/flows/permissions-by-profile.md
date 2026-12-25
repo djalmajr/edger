@@ -21,12 +21,13 @@ Dar a cada pessoa ou automação só o acesso necessário, sem depender do que a
 1. No entry point, **entre com a chave root, abra Workers e Worker actions da 1.0.0 de `shop`** → todas as seções aparecem, com Deploy app e todas as ações.
 2. **abra Users, clique em New user e crie `operator-01` com `workers:read` e `workers:toggle`** → o usuário aparece na lista como Active; depois saia.
 3. **entre como `operator-01` com a senha temporária** → o console exige uma senha nova antes de mostrar qualquer dado, e abre depois da troca.
-4. **abra Workers e Worker actions da 1.0.0 de `shop`** → só Overview e Workers existem no menu, não há Deploy app e a única ação é Disable version.
-5. **clique em Disable version** → a versão aparece como Disabled e deixa de responder.
-6. **chame a API com a sessão do operador para publicar, trocar a padrão, apagar, ler eventos, chaves e usuários** → todas as chamadas recebem 403 e nada muda; depois saia.
-7. **entre com a chave restrita e abra Workers** → só `shop` aparece na lista, e só Overview e Workers no menu.
-8. **habilite a 1.0.0 de `shop`** → ela volta a responder.
-9. **chame a API com a chave restrita para mexer em `blog`, publicar outro app, trocar a padrão e ler chaves** → `blog` responde 404, como um app que não existe, as outras recebem 403, e nada muda.
+4. **abra Overview** → aparecem Apps, Worker versions, Access context e a lista de workers só com o nome; não há erro, e o que depende de `observability:read` (requisições, processos, saúde, atividade recente) não aparece nem é lido. Quando um app que não inicia recebe uma visita e a 1.0.0 de `blog` é desabilitada, Needs attention mostra os dois, com o código do erro, e o clique leva a Workers; sem itens, o bloco não aparece. Depois, habilite de novo a versão de `blog` e apague o app que não inicia.
+5. **abra Workers e Worker actions da 1.0.0 de `shop`** → só Overview e Workers existem no menu, a tabela não tem Health nem Processes, não há Deploy app e a única ação é Disable version.
+6. **clique em Disable version** → a versão aparece como Disabled e deixa de responder.
+7. **chame a API com a sessão do operador para publicar, trocar a padrão, apagar, ler eventos, chaves e usuários** → todas as chamadas recebem 403 e nada muda; depois saia.
+8. **entre com a chave restrita e abra Workers** → só `shop` aparece na lista, e só Overview e Workers no menu.
+9. **habilite a 1.0.0 de `shop`** → ela volta a responder.
+10. **chame a API com a chave restrita para mexer em `blog`, publicar outro app, trocar a padrão e ler chaves** → `blog` responde 404, como um app que não existe, as outras recebem 403, e nada muda.
 
 ## Expected result
 

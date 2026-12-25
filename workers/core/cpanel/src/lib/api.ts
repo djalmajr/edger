@@ -192,7 +192,13 @@ export type RuntimePool = {
   terminatedTotal?: number;
   totalWorkers?: number;
 };
+/**
+ * A part of the runtime data that could not be read. With `since`, the part
+ * still holds the last good answer, read at that time; without it, there is none.
+ */
+export type PartFailure = { message: string; since?: number };
 export type RuntimeData = {
+  metricsFailure?: PartFailure;
   metricsStats: {
     pool?: RuntimePool;
     workers?: RuntimeWorker[];
@@ -200,6 +206,7 @@ export type RuntimeData = {
   principal: Principal;
   tenantRoutingEnabled?: boolean;
   workerErrors: Record<string, { count?: number; latest?: { code?: string } }>;
+  workerErrorsFailure?: PartFailure;
   weightedRoutingEnabled?: boolean;
   workers: Worker[];
 };
@@ -248,7 +255,13 @@ export async function apiJson<T>(
   headers.set("x-api-key", apiKey);
   const response = await fetch(runtimeUrl(path), { ...init, headers });
   const text = await response.text();
-  const data = text ? (JSON.parse(text) as unknown) : {};
+  let data: unknown;
+  try {
+    data = text ? (JSON.parse(text) as unknown) : {};
+  } catch (reason) {
+    // A proxy answers an error with HTML: the status still counts.
+    if (response.ok) throw reason;
+  }
   if (!response.ok) {
     const message =
       typeof data === "object" &&
@@ -325,43 +338,96 @@ export function isPasswordChangeRequired(reason: unknown): boolean {
   );
 }
 
+// The server refused the credential itself, unlike a server or a network that
+// does not answer.
+export function isCredentialRefused(reason: unknown): boolean {
+  return (
+    reason instanceof ApiError &&
+    (reason.status === 401 || reason.status === 403)
+  );
+}
+
+/** Why a part has nothing to show, or `undefined` when it has data. */
+export function missingReason(
+  failure: PartFailure | undefined,
+): string | undefined {
+  return failure && failure.since === undefined ? failure.message : undefined;
+}
+
+// Reads one optional part of the runtime data. A failure never fails the
+// whole load: the part keeps the last good answer, except when the credential
+// may no longer read it.
+async function readPart<T>(
+  read: Promise<T>,
+  last: { at: number; value: T } | undefined,
+): Promise<{ failure?: PartFailure; value?: T }> {
+  try {
+    return { value: await read };
+  } catch (reason) {
+    const message = reason instanceof Error ? reason.message : String(reason);
+    return last && !isCredentialRefused(reason)
+      ? { failure: { message, since: last.at }, value: last.value }
+      : { failure: { message } };
+  }
+}
+
 // Takes a pre-read identity (the root app and the login screen read it
 // first) or reads /api/admin/session itself when called bare. The caller's
 // abort signal (React Query's) is threaded through both phases: a load whose
 // credential ended (logout, query removal) while the identity read was in
 // flight must stop before its second phase starts any data request.
+// `previous` is the last load and when it ended, for the parts that fail now.
 export async function loadAll(
   apiKey: string,
   session?: AdminSession,
   signal?: AbortSignal,
+  previous?: { data: RuntimeData; updatedAt: number },
 ): Promise<RuntimeData> {
   const identity = session ?? (await adminSession(apiKey, signal));
   if (signal?.aborted)
     throw new DOMException("The operation was aborted.", "AbortError");
-  const [workers, workerErrors, metricsStats] = await Promise.all([
+  const last = previous?.data;
+  const lastRead = (failure: PartFailure | undefined) =>
+    failure ? failure.since : previous?.updatedAt;
+  const metricsAt = lastRead(last?.metricsFailure);
+  const workerErrorsAt = lastRead(last?.workerErrorsFailure);
+  const [workers, workerErrors, metrics] = await Promise.all([
     apiJson<{ workers: Worker[] }>(
       apiKey,
       "/api/admin/workers",
       signal ? { signal } : {},
     ).then((data) => data.workers ?? []),
-    apiJson<{ summary: RuntimeData["workerErrors"] }>(
-      apiKey,
-      "/api/admin/workers/error-summary",
-      signal ? { signal } : {},
-    )
-      .then((data) => data.summary ?? {})
-      .catch(() => ({})),
-    apiJson<NonNullable<RuntimeData["metricsStats"]>>(
-      apiKey,
-      "/metrics/stats",
-      signal ? { signal } : {},
-    ).catch(() => null),
+    readPart(
+      apiJson<{ summary: RuntimeData["workerErrors"] }>(
+        apiKey,
+        "/api/admin/workers/error-summary",
+        signal ? { signal } : {},
+      ).then((data) => data.summary ?? {}),
+      last && workerErrorsAt !== undefined
+        ? { at: workerErrorsAt, value: last.workerErrors }
+        : undefined,
+    ),
+    // Without the permission the server refuses it, so it is not asked.
+    can(identity.principal, "observability:read")
+      ? readPart(
+          apiJson<NonNullable<RuntimeData["metricsStats"]>>(
+            apiKey,
+            "/metrics/stats",
+            signal ? { signal } : {},
+          ),
+          last?.metricsStats && metricsAt !== undefined
+            ? { at: metricsAt, value: last.metricsStats }
+            : undefined,
+        )
+      : { failure: undefined, value: undefined },
   ]);
   return {
-    metricsStats,
+    metricsFailure: metrics.failure,
+    metricsStats: metrics.value ?? null,
     principal: identity.principal,
     tenantRoutingEnabled: identity.tenantRoutingEnabled,
-    workerErrors,
+    workerErrors: workerErrors.value ?? {},
+    workerErrorsFailure: workerErrors.failure,
     weightedRoutingEnabled: identity.weightedRoutingEnabled,
     workers,
   };

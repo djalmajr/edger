@@ -1,4 +1,4 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   getCoreRowModel,
   getPaginationRowModel,
@@ -27,6 +27,8 @@ import {
 } from "./data-grid";
 import { apiJson, isUserManager, type Principal } from "../lib/api";
 import { useI18n } from "../lib/i18n";
+import { useLiveQuery } from "../lib/live-query";
+import { StaleNotice } from "./live-state";
 
 // The backend contract serves only the connected sessions, epochs in
 // seconds, and never a token or hash. The server is the real barrier
@@ -72,7 +74,7 @@ function formatEpoch(seconds: number, locale: string) {
 function SessionsPanel({ apiKey }: { apiKey: string }) {
   const { locale, t } = useI18n();
   const queryClient = useQueryClient();
-  const sessionsQuery = useQuery({
+  const sessionsQuery = useLiveQuery({
     queryFn: () =>
       apiJson<{ sessions?: AdminSession[]; truncated?: boolean }>(
         apiKey,
@@ -267,7 +269,7 @@ function SessionsPanel({ apiKey }: { apiKey: string }) {
         </div>
       </div>
 
-      {sessionsQuery.isLoading && (
+      {sessionsQuery.loading && (
         <p className="text-sm text-foreground" role="status">
           {t("sessions.loading")}
         </p>
@@ -286,12 +288,13 @@ function SessionsPanel({ apiKey }: { apiKey: string }) {
           </Button>
         </div>
       )}
-      {!sessionsQuery.isLoading && !sessionsQuery.error && truncated && (
+      <StaleNotice since={sessionsQuery.staleSince} />
+      {truncated && (
         <p className="text-sm text-muted-foreground">
           {t("sessions.truncated")}
         </p>
       )}
-      {!sessionsQuery.isLoading && !sessionsQuery.error && (
+      {sessionsQuery.data && (
         <DataGrid
           elasticColumnId="username"
           emptyText={

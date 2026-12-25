@@ -4,6 +4,7 @@ import { appPackage, install } from "../lib/apps.ts";
 import { appHeader, chooseAction, openApp, section, signIn, submitToken, versionRow } from "../lib/console.ts";
 import { journey } from "../lib/journey.ts";
 import { newSecret } from "../lib/secrets.ts";
+import { zip } from "../lib/zip.ts";
 
 const test = journey("permissions-by-profile");
 
@@ -83,12 +84,73 @@ test("permissions-by-profile: root, an operator and a key for one app see and do
     await expect(account).toBeVisible();
   });
 
-  await test.step("4. The operator sees only the sections and actions it was given", async () => {
+  await test.step("4. The Overview of the operator has what it may read, and no error", async () => {
+    await section(screen, "Overview").tap();
+    await expect(screen.getByRole("group", "Apps")).toBeVisible();
+    await expect(screen.getByRole("group", "Worker versions")).toBeVisible();
+    await expect(screen.getByText("Access context")).toBeVisible();
+    // Two more reads of the list are two rounds of the interval: nothing refused appears later.
+    const reads = await browser.evaluate(async () => {
+      performance.clearResourceTimings();
+      const paths = () => performance.getEntriesByType("resource").map((entry) => new URL(entry.name).pathname);
+      const deadline = Date.now() + 14_000;
+      while (paths().filter((path) => path === "/api/admin/workers").length < 2 && Date.now() < deadline)
+        await new Promise((done) => setTimeout(done, 200));
+      return {
+        list: paths().filter((path) => path === "/api/admin/workers").length,
+        refused: paths().filter((path) => /^\/api\/admin\/observability\/|^\/metrics/.test(path)),
+      };
+    });
+    expect(reads).toEqual({ list: 2, refused: [] });
+    await expect(screen.getByRole("alert")).toHaveCount(0);
+    for (const label of ["Requests · 5 min", "Processes"]) {
+      await expect(screen.getByRole("group", label)).toHaveCount(0);
+    }
+    for (const title of ["Runtime capacity", "Health distribution", "Recent activity", "No data"]) {
+      await expect(screen.getByText(title)).toHaveCount(0);
+    }
+    await expect(screen.getByRole("table").getByRole("columnheader")).toHaveText(["Worker"]);
+
+    // Needs attention: only when there is something, and only what workers:read gives.
+    const disabled = screen.getByRole("button", /^blog@1\.0\.0/);
+    const failed = screen.getByRole("button", /^broken\b/);
+    await expect(screen.getByText("Needs attention")).toHaveCount(0);
+    const root = async (method: string, path: string, body?: Buffer) =>
+      (await edger.call(`/api/admin/workers/${path}`, { key: edger.rootKey, method, zip: body })).status;
+    // An app that does not start: EdgeR records the error. A 500 of the app itself is not one.
+    const broken = zip({
+      "index.ts": 'throw new Error("planned failure");',
+      "manifest.yaml": 'name: broken\nversion: "1.0.0"\nentrypoint: index.ts\nkind: fetch\n',
+    });
+    expect(await root("POST", "install", broken)).toBe(201);
+    expect((await edger.call("/broken")).status).toBeGreaterThanOrEqual(500);
+    expect(await root("POST", "blog/disable?version=1.0.0")).toBe(200);
+    const { body } = await edger.call("/api/admin/workers/error-summary", { key: edger.rootKey });
+    await expect(disabled).toContainText("Version is not routable");
+    await expect(failed).toContainText(`1 recent error · ${body.summary.broken.latest.code}`);
+    await expect(screen.getByText("Routing and recent errors.")).toBeVisible();
+    await failed.tap();
+    await expect(screen.getByLabel("Search workers")).toBeVisible();
+    await section(screen, "Overview").tap();
+    expect(await root("POST", "blog/enable?version=1.0.0")).toBe(200);
+    await expect(disabled).toHaveCount(0);
+    await expect(failed).toBeVisible();
+    await expect(screen.getByRole("alert")).toHaveCount(0);
+    expect(await root("DELETE", "broken?version=1.0.0")).toBe(200);
+  });
+
+  await test.step("5. The operator sees only the sections and actions it was given", async () => {
     await expect(section(screen, "Overview")).toBeVisible();
     for (const name of ["API Keys", "Users", "Observability", "Active sessions", "Settings"]) {
       await expect(section(screen, name)).toHaveCount(0);
     }
     await openApp(screen, "shop");
+    await expect(screen.getByRole("table").getByRole("columnheader")).toHaveText([
+      "Version",
+      "Pathname",
+      "Routing",
+      "Actions",
+    ]);
     await expect(deployButton).toHaveCount(0);
     await actions("1.0.0").tap();
     await expect(menu.getByRole("menuitem")).toHaveText(["Disable version"]);
@@ -96,13 +158,13 @@ test("permissions-by-profile: root, an operator and a key for one app see and do
     await expect(menu).toHaveCount(0);
   });
 
-  await test.step("5. The operator disables a version", async () => {
+  await test.step("6. The operator disables a version", async () => {
     await chooseAction(screen, "1.0.0", "Disable version");
     await expect(versionRow(screen, "1.0.0")).toContainText("Disabled");
     expect((await edger.call("/shop@1.0.0")).status).toBe(404);
   });
 
-  await test.step("6. The API refuses to the operator what the console hides", async () => {
+  await test.step("7. The API refuses to the operator what the console hides", async () => {
     const session = (await browser.evaluate(() => sessionStorage.getItem("edger.cpanel.apiKey")))!;
     const before = await versions();
     expect((await edger.call("/api/admin/workers", { key: session })).status).toBe(200);
@@ -131,7 +193,7 @@ test("permissions-by-profile: root, an operator and a key for one app see and do
   });
   const key: string = created.body.rawKey;
 
-  await test.step("7. A key for one app sees that app and no other", async () => {
+  await test.step("8. A key for one app sees that app and no other", async () => {
     await submitToken(screen, key);
     await expect(account).toBeVisible();
     await section(screen, "Workers").tap();
@@ -142,14 +204,14 @@ test("permissions-by-profile: root, an operator and a key for one app see and do
     }
   });
 
-  await test.step("8. The key enables the version of its app", async () => {
+  await test.step("9. The key enables the version of its app", async () => {
     await openApp(screen, "shop");
     await chooseAction(screen, "1.0.0", "Enable version");
     await expect(versionRow(screen, "1.0.0")).toContainText("Enabled");
     expect((await edger.call("/shop@1.0.0")).body).toEqual({ app: "shop", version: "1.0.0" });
   });
 
-  await test.step("9. The API refuses to the key the other apps and the other actions", async () => {
+  await test.step("10. The API refuses to the key the other apps and the other actions", async () => {
     const listed = await edger.call("/api/admin/workers", { key });
     expect([...new Set(listed.body.workers.map((worker: { name: string }) => worker.name))]).toEqual(["shop"]);
     const before = await versions();

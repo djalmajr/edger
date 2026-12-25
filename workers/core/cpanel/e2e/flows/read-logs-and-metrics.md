@@ -21,7 +21,11 @@ Achar as visitas de um app, com e sem erro, e entender uma falha.
 5. **busque um texto que não existe** → aparece `No events match the current filters.`; ao limpar a busca, a visita com falha volta.
 6. **clique na aba Observability** → Requests mostra 4 e Errors mostra 1.
 7. **volte a Workers e abra Observability e depois Logs do app sem visitas** → enquanto a resposta não chega, as duas telas mostram que estão carregando; depois Requests e Errors mostram 0, e os logs mostram a mensagem de lista vazia.
+8. **abra Observability e depois Logs de um app enquanto a API de observabilidade falha** → o erro aparece e fica na tela, sem voltar ao carregamento a cada tentativa; quando a API responde, os dados tomam o lugar do erro.
+9. **com os dados na tela, deixe a API falhar de novo** → os dados ficam, com o aviso `Outdated data. Last update: <data e hora>.`; o aviso não muda nas falhas seguintes e some na primeira resposta boa.
+10. **encerre o EdgeR com o console aberto** → a sessão continua, e Logs e Overview mostram os últimos dados com o mesmo aviso.
+11. **abra Logs em 390 px de largura** → a busca e o filtro de níveis cabem na tela e funcionam, e a página não rola na horizontal.
 
 ## Expected result
 
-Logs e Observabilidade contam as mesmas visitas, só do app escolhido, e a lista vazia tem mensagem.
+Logs e Observabilidade contam as mesmas visitas, só do app escolhido, e a lista vazia tem mensagem. A tela sempre diz se está carregando, se deu erro ou se o dado é velho.
