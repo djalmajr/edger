@@ -144,7 +144,7 @@ spec:
             {{- range $name, $value := dict "EDGER_SSE_MAX_CONNECTIONS" .Values.sse.maxConnections "EDGER_SSE_MAX_CONNECTIONS_PER_APP" .Values.sse.maxConnectionsPerApp "EDGER_SSE_HEARTBEAT_MS" .Values.sse.heartbeatMs "EDGER_HTTP_DRAIN_MS" .Values.httpDrainMs "EDGER_BUNDLE_TIMEOUT_MS" .Values.bundle.timeoutMs "EDGER_BUNDLE_MEMORY_MB" .Values.bundle.memoryMb }}
             {{- if ne (toString $value) "" }}
             - name: {{ $name }}
-              value: {{ $value | quote }}
+              value: {{ include "edger.envValue" $value | quote }}
             {{- end }}
             {{- end }}
             {{- if .Values.managedDatabase.enabled }}
@@ -161,7 +161,7 @@ spec:
             - name: EDGER_SQLD_BACKUP_DIR
               value: /var/lib/edger-managed/backups
             - name: EDGER_SQLD_MANAGED_BUDGET_BYTES
-              value: {{ .Values.managedDatabase.budgetBytes | quote }}
+              value: {{ include "edger.envValue" .Values.managedDatabase.budgetBytes | quote }}
             {{- end }}
             {{- with $extraEnv }}
             {{- toYaml . | nindent 12 }}
