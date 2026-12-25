@@ -1,0 +1,24 @@
+---
+id: switch-the-default-version
+name: Trocar a versão padrão e voltar
+entry: "http://127.0.0.1:19080/cpanel"
+preconditions:
+  - EdgeR em execução no entry point
+  - Sessão aberta com a chave root
+  - Um app com a versão 1.0.0 publicada e o zip da versão 1.1.0
+---
+
+## User goal
+
+Escolher qual versão responde no endereço sem versão, e poder voltar atrás.
+
+## Steps (each step is a UI ACTION + the expected result)
+
+1. No entry point, **abra Workers e expanda o app** → a versão 1.0.0 aparece como Default e responde no endereço sem versão.
+2. **clique em Deploy app e publique a versão 1.1.0** → ela vira a Default, 1.0.0 passa a Enabled e o endereço sem versão responde 1.1.0.
+3. **abra Worker actions da 1.0.0 e clique em Set as default** → 1.0.0 volta a ser a Default e o endereço sem versão responde 1.0.0.
+4. **abra Worker actions da 1.1.0 e clique em Set as default** → 1.1.0 é a Default de novo e o endereço sem versão responde 1.1.0.
+
+## Expected result
+
+O endereço sem versão segue a escolha a cada troca, e a outra versão continua no endereço com versão.

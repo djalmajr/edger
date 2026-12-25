@@ -7,6 +7,7 @@
 - Core (edger-core or lib) is pure vocabulary: no I/O.
 - Always run the Rust gate before claiming complete: `cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings && cargo fmt -- --check`.
 - Run `bun test` only if a root JS/TS test suite exists; the historical Bun adapter is removed.
+- Browser tests (EDG-127, `tests/browser/`, its own package and lockfile, outside the `workers/` workspace): the console in a real headless Chromium against the compiled `edger`, one EdgeR per test, no AI model, CI job `Browser tests`. Each journey in `workers/core/cpanel/e2e/flows/<id>.md` has one test whose title starts with that `id`; change them together. How to run: `tests/browser/README.md`.
 - Small behavior preserving changes.
 - Preserve worker/extension isolation.
 - Update this file and the Cinzel planning (see Process) when state changes.

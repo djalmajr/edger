@@ -338,7 +338,7 @@ function MetricCard({
   value: string;
 }) {
   return (
-    <Card>
+    <Card aria-label={label} role="group">
       <CardContent className="p-4">
         <div className="flex items-center gap-2 text-sm text-muted-foreground">
           <Icon className="size-4" />
