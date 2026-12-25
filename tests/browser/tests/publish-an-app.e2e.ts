@@ -99,9 +99,7 @@ test("publish-an-app: a package that declares a missing entrypoint file is refus
     browser.waitForResponse("**/api/admin/workers/install"),
     dialog.getByRole("button", "Deploy").tap(),
   ]);
-
-  await edger.stop();
-  // Marked only here: a failure of any step above is still a failure.
-  test.fail("EdgeR installs the package (201) and the app then answers 500 UDS_ENTRYPOINT_MISSING");
   expect(status).toBe(400);
+  await expect(dialog.getByText(/package is missing the file declared in entrypoint: "missing\.ts"/)).toBeVisible();
+  expect((await edger.call("/hollow")).status).toBe(404);
 });
