@@ -4,6 +4,8 @@ All notable changes to EdgeR will be documented here.
 
 ## [Unreleased]
 
+- **Check before updating if an app with a service worker (a PWA) has no host of its own.** On an address shared with the console, the service worker of an app now controls only the path of that app (`/<name>/`, `/<name>@<version>/` or its `base`): EdgeR removes `Service-Worker-Allowed` from the answers of the app, and answers 403 `SERVICE_WORKER_SCOPE` when a browser asks for a service worker script that is not inside that path, such as `/<name>` without the final slash. Without that header the scope is the directory of the script, so keep the script at the root of the app (`/<name>/sw.js`). To use a wider scope, give the app its own host with `hosts` in the manifest: there nothing changes. A service worker already registered with a wider scope stays in the browser until its data for the site is cleared or the app unregisters it.
+
 - The Preview of the WebIDE has an isolated origin: there an app has no `localStorage`, cookies or calls to its own API, and Open preview, in its own tab, has them all. For the Preview to load module scripts and fonts, a `GET` or `HEAD` with exactly `Origin: null` for a static file that EdgeR itself serves for a user app (static SPA, or the static part of a fullstack app) is answered with `Access-Control-Allow-Origin: *`, never with credentials, and those files always carry `Vary: Origin`. The control plane, the console, the WebIDE and what the code of an app answers are unchanged.
 
 - Three journeys of the WebIDE are also tested in the real browser: the first project, deploy and preview, and a failed deploy that keeps the last good preview.

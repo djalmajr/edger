@@ -4916,7 +4916,8 @@ pub(crate) fn map_error_status(err: &CoreError) -> StatusCode {
         | "HOST_RESERVED"
         | "HOST_NOT_ALLOWED"
         | "CORE_REQUIRES_ROOT"
-        | "RELEASE_REQUIRES_ROOT" => StatusCode::FORBIDDEN,
+        | "RELEASE_REQUIRES_ROOT"
+        | "SERVICE_WORKER_SCOPE" => StatusCode::FORBIDDEN,
         "STATE_EXPORT_IN_PROGRESS" => StatusCode::CONFLICT,
         "CONSOLE_STORE_UNAVAILABLE"
         | "KEYS_STORE_UNAVAILABLE"

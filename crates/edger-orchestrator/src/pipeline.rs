@@ -952,6 +952,32 @@ pub(crate) async fn invoke_worker(
     }
 }
 
+/// Every response of an app comes out of here, whatever the route, the kind of
+/// the app or the shape of the answer.
+async fn dispatch_worker(
+    state: &OrchestratorState,
+    req: Request<Body>,
+    params: DispatchParams,
+    pending: &mut PendingRequest,
+) -> Result<Response<Body>, DispatchError> {
+    // (EDG-135) Away from its own host, an app shares the origin with the
+    // console: its service worker stays inside the path of the app.
+    let shared_origin = params.owned_host.is_none() && !is_core_app(&params.worker.name);
+    if shared_origin {
+        let path = req.uri().path();
+        let base_path = params
+            .base_path
+            .clone()
+            .unwrap_or_else(|| worker_base_path(&params.worker, path));
+        crate::service_worker::refuse_wide_script(req.headers(), path, &base_path)?;
+    }
+    let mut response = dispatch_to_worker(state, req, params, pending).await?;
+    if shared_origin {
+        crate::service_worker::strip_allowed_scope(response.headers_mut());
+    }
+    Ok(response)
+}
+
 #[tracing::instrument(
     name = "worker.dispatch",
     skip_all,
@@ -962,7 +988,7 @@ pub(crate) async fn invoke_worker(
         worker.namespace = params.worker.namespace.as_deref().unwrap_or("")
     )
 )]
-async fn dispatch_worker(
+async fn dispatch_to_worker(
     state: &OrchestratorState,
     mut req: Request<Body>,
     params: DispatchParams,
@@ -1849,7 +1875,7 @@ fn handle_reserved(kind: ReservedPath) -> Result<Response<Body>, CoreError> {
 fn map_error_status(err: &CoreError) -> StatusCode {
     match err.code.as_str() {
         "UNAUTHORIZED" => StatusCode::UNAUTHORIZED,
-        "FORBIDDEN" => StatusCode::FORBIDDEN,
+        "FORBIDDEN" | "SERVICE_WORKER_SCOPE" => StatusCode::FORBIDDEN,
         "NOT_FOUND" | "TENANT_NOT_FOUND" => StatusCode::NOT_FOUND,
         "COLLISION" => StatusCode::CONFLICT,
         "PAYLOAD_TOO_LARGE" => StatusCode::PAYLOAD_TOO_LARGE,
