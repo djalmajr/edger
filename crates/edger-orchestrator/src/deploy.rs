@@ -1,5 +1,6 @@
 //! Worker deploy: zip install + disk/index rescan (Epic 14, stories 14.01/14.02).
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io::{Cursor, Read, Write};
@@ -652,6 +653,17 @@ pub fn install_worker_from_zip(
         &inspected_package_dir,
         Some(&inspected_worker.name),
     )?;
+    if !principal_can_access_optional_namespace(principal, inspected_worker.namespace.as_deref()) {
+        return Err(CoreError::new(
+            "FORBIDDEN",
+            format!(
+                "principal cannot install into namespace {}",
+                inspected_worker.namespace.as_deref().unwrap_or("(root)")
+            ),
+        ));
+    }
+    // EDG-129: the files are looked at only after every refusal of the
+    // credential, so a caller that may not install learns only that.
     validate_package_manifest(
         &inspected_manifest,
         &inspected_worker,
@@ -683,15 +695,6 @@ pub fn install_worker_from_zip(
             format!(
                 "worker {}@{} must be public when installed with staged=true",
                 worker.name, worker.version
-            ),
-        ));
-    }
-    if !principal_can_access_optional_namespace(principal, worker.namespace.as_deref()) {
-        return Err(CoreError::new(
-            "FORBIDDEN",
-            format!(
-                "principal cannot install into namespace {}",
-                worker.namespace.as_deref().unwrap_or("(root)")
             ),
         ));
     }
@@ -2413,12 +2416,13 @@ fn refuse_missing_main_file(
     } else {
         "entrypoint"
     };
+    let quoted = shortened(entry);
     Err(CoreError::new(
         "DEPLOY_INVALID_PACKAGE",
         if climbs {
-            format!("the path declared in {field} cannot contain \"..\": {entry:?}")
+            format!("the path declared in {field} cannot contain \"..\": {quoted:?}")
         } else {
-            format!("package is missing the file declared in {field}: {entry:?}")
+            format!("package is missing the file declared in {field}: {quoted:?}")
         },
     ))
 }
@@ -2432,18 +2436,46 @@ fn host_answers_every_path(worker: &WorkerRef) -> bool {
             && fullstack
                 .client_dir
                 .as_deref()
-                .is_some_and(|dir| worker.dir.join(dir).is_dir())
+                .is_some_and(|dir| is_folder_inside(&worker.dir, dir))
             && fullstack.asset_prefixes.iter().any(|prefix| prefix == "/")
     })
 }
 
+/// Longest value of a package that a refusal repeats, in characters. Escaped,
+/// each one may take ten bytes, and the message still stays below 2 KB.
+const MAX_QUOTED_CHARS: usize = 160;
+
+/// `value`, or its start and an ellipsis when it is longer than
+/// `MAX_QUOTED_CHARS`. Call it before the escape of `{:?}`.
+fn shortened(value: &str) -> Cow<'_, str> {
+    if value.chars().nth(MAX_QUOTED_CHARS).is_none() {
+        return Cow::Borrowed(value);
+    }
+    let start = value.chars().take(MAX_QUOTED_CHARS - 1);
+    Cow::Owned(start.chain(['\u{2026}']).collect())
+}
+
 /// `rel` ends, links followed, in a regular file inside `root`.
 fn is_file_inside(root: &Path, rel: &str) -> bool {
-    let path = root.join(rel);
-    path.is_file()
-        && fs::canonicalize(root).is_ok_and(|root| {
-            fs::canonicalize(&path).is_ok_and(|resolved| resolved.starts_with(root))
-        })
+    resolved_inside(root, rel).is_some_and(|path| path.is_file())
+}
+
+/// `rel` is a folder inside `root`, links followed, with the rule that serves
+/// `clientDir`: an absolute path or one with a `..` component is not, whether
+/// or not it exists.
+fn is_folder_inside(root: &Path, rel: &str) -> bool {
+    let stays = Path::new(rel)
+        .components()
+        .all(|component| matches!(component, Component::Normal(_) | Component::CurDir));
+    stays && resolved_inside(root, rel).is_some_and(|path| path.is_dir())
+}
+
+/// Where `rel` ends, links followed, when that exists and is inside `root`.
+fn resolved_inside(root: &Path, rel: &str) -> Option<PathBuf> {
+    let root = fs::canonicalize(root).ok()?;
+    fs::canonicalize(root.join(rel))
+        .ok()
+        .filter(|path| path.starts_with(&root))
 }
 
 /// `rel` names a regular file inside `root`: relative, no `..`/absolute
@@ -2855,6 +2887,35 @@ mod main_file_tests {
             absolute.to_str().unwrap(),
         ] {
             assert!(!is_file_inside(&root, refused), "{refused}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_counts_only_inside_the_package_and_by_a_relative_path() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("package");
+        fs::create_dir_all(root.join("site/assets")).unwrap();
+        fs::write(root.join("file"), "").unwrap();
+        fs::create_dir(tmp.path().join("elsewhere")).unwrap();
+        symlink("site", root.join("inside")).unwrap();
+        symlink("../elsewhere", root.join("outside")).unwrap();
+
+        for fine in ["site", "./site/", "site//assets", "inside", "inside/assets"] {
+            assert!(is_folder_inside(&root, fine), "{fine}");
+        }
+        let absolute = root.join("site");
+        for refused in [
+            "file",
+            "gone",
+            "outside",
+            "../elsewhere",
+            "site/../site",
+            absolute.to_str().unwrap(),
+        ] {
+            assert!(!is_folder_inside(&root, refused), "{refused}");
         }
     }
 }
