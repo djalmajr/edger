@@ -3,10 +3,12 @@
 The console in a real, headless Chromium against the real `edger` binary. No AI
 model is involved. Each test starts its own EdgeR on a free port of 127.0.0.1,
 with a root key made on the spot and every file in one temporary directory
-that is removed at the end, so the tests run in any order.
+that is removed at the end, so the tests run in any order. An interrupted run
+(Ctrl-C, SIGTERM) also ends EdgeR and removes the directory; SIGKILL on the
+runner does not, and leaves `edger-browser-*` in the temporary directory.
 
-One test per journey of `workers/core/cpanel/e2e/flows/`; the title starts with
-the `id` of the journey.
+Each journey of `workers/core/cpanel/e2e/flows/` has one test or more; their
+titles start with the `id` of the journey.
 
 ## Prepare
 
@@ -34,7 +36,8 @@ bun run typecheck
 ## See a failure
 
 - `.e2e/results/<test>/trace.md`: each step, the screen and the screenshot at the failure.
-- `.logs/<journey>.log`: the output of the EdgeR of that test.
+- `.logs/<journey>-<n>.log`: the output of one EdgeR. `n` counts the tests of
+  that journey in the order they ran. `bun run test` starts with an empty `.logs`.
 
 `bun run redact` removes the generated keys, passwords and sessions from those
 files. CI runs it before the upload of the `browser-tests` artifact, which

@@ -4,9 +4,9 @@ O que uma pessoa faz no console (cPanel), passo a passo, no mesmo formato das
 jornadas da WebIDE (`workers/core/webide/e2e/flows/`). Os rótulos são os da
 tela em inglês.
 
-Cada jornada tem um teste num navegador real, contra o binário do EdgeR, com o
-título começando pelo `id`: `tests/browser/tests/<id>.e2e.ts`. Mudou a jornada,
-mude o teste. Como rodar: `tests/browser/README.md`.
+Cada jornada tem um ou mais testes num navegador real, contra o binário do
+EdgeR, com o título começando pelo `id`: `tests/browser/tests/<id>.e2e.ts`.
+Mudou a jornada, mude o teste. Como rodar: `tests/browser/README.md`.
 
 | ID | Meta principal | Passos |
 | --- | --- | ---: |
