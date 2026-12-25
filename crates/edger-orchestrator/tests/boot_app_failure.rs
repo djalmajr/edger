@@ -625,7 +625,7 @@ async fn a_release_of_100_seconds_completes_at_boot() {
         "a",
         "1.0.0",
         "ok",
-        "minProcesses: 1\nrelease: until [ -e go ]; do sleep 0.01; done\n",
+        "minProcesses: 1\nrelease: until [ -e go ] || [ ! -e manifest.yaml ]; do sleep 0.01; done\n",
     );
     let started = tokio::time::Instant::now();
     let finish = async {

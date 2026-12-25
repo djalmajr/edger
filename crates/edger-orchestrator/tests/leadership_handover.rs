@@ -314,11 +314,12 @@ fn tree(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     found
 }
 
-/// A `release` that says it started and waits for `go`.
+/// A `release` that says it started and waits for `go`. It also ends when the
+/// volume is gone: one of the tests leaves it behind on purpose.
 fn held_release(volume: &Volume) -> (String, PathBuf, PathBuf) {
     let (started, go) = (volume.path("release-started"), volume.path("release-go"));
     let command = format!(
-        "release: \"echo x >> {}; while [ ! -e {} ]; do sleep 0.05; done\"\n",
+        "release: \"echo x >> {0}; while [ -e {0} ] && [ ! -e {1} ]; do sleep 0.05; done\"\n",
         started.display(),
         go.display()
     );
