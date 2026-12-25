@@ -14,10 +14,10 @@
 //	GET  /notes      — {"count": <rows>, "last": "<value of the newest row>"}
 //	anything else    — 404
 //
-// Build (Windows Go, stdlib only, no network):
+// Build (stdlib only, no network; scripts/build-wasm-fixtures.sh does it):
 //
 //	GOOS=wasip1 GOARCH=wasm GOTOOLCHAIN=local GOWORK=off GOPROXY=off \
-//	  go build -trimpath -buildmode=c-shared -ldflags='-s -w' -o go-wasm-crud.wasm .
+//	  go build -trimpath -buildvcs=false -buildmode=c-shared -ldflags='-s -w' -o go-wasm-crud.wasm .
 
 package main
 

@@ -28,7 +28,7 @@
 // Build (Windows Go, no network dependencies — stdlib only):
 //
 //	GOOS=wasip1 GOARCH=wasm GOTOOLCHAIN=local GOWORK=off GOPROXY=off \
-//	  go build -trimpath -buildmode=c-shared -ldflags='-s -w' -o index.wasm .
+//	  go build -trimpath -buildvcs=false -buildmode=c-shared -ldflags='-s -w' -o index.wasm .
 
 package main
 

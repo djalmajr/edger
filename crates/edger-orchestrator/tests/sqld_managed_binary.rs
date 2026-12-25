@@ -68,6 +68,31 @@ fn identity(pid: u32) -> io::Result<Identity> {
     })
 }
 
+/// Where EdgeR was when the SIGTERM left, and so the only exit it may answer with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StopPhase {
+    /// Still booting: nothing to drain, it exits with 143 (EDG-108).
+    Boot,
+    /// After `/ready`: an ordinary shutdown, which ends with 0.
+    Ready,
+}
+
+impl StopPhase {
+    fn command(self) -> &'static str {
+        match self {
+            Self::Boot => "stop-at-boot",
+            Self::Ready => "stop",
+        }
+    }
+
+    fn exit_code(self) -> i32 {
+        match self {
+            Self::Boot => 143,
+            Self::Ready => 0,
+        }
+    }
+}
+
 struct OwnedChild {
     child: Child,
     pid: u32,
@@ -143,13 +168,11 @@ impl OwnedChild {
     }
 
     fn stop(&mut self) -> io::Result<()> {
-        self.stop_with(false)
+        self.stop_in(StopPhase::Ready)
     }
 
-    /// `allow_term` accepts a child that dies of the SIGTERM sent here: EdgeR
-    /// installs its handler only after boot, so a stop during boot ends it by
-    /// the default disposition.
-    fn stop_with(&mut self, allow_term: bool) -> io::Result<()> {
+    /// Sends SIGTERM and requires the exit code of `phase`, and no other one.
+    fn stop_in(&mut self, phase: StopPhase) -> io::Result<()> {
         if self.poll()?.is_some() {
             return Ok(());
         }
@@ -174,13 +197,13 @@ impl OwnedChild {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             if let Some(status) = self.poll()? {
-                use std::os::unix::process::ExitStatusExt;
-                return if status.success() || (allow_term && status.signal() == Some(15)) {
+                return if status.code() == Some(phase.exit_code()) {
                     Ok(())
                 } else {
                     Err(io::Error::other(format!(
-                        "child {} did not exit cleanly after SIGTERM: {status}",
-                        self.pid
+                        "child {} answered the SIGTERM in phase {phase:?} with {status}, expected {}",
+                        self.pid,
+                        phase.exit_code()
                     )))
                 };
             }
@@ -1148,9 +1171,9 @@ impl OwnedChild {
 /// whatever the kernel still shows below this process. Only direct children of
 /// the helper are signalled: their PID stays pinned by the unreaped zombie, and
 /// the start time is re-read immediately before the signal.
-fn helper_cleanup(edger: &mut OwnedChild, me: u32) -> bool {
+fn helper_cleanup(edger: &mut OwnedChild, me: u32, phase: StopPhase) -> bool {
     let mut ok = true;
-    match edger.stop_with(true) {
+    match edger.stop_in(phase) {
         Ok(()) => say("edger-stopped"),
         Err(error) => {
             ok = false;
@@ -1299,6 +1322,7 @@ fn helper_main(token: &str, spec_path: &std::path::Path) -> io::Result<()> {
         Ok(Some(status)) => format!("edger exited {status}"),
         Err(error) => format!("edger poll-error {}", one_line(error)),
     };
+    let mut phase = StopPhase::Ready;
     let stdin = io::stdin();
     let mut line = String::new();
     loop {
@@ -1356,13 +1380,17 @@ fn helper_main(token: &str, spec_path: &std::path::Path) -> io::Result<()> {
                 say("end");
             }
             "stop" => break,
+            "stop-at-boot" => {
+                phase = StopPhase::Boot;
+                break;
+            }
             _ => {
                 say("problem unknown command");
                 say("end");
             }
         }
     }
-    let ok = helper_cleanup(&mut edger, me);
+    let ok = helper_cleanup(&mut edger, me, phase);
     say(if ok { "done ok" } else { "done failed" });
     if ok {
         Ok(())
@@ -1425,6 +1453,8 @@ struct SubreaperTree {
     helper_stderr: PathBuf,
     input: Option<std::process::ChildStdin>,
     lines: std::sync::mpsc::Receiver<String>,
+    /// The phase EdgeR is in when `stop` runs; a test that keeps it booting says so.
+    phase: StopPhase,
     reader: Option<JoinHandle<()>>,
     stray: Arc<Mutex<Vec<String>>>,
 }
@@ -1518,6 +1548,7 @@ impl SubreaperTree {
             helper_stderr,
             input,
             lines,
+            phase: StopPhase::Ready,
             reader: Some(reader),
             stray,
         };
@@ -1646,7 +1677,7 @@ impl SubreaperTree {
         }
         self.finished = true;
         if let Some(mut input) = self.input.take() {
-            let _ = writeln!(input, "stop");
+            let _ = writeln!(input, "{}", self.phase.command());
             let _ = input.flush();
         }
         let mut report = CleanupReport::default();
@@ -2046,6 +2077,8 @@ fn hanging_prewarm_cleanup(fail: fn(&mut SubreaperTree, &ImportWitness), crash_f
     cmd.env("EDGER_DENO_BIN", &deno);
     let mut tree =
         SubreaperTree::start(&cmd, fx.root.path()).expect("start EdgeR under the subreaper helper");
+    // The prewarm holds the boot on the gate until after the stop.
+    tree.phase = StopPhase::Boot;
     let deno_exe = fs::canonicalize(&deno).unwrap();
     let helper_pid = tree.helper_pid;
     let mut spawned: Option<Descendant> = None;

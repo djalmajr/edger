@@ -14,6 +14,8 @@ All notable changes to EdgeR will be documented here.
 
 - Observability and Logs in the console show that they are loading until the first answer of the API, instead of `0` and `No events match the current filters.`; when that first answer is an error, they show the error.
 
+- CI runs the ignored tests, which start the real `edger` binary with Deno, sqld and Go modules, on every pull request and before a release is published (EDG-126). `scripts/build-wasm-fixtures.sh` builds the Go modules and the fullstack package with a record of their sources, which the tests check instead of a fixed SHA-256, and `scripts/real-tests.sh` runs the groups and fails on an ignored test that is neither in a group nor excluded with a reason.
+
 - WASM isolates share one process Engine and an eight-module SHA-256 LRU cache, so ephemeral (`ttl: 0`) workers reuse resident compilations while import policy, HTTP grants, secrets, env and guest state remain per execution.
 
 - Managed database backups use HTTP/1.0 with a bounded lexical completion check and aggregate SQLD fragments into byte-bounded 1 MiB messages and use `max(256 MiB, 4 × app quota)` from the ledger; size and deadline failures return static `SQLD_BACKUP_TOO_LARGE` (507) and `SQLD_BACKUP_TIMEOUT` (504). Failures before publication preserve prior copies; a deadline observed after successful `finish()` can return timeout after publishing the complete copy and running retention. Existing cancellation, deadlines, atomic publication and retention remain.

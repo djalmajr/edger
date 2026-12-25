@@ -17,6 +17,7 @@ Deno guest for the host-held SSE of EdgeR (EDG-55). Same behavior as
   response, the regression control of the SSE change).
 
 The binary proof is `crates/edger-orchestrator/tests/sse_binary_e2e.rs`
-(`#[ignore]`, WSL Linux, `EDGER_DENO_BIN` set; the same file also needs
-`EDGER_GO_WASM_SSE_FIXTURE`, see `../sse-go-wasm`). Host-side behavior and
+(`#[ignore]`, Linux only, `EDGER_DENO_BIN` set; the same file also needs
+`EDGER_GO_WASM_SSE_FIXTURE`, see `../sse-go-wasm`); `scripts/real-tests.sh
+wasm` runs it. Host-side behavior and
 limits: `planning/edger/docs/sse.md`.

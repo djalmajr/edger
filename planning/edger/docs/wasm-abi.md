@@ -270,9 +270,8 @@ HTTP, resolução de segredos e env continuam estritamente por execução.
 A medição histórica (~9 s por pedido com Go de 6,6 MB em dev) descreve o runtime
 anterior, que criava Engine/cache por isolate. O teste ignorado
 `ephemeral_wasm_reuses_compilation_across_requests` usa o binário real e o
-artefato Go imutável indicado por `EDGER_GO_WASM_FIXTURE`, com dois pedidos e
-respostas verificadas. No WSL, perfil dev e artefato de 11.676.592 bytes
-(SHA-256 `8062d9cbed8f48dd8f167d7805b2f83e30e401c0d3a072c9d82dc5f810f535b0`),
+módulo Go indicado por `EDGER_GO_WASM_FIXTURE`, com dois pedidos e
+respostas verificadas. No WSL, perfil dev e módulo de cerca de 11,7 MB,
 os pedidos antes da mudança levaram 17.258 ms e 17.194 ms; depois, 16.675 ms e
 158 ms. São observações locais, não percentis ou SLA. O relatório EDG-89 guarda
 os logs completos. O teste exige segundo pedido pelo menos quatro vezes mais rápido.
@@ -321,14 +320,14 @@ rede e sem `go.sum` (Go 1.27.3 em `go.mod`):
 
 ```sh
 GOOS=wasip1 GOARCH=wasm GOTOOLCHAIN=local GOWORK=off GOPROXY=off \
-  go build -trimpath -buildmode=c-shared -ldflags='-s -w' -o index.wasm .
+  go build -trimpath -buildvcs=false -buildmode=c-shared -ldflags='-s -w' -o index.wasm .
 ```
 
 O build `c-shared` é um reactor: exporta `memory`, `edger_alloc`, `edger_handle`
 e `_initialize`, e importa `edger_http_v1.fetch`. `index.wasm` não é versionado.
-O artefato revisado dessa fonte tem SHA-256
-`8062d9cbed8f48dd8f167d7805b2f83e30e401c0d3a072c9d82dc5f810f535b0`; um build novo
-é outro build. O manifest do exemplo `go-wasm-http` declara `secrets` e `env` mas
+Para os testes, `scripts/build-wasm-fixtures.sh <pasta>` compila os módulos e grava
+ao lado de cada um o `.provenance` (hash das fontes e do módulo, e o comando), que
+o teste confere; `scripts/real-tests.sh wasm` roda os testes reais. O manifest do exemplo `go-wasm-http` declara `secrets` e `env` mas
 **não** `allowNet`/`egress`: isso funciona com o banco gerenciado configurado no
 processo e falha com `WASM_IMPORT_DENIED` sem as `EDGER_SQLD_*` (veja
 "Import HTTP" acima). O `go-wasm-fullstack` e o `sse-go-wasm` já trazem

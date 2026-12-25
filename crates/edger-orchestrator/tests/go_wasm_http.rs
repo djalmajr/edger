@@ -8,8 +8,9 @@
 //! a local plain-HTTP TCP stand-in that imitates ONLY the SQLD
 //! `POST /v2/pipeline` endpoint.
 //!
-//! The artifact is IMMUTABLE: `EDGER_GO_WASM_FIXTURE` must name the built
-//! `index.wasm` (the SHA is checked by the report, never rebuilt here).
+//! `EDGER_GO_WASM_FIXTURE` must name the module that
+//! `scripts/build-wasm-fixtures.sh` builds (its `.provenance` binds it to the
+//! sources of this checkout; it is never rebuilt here).
 //! Without the env var, a missing file or a non-wasm artifact this test
 //! PANICS with a clear message: it never skips and never returns Ok.
 //!
@@ -34,7 +35,7 @@
 //!
 //! Run (WSL Ubuntu-26.04; the artifact is never rebuilt in this test):
 //!
-//!     EDGER_GO_WASM_FIXTURE=/mnt/c/Users/dj4lm/repo.git/djalmajr/edger/.soho/w16/go-wasm/go-sdk-root-index.wasm \
+//!     EDGER_GO_WASM_FIXTURE=/path/to/go-wasm-http.wasm \
 //!       cargo test -p edger-orchestrator --test go_wasm_http -- --ignored --test-threads=1
 
 use std::future::Future;
@@ -60,6 +61,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
+
+#[path = "support/provenance.rs"]
+mod provenance;
 
 /// The outer bound of every execution (the COLD Go module of 12 MiB
 /// measured ~16 s; the guest budget is the 60 s manifest timeout, the
@@ -135,24 +139,7 @@ fn note_timing(fixture: &Path, label: &str, ms: u128) {
 /// artifact. Absent env var, missing file or a non-wasm artifact is a clear
 /// panic — never a skip, never an Ok.
 fn fixture_wasm_path() -> std::path::PathBuf {
-    let raw = std::env::var("EDGER_GO_WASM_FIXTURE").unwrap_or_else(|_| {
-        panic!("EDGER_GO_WASM_FIXTURE must name the real Go build artifact (index.wasm); this test never skips")
-    });
-    let path = std::path::PathBuf::from(&raw);
-    assert!(path.is_file(), "the fixture artifact is missing: {raw}");
-    let bytes = std::fs::read(&path)
-        .unwrap_or_else(|e| panic!("cannot read the fixture artifact {raw}: {e}"));
-    assert_eq!(
-        &bytes[..4],
-        b"\0asm",
-        "the fixture artifact is not a wasm binary (bad magic)"
-    );
-    assert!(
-        bytes.len() > (1 << 20),
-        "the fixture artifact is implausibly small ({} bytes) — not the real Go build",
-        bytes.len()
-    );
-    path
+    provenance::GO_WASM_HTTP.required_module().0
 }
 
 /// The REAL manifest of the example, parsed against the `WorkerManifest`

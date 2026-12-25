@@ -329,13 +329,14 @@ Build do guest (a partir de `workers/examples/sse-go-wasm`, só stdlib, sem rede
 
 ```sh
 GOOS=wasip1 GOARCH=wasm GOTOOLCHAIN=local GOWORK=off GOPROXY=off \
-  go build -trimpath -buildmode=c-shared -ldflags='-s -w' -o index.wasm .
+  go build -trimpath -buildvcs=false -buildmode=c-shared -ldflags='-s -w' -o index.wasm .
 ```
 
 O `index.wasm` não é versionado. A prova no binário exige um arquivo
 `<módulo>.provenance` ao lado do módulo (SHA-256 de `abi.go`, `main.go`, `go.mod`
-e do módulo, mais a linha `build:` igual à constante do teste, que usa
-`-o sse-go-wasm.wasm`); a variável é `EDGER_GO_WASM_SSE_FIXTURE`.
+e do módulo, mais o comando de compilação); a variável é
+`EDGER_GO_WASM_SSE_FIXTURE`. `scripts/build-wasm-fixtures.sh <pasta>` grava os
+dois e `scripts/real-tests.sh wasm` roda os testes.
 
 ### Deno (`kind: fetch`)
 

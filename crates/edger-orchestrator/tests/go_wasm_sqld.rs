@@ -1,7 +1,7 @@
 //! (EDG-52 09SQLDPrep) The REAL SQLD fixture over the REAL Go module —
 //! prepared in this slice, not executed here.
 //!
-//! Two artifacts pin this test to production material, both immutable:
+//! Two artifacts tie this test to production material:
 //!
 //! * the `sqld` binary of libsql-server-v0.24.32 (pinned at
 //!   `40c272de85ee4e62d722c5ccae5da2e76b4253a1`), named by `EDGER_SQLD_BIN`
@@ -9,8 +9,8 @@
 //!   `/root/.local/share/edger-go-wasm/runtimes/sqld-0.24.32/bin/sqld`);
 //! * the REAL Go build artifact `index.wasm` of
 //!   `workers/examples/go-wasm-http`, named by `EDGER_GO_WASM_FIXTURE`
-//!   (its SHA-256 `8062d9cbed8f48dd8f167d7805b2f83e30e401c0d3a072c9d82dc5f810f535b0`
-//!   is checked; the artifact is never rebuilt here).
+//!   (its `.provenance` binds it to the sources of this checkout; it is never
+//!   rebuilt here, `scripts/build-wasm-fixtures.sh` builds it).
 //!
 //! This slice ships the test COMPILABLE plus FOUR OFFLINE proofs, all
 //! non-ignored and in-process only (no child, no WSL, no Go, no new
@@ -144,7 +144,7 @@
 //! artifact is built; this slice never runs it):
 //!
 //!     EDGER_SQLD_BIN=/root/.local/share/edger-go-wasm/runtimes/sqld-0.24.32/bin/sqld \
-//!     EDGER_GO_WASM_FIXTURE=/mnt/c/Users/dj4lm/repo.git/djalmajr/edger/.soho/w16/go-wasm/go-ns-host-root-index.wasm \
+//!     EDGER_GO_WASM_FIXTURE=/path/to/go-wasm-http.wasm \
 //!       cargo test -p edger-orchestrator --test go_wasm_sqld -- --ignored --test-threads=1
 //!
 //! The guest budget is the 60 s manifest timeout; the outer bound of
@@ -170,9 +170,11 @@ use edger_orchestrator::{
 };
 use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use tokio::process::Command;
 use zeroize::Zeroizing;
+
+#[path = "support/provenance.rs"]
+mod provenance;
 
 /// The outer bound of every execution (the COLD Go module of ~12 MiB
 /// measured ~16 s; the guest budget is the 60 s manifest timeout).
@@ -205,9 +207,6 @@ const RBAC_B: &str = "nsGoB";
 const ADMIN_KEY: &str = "canary-admin-go-sqld";
 /// The vault credential name the Go module resolves per execution.
 const CREDENTIAL: &str = "SQLD_TOKEN";
-/// The identity of the immutable Go artifact (the SHA-256 the fixture
-/// must match, hex lowercase).
-const GO_FIXTURE_SHA: &str = "8062d9cbed8f48dd8f167d7805b2f83e30e401c0d3a072c9d82dc5f810f535b0";
 /// The single global public key file the server reads (ONE file for the
 /// whole fixture; every token is signed by its in-memory private key).
 const PUB_KEY_FILE: &str = "ed25519.pub";
@@ -460,35 +459,10 @@ fn host_request(id: &str) -> SerializedRequest {
 
 /// The fixture discipline for the Go artifact: `EDGER_GO_WASM_FIXTURE`
 /// names the REAL build. Absent env var, missing file, bad wasm magic,
-/// an implausibly small file or a SHA mismatch is a clear panic — never a
+/// an implausibly small file or a provenance mismatch is a clear panic — never a
 /// skip, never an Ok.
 fn fixture_wasm_path() -> std::path::PathBuf {
-    let raw = std::env::var("EDGER_GO_WASM_FIXTURE").unwrap_or_else(|_| {
-        panic!("EDGER_GO_WASM_FIXTURE must name the real Go build artifact (index.wasm); this test never skips")
-    });
-    let path = std::path::PathBuf::from(&raw);
-    assert!(path.is_file(), "the fixture artifact is missing: {raw}");
-    let bytes = std::fs::read(&path)
-        .unwrap_or_else(|e| panic!("cannot read the fixture artifact {raw}: {e}"));
-    assert_eq!(
-        &bytes[..4],
-        b"\0asm",
-        "the fixture artifact is not a wasm binary (bad magic)"
-    );
-    assert!(
-        bytes.len() > (1 << 20),
-        "the fixture artifact is implausibly small ({} bytes) — not the real Go build",
-        bytes.len()
-    );
-    let sha: String = Sha256::digest(&bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    assert_eq!(
-        sha, GO_FIXTURE_SHA,
-        "the fixture artifact identity is immutable (SHA-256 checked)"
-    );
-    path
+    provenance::GO_WASM_HTTP.required_module().0
 }
 
 /// The REAL manifest of the example, parsed against the `WorkerManifest`
@@ -1493,7 +1467,7 @@ fn child_log_bytes_enforces_the_read_bound() {
 /// Go artifact through the SAME `assemble_wasm_isolate_with_database`
 /// and the STRICT guard — all in ONE fixture. Missing
 /// `EDGER_SQLD_BIN`/`EDGER_GO_WASM_FIXTURE`, a missing file, a bad magic,
-/// a SHA mismatch or a bad manifest PANIC clearly — never skip, never Ok.
+/// a provenance mismatch or a bad manifest PANIC clearly — never skip, never Ok.
 /// IGNORED: it requires the operator-approved binary and artifact and is
 /// NOT executed in this slice (not even with `--include-ignored`).
 #[tokio::test]

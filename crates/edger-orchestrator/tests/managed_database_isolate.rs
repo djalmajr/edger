@@ -16,15 +16,15 @@
 //!   `Ready` here is made by the registry transitions (no SQLD).
 //! * `#[ignore]` real runtimes (they FAIL, never skip, when the runtime is
 //!   missing): Deno 2.9.8 + SQLD 0.24.32 (`EDGER_DENO_BIN`,
-//!   `EDGER_SQLD_BIN`) and the approved Go artifact (`EDGER_GO_WASM_FIXTURE`,
-//!   SHA 8062d9cb…). `Ready` there comes ONLY from the service's `ensure`.
+//!   `EDGER_SQLD_BIN`) and the built Go artifact (`EDGER_GO_WASM_FIXTURE`,
+//!   checked by its provenance). `Ready` there comes ONLY from the service's `ensure`.
 //!
 //! Not proven here: crashes, multiprocess, SSE through the product, the bin /
 //! CLI factory (not wired) and any HTTP mapping of the static errors.
 //!
 //! ```text
 //! EDGER_SQLD_BIN=…/sqld-0.24.32/bin/sqld EDGER_DENO_BIN=…/deno-2.9.8/bin/deno \
-//! EDGER_GO_WASM_FIXTURE=…/go-ns-host-root-index.wasm \
+//! EDGER_GO_WASM_FIXTURE=…/go-wasm-http.wasm \
 //!   cargo test -p edger-orchestrator --test managed_database_isolate \
 //!   -- --include-ignored --test-threads=1
 //! ```
@@ -62,6 +62,9 @@ use serde_json::Value;
 use tokio::net::TcpListener;
 use zeroize::Zeroizing;
 
+#[path = "support/provenance.rs"]
+mod provenance;
+
 const ADMIN_KEY: &str = "canary-admin-managed-isolate";
 const LEDGER_MASTER: [u8; 32] = [0x42; 32];
 const VAULT_MASTER: [u8; 32] = [0x24; 32];
@@ -69,7 +72,6 @@ const QUOTA: u64 = MIN_QUOTA_BYTES;
 const BUDGET: u64 = 16 * MIN_QUOTA_BYTES;
 const RBAC: &str = "@t";
 const ORIGIN: &str = "http://127.0.0.1:8080";
-const GO_FIXTURE_SHA: &str = "8062d9cbed8f48dd8f167d7805b2f83e30e401c0d3a072c9d82dc5f810f535b0";
 const SCENARIO: Duration = Duration::from_secs(240);
 
 // ───────────────────────── identities / configs ─────────────────────────
@@ -2088,24 +2090,10 @@ impl<F: Future> Future for Unwind<F> {
     }
 }
 
-// ═════════════════════ real SQLD + the approved Go artifact ═════════════════════
+// ═════════════════════ real SQLD + the built Go artifact ═════════════════════
 
 fn go_fixture() -> PathBuf {
-    let raw = std::env::var("EDGER_GO_WASM_FIXTURE").unwrap_or_else(|_| {
-        panic!("EDGER_GO_WASM_FIXTURE must name the real Go build artifact; this test never skips")
-    });
-    let path = PathBuf::from(&raw);
-    let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("cannot read {raw}: {e}"));
-    assert_eq!(&bytes[..4], b"\0asm", "not a wasm binary");
-    let sha: String = {
-        use sha2::{Digest, Sha256};
-        Sha256::digest(&bytes)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect()
-    };
-    assert_eq!(sha, GO_FIXTURE_SHA, "the Go artifact identity is immutable");
-    path
+    provenance::GO_WASM_HTTP.required_module().0
 }
 
 /// The Go example manifest as shipped (`SQLD_URL: ""`, `SQLD_TOKEN` secret):
@@ -2153,7 +2141,7 @@ fn db_request(id: &str) -> SerializedRequest {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires real sqld 0.24.32 (EDGER_SQLD_BIN) and the approved Go artifact (EDGER_GO_WASM_FIXTURE)"]
+#[ignore = "requires real sqld 0.24.32 (EDGER_SQLD_BIN) and the built Go artifact (EDGER_GO_WASM_FIXTURE)"]
 async fn real_go_wasm_reaches_its_database_through_the_wrapper() {
     let wasm = go_fixture();
     let dir = tempfile::tempdir().unwrap();
