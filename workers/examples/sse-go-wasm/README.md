@@ -34,16 +34,17 @@ configured (`planning/edger/docs/wasm-abi.md`, "Import HTTP").
 
 ```sh
 GOOS=wasip1 GOARCH=wasm GOTOOLCHAIN=local GOWORK=off GOPROXY=off \
-  go build -trimpath -buildmode=c-shared -ldflags='-s -w' -o index.wasm .
+  go build -trimpath -buildvcs=false -buildmode=c-shared -ldflags='-s -w' -o index.wasm .
 ```
 
 `index.wasm` is not committed. The binary proof is
-`crates/edger-orchestrator/tests/sse_binary_e2e.rs` (`#[ignore]`, WSL Linux):
+`crates/edger-orchestrator/tests/sse_binary_e2e.rs` (`#[ignore]`, Linux only):
 `EDGER_GO_WASM_SSE_FIXTURE` names the built module and `EDGER_DENO_BIN` the
 Deno used by the Deno variant (`../sse-deno`). The test also requires a
 `<module>.provenance` file next to the module (SHA-256 of `abi.go`, `main.go`,
-`go.mod` and the module, plus a `build:` line equal to the constant in the test,
-which builds with `-o sse-go-wasm.wasm`); nothing in this directory writes it.
+`go.mod` and the module, plus the build command);
+`scripts/build-wasm-fixtures.sh <dir>` writes both and `scripts/real-tests.sh
+wasm` runs the tests.
 The manifest sets a worker `ttl` because a `kind: wasm` worker without one
 recompiles its module on every request (`planning/edger/docs/wasm-abi.md`).
 Host-side behavior and limits: `planning/edger/docs/sse.md`.

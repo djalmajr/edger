@@ -970,6 +970,10 @@ async fn scenario(ctx: Ctx) {
         let mut req = ctx
             .client
             .get(format!("{}/dump", ctx.user_base))
+            // sqld writes the hex of a BLOB in tiny pieces and HTTP/1.1 frames
+            // each one as a chunk of its own; HTTP/1.0 ends the body at the EOF
+            // (EDG-87, the same choice as `SqldBackupStore::create_for_quota`).
+            .version(reqwest::Version::HTTP_10)
             .header("x-namespace-bin", no_pad(ns));
         if let Some(token) = token {
             req = req.header("authorization", format!("Bearer {token}"));
@@ -1001,6 +1005,11 @@ async fn scenario(ctx: Ctx) {
     let bytes = read_capped(resp, DUMP_CAP).await.expect("bounded dump");
     eprintln!("quota-evidence: dump bytes={}", bytes.len());
     let text = String::from_utf8(bytes).expect("dump is UTF-8 SQL text");
+    // Without chunks, an EOF alone does not prove that the dump is whole.
+    assert!(
+        text.trim_end().ends_with("COMMIT;"),
+        "the dump ends before its COMMIT"
+    );
     let restore_path = dir.path().join("restored.db");
     let restored = rusqlite::Connection::open(&restore_path).expect("isolated sqlite");
     restored

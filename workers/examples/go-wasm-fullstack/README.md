@@ -45,7 +45,7 @@ POSIX:
 mkdir -p ../go-wasm-fullstack/backend
 cd ../go-wasm-http
 GOOS=wasip1 GOARCH=wasm GOTOOLCHAIN=local GOWORK=off GOPROXY=off \
-  go build -trimpath -buildmode=c-shared -ldflags='-s -w' \
+  go build -trimpath -buildvcs=false -buildmode=c-shared -ldflags='-s -w' \
   -o ../go-wasm-fullstack/backend/index.wasm .
 ```
 
@@ -56,13 +56,9 @@ New-Item -ItemType Directory -Force ..\go-wasm-fullstack\backend | Out-Null
 Set-Location ..\go-wasm-http
 $env:GOOS='wasip1'; $env:GOARCH='wasm'; $env:GOTOOLCHAIN='local'
 $env:GOWORK='off'; $env:GOPROXY='off'
-go build -trimpath -buildmode=c-shared -ldflags='-s -w' -o ..\go-wasm-fullstack\backend\index.wasm .
+go build -trimpath -buildvcs=false -buildmode=c-shared -ldflags='-s -w' -o ..\go-wasm-fullstack\backend\index.wasm .
 Remove-Item Env:GOOS, Env:GOARCH, Env:GOTOOLCHAIN, Env:GOWORK, Env:GOPROXY
 ```
-
-The reviewed Go 1.27.3 artifact of this source has SHA-256
-`8062d9cbed8f48dd8f167d7805b2f83e30e401c0d3a072c9d82dc5f810f535b0`. A fresh
-build is a new build: compare its hash before treating it as that artifact.
 
 ## 2. Build the SPA
 
@@ -95,13 +91,9 @@ The ZIP root holds exactly `manifest.yaml`, `dist/` and `backend/`:
 Check the listing before use: entries must be `manifest.yaml`, `dist/...` and
 `backend/index.wasm` with `/` separators and nothing else.
 
-A fresh build of the same sources with the same Vite and Go toolchains can
-still produce a ZIP with a different container hash (timestamps, entry order
-and compression are not part of the content), and a Vite or Go rebuild is not
-guaranteed to be byte-identical to the reviewed files. The opt-in check below
-therefore pins the CONTENT of the four files, not the ZIP bytes. A legitimate
-change to any of them needs a rebuild, a review and an update of the pins in
-the test. Reproducing the package never requires installing new dependencies.
+`scripts/build-wasm-fixtures.sh <dir>` does the three steps for the tests, with
+the Vite 8.1.4 of the `workers/` lockfile, and writes `go-wasm-fullstack.zip`
+with a `.provenance` record next to it.
 
 ## Manifest notes
 
@@ -129,25 +121,24 @@ the test. Reproducing the package never requires installing new dependencies.
   this package.
 - No SSR: the adapter serves static assets and the WASM API only.
 
-## Real check through the `edger` binary (opt-in)
+## Real check through the `edger` binary
 
 `crates/edger-orchestrator/tests/wasm_fullstack_binary.rs` has the
 `#[ignore]` test `real_go_vite_fullstack_package_through_real_edger_binary`.
 It launches the real `edger` binary on a loopback port (Unix only), installs
-the ZIP of step 3 through the install API and calls it over TCP. It needs the
-absolute path of the ZIP. A missing, unreadable, oversized (over 32 MiB) or
-non-matching file is a panic, never a skip. The admission is by content: the
-archive must hold exactly `manifest.yaml`, `backend/index.wasm`,
-`dist/index.html` and `dist/assets/index-BAhFX9bS.js`, each once, with the
-pinned size and SHA-256 (the Go module is the reviewed artifact
-`8062d9cb...f535b0`), plus optionally the directory entries `backend/`,
-`dist/` and `dist/assets/`. Entry order, timestamps and compression may
-differ; extra, unknown, hostile-path, missing or changed entries are refused.
-This pins file content only; it does not prove that the HTML works in a
-browser.
+the package through the install API and calls it over TCP. A missing, unreadable,
+oversized (over 32 MiB) or non-matching file is a panic, never a skip. The
+`.provenance` record binds the ZIP to the sources of this directory, and the
+archive must hold exactly `manifest.yaml` (the one here), `backend/index.wasm`
+(the module of `EDGER_GO_WASM_FIXTURE`, which has a record of its own),
+`dist/index.html` and one `dist/assets/index-<hash>.js`, each once, plus
+optionally the directory entries `backend/`, `dist/` and `dist/assets/`. Extra,
+unknown, hostile-path, missing or changed entries are refused. It does not prove
+that the HTML works in a browser.
 
 ```sh
-EDGER_GO_WASM_FULLSTACK_ZIP=/abs/path/go-wasm-fullstack-1.0.0.zip \
+EDGER_GO_WASM_FIXTURE=/path/to/go-wasm-http.wasm \
+EDGER_GO_WASM_FULLSTACK_ZIP=/path/to/go-wasm-fullstack.zip \
   cargo test --locked -p edger-orchestrator --test wasm_fullstack_binary \
   real_go_vite -- --ignored --test-threads=1
 ```
@@ -162,5 +153,5 @@ route), the module script and `api/inspect` URLs resolved from it,
 `POST api/inspect/...` echoing method, URI, query, header and body, the JSON
 `404` for an unknown `/api/...` path, `/apix` as SPA, `/api/db` as `503`
 (missing configuration, not a database proof), the `.br`/`.gz` variants of the
-1600-byte asset, and that the module and manifest are not served as assets.
+asset, and that the module and manifest are not served as assets.
 It is a CLI and package check, not a browser test.

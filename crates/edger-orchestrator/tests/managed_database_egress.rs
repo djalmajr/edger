@@ -11,8 +11,8 @@
 //!   BEFORE any outbound connection (a TCP spy on the origin sees nothing),
 //!   a sink with another identity serves nothing.
 //! * `#[ignore]` real runtimes (they FAIL, never skip, when the runtime is
-//!   missing): SQLD 0.24.32 (`EDGER_SQLD_BIN`), the approved Go artifact
-//!   (`EDGER_GO_WASM_FIXTURE`, SHA 8062d9cb…), Deno (`EDGER_DENO_BIN`).
+//!   missing): SQLD 0.24.32 (`EDGER_SQLD_BIN`), the built Go artifact
+//!   (`EDGER_GO_WASM_FIXTURE`, checked by its provenance), Deno (`EDGER_DENO_BIN`).
 //!   The grant is NEVER built by the test: `Ready` comes only from
 //!   `SqldProvisionService::ensure` against the real SQLD, and the token is
 //!   minted/renewed by the service.
@@ -23,7 +23,7 @@
 //!
 //! ```text
 //! EDGER_SQLD_BIN=…/sqld-0.24.32/bin/sqld EDGER_DENO_BIN=…/deno-2.9.8/bin/deno \
-//! EDGER_GO_WASM_FIXTURE=…/go-ns-host-root-index.wasm \
+//! EDGER_GO_WASM_FIXTURE=…/go-wasm-http.wasm \
 //!   cargo test -p edger-orchestrator --test managed_database_egress -- --include-ignored
 //! ```
 
@@ -78,13 +78,15 @@ use tokio::sync::Notify;
 use tokio_rustls::TlsAcceptor;
 use zeroize::Zeroizing;
 
+#[path = "support/provenance.rs"]
+mod provenance;
+
 const ADMIN_KEY: &str = "canary-admin-managed-egress";
 const LEDGER_MASTER: [u8; 32] = [0x42; 32];
 const VAULT_MASTER: [u8; 32] = [0x24; 32];
 const QUOTA: u64 = MIN_QUOTA_BYTES;
 const BUDGET: u64 = 16 * MIN_QUOTA_BYTES;
 const RBAC: &str = "@t";
-const GO_FIXTURE_SHA: &str = "8062d9cbed8f48dd8f167d7805b2f83e30e401c0d3a072c9d82dc5f810f535b0";
 const SCENARIO: Duration = Duration::from_secs(240);
 
 // ───────────────────────── identities ─────────────────────────
@@ -950,24 +952,10 @@ async fn wasm_scenario(user_base: String, admin_base: String) {
     .await;
 }
 
-// ═════════════════════ real SQLD + the approved Go artifact ═════════════════════
+// ═════════════════════ real SQLD + the built Go artifact ═════════════════════
 
 fn go_fixture() -> PathBuf {
-    let raw = std::env::var("EDGER_GO_WASM_FIXTURE").unwrap_or_else(|_| {
-        panic!("EDGER_GO_WASM_FIXTURE must name the real Go build artifact; this test never skips")
-    });
-    let path = PathBuf::from(&raw);
-    let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("cannot read {raw}: {e}"));
-    assert_eq!(&bytes[..4], b"\0asm", "not a wasm binary");
-    let sha: String = {
-        use sha2::{Digest, Sha256};
-        Sha256::digest(&bytes)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect()
-    };
-    assert_eq!(sha, GO_FIXTURE_SHA, "the Go artifact identity is immutable");
-    path
+    provenance::GO_WASM_HTTP.required_module().0
 }
 
 fn go_ref(name: &str, namespace: &str, wasm: &Path, dir: &Path, sqld_url: &str) -> WorkerRef {
@@ -1020,7 +1008,7 @@ fn host_request(id: &str) -> SerializedRequest {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires real sqld 0.24.32 (EDGER_SQLD_BIN) and the approved Go artifact (EDGER_GO_WASM_FIXTURE)"]
+#[ignore = "requires real sqld 0.24.32 (EDGER_SQLD_BIN) and the built Go artifact (EDGER_GO_WASM_FIXTURE)"]
 async fn real_go_wasm_reaches_its_database_through_the_service_authority() {
     let wasm = go_fixture();
     let dir = tempfile::tempdir().unwrap();
@@ -1808,7 +1796,12 @@ async fn send_raw(
     }
     head.push_str("connection: close\r\n\r\n");
     stream.write_all(head.as_bytes()).await.unwrap();
-    stream.write_all(body).await.unwrap();
+    // A call refused by its head alone is answered and closed before the body
+    // arrives; the caller still reads and checks that answer.
+    match stream.write_all(body).await {
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {}
+        written => written.unwrap(),
+    }
 }
 
 /// Read the head and (for a content-length/chunked answer) the whole body.
@@ -3698,10 +3691,10 @@ async fn deno_coexist_scenario(user_base: String, admin_base: String) {
         // db ok; None -> db ok, general https denied.
         let events = wait_events(&store, "co-some", 4).await;
         let events_none = wait_events(&store, "co-none", 2).await;
-        let shape = |events: &[OperationalEvent]| -> Vec<(Option<String>, Option<String>)> {
+        let shape = |events: &[OperationalEvent]| -> Vec<_> {
             events
                 .iter()
-                .map(|e| (e.outcome.clone(), e.code.clone()))
+                .map(|e| (e.outcome.clone(), e.code.clone(), e.message.clone()))
                 .collect()
         };
         eprintln!("managed-evidence: co-some events {:?}", shape(&events));

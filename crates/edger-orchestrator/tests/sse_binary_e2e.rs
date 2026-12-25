@@ -34,6 +34,10 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+#[path = "support/provenance.rs"]
+mod provenance;
+use provenance::{sha256_hex, SSE_GO_WASM};
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Identity {
     start_ticks: String,
@@ -863,115 +867,10 @@ fn require_file(var: &str) -> PathBuf {
     path
 }
 
-/// The exact command that built the Go module (the Windows toolchain builds
-/// it, the test runs in WSL, so the link is a provenance manifest).
-const GO_BUILD_COMMAND: &str = "GOOS=wasip1 GOARCH=wasm GOTOOLCHAIN=local GOWORK=off GOPROXY=off go build -trimpath -buildmode=c-shared -ldflags='-s -w' -o sse-go-wasm.wasm .";
-
-/// The sources of the Go example that the provenance manifest covers.
-const GO_SOURCES: [&str; 3] = ["abi.go", "main.go", "go.mod"];
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
-}
-
-/// Reads `<module>.provenance` whole and checks it strictly. It holds exactly
-/// one `<64 lowercase hex>  <name>` record for each of `abi.go`, `main.go`,
-/// `go.mod` and the module file name (a bare name, no path), exactly one
-/// `build: <command>` line equal to `GO_BUILD_COMMAND`, and nothing else: no
-/// blank line, no duplicate, no unexpected name, no extra content. Only the
-/// terminator of the last line is accepted. Every hash is recomputed over the
-/// example sources and the module; the module bytes returned are the very
-/// bytes that were hashed.
-fn verified_go_module(module: &Path, example_dir: &Path) -> Result<Vec<u8>, String> {
-    let manifest_path = PathBuf::from(format!("{}.provenance", module.display()));
-    let text = fs::read_to_string(&manifest_path).map_err(|error| {
-        format!(
-            "provenance manifest {} is missing or unreadable: {error}",
-            manifest_path.display()
-        )
-    })?;
-    let wasm = fs::read(module).map_err(|error| format!("cannot read the Go module: {error}"))?;
-    let module_name = module
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .ok_or("the Go module path has no file name")?;
-    let mut expected: Vec<(String, String)> = Vec::new();
-    for name in GO_SOURCES {
-        let bytes = fs::read(example_dir.join(name))
-            .map_err(|error| format!("cannot read the example source {name}: {error}"))?;
-        expected.push((name.to_owned(), sha256_hex(&bytes)));
-    }
-    expected.push((module_name, sha256_hex(&wasm)));
-
-    // One terminator at the end of the last line is fine; anything else that
-    // makes an empty line (a blank line, a second terminator) is refused.
-    let body = text.strip_suffix('\n').unwrap_or(&text);
-    let mut build: Option<&str> = None;
-    let mut hashes: std::collections::BTreeMap<&str, &str> = std::collections::BTreeMap::new();
-    for (index, line) in body.split('\n').enumerate() {
-        let number = index + 1;
-        if line.is_empty() {
-            return Err(format!("provenance line {number} is blank"));
-        }
-        if let Some(command) = line.strip_prefix("build: ") {
-            if build.replace(command).is_some() {
-                return Err("provenance has two build lines".into());
-            }
-            continue;
-        }
-        let malformed = || {
-            format!("provenance line {number} is not `<64 lowercase hex>  <name>` or `build: <command>`")
-        };
-        let (hash, rest) = line.split_at_checked(64).ok_or_else(malformed)?;
-        let name = rest.strip_prefix("  ").ok_or_else(malformed)?;
-        if !hash
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-            || name.is_empty()
-            || name.contains(char::is_whitespace)
-        {
-            return Err(malformed());
-        }
-        if name.contains('/') || name.contains('\\') {
-            return Err(format!("provenance name {name} has a path"));
-        }
-        if !expected.iter().any(|(known, _)| known == name) {
-            return Err(format!("provenance has an unexpected name {name}"));
-        }
-        if hashes.insert(name, hash).is_some() {
-            return Err(format!("provenance has two lines for {name}"));
-        }
-    }
-    let build = build.ok_or("provenance has no `build:` line")?;
-    if build != GO_BUILD_COMMAND {
-        return Err(format!(
-            "provenance build line differs from the expected command: {build}"
-        ));
-    }
-    for (name, actual) in &expected {
-        match hashes.get(name.as_str()) {
-            None => return Err(format!("provenance has no line for {name}")),
-            Some(recorded) if recorded != actual => {
-                return Err(format!(
-                    "{name} differs from the provenance (it changed since the build): recorded {recorded}, found {actual}"
-                ))
-            }
-            Some(_) => {}
-        }
-    }
-    Ok(wasm)
-}
-
 /// The Go module named by `EDGER_GO_WASM_SSE_FIXTURE`, bound to the example
-/// sources of this worktree by its provenance manifest.
+/// sources of this checkout by its provenance manifest.
 fn go_module() -> Vec<u8> {
-    let module = require_file("EDGER_GO_WASM_SSE_FIXTURE");
-    verified_go_module(&module, &Backend::Go.example_dir())
-        .unwrap_or_else(|error| panic!("the Go module is not bound to the sources: {error}"))
+    SSE_GO_WASM.required_module().1
 }
 
 fn free_port() -> u16 {
@@ -3140,18 +3039,18 @@ fn the_real_runtime_tests_are_all_ignored_and_the_suite_names_what_they_need() {
 fn provenance_fixture(root: &Path) -> (PathBuf, PathBuf) {
     let example = root.join("example");
     fs::create_dir_all(&example).unwrap();
-    for name in GO_SOURCES {
+    for name in SSE_GO_WASM.sources {
         fs::write(example.join(name), format!("source of {name}")).unwrap();
     }
     let module = root.join("module.wasm");
     fs::write(&module, b"\0asm fake module").unwrap();
-    write_provenance(&example, &module, GO_BUILD_COMMAND);
+    write_provenance(&example, &module, SSE_GO_WASM.build);
     (example, module)
 }
 
 fn write_provenance(example: &Path, module: &Path, build: &str) {
     let mut text = String::new();
-    for name in GO_SOURCES {
+    for name in SSE_GO_WASM.sources {
         let bytes = fs::read(example.join(name)).unwrap();
         text.push_str(&format!("{}  {name}\n", sha256_hex(&bytes)));
     }
@@ -3164,7 +3063,7 @@ fn write_provenance(example: &Path, module: &Path, build: &str) {
 
 /// The lines of a freshly written, valid manifest.
 fn valid_provenance_lines(example: &Path, module: &Path) -> Vec<String> {
-    write_provenance(example, module, GO_BUILD_COMMAND);
+    write_provenance(example, module, SSE_GO_WASM.build);
     let text = fs::read_to_string(format!("{}.provenance", module.display())).unwrap();
     text.strip_suffix('\n')
         .expect("the generated manifest ends with one terminator")
@@ -3188,41 +3087,41 @@ fn the_provenance_binds_the_module_to_the_sources_and_the_build_command() {
     // Control: an intact manifest passes and yields the hashed module bytes,
     // with or without the terminator of its last line.
     assert_eq!(
-        verified_go_module(&module, &example).unwrap(),
+        SSE_GO_WASM.verify(&module, &example).unwrap(),
         b"\0asm fake module"
     );
     let valid = valid_provenance_lines(&example, &module);
     assert_eq!(valid.len(), 5, "three sources, the module, the build line");
     store_provenance(&module, &valid, "");
-    assert!(verified_go_module(&module, &example).is_ok());
+    assert!(SSE_GO_WASM.verify(&module, &example).is_ok());
 
     // A changed source is refused, each of the three.
-    for name in GO_SOURCES {
+    for name in SSE_GO_WASM.sources {
         let path = example.join(name);
         let original = fs::read(&path).unwrap();
         fs::write(&path, b"a regression").unwrap();
-        let error = verified_go_module(&module, &example).unwrap_err();
+        let error = SSE_GO_WASM.verify(&module, &example).unwrap_err();
         assert!(
-            error.contains(name) && error.contains("differs"),
+            error.contains(&format!("provenance for {name} diverges")),
             "{name}: {error}"
         );
         fs::write(&path, original).unwrap();
-        assert!(verified_go_module(&module, &example).is_ok());
+        assert!(SSE_GO_WASM.verify(&module, &example).is_ok());
     }
 
     // A changed module is refused.
     fs::write(&module, b"another module").unwrap();
-    let error = verified_go_module(&module, &example).unwrap_err();
+    let error = SSE_GO_WASM.verify(&module, &example).unwrap_err();
     assert!(
-        error.contains("module.wasm") && error.contains("differs"),
+        error.contains("provenance for module.wasm diverges"),
         "{error}"
     );
     fs::write(&module, b"\0asm fake module").unwrap();
 
     // A changed build line is refused (a valid manifest, only the command).
     write_provenance(&example, &module, "go build -o module.wasm .");
-    let error = verified_go_module(&module, &example).unwrap_err();
-    assert!(error.contains("build line differs"), "{error}");
+    let error = SSE_GO_WASM.verify(&module, &example).unwrap_err();
+    assert!(error.contains("build command diverges"), "{error}");
 
     // Each omission starts from a valid manifest and removes exactly one
     // record; the diagnostic names it.
@@ -3232,16 +3131,16 @@ fn the_provenance_binds_the_module_to_the_sources_and_the_build_command() {
         lines.retain(|line| !line.ends_with(&format!("  {name}")));
         assert_eq!(lines.len(), before - 1, "exactly one record for {name}");
         store_provenance(&module, &lines, "\n");
-        let error = verified_go_module(&module, &example).unwrap_err();
-        assert_eq!(error, format!("provenance has no line for {name}"));
+        let error = SSE_GO_WASM.verify(&module, &example).unwrap_err();
+        assert_eq!(error, format!("provenance manifest has no line for {name}"));
     }
     let mut lines = valid_provenance_lines(&example, &module);
     lines.retain(|line| !line.starts_with("build: "));
     assert_eq!(lines.len(), 4);
     store_provenance(&module, &lines, "\n");
     assert_eq!(
-        verified_go_module(&module, &example).unwrap_err(),
-        "provenance has no `build:` line"
+        SSE_GO_WASM.verify(&module, &example).unwrap_err(),
+        "provenance manifest has no `build:` line"
     );
 
     // Independent hostile shapes, each from a valid manifest. Index 1 is
@@ -3253,34 +3152,42 @@ fn the_provenance_binds_the_module_to_the_sources_and_the_build_command() {
     cases.push((
         "main.go repeated with a conflicting hash",
         lines,
-        "two lines for main.go",
+        "duplicate record for main.go (line 6)",
     ));
     let mut lines = valid_provenance_lines(&example, &module);
     lines.push(lines[3].clone());
-    cases.push((".wasm repeated", lines, "two lines for module.wasm"));
+    cases.push((
+        ".wasm repeated",
+        lines,
+        "duplicate record for module.wasm (line 6)",
+    ));
     let mut lines = valid_provenance_lines(&example, &module);
     lines.push(format!("{}  sub/extra.go", hash_of(&lines[0])));
     cases.push((
         "extra record with a path",
         lines,
-        "name sub/extra.go has a path",
+        "line 6 names `sub/extra.go` with a path",
     ));
     let mut lines = valid_provenance_lines(&example, &module);
     lines.push(format!("{}  ../main.go", hash_of(&lines[1])));
     cases.push((
         "record with a parent path",
         lines,
-        "name ../main.go has a path",
+        "line 6 names `../main.go` with a path",
     ));
     let mut lines = valid_provenance_lines(&example, &module);
     lines.push(format!("{}  other.go", hash_of(&lines[0])));
-    cases.push(("unexpected bare name", lines, "unexpected name other.go"));
+    cases.push((
+        "unexpected bare name",
+        lines,
+        "line 6 names unexpected `other.go`",
+    ));
     let mut lines = valid_provenance_lines(&example, &module);
     lines.push("trailing garbage".to_owned());
     cases.push(("stray trailing line", lines, "line 6 is not"));
     let mut lines = valid_provenance_lines(&example, &module);
     lines.push(lines[4].clone());
-    cases.push(("build repeated", lines, "two build lines"));
+    cases.push(("build repeated", lines, "duplicate `build:` line (line 6)"));
     let mut lines = valid_provenance_lines(&example, &module);
     lines.insert(2, String::new());
     cases.push(("blank line in the middle", lines, "line 3 is blank"));
@@ -3301,10 +3208,14 @@ fn the_provenance_binds_the_module_to_the_sources_and_the_build_command() {
     cases.push(("uppercase hex", lines, "line 1 is not"));
     let mut lines = valid_provenance_lines(&example, &module);
     lines[1].push_str("  trailing");
-    cases.push(("extra content after the name", lines, "line 2 is not"));
+    cases.push((
+        "extra content after the name",
+        lines,
+        "line 2 names unexpected `main.go  trailing`",
+    ));
     for (label, lines, want) in &cases {
         store_provenance(&module, lines, "\n");
-        let error = verified_go_module(&module, &example).expect_err(label);
+        let error = SSE_GO_WASM.verify(&module, &example).expect_err(label);
         assert!(
             error.contains(want),
             "{label}: wanted `{want}`, got `{error}`"
@@ -3314,23 +3225,23 @@ fn the_provenance_binds_the_module_to_the_sources_and_the_build_command() {
     let valid = valid_provenance_lines(&example, &module);
     store_provenance(&module, &valid, "\n\n");
     assert_eq!(
-        verified_go_module(&module, &example).unwrap_err(),
-        "provenance line 6 is blank"
+        SSE_GO_WASM.verify(&module, &example).unwrap_err(),
+        "provenance manifest line 6 is blank"
     );
     store_provenance(&module, &valid, "\n");
     let crlf = fs::read_to_string(format!("{}.provenance", module.display()))
         .unwrap()
         .replace('\n', "\r\n");
     fs::write(format!("{}.provenance", module.display()), crlf).unwrap();
-    assert!(verified_go_module(&module, &example).is_err());
+    assert!(SSE_GO_WASM.verify(&module, &example).is_err());
     // Control: the valid manifest is accepted again after all of this.
     store_provenance(&module, &valid, "\n");
-    assert!(verified_go_module(&module, &example).is_ok());
+    assert!(SSE_GO_WASM.verify(&module, &example).is_ok());
 
     // A missing manifest is refused.
     fs::remove_file(format!("{}.provenance", module.display())).unwrap();
-    let error = verified_go_module(&module, &example).unwrap_err();
-    assert!(error.contains("missing or unreadable"), "{error}");
+    let error = SSE_GO_WASM.verify(&module, &example).unwrap_err();
+    assert!(error.contains("is unreadable"), "{error}");
 }
 
 /// A one-shot fake SSE server: sends the response head, then runs `script`.

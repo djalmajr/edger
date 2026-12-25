@@ -11,6 +11,10 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+#[path = "support/provenance.rs"]
+mod provenance;
+use provenance::{sha256_hex, GO_WASM_CRUD, GO_WASM_HTTP};
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Identity {
     start_ticks: String,
@@ -938,157 +942,12 @@ fn require_file(var: &str) -> PathBuf {
     path
 }
 
-/// Sources of the Go CRUD fixture whose hashes the provenance manifest must
-/// carry (the module is built from exactly these three files).
-const CRUD_FIXTURE_SOURCES: [&str; 3] = ["abi.go", "main.go", "go.mod"];
-
-/// The one build command the manifest may declare: the command documented in
-/// the header of `tests/fixtures/go-wasm-crud/main.go`.
-const CRUD_FIXTURE_BUILD: &str = "GOOS=wasip1 GOARCH=wasm GOTOOLCHAIN=local GOWORK=off GOPROXY=off go build -trimpath -buildmode=c-shared -ldflags='-s -w' -o go-wasm-crud.wasm .";
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
-}
-
-/// Parsed `<module>.provenance`: every record at most once, nothing else.
-struct CrudProvenance {
-    build: Option<String>,
-    hashes: Vec<(String, String)>,
-}
-
-/// Strict parser for the provenance manifest. Besides the records only the
-/// terminator of the last line is accepted: a blank line anywhere, a line that
-/// is neither `<64 lowercase hex>  <name>` nor `build: <command>`, a name with
-/// a path, a name outside `allowed`, a repeated name and a repeated `build:`
-/// line are all errors.
-fn parse_crud_provenance(text: &str, allowed: &[&str]) -> Result<CrudProvenance, String> {
-    let body = text.strip_suffix('\n').unwrap_or(text);
-    let mut parsed = CrudProvenance {
-        build: None,
-        hashes: Vec::new(),
-    };
-    if body.is_empty() {
-        return Ok(parsed);
-    }
-    for (index, line) in body.split('\n').enumerate() {
-        let number = index + 1;
-        if line.is_empty() {
-            return Err(format!("provenance manifest line {number} is blank"));
-        }
-        if let Some(command) = line.strip_prefix("build: ") {
-            if parsed.build.replace(command.to_owned()).is_some() {
-                return Err(format!(
-                    "provenance manifest has a duplicate `build:` line (line {number})"
-                ));
-            }
-            continue;
-        }
-        let record = line
-            .get(..64)
-            .zip(line.get(64..66))
-            .zip(line.get(66..))
-            .filter(|((hash, separator), name)| {
-                hash.bytes()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-                    && *separator == "  "
-                    && !name.is_empty()
-            });
-        let Some(((hash, _), name)) = record else {
-            return Err(format!(
-                "provenance manifest line {number} is not `<64 hex>  <name>` or `build: <command>`: `{line}`"
-            ));
-        };
-        if name.contains('/') || name.contains('\\') {
-            return Err(format!(
-                "provenance manifest line {number} names `{name}` with a path"
-            ));
-        }
-        if !allowed.contains(&name) {
-            return Err(format!(
-                "provenance manifest line {number} names unexpected `{name}`"
-            ));
-        }
-        if parsed.hashes.iter().any(|(known, _)| known == name) {
-            return Err(format!(
-                "provenance manifest has a duplicate record for {name} (line {number})"
-            ));
-        }
-        parsed.hashes.push((name.to_owned(), hash.to_owned()));
-    }
-    Ok(parsed)
-}
-
-/// Binds a supplied Go module to the sources in the worktree: the manifest
-/// `<module>.provenance` has exactly one `sha256sum` line per fixture source
-/// and one for the module itself, plus exactly one `build: <command>` line
-/// equal to `CRUD_FIXTURE_BUILD`, and nothing else (see
-/// `parse_crud_provenance`). Every hash is recomputed here; a missing
-/// manifest, a missing, repeated, unexpected or divergent record, or another
-/// build command is an error. On success it returns the module bytes it
-/// hashed, so the caller runs what was checked.
-fn verify_crud_fixture_provenance(
-    module: &std::path::Path,
-    sources: &std::path::Path,
-) -> Result<Vec<u8>, String> {
-    let mut manifest_name = module.as_os_str().to_owned();
-    manifest_name.push(".provenance");
-    let manifest_path = PathBuf::from(manifest_name);
-    let manifest = fs::read_to_string(&manifest_path).map_err(|error| {
-        format!(
-            "provenance manifest {} is unreadable: {error}",
-            manifest_path.display()
-        )
-    })?;
-    let module_name = module
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| format!("{} has no usable file name", module.display()))?;
-    let mut allowed: Vec<&str> = CRUD_FIXTURE_SOURCES.to_vec();
-    allowed.push(module_name);
-    let parsed = parse_crud_provenance(&manifest, &allowed)?;
-    let mut expected: Vec<(String, String)> = Vec::new();
-    for name in CRUD_FIXTURE_SOURCES {
-        let bytes = fs::read(sources.join(name))
-            .map_err(|error| format!("fixture source {name} is unreadable: {error}"))?;
-        expected.push((name.to_owned(), sha256_hex(&bytes)));
-    }
-    let bytes = fs::read(module)
-        .map_err(|error| format!("module {} is unreadable: {error}", module.display()))?;
-    expected.push((module_name.to_owned(), sha256_hex(&bytes)));
-    for (name, digest) in &expected {
-        match parsed.hashes.iter().find(|(known, _)| known == name) {
-            None => return Err(format!("provenance manifest has no line for {name}")),
-            Some((_, recorded)) if recorded != digest => {
-                return Err(format!(
-                    "provenance for {name} diverges: manifest has {recorded}, the file hashes to {digest}"
-                ));
-            }
-            Some(_) => {}
-        }
-    }
-    match parsed.build.as_deref() {
-        None => Err("provenance manifest has no `build:` line".to_owned()),
-        Some(CRUD_FIXTURE_BUILD) => Ok(bytes),
-        Some(other) => Err(format!(
-            "provenance build command diverges: manifest has `{other}`, the test expects `{CRUD_FIXTURE_BUILD}`"
-        )),
-    }
-}
-
-fn crud_fixture_sources() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/go-wasm-crud")
-}
-
 #[test]
 fn the_crud_fixture_provenance_binds_the_module_to_the_sources() {
     let dir = tempfile::tempdir().unwrap();
     let sources = dir.path().join("sources");
     fs::create_dir(&sources).unwrap();
-    for name in CRUD_FIXTURE_SOURCES {
+    for name in GO_WASM_CRUD.sources {
         fs::write(sources.join(name), format!("content of {name}\n")).unwrap();
     }
     let module = dir.path().join("go-wasm-crud.wasm");
@@ -1098,7 +957,7 @@ fn the_crud_fixture_provenance_binds_the_module_to_the_sources() {
     // the build line.
     let valid_lines = |build: &str| -> Vec<String> {
         let mut lines = Vec::new();
-        for name in CRUD_FIXTURE_SOURCES {
+        for name in GO_WASM_CRUD.sources {
             let bytes = fs::read(sources.join(name)).unwrap();
             lines.push(format!("{}  {name}", sha256_hex(&bytes)));
         }
@@ -1113,43 +972,44 @@ fn the_crud_fixture_provenance_binds_the_module_to_the_sources() {
     // Writes the given text as the manifest and returns the refusal.
     let refusal = |text: String| -> String {
         fs::write(&manifest, text).unwrap();
-        verify_crud_fixture_provenance(&module, &sources).unwrap_err()
+        GO_WASM_CRUD.verify(&module, &sources).unwrap_err()
     };
     let stray_hash = "0".repeat(64);
 
     assert!(
-        verify_crud_fixture_provenance(&module, &sources)
+        GO_WASM_CRUD
+            .verify(&module, &sources)
             .unwrap_err()
             .contains("is unreadable"),
         "a missing manifest must be refused"
     );
 
-    write_manifest(CRUD_FIXTURE_BUILD);
-    assert!(verify_crud_fixture_provenance(&module, &sources).is_ok());
+    write_manifest(GO_WASM_CRUD.build);
+    assert!(GO_WASM_CRUD.verify(&module, &sources).is_ok());
 
-    for name in CRUD_FIXTURE_SOURCES {
+    for name in GO_WASM_CRUD.sources {
         let original = fs::read(sources.join(name)).unwrap();
         fs::write(sources.join(name), b"changed source\n").unwrap();
-        let error = verify_crud_fixture_provenance(&module, &sources).unwrap_err();
+        let error = GO_WASM_CRUD.verify(&module, &sources).unwrap_err();
         assert!(
             error.contains(&format!("provenance for {name} diverges")),
             "a changed {name} must be refused: {error}"
         );
         fs::write(sources.join(name), original).unwrap();
-        assert!(verify_crud_fixture_provenance(&module, &sources).is_ok());
+        assert!(GO_WASM_CRUD.verify(&module, &sources).is_ok());
     }
 
     fs::write(&module, b"\0asm another module").unwrap();
-    let error = verify_crud_fixture_provenance(&module, &sources).unwrap_err();
+    let error = GO_WASM_CRUD.verify(&module, &sources).unwrap_err();
     assert!(
         error.contains("provenance for go-wasm-crud.wasm diverges"),
         "a changed module must be refused: {error}"
     );
     fs::write(&module, b"\0asm module bytes").unwrap();
-    assert!(verify_crud_fixture_provenance(&module, &sources).is_ok());
+    assert!(GO_WASM_CRUD.verify(&module, &sources).is_ok());
 
     write_manifest("go build -o go-wasm-crud.wasm .");
-    let error = verify_crud_fixture_provenance(&module, &sources).unwrap_err();
+    let error = GO_WASM_CRUD.verify(&module, &sources).unwrap_err();
     assert!(
         error.contains("build command diverges"),
         "another build command must be refused: {error}"
@@ -1158,7 +1018,7 @@ fn the_crud_fixture_provenance_binds_the_module_to_the_sources() {
     // Each omission starts from a valid manifest and removes exactly one record.
     let names = ["abi.go", "main.go", "go.mod", "go-wasm-crud.wasm"];
     for (index, name) in names.iter().enumerate() {
-        let mut lines = valid_lines(CRUD_FIXTURE_BUILD);
+        let mut lines = valid_lines(GO_WASM_CRUD.build);
         lines.remove(index);
         assert_eq!(
             refusal(lines.join("\n") + "\n"),
@@ -1166,7 +1026,7 @@ fn the_crud_fixture_provenance_binds_the_module_to_the_sources() {
             "a manifest without the {name} record"
         );
     }
-    let mut lines = valid_lines(CRUD_FIXTURE_BUILD);
+    let mut lines = valid_lines(GO_WASM_CRUD.build);
     lines.remove(4);
     assert_eq!(
         refusal(lines.join("\n") + "\n"),
@@ -1178,29 +1038,29 @@ fn the_crud_fixture_provenance_binds_the_module_to_the_sources() {
     );
 
     // Repeated records are refused, whatever the second hash says.
-    let mut lines = valid_lines(CRUD_FIXTURE_BUILD);
+    let mut lines = valid_lines(GO_WASM_CRUD.build);
     lines.push(format!("{stray_hash}  main.go"));
     let error = refusal(lines.join("\n") + "\n");
     assert!(
         error.contains("duplicate record for main.go (line 6)"),
         "main.go repeated with a conflicting hash: {error}"
     );
-    let mut lines = valid_lines(CRUD_FIXTURE_BUILD);
+    let mut lines = valid_lines(GO_WASM_CRUD.build);
     lines.push(lines[1].clone());
     let error = refusal(lines.join("\n") + "\n");
     assert!(
         error.contains("duplicate record for main.go (line 6)"),
         "main.go repeated with the same hash: {error}"
     );
-    let mut lines = valid_lines(CRUD_FIXTURE_BUILD);
+    let mut lines = valid_lines(GO_WASM_CRUD.build);
     lines.push(lines[3].clone());
     let error = refusal(lines.join("\n") + "\n");
     assert!(
         error.contains("duplicate record for go-wasm-crud.wasm (line 6)"),
         "the module repeated: {error}"
     );
-    let mut lines = valid_lines(CRUD_FIXTURE_BUILD);
-    lines.push(format!("build: {CRUD_FIXTURE_BUILD}"));
+    let mut lines = valid_lines(GO_WASM_CRUD.build);
+    lines.push(format!("build: {}", GO_WASM_CRUD.build));
     let error = refusal(lines.join("\n") + "\n");
     assert!(
         error.contains("duplicate `build:` line (line 6)"),
@@ -1209,7 +1069,7 @@ fn the_crud_fixture_provenance_binds_the_module_to_the_sources() {
 
     // Names the manifest may not carry.
     for stray in ["sub/main.go", "/abs/main.go", "../main.go", "sub\\main.go"] {
-        let mut lines = valid_lines(CRUD_FIXTURE_BUILD);
+        let mut lines = valid_lines(GO_WASM_CRUD.build);
         lines.push(format!("{stray_hash}  {stray}"));
         let error = refusal(lines.join("\n") + "\n");
         assert!(
@@ -1217,7 +1077,7 @@ fn the_crud_fixture_provenance_binds_the_module_to_the_sources() {
             "an extra record named {stray}: {error}"
         );
     }
-    let mut lines = valid_lines(CRUD_FIXTURE_BUILD);
+    let mut lines = valid_lines(GO_WASM_CRUD.build);
     lines.push(format!("{stray_hash}  other.go"));
     let error = refusal(lines.join("\n") + "\n");
     assert!(
@@ -1226,66 +1086,63 @@ fn the_crud_fixture_provenance_binds_the_module_to_the_sources() {
     );
 
     // Anything else is content the parser must refuse.
-    let mut lines = valid_lines(CRUD_FIXTURE_BUILD);
+    let mut lines = valid_lines(GO_WASM_CRUD.build);
     lines.push("stray trailing text".to_owned());
     let error = refusal(lines.join("\n") + "\n");
     assert!(
         error.contains("line 6 is not `<64 hex>  <name>`"),
         "a stray line at the end: {error}"
     );
-    let mut lines = valid_lines(CRUD_FIXTURE_BUILD);
+    let mut lines = valid_lines(GO_WASM_CRUD.build);
     lines.insert(2, String::new());
     let error = refusal(lines.join("\n") + "\n");
     assert!(
         error.contains("line 3 is blank"),
         "a blank line in the middle: {error}"
     );
-    let error = refusal(valid_lines(CRUD_FIXTURE_BUILD).join("\n") + "\n\n");
+    let error = refusal(valid_lines(GO_WASM_CRUD.build).join("\n") + "\n\n");
     assert!(
         error.contains("line 6 is blank"),
         "a blank line after the terminator: {error}"
     );
-    let mut lines = valid_lines(CRUD_FIXTURE_BUILD);
+    let mut lines = valid_lines(GO_WASM_CRUD.build);
     lines[0] = lines[0].replacen("  ", " ", 1);
     let error = refusal(lines.join("\n") + "\n");
     assert!(
         error.contains("line 1 is not `<64 hex>  <name>`"),
         "a single-space separator: {error}"
     );
-    let mut lines = valid_lines(CRUD_FIXTURE_BUILD);
+    let mut lines = valid_lines(GO_WASM_CRUD.build);
     lines[0] = lines[0].to_uppercase();
     let error = refusal(lines.join("\n") + "\n");
     assert!(
         error.contains("line 1 is not `<64 hex>  <name>`"),
         "uppercase hex: {error}"
     );
-    let mut lines = valid_lines(CRUD_FIXTURE_BUILD);
+    let mut lines = valid_lines(GO_WASM_CRUD.build);
     lines[0].remove(0);
     let error = refusal(lines.join("\n") + "\n");
     assert!(
         error.contains("line 1 is not `<64 hex>  <name>`"),
         "a hash one digit short: {error}"
     );
-    let error = refusal(valid_lines(CRUD_FIXTURE_BUILD).join("\r\n") + "\r\n");
+    let error = refusal(valid_lines(GO_WASM_CRUD.build).join("\r\n") + "\r\n");
     assert!(
         error.contains("line 1 names unexpected `abi.go\r`"),
         "carriage returns: {error}"
     );
 
     // The terminator of the last line may be present or absent, nothing more.
-    fs::write(&manifest, valid_lines(CRUD_FIXTURE_BUILD).join("\n")).unwrap();
-    assert!(verify_crud_fixture_provenance(&module, &sources).is_ok());
-    write_manifest(CRUD_FIXTURE_BUILD);
-    assert!(verify_crud_fixture_provenance(&module, &sources).is_ok());
+    fs::write(&manifest, valid_lines(GO_WASM_CRUD.build).join("\n")).unwrap();
+    assert!(GO_WASM_CRUD.verify(&module, &sources).is_ok());
+    write_manifest(GO_WASM_CRUD.build);
+    assert!(GO_WASM_CRUD.verify(&module, &sources).is_ok());
 }
 
 #[test]
 #[ignore = "requires the test-only Go CRUD artifact (EDGER_GO_WASM_CRUD_FIXTURE) and its .provenance manifest"]
 fn the_supplied_crud_fixture_matches_its_provenance_manifest() {
-    let module = require_file("EDGER_GO_WASM_CRUD_FIXTURE");
-    if let Err(error) = verify_crud_fixture_provenance(&module, &crud_fixture_sources()) {
-        panic!("EDGER_GO_WASM_CRUD_FIXTURE is not built from the worktree sources: {error}");
-    }
+    GO_WASM_CRUD.required_module();
 }
 
 fn process_absent(pid: u32, start: &str, timeout: Duration) -> io::Result<()> {
@@ -2892,7 +2749,7 @@ fn deno_app_database_works_end_to_end_and_survives_recycle_and_restart() {
 #[test]
 #[ignore = "requires the real edger binary, SQLD 0.24.32 (EDGER_SQLD_BIN), the approved Go artifact (EDGER_GO_WASM_FIXTURE) and Deno (EDGER_DENO_BIN)"]
 fn go_wasm_app_database_works_end_to_end_and_survives_recycle_and_restart() {
-    let wasm = fs::read(require_file("EDGER_GO_WASM_FIXTURE")).unwrap();
+    let (_, wasm) = GO_WASM_HTTP.required_module();
     let manifest = |name: &str| {
         format!(
             "name: \"{name}\"\nversion: \"1.0.0\"\nkind: wasm\nentrypoint: index.wasm\nsecrets:\n  - SQLD_TOKEN\nenv:\n  SQLD_URL: \"\"\ntimeout: 30s\nmaxBodySize: 4mb\n"
@@ -3467,11 +3324,7 @@ fn go_crud_scenario(wasm: &[u8]) {
 #[test]
 #[ignore = "requires the real edger binary, SQLD 0.24.32 (EDGER_SQLD_BIN) and the test-only Go CRUD artifact (EDGER_GO_WASM_CRUD_FIXTURE)"]
 fn go_wasm_crud_fixture_writes_reads_and_stays_isolated_per_app() {
-    let module = require_file("EDGER_GO_WASM_CRUD_FIXTURE");
-    let wasm =
-        verify_crud_fixture_provenance(&module, &crud_fixture_sources()).unwrap_or_else(|error| {
-            panic!("EDGER_GO_WASM_CRUD_FIXTURE is not built from the worktree sources: {error}")
-        });
+    let (_, wasm) = GO_WASM_CRUD.required_module();
     go_crud_scenario(&wasm);
 }
 

@@ -22,8 +22,11 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use reqwest::header::{HeaderMap, ACCEPT_ENCODING, AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE};
 use reqwest::{Client, Method, StatusCode};
-use sha2::{Digest, Sha256};
 use url::Url;
+
+#[path = "support/provenance.rs"]
+mod provenance;
+use provenance::{sha256_hex as sha_hex, GO_WASM_FULLSTACK_ZIP, GO_WASM_HTTP};
 
 const APP: &str = "wasm-fullstack";
 const VHOST: &str = "fullstack.fixture.test";
@@ -36,10 +39,7 @@ const LOG_TAIL_BYTES: usize = 2048;
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "opt-in: real Go artifact, needs EDGER_GO_WASM_FIXTURE"]
 async fn ephemeral_wasm_reuses_compilation_across_requests() {
-    let fixture = std::env::var("EDGER_GO_WASM_FIXTURE").expect("real Go fixture required");
-    let wasm = fs::read(&fixture).expect("read immutable Go fixture");
-    assert_eq!(&wasm[..4], b"\0asm");
-    assert!(wasm.len() > 1_000_000);
+    let (_, wasm) = GO_WASM_HTTP.required_module();
     let manifest = b"name: wasm-ephemeral\nversion: \"1.0.0\"\nkind: wasm\nentrypoint: index.wasm\nttl: 0\ntimeout: 60s\nallowNet: []\negress:\n  enabled: true\n";
     let mut cursor = std::io::Cursor::new(Vec::new());
     {
@@ -791,37 +791,16 @@ async fn fullstack_wasm_runs_through_the_real_edger_binary_without_deno() {
 // EDG-53 12b: the real Vite + Go package through the real binary
 // ---------------------------------------------------------------------------
 
-const GO_ZIP_ENV: &str = "EDGER_GO_WASM_FULLSTACK_ZIP";
-/// SHA-256 of the approved Go artifact shipped as `backend/index.wasm`.
-const GO_WASM_SHA: &str = "8062d9cbed8f48dd8f167d7805b2f83e30e401c0d3a072c9d82dc5f810f535b0";
-/// Pinned CONTENT of the four package files (name, exact size, SHA-256). The
-/// authority is the content, not the ZIP container: a repack with other
-/// timestamps, order or compression is accepted, a changed byte is not. The
-/// 12a container SHA (4fb2997b...ff975) is evidence only, never required.
-const GO_PINS: [(&str, usize, &str); 4] = [
-    (
-        "manifest.yaml",
-        866,
-        "f021d35ab9019952aee5938ac91145a10565d6b7108bdfdc5f1937322f323cf9",
-    ),
-    ("backend/index.wasm", 11_676_592, GO_WASM_SHA),
-    (
-        "dist/index.html",
-        2196,
-        "421c33ec15e9ae289224e164e866b2880abc3c8e6a76815761f861e4a8773010",
-    ),
-    (
-        "dist/assets/index-BAhFX9bS.js",
-        1600,
-        "f0994a8da6efffbb2f61f3a4e5d286dd177df0834fb7f47b34f636233d858def",
-    ),
-];
 /// Optional structural directory entries; nothing else is allowed.
 const GO_DIRS: [&str; 3] = ["backend/", "dist/", "dist/assets/"];
 /// Upper bound for the ZIP file read from the environment path.
 const GO_ZIP_MAX_BYTES: u64 = 32 * 1024 * 1024;
 const GO_APP: &str = "go-wasm-fullstack";
-const GO_ASSET: &str = "assets/index-BAhFX9bS.js";
+/// The only asset of the SPA: Vite puts a content hash between these two.
+const GO_ASSET_PREFIX: &str = "dist/assets/index-";
+const GO_ASSET_SUFFIX: &str = ".js";
+/// Upper bound for each file of `dist`, whose bytes only the record of the ZIP pins.
+const GO_DIST_MAX_BYTES: u64 = 1024 * 1024;
 /// Reserved `.test` name added ONLY by the 2.0.0 test overlay; the original
 /// 1.0.0 ZIP declares no host.
 const GO_VHOST: &str = "fullstack-go.fixture.test";
@@ -832,24 +811,71 @@ const GO_QUERY_CANARY: &str = "go-canary-q-12b";
 
 type ZipEntries = Vec<(String, Option<Vec<u8>>)>;
 
-fn sha_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .fold(String::new(), |mut out, byte| {
-            let _ = write!(out, "{byte:02x}");
-            out
-        })
-}
-
-/// One pinned file: exact name, exact uncompressed size, SHA-256.
+/// One file the package must hold, once.
 struct Pin {
     name: String,
-    size: usize,
-    sha: String,
+    content: Content,
+}
+
+enum Content {
+    /// The bytes of a file that exists outside the ZIP.
+    Exact { size: u64, sha: String },
+    /// Built for the package, so there is nothing else to compare it with.
+    AtMost(u64),
+}
+
+impl Pin {
+    fn exact(name: &str, data: &[u8]) -> Self {
+        Self {
+            name: name.to_owned(),
+            content: Content::Exact {
+                size: data.len() as u64,
+                sha: sha_hex(data),
+            },
+        }
+    }
+}
+
+/// The name of the single asset, taken from the archive itself.
+fn go_asset_entry(bytes: &[u8]) -> Result<String, &'static str> {
+    let archive =
+        zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|_| "not a valid ZIP")?;
+    let mut found = None;
+    for name in archive.file_names() {
+        let name = name.map_err(|_| "ZIP entry name is not valid UTF-8")?;
+        let hash = name
+            .strip_prefix(GO_ASSET_PREFIX)
+            .and_then(|rest| rest.strip_suffix(GO_ASSET_SUFFIX));
+        let plain = |hash: &str| {
+            !hash.is_empty()
+                && hash
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
+        };
+        if hash.is_some_and(plain) && found.replace(name.into_owned()).is_some() {
+            return Err("more than one asset");
+        }
+    }
+    found.ok_or("the asset is missing")
+}
+
+/// The four files of the package: the manifest of this checkout, the verified Go
+/// module and what Vite made.
+fn go_pins(asset: &str, manifest: &[u8], wasm: &[u8]) -> Vec<Pin> {
+    let built = |name: &str| Pin {
+        name: name.to_owned(),
+        content: Content::AtMost(GO_DIST_MAX_BYTES),
+    };
+    vec![
+        Pin::exact("manifest.yaml", manifest),
+        Pin::exact("backend/index.wasm", wasm),
+        built("dist/index.html"),
+        built(asset),
+    ]
 }
 
 /// Validates the WHOLE archive before anything is used: only pinned files
-/// (each exactly once, exact size and SHA-256) plus optional pinned
+/// (each exactly once, with the pinned content) plus optional pinned
 /// directories; unknown, hostile, duplicate, missing or tampered entries and
 /// truncated archives are refused. Every error is static: it never echoes
 /// a path or bytes. Reads are bounded by the pinned size (+1 to detect growth).
@@ -891,19 +917,33 @@ fn parse_go_zip(bytes: &[u8], pins: &[Pin], dirs: &[&str]) -> Result<ZipEntries,
         if std::mem::replace(&mut seen_files[at], true) {
             return Err("duplicate file entry");
         }
-        let pin = &pins[at];
-        if file.size() != pin.size as u64 {
-            return Err("file size differs from the pin");
-        }
-        let mut data = Vec::with_capacity(pin.size);
-        Read::take(&mut file, pin.size as u64 + 1)
+        let limit = match &pins[at].content {
+            Content::Exact { size, .. } => {
+                if file.size() != *size {
+                    return Err("file size differs from the pin");
+                }
+                *size
+            }
+            Content::AtMost(limit) => *limit,
+        };
+        let mut data = Vec::new();
+        Read::take(&mut file, limit + 1)
             .read_to_end(&mut data)
             .map_err(|_| "unreadable ZIP entry data")?;
-        if data.len() != pin.size {
-            return Err("file size differs from the pin");
-        }
-        if sha_hex(&data) != pin.sha {
-            return Err("file content differs from the pin");
+        match &pins[at].content {
+            Content::Exact { size, sha } => {
+                if data.len() as u64 != *size {
+                    return Err("file size differs from the pin");
+                }
+                if sha_hex(&data) != *sha {
+                    return Err("file content differs from the pin");
+                }
+            }
+            Content::AtMost(limit) => {
+                if data.is_empty() || data.len() as u64 > *limit {
+                    return Err("file is empty or over its limit");
+                }
+            }
         }
         entries.push((name, Some(data)));
     }
@@ -913,37 +953,23 @@ fn parse_go_zip(bytes: &[u8], pins: &[Pin], dirs: &[&str]) -> Result<ZipEntries,
     Ok(entries)
 }
 
-/// The original package entries from the ZIP at `EDGER_GO_WASM_FULLSTACK_ZIP`
-/// (bounded read, content-pinned). A missing, unreadable, oversized or wrong
-/// ZIP is a static panic, never a skip.
-fn read_go_zip() -> ZipEntries {
-    let path = std::env::var(GO_ZIP_ENV)
-        .unwrap_or_else(|_| panic!("{GO_ZIP_ENV} is required (absolute path of the 12a ZIP)"));
-    let file =
-        fs::File::open(path).unwrap_or_else(|_| panic!("{GO_ZIP_ENV} is not a readable file"));
-    let length = file
-        .metadata()
-        .unwrap_or_else(|_| panic!("{GO_ZIP_ENV} is not a readable file"))
-        .len();
-    assert!(length <= GO_ZIP_MAX_BYTES, "{GO_ZIP_ENV} is too large");
-    let mut bytes = Vec::new();
-    Read::take(file, GO_ZIP_MAX_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .unwrap_or_else(|_| panic!("{GO_ZIP_ENV} is not a readable file"));
-    assert!(
-        bytes.len() as u64 <= GO_ZIP_MAX_BYTES,
-        "{GO_ZIP_ENV} is too large"
-    );
-    let pins: Vec<Pin> = GO_PINS
-        .iter()
-        .map(|(name, size, sha)| Pin {
-            name: (*name).to_string(),
-            size: *size,
-            sha: (*sha).to_string(),
+/// The package at `EDGER_GO_WASM_FULLSTACK_ZIP`: its record binds the ZIP to the
+/// SPA sources, and each file is then checked by content. Returns the entries,
+/// the name of the asset and the Go module. A missing, oversized or wrong ZIP is
+/// a panic, never a skip.
+fn read_go_zip() -> (ZipEntries, String, Vec<u8>) {
+    let (_, wasm) = GO_WASM_HTTP.required_module();
+    let (_, bytes) = GO_WASM_FULLSTACK_ZIP.required();
+    let var = GO_WASM_FULLSTACK_ZIP.var;
+    assert!(bytes.len() as u64 <= GO_ZIP_MAX_BYTES, "{var} is too large");
+    let manifest = fs::read(GO_WASM_FULLSTACK_ZIP.source_dir().join("manifest.yaml")).unwrap();
+    let (entries, asset) = go_asset_entry(&bytes)
+        .and_then(|asset| {
+            let pins = go_pins(&asset, &manifest, &wasm);
+            Ok((parse_go_zip(&bytes, &pins, &GO_DIRS)?, asset))
         })
-        .collect();
-    parse_go_zip(&bytes, &pins, &GO_DIRS)
-        .unwrap_or_else(|reason| panic!("{GO_ZIP_ENV} is not the approved package: {reason}"))
+        .unwrap_or_else(|reason| panic!("{var} is not the package of this checkout: {reason}"));
+    (entries, asset, wasm)
 }
 
 fn zip_of(entries: &ZipEntries) -> Vec<u8> {
@@ -1043,15 +1069,10 @@ struct Route {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "opt-in: real Go/Vite package, needs EDGER_GO_WASM_FULLSTACK_ZIP"]
 async fn real_go_vite_fullstack_package_through_real_edger_binary() {
-    let entries = read_go_zip();
-    let wasm = zip_file(&entries, "backend/index.wasm").to_vec();
-    assert_eq!(
-        sha_hex(&wasm),
-        GO_WASM_SHA,
-        "backend is not the approved Go"
-    );
-    let js = zip_file(&entries, &format!("dist/{GO_ASSET}")).to_vec();
-    assert_eq!(js.len(), 1600, "the original Vite asset size");
+    let (entries, asset_entry, wasm) = read_go_zip();
+    let js = zip_file(&entries, &asset_entry).to_vec();
+    // As the page asks for it, relative to `dist`.
+    let go_asset = asset_entry.strip_prefix("dist/").unwrap();
     let manifest = String::from_utf8(zip_file(&entries, "manifest.yaml").to_vec()).unwrap();
     let v1_line = "\nversion: \"1.0.0\"\n";
     assert!(manifest.contains(v1_line));
@@ -1114,7 +1135,7 @@ hosts:"
     };
     for version in ["1.0.0", "2.0.0"] {
         let installed = fs::read(version_dir(version).join("backend/index.wasm")).unwrap();
-        assert_eq!(sha_hex(&installed), GO_WASM_SHA, "installed Go {version}");
+        assert!(installed == wasm, "installed Go {version}");
     }
 
     // --- routes: default, pins, vhost (same dist bytes in both versions) ---
@@ -1161,7 +1182,7 @@ hosts:"
             );
             assert_eq!(
                 derived.asset.path(),
-                format!("{}{GO_ASSET}", route.prefix),
+                format!("{}{go_asset}", route.prefix),
                 "{what} {page_path}: module script URL"
             );
             assert_eq!(
@@ -1282,14 +1303,14 @@ hosts:"
         }
     }
 
-    // --- precompressed variants of the original 1600 B asset ---------------
+    // --- precompressed variants of the asset -------------------------------
     for version in ["1.0.0", "2.0.0"] {
         let dir = version_dir(version);
         for ext in ["br", "gz"] {
-            let file = dir.join(format!("dist/{GO_ASSET}.{ext}"));
+            let file = dir.join(format!("dist/{go_asset}.{ext}"));
             assert!(file.is_file(), "install generated {}", file.display());
         }
-        let pin_asset = format!("/{GO_APP}@{version}/{GO_ASSET}");
+        let pin_asset = format!("/{GO_APP}@{version}/{go_asset}");
         let br = send(
             &client,
             &edger,
@@ -1359,11 +1380,7 @@ mod go_zip_admission_tests {
     fn pins() -> Vec<Pin> {
         FILES
             .iter()
-            .map(|(name, data)| Pin {
-                name: (*name).to_string(),
-                size: data.len(),
-                sha: sha_hex(data),
-            })
+            .map(|(name, data)| Pin::exact(name, data))
             .collect()
     }
 
@@ -1493,18 +1510,7 @@ mod go_zip_admission_tests {
     #[test]
     fn duplicate_entries_are_refused() {
         // Same-length names so the container can be patched in place.
-        let dup_pins = vec![
-            Pin {
-                name: "f1.bin".into(),
-                size: 3,
-                sha: sha_hex(b"one"),
-            },
-            Pin {
-                name: "f2.bin".into(),
-                size: 3,
-                sha: sha_hex(b"two"),
-            },
-        ];
+        let dup_pins = [Pin::exact("f1.bin", b"one"), Pin::exact("f2.bin", b"two")];
         let files: [(&str, &[u8]); 2] = [("f1.bin", b"one"), ("f2.bin", b"two")];
         let good = build(&[], &files, zip::CompressionMethod::Stored, 2026);
         assert!(parse_go_zip(&good, &dup_pins, &[]).is_ok());
@@ -1547,20 +1553,79 @@ mod go_zip_admission_tests {
         );
     }
 
+    /// The real pins over a synthetic package with this asset name and content.
+    fn admit(asset: &str, js: &[u8], extra: &[(&str, &[u8])]) -> Result<String, &'static str> {
+        let mut files: Vec<(&str, &[u8])> = vec![
+            ("manifest.yaml", b"name: app"),
+            ("backend/index.wasm", b"\0asm"),
+            ("dist/index.html", b"<html>"),
+            (asset, js),
+        ];
+        files.extend(extra);
+        let bytes = build(&[], &files, zip::CompressionMethod::Deflated, 2026);
+        let found = go_asset_entry(&bytes)?;
+        parse_go_zip(&bytes, &go_pins(&found, b"name: app", b"\0asm"), &GO_DIRS)?;
+        Ok(found)
+    }
+
     #[test]
     fn the_real_pins_describe_the_four_package_files() {
-        let names: Vec<&str> = GO_PINS.iter().map(|(name, _, _)| *name).collect();
+        // Any content hash Vite gives and any size up to the limit.
+        for asset in ["dist/assets/index-BAhFX9bS.js", "dist/assets/index-a_-9.js"] {
+            assert_eq!(admit(asset, b"js", &[]).unwrap(), asset);
+        }
+        let limit = vec![b'x'; GO_DIST_MAX_BYTES as usize];
+        assert!(admit("dist/assets/index-a.js", &limit, &[]).is_ok());
+
+        let pins = go_pins("dist/assets/index-a.js", b"name: app", b"\0asm");
+        let names: Vec<&str> = pins.iter().map(|pin| pin.name.as_str()).collect();
         assert_eq!(
             names,
             [
                 "manifest.yaml",
                 "backend/index.wasm",
                 "dist/index.html",
-                "dist/assets/index-BAhFX9bS.js"
+                "dist/assets/index-a.js"
             ]
         );
-        assert!(GO_PINS.iter().all(|(_, _, sha)| sha.len() == 64));
-        let total: u64 = GO_PINS.iter().map(|(_, size, _)| *size as u64).sum();
-        assert!(total < GO_ZIP_MAX_BYTES);
+        assert!(
+            matches!(&pins[0].content, Content::Exact { .. })
+                && matches!(&pins[1].content, Content::Exact { .. }),
+            "the manifest and the module are compared byte by byte"
+        );
+    }
+
+    #[test]
+    fn an_asset_that_is_not_the_vite_one_is_refused() {
+        for asset in [
+            "dist/assets/index-.js",
+            "dist/assets/index-a.css",
+            "dist/assets/index-../a.js",
+            "dist/assets/other-a.js",
+            "assets/index-a.js",
+        ] {
+            assert_eq!(
+                admit(asset, b"js", &[]).unwrap_err(),
+                "the asset is missing",
+                "{asset}"
+            );
+        }
+        let asset = "dist/assets/index-a.js";
+        let second: (&str, &[u8]) = ("dist/assets/index-b.js", b"js");
+        assert_eq!(
+            admit(asset, b"js", &[second]).unwrap_err(),
+            "more than one asset"
+        );
+        assert_eq!(
+            admit(asset, b"js", &[("dist/x.js", b"js")]).unwrap_err(),
+            "unexpected file entry"
+        );
+        let over = vec![b'x'; GO_DIST_MAX_BYTES as usize + 1];
+        for js in [over.as_slice(), b""] {
+            assert_eq!(
+                admit(asset, js, &[]).unwrap_err(),
+                "file is empty or over its limit"
+            );
+        }
     }
 }

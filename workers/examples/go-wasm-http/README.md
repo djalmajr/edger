@@ -41,24 +41,28 @@ From this directory, with a local Go toolchain (no `go.sum`, no network):
 
 ```sh
 GOOS=wasip1 GOARCH=wasm GOTOOLCHAIN=local GOWORK=off GOPROXY=off \
-  go build -trimpath -buildmode=c-shared -ldflags='-s -w' -o index.wasm .
+  go build -trimpath -buildvcs=false -buildmode=c-shared -ldflags='-s -w' -o index.wasm .
 ```
 
 The c-shared build is a reactor: it exports `memory`, `edger_alloc`,
 `edger_handle` and `_initialize`, and imports `edger_http_v1.fetch`.
-`index.wasm` is not committed. The approved test artifact has SHA-256
-`8062d9cbed8f48dd8f167d7805b2f83e30e401c0d3a072c9d82dc5f810f535b0`; the
-tests refuse any other artifact.
+`index.wasm` is not committed.
 
-## Real tests (opt-in, WSL Linux)
+## Real tests
+
+`scripts/build-wasm-fixtures.sh <dir>` builds the module with the command above
+and writes `<module>.provenance` next to it: the SHA-256 of `abi.go`, `main.go`,
+`go.mod` and the module, plus the build command. The tests compute the hashes
+again and refuse a module that was not built from the sources of the checkout.
+`scripts/real-tests.sh wasm` runs them, as CI does on every pull request.
 
 Both tests are `#[ignore]` and never skip: a missing variable, artifact or
-SHA mismatch is a panic. They start a real `sqld` (libsql-server 0.24.32) on
+provenance mismatch is a panic. They start a real `sqld` (libsql-server 0.24.32) on
 ephemeral loopback ports, with synthetic keys and data in a tempdir.
 
 ```sh
 EDGER_SQLD_BIN=/path/to/sqld-0.24.32/bin/sqld \
-EDGER_GO_WASM_FIXTURE=/path/to/go-ns-host-root-index.wasm \
+EDGER_GO_WASM_FIXTURE=/path/to/go-wasm-http.wasm \
   cargo test --locked -p edger-orchestrator --test go_wasm_sqld \
   -- --ignored --test-threads=1
 ```
