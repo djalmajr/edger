@@ -337,10 +337,11 @@ fn resolve_spa_entrypoint(config: &WorkerConfig) -> Result<(PathBuf, PathBuf), I
             format!("invalid SPA entrypoint: {err}"),
         )
     })?;
-    if !entrypoint.starts_with(&base) {
+    // The directory of this file is the one that is served.
+    if !entrypoint.starts_with(&base) || !entrypoint.is_file() {
         return Err(IsolationError::new(
             "SPA_ENTRYPOINT_DENIED",
-            "entrypoint must stay inside worker_dir",
+            "entrypoint must be a file inside worker_dir",
         ));
     }
     Ok((base, entrypoint))
@@ -544,6 +545,27 @@ mod tests {
         let mut config = parse_worker_config(&manifest);
         config.worker_dir = Some(root.to_path_buf());
         config
+    }
+
+    #[test]
+    fn static_spa_entrypoint_has_to_be_a_file() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("dist")).unwrap();
+        for file in ["index.html", "dist/index.html"] {
+            fs::write(root.path().join(file), "page").unwrap();
+        }
+        let mut config = spa_config(root.path());
+
+        for entry in ["", ".", "./", "dist", "dist/", "dist/."] {
+            config.entrypoint = Some(entry.into());
+            let error = serve_static_spa("/", None, &config).unwrap_err();
+            assert_eq!(error.code, "SPA_ENTRYPOINT_DENIED", "{entry:?}");
+        }
+        for entry in ["index.html", "./index.html", "dist/index.html"] {
+            config.entrypoint = Some(entry.into());
+            let page = serve_static_spa("/", None, &config).unwrap();
+            assert_eq!(page.body.unwrap().as_ref(), b"page", "{entry}");
+        }
     }
 
     #[test]
