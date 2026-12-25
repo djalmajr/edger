@@ -2,6 +2,12 @@
 
 use tracing_subscriber::EnvFilter;
 
+/// `edger` is the target of the binary itself, and a directive also takes every
+/// target that starts with it: all the crates and `edger.dispatch`. The two that
+/// are off write one line per failed request, or repeat an operational event.
+const DEFAULT_FILTER: &str = "edger=info,edger_orchestrator=info,edger_worker=info,\
+     edger_isolation=info,edger.dispatch=info,edger.operational=off,edger.stream=off";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TracingInitConfig {
     pub env_filter: String,
@@ -22,10 +28,7 @@ impl TracingInitConfig {
         let env_filter = lookup("EDGER_LOG")
             .or_else(|| lookup("RUST_LOG"))
             .filter(|value| !value.trim().is_empty())
-            .unwrap_or_else(|| {
-                "edger_orchestrator=info,edger_worker=info,edger_isolation=info,edger.dispatch=info"
-                    .into()
-            });
+            .unwrap_or_else(|| DEFAULT_FILTER.into());
         let endpoint =
             lookup("OTEL_EXPORTER_OTLP_ENDPOINT").filter(|value| !value.trim().is_empty());
         let enabled = env_flag(lookup("EDGER_OTEL_ENABLED").as_deref(), endpoint.is_some());
@@ -294,6 +297,46 @@ mod tests {
             Some("http://127.0.0.1:4317")
         );
         assert_eq!(config.otel_traces_sampler.as_deref(), Some("always_on"));
+    }
+
+    #[test]
+    fn the_default_filter_shows_the_messages_of_the_binary() {
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct Lines(Arc<Mutex<Vec<u8>>>);
+        impl Write for Lines {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().write(bytes)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let lines = Lines::default();
+        let writer = lines.clone();
+        let filter = TracingInitConfig::from_lookup(|_| None).env_filter;
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter(EnvFilter::try_new(filter).unwrap())
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::warn!(target: "edger", "binary-warn");
+            tracing::info!(target: "edger", "binary-info");
+            tracing::debug!(target: "edger", "binary-debug");
+            tracing::info!(target: "edger_worker::pool", "crate-info");
+            tracing::info!(target: "edger.dispatch", "dispatch-info");
+            tracing::warn!(target: "edger.operational", "operational-warn");
+            tracing::info!(target: "edger.stream", "stream-info");
+            tracing::warn!(target: "hyper", "dependency-warn");
+        });
+        let log = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+        for shown in ["binary-warn", "binary-info", "crate-info", "dispatch-info"] {
+            assert!(log.contains(shown), "{shown} is missing: {log}");
+        }
+        assert_eq!(log.lines().count(), 4, "{log}");
     }
 
     #[test]
