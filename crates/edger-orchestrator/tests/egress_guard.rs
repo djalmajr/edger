@@ -158,6 +158,19 @@ struct Upstream {
     hold_release: Arc<Notify>,
     /// `/sse` sends its second event only after this is signalled.
     sse_release: Arc<Notify>,
+    /// What `/steps` answers, one step at a time, as the test sends them.
+    steps: tokio::sync::mpsc::UnboundedSender<Step>,
+    steps_taken: Arc<tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<Step>>>,
+}
+
+/// One step of a `/steps` answer.
+enum Step {
+    /// Raw bytes of the response, head included.
+    Send(Vec<u8>),
+    /// The clean end of the connection.
+    Close,
+    /// The connection dies (no TLS close_notify).
+    Die,
 }
 
 impl Upstream {
@@ -222,6 +235,7 @@ async fn spawn_upstream() -> Upstream {
         .with_no_client_auth()
         .with_cert_resolver(Arc::new(recorder));
     let acceptor = Arc::new(TlsAcceptor::from(Arc::new(server_config)));
+    let (steps, steps_taken) = tokio::sync::mpsc::unbounded_channel();
     let upstream = Upstream {
         addr,
         hits: Arc::new(Mutex::new(Vec::new())),
@@ -229,6 +243,8 @@ async fn spawn_upstream() -> Upstream {
         accepts: Arc::new(AtomicUsize::new(0)),
         hold_started: Arc::new(Notify::new()),
         hold_release: Arc::new(Notify::new()),
+        steps,
+        steps_taken: Arc::new(tokio::sync::Mutex::new(steps_taken)),
         sse_release: Arc::new(Notify::new()),
     };
     let shared = upstream.clone();
@@ -549,6 +565,20 @@ async fn respond_upstream(
             upstream.hold_started.notify_one();
             upstream.hold_release.notified().await;
             let _ = tls.write_all(b"Z").await;
+        }
+        "/steps" => {
+            let mut steps = upstream.steps_taken.lock().await;
+            loop {
+                match steps.recv().await {
+                    Some(Step::Send(bytes)) => {
+                        if tls.write_all(&bytes).await.is_err() || tls.flush().await.is_err() {
+                            return false;
+                        }
+                    }
+                    Some(Step::Close) => return true,
+                    Some(Step::Die) | None => return false,
+                }
+            }
         }
         _ => {
             write_cl_response(tls, 404, &[], b"nope").await;
@@ -2258,6 +2288,421 @@ async fn dropping_serve_cuts_the_calls_in_flight() {
     })
     .await;
     assert_eq!(event.outcome.as_deref(), Some("error"));
+}
+
+// ---------------------------------------------------------------------------
+// Tests: a worker that leaves before the end of the response (EDG-134)
+//
+// An app that finds the end inside the content (a gzip trailer) closes its
+// connection without waiting for the end of the framing. The worker here is a
+// raw socket, so the test decides what was read and when it closed.
+// ---------------------------------------------------------------------------
+
+const CHUNKED_HEAD: &str = "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n";
+
+struct Leaving {
+    upstream: Upstream,
+    harness: Harness,
+}
+
+impl Leaving {
+    /// One slot, so that a second call tells when the first one gave it back.
+    async fn start(total_ms: u64) -> Self {
+        let upstream = spawn_upstream().await;
+        let harness = spawn_guard(
+            ScriptedResolver::none(),
+            true,
+            settings(
+                &[upstream.addr.port()],
+                5_000,
+                10_000,
+                300_000,
+                total_ms,
+                10 * 1024 * 1024,
+                1,
+            ),
+        )
+        .await;
+        Self { upstream, harness }
+    }
+
+    fn send(&self, bytes: impl AsRef<[u8]>) {
+        self.step(Step::Send(bytes.as_ref().to_vec()));
+    }
+
+    fn step(&self, step: Step) {
+        assert!(self.upstream.steps.send(step).is_ok());
+    }
+
+    /// Ask for `/steps` and read the answer until it holds `until`.
+    async fn worker(&self, method: &str, until: &str) -> UnixStream {
+        let mut sock = UnixStream::connect(&self.harness.sock_path).await.unwrap();
+        let request = format!(
+            "{method} / HTTP/1.1\r\nhost: {EGRESS_GUARD_HOST}\r\nx-edger-egress-url: {}/steps\r\n\r\n",
+            url_of(&self.upstream)
+        );
+        sock.write_all(request.as_bytes()).await.unwrap();
+        let mut seen = Vec::new();
+        while !String::from_utf8_lossy(&seen).contains(until) {
+            let mut byte = [0u8];
+            let read = within("the answer", sock.read(&mut byte)).await.unwrap();
+            assert_eq!(read, 1, "{}", String::from_utf8_lossy(&seen));
+            seen.push(byte[0]);
+        }
+        sock
+    }
+
+    /// Wait until the guard saw the worker leave: its slot is free again.
+    async fn slot_is_back(&self) {
+        let url = format!("{}/ok", url_of(&self.upstream));
+        within("the slot", async {
+            while call(&self.harness, Call::get(&url)).await.status == 429 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await;
+    }
+
+    /// The only event of the `/steps` call (not the ones of `slot_is_back`).
+    async fn event(&self) -> OperationalEvent {
+        only_event(&self.harness.store).await
+    }
+
+    async fn assert_complete(&self, bytes: usize, case: &str) {
+        let event = self.event().await;
+        let message = event.message.unwrap();
+        assert_eq!(event.outcome.as_deref(), Some("ok"), "{case}: {message}");
+        assert!(!message.contains("reason="), "{case}: {message}");
+        assert!(
+            message.contains(&format!("bytes={bytes} ")),
+            "{case}: {message}"
+        );
+        self.slot_is_back().await;
+    }
+
+    async fn assert_cut(&self, case: &str) -> OperationalEvent {
+        let event = self.event().await;
+        let message = event.message.clone().unwrap();
+        assert_eq!(event.outcome.as_deref(), Some("error"), "{case}: {message}");
+        assert!(
+            message.contains("reason=worker_disconnected"),
+            "{case}: {message}"
+        );
+        self.slot_is_back().await;
+        event
+    }
+}
+
+fn steps_events(store: &OperationalStore) -> Vec<OperationalEvent> {
+    let mut events = egress_events(store);
+    events.retain(|event| {
+        event.outcome.as_deref() != Some("limit")
+            && !event.message.as_deref().unwrap_or("").contains("bytes=12 ")
+    });
+    events
+}
+
+async fn only_event(store: &OperationalStore) -> OperationalEvent {
+    within("the event", async {
+        while steps_events(store).is_empty() {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut events = steps_events(store);
+    assert_eq!(events.len(), 1, "one event per call: {events:?}");
+    events.remove(0)
+}
+
+#[tokio::test]
+async fn a_complete_response_is_ok_when_the_worker_leaves_before_its_end() {
+    let chunked = |rest: &str| format!("{CHUNKED_HEAD}{rest}");
+    // (case, what the destination sends, what the worker reads before it
+    // leaves, what the destination sends after that, body bytes)
+    let cases: [(&str, String, &str, Vec<Step>, usize); 6] = [
+        (
+            "chunked",
+            chunked("5\r\nhello\r\n"),
+            "hello\r\n",
+            vec![Step::Send(b"0\r\n\r\n".to_vec())],
+            5,
+        ),
+        (
+            "chunked, the end in pieces",
+            chunked("5\r\nhello\r\n"),
+            "hello\r\n",
+            vec![Step::Send(b"0\r\n".to_vec()), Step::Send(b"\r\n".to_vec())],
+            5,
+        ),
+        (
+            "chunked with trailers",
+            chunked("5\r\nhello\r\n"),
+            "hello\r\n",
+            vec![Step::Send(b"0\r\nx-sum: 1\r\n\r\n".to_vec())],
+            5,
+        ),
+        (
+            "chunked and empty",
+            chunked(""),
+            "\r\n\r\n",
+            vec![Step::Send(b"0\r\n\r\n".to_vec())],
+            0,
+        ),
+        (
+            "HTTP/1.1 until the end of the connection",
+            "HTTP/1.1 200 OK\r\n\r\nhello".into(),
+            "hello\r\n",
+            vec![Step::Close],
+            5,
+        ),
+        (
+            "HTTP/1.0 until the end of the connection",
+            "HTTP/1.0 200 OK\r\n\r\nhello".into(),
+            "hello\r\n",
+            vec![Step::Close],
+            5,
+        ),
+    ];
+    for (case, first, until, rest, bytes) in cases {
+        let call = Leaving::start(300_000).await;
+        call.send(first);
+        drop(call.worker("GET", until).await);
+        call.slot_is_back().await;
+        assert!(
+            steps_events(&call.harness.store).is_empty(),
+            "{case}: reported before the destination said how it ends"
+        );
+        for step in rest {
+            call.step(step);
+        }
+        call.assert_complete(bytes, case).await;
+    }
+}
+
+#[tokio::test]
+async fn a_response_with_a_known_end_is_ok_when_the_worker_leaves() {
+    // The destination ends the response at once; the worker leaves right
+    // after what it reads.
+    for (case, method, answer, until, bytes) in [
+        (
+            "Content-Length",
+            "GET",
+            "HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nhello",
+            "hello",
+            5,
+        ),
+        (
+            "Content-Length 0",
+            "GET",
+            "HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n",
+            "\r\n\r\n",
+            0,
+        ),
+        (
+            "HEAD with Content-Length",
+            "HEAD",
+            "HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\n",
+            "\r\n\r\n",
+            0,
+        ),
+        ("HEAD, chunked", "HEAD", CHUNKED_HEAD, "\r\n\r\n", 0),
+        (
+            "204",
+            "GET",
+            "HTTP/1.1 204 No Content\r\n\r\n",
+            "\r\n\r\n",
+            0,
+        ),
+        (
+            "304",
+            "GET",
+            "HTTP/1.1 304 Not Modified\r\netag: x\r\n\r\n",
+            "\r\n\r\n",
+            0,
+        ),
+        (
+            "last chunk and end together",
+            "GET",
+            "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+            "hello\r\n",
+            5,
+        ),
+    ] {
+        let call = Leaving::start(300_000).await;
+        call.send(answer);
+        drop(call.worker(method, until).await);
+        call.assert_complete(bytes, case).await;
+    }
+}
+
+#[tokio::test]
+async fn a_response_the_destination_did_not_end_is_cut_when_the_worker_leaves() {
+    for (case, after) in [
+        (
+            "more bytes",
+            Some(Step::Send(b"5\r\nworld\r\n0\r\n\r\n".to_vec())),
+        ),
+        ("the destination dies", Some(Step::Die)),
+        ("silence", None),
+    ] {
+        let call = Leaving::start(300_000).await;
+        call.send(format!("{CHUNKED_HEAD}5\r\nhello\r\n"));
+        let started = std::time::Instant::now();
+        drop(call.worker("GET", "hello\r\n").await);
+        call.slot_is_back().await;
+        let left_after = started.elapsed();
+        if let Some(step) = after {
+            call.step(step);
+        }
+        let event = call.assert_cut(case).await;
+        assert!(event.message.unwrap().contains("bytes=5 "), "{case}");
+        assert!(
+            event.duration_ms.unwrap() <= left_after.as_millis() as u64,
+            "{case}: the call lasts until the worker leaves"
+        );
+    }
+
+    // The total deadline still bounds the wait for the end.
+    let call = Leaving::start(500).await;
+    call.send(format!("{CHUNKED_HEAD}5\r\nhello\r\n"));
+    drop(call.worker("GET", "hello\r\n").await);
+    tokio::time::sleep(Duration::from_millis(650)).await;
+    call.send("0\r\n\r\n");
+    call.assert_cut("the end after the total deadline").await;
+}
+
+#[tokio::test]
+async fn a_worker_that_leaves_with_unread_bytes_is_cut_even_if_the_destination_ends() {
+    // Closed after the first byte of the chunk: the rest is in the socket.
+    let call = Leaving::start(300_000).await;
+    call.send(format!("{CHUNKED_HEAD}5\r\nhello\r\n"));
+    drop(call.worker("GET", "\r\n\r\n5\r\nh").await);
+    call.slot_is_back().await;
+    call.send("0\r\n\r\n");
+    call.assert_cut("unread bytes in the socket").await;
+
+    // The same, but the worker ends its writing side first, as `hyper` does.
+    let call = Leaving::start(300_000).await;
+    call.send(format!("{CHUNKED_HEAD}5\r\nhello\r\n"));
+    let mut worker = call.worker("GET", "\r\n\r\n5\r\nh").await;
+    worker.shutdown().await.unwrap();
+    call.slot_is_back().await;
+    call.send("0\r\n\r\n");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    drop(worker);
+    call.assert_cut("unread bytes after a half close").await;
+
+    // Control: the half close of a worker that read everything.
+    let call = Leaving::start(300_000).await;
+    call.send(format!("{CHUNKED_HEAD}5\r\nhello\r\n"));
+    let mut worker = call.worker("GET", "hello\r\n").await;
+    worker.shutdown().await.unwrap();
+    call.slot_is_back().await;
+    call.send("0\r\n\r\n");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    drop(worker);
+    call.assert_complete(5, "half close with nothing unread")
+        .await;
+}
+
+/// The worker empties the socket and leaves while the last bytes are still in
+/// the buffer of `hyper`. One thread and no `await` between the two: the guard
+/// cannot write them in between.
+#[tokio::test(flavor = "current_thread")]
+async fn a_worker_that_leaves_with_unsent_bytes_is_cut_even_if_the_destination_ends() {
+    let call = Leaving::start(300_000).await;
+    call.send(CHUNKED_HEAD);
+    let worker = call.worker("GET", "\r\n\r\n").await;
+    let chunk = format!("1000\r\n{}\r\n", "x".repeat(0x1000));
+    let mut sent = 0;
+    // Fill the socket until a chunk does not fit.
+    loop {
+        call.send(&chunk);
+        sent += chunk.len() as u64;
+        let fits = tokio::time::timeout(Duration::from_millis(200), async {
+            while rustix::io::ioctl_fionread(&worker).unwrap() < sent {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+        if fits.is_err() {
+            break;
+        }
+        assert!(sent < 8 * 1024 * 1024, "the socket never fills");
+    }
+    let mut worker = worker.into_std().unwrap();
+    let mut read = 0;
+    let mut buf = [0u8; 65536];
+    while let Ok(n) = io::Read::read(&mut worker, &mut buf) {
+        read += n as u64;
+    }
+    drop(worker);
+    assert!(read < sent, "some bytes stayed in the guard");
+    call.slot_is_back().await;
+    call.send("0\r\n\r\n");
+    call.assert_cut("unsent bytes").await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_recycle_reports_complete_only_if_the_worker_had_left() {
+    // The process ended after reading the response and its listener stops
+    // before the guard sees the closed socket.
+    let call = Leaving::start(300_000).await;
+    call.send(format!("{CHUNKED_HEAD}5\r\nhello\r\n"));
+    let worker = call.worker("GET", "hello\r\n").await;
+    drop(worker);
+    call.harness.serve_task.abort();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    call.send("0\r\n\r\n");
+    let event = call.event().await;
+    assert_eq!(event.outcome.as_deref(), Some("ok"), "{event:?}");
+
+    // The same, with the guard already waiting for the end.
+    let call = Leaving::start(300_000).await;
+    call.send(format!("{CHUNKED_HEAD}5\r\nhello\r\n"));
+    drop(call.worker("GET", "hello\r\n").await);
+    call.slot_is_back().await;
+    call.harness.serve_task.abort();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    call.send("0\r\n\r\n");
+    let event = call.event().await;
+    assert_eq!(event.outcome.as_deref(), Some("ok"), "{event:?}");
+
+    // The listener stops under a worker that still waits for the end.
+    let call = Leaving::start(300_000).await;
+    call.send(format!("{CHUNKED_HEAD}5\r\nhello\r\n"));
+    let mut worker = call.worker("GET", "hello\r\n").await;
+    call.harness.serve_task.abort();
+    let mut rest = Vec::new();
+    within("the cut", worker.read_to_end(&mut rest))
+        .await
+        .unwrap();
+    assert!(rest.is_empty(), "the worker never got the end");
+    drop(worker);
+    call.send("0\r\n\r\n");
+    let event = call.event().await;
+    assert_eq!(event.outcome.as_deref(), Some("error"), "{event:?}");
+}
+
+#[test]
+fn a_runtime_that_stops_while_waiting_for_the_end_still_reports_the_call() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let call = runtime.block_on(async {
+        let call = Leaving::start(300_000).await;
+        call.send(format!("{CHUNKED_HEAD}5\r\nhello\r\n"));
+        drop(call.worker("GET", "hello\r\n").await);
+        call.slot_is_back().await;
+        call
+    });
+    assert!(steps_events(&call.harness.store).is_empty());
+    drop(runtime);
+    let events = steps_events(&call.harness.store);
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].outcome.as_deref(), Some("error"));
 }
 
 // ---------------------------------------------------------------------------

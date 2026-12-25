@@ -100,7 +100,7 @@ tempfile = "3"
 # EDG-40: the files upload writes through directory descriptors (`openat` with
 # `O_NOFOLLOW` and the other `*at` calls); already in Cargo.lock via tempfile.
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["fs", "process"] }
+rustix = { version = "1", features = ["event", "fs", "process"] }
 
 [dev-dependencies]
 base64 = "0.23"
