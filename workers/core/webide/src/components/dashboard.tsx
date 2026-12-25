@@ -66,6 +66,7 @@ import {
   duplicateProject,
   importProject,
   loadProjects,
+  recordChange,
   type Project,
   type ProjectType,
   saveProject,
@@ -179,6 +180,8 @@ export function Dashboard({ onOpenProject }: DashboardProps) {
   const projectsQuery = useQuery({
     queryKey: ["webide", "projects"],
     queryFn: loadProjects,
+    // Coming back from a project: its edits are newer than the cached list.
+    refetchOnMount: "always",
   });
   const [section, setSection] = React.useState<"dashboard" | "projects">(
     "dashboard",
@@ -257,13 +260,17 @@ export function Dashboard({ onOpenProject }: DashboardProps) {
     mutation.mutate(async () => {
       const name = slugify(projectName);
       if (!name) throw new Error("Project name is required.");
-      const project = structuredClone(projectDialog.project);
-      project.name = name;
-      project.files["manifest.yaml"] = project.files["manifest.yaml"].replace(
-        /^name:.*$/m,
-        `name: ${name}`,
-      );
-      await saveProject(project);
+      await recordChange(projectDialog.project.id, (project) => ({
+        ...project,
+        name,
+        files: {
+          ...project.files,
+          "manifest.yaml": project.files["manifest.yaml"].replace(
+            /^name:.*$/m,
+            `name: ${name}`,
+          ),
+        },
+      }));
     });
   }
 

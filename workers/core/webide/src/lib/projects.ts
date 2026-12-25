@@ -37,6 +37,8 @@ export type Project = {
   updatedAt: string;
   version: string;
 };
+/** Must keep everything it does not change: it also runs on a project edited meanwhile. */
+export type ProjectChange = (project: Project) => Project;
 
 export type Template = {
   category: "backend" | "frontend" | "fullstack";
@@ -159,7 +161,21 @@ function openDb(): Promise<IDBDatabase> {
   });
 }
 
-export async function loadProjects(): Promise<Project[]> {
+// Reads and writes run one at a time, in the order they were asked for, so an
+// older draft never lands over a newer one.
+let queue: Promise<unknown> = Promise.resolve();
+
+function inOrder<T>(operation: () => Promise<T>): Promise<T> {
+  const result = queue.then(operation);
+  queue = result.catch(() => undefined);
+  return result;
+}
+
+export function loadProjects(): Promise<Project[]> {
+  return inOrder(readProjects);
+}
+
+async function readProjects(): Promise<Project[]> {
   const db = await openDb();
   const projects = await new Promise<Project[]>((resolve, reject) => {
     const request = db
@@ -178,24 +194,100 @@ export async function loadProjects(): Promise<Project[]> {
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 }
 
-export async function saveProject(project: Project) {
-  const db = await openDb();
+export function saveProject(project: Project): Promise<void> {
   project.updatedAt = new Date().toISOString();
-  await new Promise<void>((resolve, reject) => {
-    const transaction = db.transaction(PROJECT_STORE, "readwrite");
-    transaction.objectStore(PROJECT_STORE).put(structuredClone(project));
-    transaction.oncomplete = () => resolve();
-    transaction.onerror = () => reject(transaction.error);
+  const draft = structuredClone(project);
+  return inOrder(async () => {
+    const db = await openDb();
+    await new Promise<void>((resolve, reject) => {
+      const transaction = db.transaction(PROJECT_STORE, "readwrite");
+      transaction.objectStore(PROJECT_STORE).put(draft);
+      transaction.oncomplete = () => resolve();
+      transaction.onerror = () => reject(transaction.error);
+      transaction.onabort = () => reject(transaction.error);
+    });
   });
 }
 
-export async function deleteProject(id: string) {
+/** Changes a saved project in one transaction. A project that was deleted stays deleted. */
+export function updateProject(id: string, change: ProjectChange): Promise<void> {
+  return inOrder(async () => {
+    const db = await openDb();
+    await new Promise<void>((resolve, reject) => {
+      const transaction = db.transaction(PROJECT_STORE, "readwrite");
+      const store = transaction.objectStore(PROJECT_STORE);
+      const request = store.get(id);
+      request.onsuccess = () => {
+        if (!request.result) return;
+        store.put({
+          ...change(request.result as Project),
+          updatedAt: new Date().toISOString(),
+        });
+      };
+      transaction.oncomplete = () => resolve();
+      transaction.onerror = () => reject(transaction.error);
+      transaction.onabort = () => reject(transaction.error);
+    });
+  });
+}
+
+/** A project as it was read, and how many of the recorded changes it has. */
+export type LoadedProject = { project: Project; seen: number };
+
+type Follower = { apply(change: ProjectChange): void; loaded: LoadedProject };
+
+const changes: Array<{ change: ProjectChange; id: string }> = [];
+const followers = new Map<string, Follower>();
+
+function deliver({ apply, loaded }: Follower) {
+  while (loaded.seen < changes.length) {
+    const { change, id } = changes[loaded.seen];
+    loaded.seen += 1;
+    if (id === loaded.project.id) apply(change);
+  }
+}
+
+export async function loadProject(id: string): Promise<LoadedProject | null> {
+  // The read is queued now: it has the changes recorded so far and no later one.
+  const seen = changes.length;
+  const project = (await loadProjects()).find((saved) => saved.id === id);
+  return project ? { project, seen } : null;
+}
+
+/** Gives the open workbench each change recorded since its project was read. */
+export function followProject(
+  loaded: LoadedProject,
+  apply: Follower["apply"],
+): () => void {
+  const follower = { apply, loaded };
+  followers.set(loaded.project.id, follower);
+  deliver(follower);
+  return () => {
+    if (followers.get(loaded.project.id) === follower)
+      followers.delete(loaded.project.id);
+  };
+}
+
+/** Applies a change to the project as it is now, on the screen when it is open and in the browser. */
+export function recordChange(id: string, change: ProjectChange): Promise<void> {
+  changes.push({ change, id });
+  const follower = followers.get(id);
+  if (follower) deliver(follower);
+  return updateProject(id, change);
+}
+
+export function deleteProject(id: string): Promise<void> {
+  return inOrder(() => removeProject(id));
+}
+
+async function removeProject(id: string) {
   const db = await openDb();
   await new Promise<void>((resolve, reject) => {
     const transaction = db.transaction(PROJECT_STORE, "readwrite");
     transaction.objectStore(PROJECT_STORE).delete(id);
     transaction.oncomplete = () => resolve();
     transaction.onerror = () => reject(transaction.error);
+    transaction.onabort = () => reject(transaction.error);
   });
   localStorage.removeItem(`edger.webide.workbench.${id}`);
 }
@@ -232,7 +324,7 @@ export function validateFilePath(path: string) {
   }
 }
 
-export function validateProject(project: Project) {
+export function validateProject(project: Pick<Project, "files">) {
   const manifest = project.files["manifest.yaml"];
   if (!manifest) throw new Error("manifest.yaml is required");
   const parsed = parseManifest(manifest);

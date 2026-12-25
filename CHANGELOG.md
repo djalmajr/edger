@@ -4,6 +4,8 @@ All notable changes to EdgeR will be documented here.
 
 ## [Unreleased]
 
+- Deploying from the WebIDE no longer erases what is written meanwhile. The end of a deploy only adds its result (name, version, Preview, Deployments and Logs) to the project as it is then, also when another project is open; what was deployed is still the project of the start. A failed deploy is now listed in Deployments with its message, and in Logs, and the steps show where it failed. Validate project leaves its result in Logs, Ctrl+S or Cmd+S saves the draft at once, and only one deploy runs at a time, whatever starts it. Opening a project or going back to the dashboard no longer loads the page again, so a deploy in progress goes on, and an edit that waits for the autosave is kept. A page reload still ends the record of a deploy in progress in the browser (EDG-131, EDG-132).
+
 - WASM isolates share one process Engine and an eight-module SHA-256 LRU cache, so ephemeral (`ttl: 0`) workers reuse resident compilations while import policy, HTTP grants, secrets, env and guest state remain per execution.
 
 - Managed database backups use HTTP/1.0 with a bounded lexical completion check and aggregate SQLD fragments into byte-bounded 1 MiB messages and use `max(256 MiB, 4 × app quota)` from the ledger; size and deadline failures return static `SQLD_BACKUP_TOO_LARGE` (507) and `SQLD_BACKUP_TIMEOUT` (504). Failures before publication preserve prior copies; a deadline observed after successful `finish()` can return timeout after publishing the complete copy and running retention. Existing cancellation, deadlines, atomic publication and retention remain.
