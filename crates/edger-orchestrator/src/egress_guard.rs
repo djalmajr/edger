@@ -89,8 +89,9 @@ use std::convert::Infallible;
 use std::error::Error as StdError;
 use std::fmt;
 use std::future::Future;
-use std::io;
+use std::io::{self, Read};
 use std::net::{IpAddr, SocketAddr};
+use std::os::fd::AsFd;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -115,8 +116,11 @@ use hyper::body::Incoming;
 use hyper::client::conn::http1::SendRequest;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
+use rustix::event::{poll, PollFd, PollFlags, Timespec};
+use rustix::io::Errno;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpStream, UnixStream};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
@@ -160,6 +164,11 @@ const MAX_HEAD_BYTES: usize = 64 * 1024;
 /// Pause after a failed `accept` (a transient resource error such as
 /// `EMFILE`), so the accept loop never spins.
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
+
+/// How long the destination has to end a response after the worker left with
+/// every byte of it. The connection to the destination may outlive the slot
+/// of the call by this much.
+const END_AFTER_WORKER_LEFT: Duration = Duration::from_secs(1);
 
 /// Error codes of the guard (contract section 4). Present in the
 /// `x-edger-egress-error` response header and the event `code`.
@@ -748,20 +757,39 @@ impl EgressGuard {
         // body (the worker stopped reading): dropping the connection future
         // closes the worker socket, drops the response body and with it the
         // destination connection.
-        let kill = Arc::new(Notify::new());
-        let connection_kill = kill.clone();
+        let link = WorkerLink {
+            kill: Arc::new(Notify::new()),
+            socket: WorkerSocket::watch(&socket),
+            unended: Arc::default(),
+        };
+        let connection_kill = link.kill.clone();
+        let unended = link.unended.clone();
+        let socket = WatchedStream {
+            stream: socket,
+            watch: link.socket.clone(),
+        };
         let service = service_fn(move |request: Request<Incoming>| {
             let guard = guard.clone();
             let ctx = ctx.clone();
             let route = route.clone();
-            let kill = kill.clone();
-            async move { Ok::<_, Infallible>(guard.handle_route(request, ctx, route, kill).await) }
+            let link = link.clone();
+            async move { Ok::<_, Infallible>(guard.handle_route(request, ctx, route, link).await) }
         });
         let connection = server_builder().serve_connection(TokioIo::new(socket), service);
-        tokio::pin!(connection);
         tokio::select! {
-            _ = &mut connection => {}
+            _ = connection => {}
             _ = connection_kill.notified() => {}
+        }
+        // The connection is gone, and its response body with it: a call the
+        // worker left before the end is reported here, in the same task, so
+        // that its event is not late. If this task is stopped before that,
+        // dropping `unended` finishes the report in a task of its own.
+        let left = unended
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(mut left) = left {
+            left.report().await;
         }
     }
 
@@ -789,16 +817,16 @@ impl EgressGuard {
         request: Request<Incoming>,
         ctx: Arc<EgressWorkerContext>,
         route: Route,
-        kill: Arc<Notify>,
+        link: WorkerLink,
     ) -> Response<EgressBody> {
         match route {
-            Route::General(settings) => self.handle(request, ctx, settings, kill).await,
+            Route::General(settings) => self.handle(request, ctx, settings, link).await,
             Route::Managed {
                 general,
                 limits,
                 authority,
             } => {
-                self.handle_managed(request, ctx, general, limits, authority, kill)
+                self.handle_managed(request, ctx, general, limits, authority, link)
                     .await
             }
         }
@@ -812,7 +840,7 @@ impl EgressGuard {
         request: Request<Incoming>,
         ctx: Arc<EgressWorkerContext>,
         settings: Arc<EgressSettings>,
-        kill: Arc<Notify>,
+        link: WorkerLink,
     ) -> Response<EgressBody> {
         let started = Instant::now();
         let total_deadline = deadline_after(started, settings.total_timeout_ms);
@@ -867,7 +895,7 @@ impl EgressGuard {
         };
 
         // 4. The dispatch (validation, dial, TLS, redirects, streaming).
-        self.dispatch(&settings, total_deadline, meta, body, call, kill)
+        self.dispatch(&settings, total_deadline, meta, body, call, link)
             .await
     }
 
@@ -904,7 +932,8 @@ impl EgressGuard {
         request_id: Option<&str>,
     ) -> Response<EgressBody> {
         let record = refusal_record(&refusal, target.as_ref(), redirects);
-        self.reporter.report(ctx, started, &record, request_id);
+        self.reporter
+            .report(ctx, started.elapsed(), &record, request_id);
         error_response(&refusal)
     }
 
@@ -928,7 +957,7 @@ impl EgressGuard {
         meta: RequestMeta,
         body: Bytes,
         call: CallGuard,
-        kill: Arc<Notify>,
+        link: WorkerLink,
     ) -> Response<EgressBody> {
         let RequestMeta {
             method: mut current_method,
@@ -1041,7 +1070,7 @@ impl EgressGuard {
                         settings,
                         total_deadline,
                         call,
-                        kill,
+                        link,
                     );
                 }
             }
@@ -1142,7 +1171,7 @@ impl EgressGuard {
                 meta,
                 body,
                 call,
-                Arc::new(Notify::new()),
+                WorkerLink::none(),
             )
             .await;
 
@@ -1306,7 +1335,7 @@ impl EgressGuard {
                 body,
                 call,
                 total_deadline,
-                Arc::new(Notify::new()),
+                WorkerLink::none(),
             )
             .await;
         collect_wasm_response(response, effective.max_response_bytes as usize, shared).await
@@ -1338,7 +1367,7 @@ impl EgressGuard {
         body: Bytes,
         call: CallGuard,
         total_deadline: Option<Instant>,
-        kill: Arc<Notify>,
+        link: WorkerLink,
     ) -> Response<EgressBody> {
         // 1. The fresh per-call credentials (rotation per execution; the
         //    token is never cached), under the total budget. A missing,
@@ -1501,7 +1530,7 @@ impl EgressGuard {
                         settings,
                         total_deadline,
                         call,
-                        kill,
+                        link,
                     )
                 }
             }
@@ -1524,7 +1553,7 @@ impl EgressGuard {
         general: Option<Arc<EgressSettings>>,
         limits: Arc<EgressSettings>,
         authority: Arc<dyn DatabaseAuthority>,
-        kill: Arc<Notify>,
+        link: WorkerLink,
     ) -> Response<EgressBody> {
         let started = Instant::now();
         let (parts, body) = request.into_parts();
@@ -1547,7 +1576,7 @@ impl EgressGuard {
         if !to_db {
             return match general {
                 Some(settings) => {
-                    self.handle(Request::from_parts(parts, body), ctx, settings, kill)
+                    self.handle(Request::from_parts(parts, body), ctx, settings, link)
                         .await
                 }
                 None => self.refuse(
@@ -1615,7 +1644,7 @@ impl EgressGuard {
             body,
             call,
             total_deadline,
-            kill,
+            link,
         )
         .await
     }
@@ -1807,7 +1836,7 @@ async fn exchange_http<I>(
     head_deadline: Option<Instant>,
 ) -> HopOutcome
 where
-    I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (mut sender, connection) = match hyper::client::conn::http1::Builder::new()
         .max_buf_size(MAX_HEAD_BYTES)
@@ -1854,7 +1883,7 @@ where
         headers: parts.headers,
         upstream: UpstreamParts {
             incoming,
-            sender,
+            _sender: sender,
             connection_task,
         },
     }
@@ -1956,11 +1985,11 @@ impl Reporter {
     fn report(
         &self,
         ctx: &EgressWorkerContext,
-        started: Instant,
+        elapsed: Duration,
         record: &CallRecord,
         request_id: Option<&str>,
     ) {
-        self.record_event(ctx, started, record, request_id);
+        self.record_event(ctx, elapsed, record, request_id);
         self.metrics
             .record(&ctx.worker, record.outcome.as_str(), record.bytes);
     }
@@ -1970,11 +1999,11 @@ impl Reporter {
     fn record_event(
         &self,
         ctx: &EgressWorkerContext,
-        started: Instant,
+        elapsed: Duration,
         record: &CallRecord,
         request_id: Option<&str>,
     ) {
-        let duration_ms = (Instant::now() - started).as_millis() as u64;
+        let duration_ms = elapsed.as_millis() as u64;
         let level = if record.outcome == EgressOutcome::Ok {
             OperationalEventLevel::Info
         } else {
@@ -2137,7 +2166,7 @@ enum HopOutcome {
 /// response closes the upstream socket).
 struct UpstreamParts {
     incoming: Incoming,
-    sender: SendRequest<Full<Bytes>>,
+    _sender: SendRequest<Full<Bytes>>,
     connection_task: AbortOnDrop,
 }
 
@@ -2202,7 +2231,10 @@ impl StdError for CutError {}
 /// The state of an admitted call until it is reported: the concurrency slot
 /// and what the event needs to describe the call at that moment.
 struct CallState {
-    _permit: OwnedSemaphorePermit,
+    /// The slot; `None` once [`CallShared::worker_left`] gave it back.
+    permit: Option<OwnedSemaphorePermit>,
+    /// When the worker left, if that was before the report.
+    left_at: Option<Instant>,
     /// The upstream status, once the head arrived.
     status: Option<u16>,
     redirects: u32,
@@ -2212,7 +2244,8 @@ struct CallState {
 
 /// What the call guard, the response body and the total-deadline supervisor
 /// share. The state is taken by whoever reports first, so the call is
-/// reported exactly once and the slot is released with that report.
+/// reported exactly once; the slot is released with that report, or before it
+/// by [`CallShared::worker_left`].
 struct CallShared {
     reporter: Reporter,
     ctx: Arc<EgressWorkerContext>,
@@ -2238,10 +2271,30 @@ impl CallShared {
             return false;
         };
         let record = build(&state);
-        self.reporter
-            .report(&self.ctx, self.started, &record, self.request_id.as_deref());
+        let ended = state.left_at.unwrap_or_else(Instant::now);
+        self.reporter.report(
+            &self.ctx,
+            ended - self.started,
+            &record,
+            self.request_id.as_deref(),
+        );
         // `state` (and the slot with it) drops after the report.
         true
+    }
+
+    /// The worker left before the end of the response and the report waits
+    /// for what the destination does next: the call ends now, for its
+    /// duration and for its slot.
+    fn worker_left(&self) {
+        if let Some(state) = self
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+        {
+            state.permit = None;
+            state.left_at = Some(Instant::now());
+        }
     }
 
     /// Report a forwarded response that ended (`cut` is `None` for a clean
@@ -2318,7 +2371,8 @@ impl CallGuard {
                 started,
                 bytes: AtomicU64::new(0),
                 state: Mutex::new(Some(CallState {
-                    _permit: permit,
+                    permit: Some(permit),
+                    left_at: None,
                     status: None,
                     redirects: 0,
                     target: None,
@@ -2370,9 +2424,12 @@ impl Drop for CallGuard {
 /// [`CutError`] on any cut so the worker's HTTP client sees an incomplete
 /// body.
 struct UpstreamBody {
-    inner: Incoming,
-    _sender: SendRequest<Full<Bytes>>,
-    connection_task: AbortOnDrop,
+    /// `Some` until the drop, which may move it to an [`UnendedCall`].
+    upstream: Option<UpstreamParts>,
+    /// The worker's side of the connection (`None` on the WASM path).
+    worker: Option<Arc<WorkerSocket>>,
+    /// Where the drop leaves the call for the task of the connection.
+    unended: Arc<Mutex<Option<UnendedCall>>>,
     /// The idle budget and its timer (armed when the body has to wait for
     /// the destination; re-armed after every data frame).
     idle: Option<(Pin<Box<Sleep>>, Duration)>,
@@ -2389,9 +2446,12 @@ struct UpstreamBody {
     /// cap): returned by the next poll.
     pending_cut: Option<CutKind>,
     done: bool,
+    /// What is shared with `call`.
+    shared: Arc<CallShared>,
     /// The call: reported by whoever finishes it first (this body, or the
-    /// supervisor), dropped with the body.
-    call: CallGuard,
+    /// supervisor), dropped with the body. `Some` until the drop, like
+    /// `upstream`.
+    call: Option<CallGuard>,
     /// Ends the call at the total deadline even if `hyper` never polls the
     /// body again (aborted with the body).
     _supervisor: Option<AbortOnDrop>,
@@ -2403,7 +2463,7 @@ impl UpstreamBody {
         settings: &EgressSettings,
         total_deadline: Option<Instant>,
         call: CallGuard,
-        kill: Arc<Notify>,
+        link: WorkerLink,
     ) -> Self {
         // The total-deadline supervisor does not depend on the body being
         // polled: under backpressure (the worker stopped reading) `hyper`
@@ -2411,13 +2471,19 @@ impl UpstreamBody {
         // deadline, if the call is still running, the supervisor reports the
         // timeout (releasing the slot) and has the worker connection torn
         // down, which drops this body and the destination connection.
+        let worker = link.socket.clone();
+        let unended = link.unended.clone();
+        if let Some(worker) = &worker {
+            // The head is about to be written.
+            worker.unsent.store(true, AtomicOrdering::Relaxed);
+        }
         let supervisor = total_deadline.map(|deadline| {
             let shared = call.shared.clone();
             AbortOnDrop(tokio::spawn(async move {
                 sleep_until(deadline).await;
                 let bytes = shared.bytes.load(AtomicOrdering::Relaxed);
                 if shared.finish_forwarded(Some(CutKind::Total), bytes) {
-                    kill.notify_one();
+                    link.kill.notify_one();
                 }
             }))
         });
@@ -2427,9 +2493,9 @@ impl UpstreamBody {
             (Box::pin(sleep_until(Instant::now() + duration)), duration)
         });
         Self {
-            inner: upstream.incoming,
-            _sender: upstream.sender,
-            connection_task: upstream.connection_task,
+            upstream: Some(upstream),
+            worker,
+            unended,
             idle,
             idle_armed: false,
             total: total_deadline.map(|deadline| Box::pin(sleep_until(deadline))),
@@ -2438,7 +2504,8 @@ impl UpstreamBody {
             expected,
             pending_cut: None,
             done: false,
-            call,
+            shared: call.shared.clone(),
+            call: Some(call),
             _supervisor: supervisor,
         }
     }
@@ -2451,8 +2518,10 @@ impl UpstreamBody {
     /// End the body with a cut: report it, close the upstream socket.
     fn cut(&mut self, kind: CutKind) -> CutError {
         self.done = true;
-        self.connection_task.0.abort();
-        self.call.shared.finish_forwarded(Some(kind), self.bytes);
+        if let Some(upstream) = &self.upstream {
+            upstream.connection_task.0.abort();
+        }
+        self.shared.finish_forwarded(Some(kind), self.bytes);
         CutError(kind)
     }
 }
@@ -2480,7 +2549,10 @@ impl Body for UpstreamBody {
             }
         }
         loop {
-            match Pin::new(&mut this.inner).poll_frame(cx) {
+            let Some(upstream) = this.upstream.as_mut() else {
+                return Poll::Ready(None);
+            };
+            match Pin::new(&mut upstream.incoming).poll_frame(cx) {
                 Poll::Ready(Some(Ok(frame))) => match frame.into_data() {
                     Ok(mut data) => {
                         if data.is_empty() {
@@ -2499,16 +2571,16 @@ impl Body for UpstreamBody {
                             }
                         }
                         this.bytes += data.len() as u64;
-                        this.call
-                            .shared
-                            .bytes
-                            .store(this.bytes, AtomicOrdering::Relaxed);
+                        this.shared.bytes.store(this.bytes, AtomicOrdering::Relaxed);
+                        if let Some(worker) = &this.worker {
+                            worker.unsent.store(true, AtomicOrdering::Relaxed);
+                        }
                         this.idle_armed = false;
                         if this.fully_delivered() {
                             // The last byte of a fixed-length body: the call
                             // is complete (hyper will not poll for the end).
                             this.done = true;
-                            this.call.shared.finish_forwarded(None, this.bytes);
+                            this.shared.finish_forwarded(None, this.bytes);
                         }
                         return Poll::Ready(Some(Ok(Frame::data(data))));
                     }
@@ -2520,7 +2592,7 @@ impl Body for UpstreamBody {
                 }
                 Poll::Ready(None) => {
                     this.done = true;
-                    this.call.shared.finish_forwarded(None, this.bytes);
+                    this.shared.finish_forwarded(None, this.bytes);
                     return Poll::Ready(None);
                 }
                 Poll::Pending => {
@@ -2547,22 +2619,252 @@ impl Body for UpstreamBody {
     }
 
     fn size_hint(&self) -> SizeHint {
-        self.inner.size_hint()
+        self.upstream
+            .as_ref()
+            .map_or_else(SizeHint::default, |upstream| upstream.incoming.size_hint())
     }
 }
 
 impl Drop for UpstreamBody {
     fn drop(&mut self) {
-        // Dropped before the end was reported: complete when every declared
+        if self.done {
+            return;
+        }
+        // Dropped before the end was reported. Complete when every declared
         // byte was handed out (an empty `HEAD`/`204` body that `hyper` never
-        // polls), otherwise the worker went away or the head could not be
-        // written.
-        let cut = if self.fully_delivered() {
-            None
-        } else {
-            Some(CutKind::WorkerDisconnected)
+        // polls).
+        if self.fully_delivered() {
+            self.shared.finish_forwarded(None, self.bytes);
+            return;
+        }
+        // Without a declared length only the destination knows whether the
+        // response was over: a worker that finds the end inside the content
+        // (a gzip trailer) leaves without waiting for the end of the framing.
+        // When it left having read everything that was handed out, ask the
+        // destination. Otherwise the worker went away in the middle, or the
+        // head could not be written.
+        let left_with_everything = self.pending_cut.is_none()
+            && self
+                .worker
+                .as_ref()
+                .is_some_and(|worker| worker.sent_and_left());
+        if left_with_everything {
+            if let (Some(upstream), Some(worker), Some(call)) =
+                (self.upstream.take(), self.worker.take(), self.call.take())
+            {
+                self.shared.worker_left();
+                let limit = Instant::now() + END_AFTER_WORKER_LEFT;
+                let total = self.total.as_ref().map(|total| total.deadline());
+                *self.unended.lock().unwrap_or_else(PoisonError::into_inner) =
+                    Some(UnendedCall(Some(UnendedParts {
+                        upstream,
+                        worker,
+                        call,
+                        bytes: self.bytes,
+                        deadline: total.map_or(limit, |total| total.min(limit)),
+                    })));
+                return;
+            }
+        }
+        self.shared
+            .finish_forwarded(Some(CutKind::WorkerDisconnected), self.bytes);
+    }
+}
+
+/// A call whose worker left with every byte it was given, but before the end
+/// of the response. It is reported complete when the destination ends the
+/// response by `deadline` without another byte, a disconnection otherwise.
+/// Dropped before the report, it goes on in a task of its own; if the runtime
+/// stops first, dropping `call` reports the disconnection.
+struct UnendedCall(Option<UnendedParts>);
+
+struct UnendedParts {
+    upstream: UpstreamParts,
+    worker: Arc<WorkerSocket>,
+    call: CallGuard,
+    bytes: u64,
+    deadline: Instant,
+}
+
+impl UnendedCall {
+    async fn report(&mut self) {
+        let Some(parts) = self.0.as_mut() else {
+            return;
         };
-        self.call.shared.finish_forwarded(cut, self.bytes);
+        let complete = timeout_at(parts.deadline, parts.ends_here())
+            .await
+            .unwrap_or(false);
+        let cut = (!complete).then_some(CutKind::WorkerDisconnected);
+        parts.call.shared.finish_forwarded(cut, parts.bytes);
+        self.0 = None;
+    }
+}
+
+impl Drop for UnendedCall {
+    fn drop(&mut self) {
+        let Some(parts) = self.0.take() else {
+            return;
+        };
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move { UnendedCall(Some(parts)).report().await });
+        }
+    }
+}
+
+impl UnendedParts {
+    /// The destination ends the response without another byte, and the worker
+    /// had read all the others.
+    async fn ends_here(&mut self) -> bool {
+        loop {
+            match self.upstream.incoming.frame().await {
+                // Trailers, or no bytes at all.
+                Some(Ok(frame)) if frame.data_ref().is_none_or(Bytes::is_empty) => {}
+                Some(_) => return false,
+                None => return self.worker.closed_with_nothing_unread().await,
+            }
+        }
+    }
+}
+
+/// The worker side of a call: how to tear its connection down and what its
+/// socket says about the bytes written to it.
+#[derive(Clone)]
+struct WorkerLink {
+    kill: Arc<Notify>,
+    socket: Option<Arc<WorkerSocket>>,
+    unended: Arc<Mutex<Option<UnendedCall>>>,
+}
+
+impl WorkerLink {
+    /// The WASM entries: no connection, the host collects the body itself.
+    fn none() -> Self {
+        Self {
+            kill: Arc::new(Notify::new()),
+            socket: None,
+            unended: Arc::default(),
+        }
+    }
+}
+
+/// Tells whether the worker read everything that was handed to `hyper`.
+///
+/// Linux reports a Unix socket closed with unread bytes as `ECONNRESET` on
+/// the other side, and one closed after reading everything as a plain end of
+/// file. Other systems do not, so there the answer is always no. It says what
+/// the worker's process read from the socket, not what the app did with it.
+struct WorkerSocket {
+    /// A second descriptor of the worker's socket: `hyper` owns the first.
+    socket: std::os::unix::net::UnixStream,
+    /// Something handed to `hyper` may not be in the socket yet.
+    unsent: AtomicBool,
+    /// `hyper` got an error from the socket (reading it here again would no
+    /// longer show it).
+    failed: AtomicBool,
+}
+
+impl WorkerSocket {
+    /// `None` when the descriptor cannot be duplicated: a worker that leaves
+    /// early is then always a disconnection.
+    fn watch(stream: &UnixStream) -> Option<Arc<Self>> {
+        if !cfg!(target_os = "linux") {
+            return None;
+        }
+        let socket = stream.as_fd().try_clone_to_owned().ok()?;
+        Some(Arc::new(Self {
+            socket: socket.into(),
+            unsent: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+        }))
+    }
+
+    /// Everything handed out is in the socket and the worker ended its side.
+    /// Called when the connection is over: the byte it may take is nobody's.
+    fn sent_and_left(&self) -> bool {
+        !self.unsent.load(AtomicOrdering::Relaxed)
+            && !self.failed.load(AtomicOrdering::Relaxed)
+            && matches!((&self.socket).read(&mut [0u8; 1]), Ok(0))
+    }
+
+    /// Wait for the worker to close the socket (it may shut its writing side
+    /// down first, and the unread bytes only show at the close); `true` when
+    /// it had read everything.
+    async fn closed_with_nothing_unread(&self) -> bool {
+        loop {
+            let mut fds = [PollFd::new(&self.socket, PollFlags::empty())];
+            match poll(&mut fds, Some(&Timespec::default())) {
+                Ok(_) if fds[0].revents().contains(PollFlags::HUP) => {
+                    return self.sent_and_left();
+                }
+                Ok(_) | Err(Errno::INTR) => {}
+                Err(_) => return false,
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+}
+
+/// The worker's socket as `hyper` uses it, noting in the [`WorkerSocket`]
+/// what became of the bytes.
+struct WatchedStream {
+    stream: UnixStream,
+    watch: Option<Arc<WorkerSocket>>,
+}
+
+impl WatchedStream {
+    fn note<T>(&self, result: Poll<io::Result<T>>) -> Poll<io::Result<T>> {
+        if let (Poll::Ready(Err(_)), Some(watch)) = (&result, &self.watch) {
+            watch.failed.store(true, AtomicOrdering::Relaxed);
+        }
+        result
+    }
+}
+
+impl AsyncRead for WatchedStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let result = Pin::new(&mut self.stream).poll_read(cx, buf);
+        self.note(result)
+    }
+}
+
+impl AsyncWrite for WatchedStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let result = Pin::new(&mut self.stream).poll_write(cx, buf);
+        self.note(result)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let result = Pin::new(&mut self.stream).poll_write_vectored(cx, bufs);
+        self.note(result)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+
+    /// `hyper` flushes the stream only once its own buffer is empty.
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let result = Pin::new(&mut self.stream).poll_flush(cx);
+        if let (Poll::Ready(Ok(())), Some(watch)) = (&result, &self.watch) {
+            watch.unsent.store(false, AtomicOrdering::Relaxed);
+        }
+        self.note(result)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let result = Pin::new(&mut self.stream).poll_shutdown(cx);
+        self.note(result)
     }
 }
 
@@ -2955,14 +3257,14 @@ fn forward_response(
     settings: &EgressSettings,
     total_deadline: Option<Instant>,
     call: CallGuard,
-    kill: Arc<Notify>,
+    link: WorkerLink,
 ) -> Response<EgressBody> {
     let exact = upstream.incoming.size_hint().exact().is_some();
     let mut forwarded = strip_guard_protocol_headers(&strip_hop_by_hop(headers));
     if !exact {
         forwarded.remove(CONTENT_LENGTH);
     }
-    let body = UpstreamBody::new(upstream, settings, total_deadline, call, kill);
+    let body = UpstreamBody::new(upstream, settings, total_deadline, call, link);
     let mut response = Response::new(body.boxed_unsync());
     *response.status_mut() = status;
     *response.headers_mut() = forwarded;

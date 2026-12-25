@@ -10,6 +10,8 @@ All notable changes to EdgeR will be documented here.
 
 - Three journeys of the WebIDE are also tested in the real browser: the first project, deploy and preview, and a failed deploy that keeps the last good preview.
 
+- A complete response of the egress guard is no longer recorded as an error (`reason=worker_disconnected`) when it has no declared length and the app closes the connection before the end of the framing, as Deno does after the last byte of a gzip body, for example with the managed database. The guard now waits up to 1 s for the destination to end the response before it writes the `worker.egress` event; a response that was really cut is still an error (EDG-134).
+
 - The console is tested in a real browser against the real `edger` binary, on every pull request: signing in and out, publishing an app, switching the default version, disabling and enabling a version, reading logs and metrics, and what each profile may see and do (`tests/browser/`). The metric cards of Observability now have an accessible name.
 
 - Observability and Logs in the console show that they are loading until the first answer of the API, instead of `0` and `No events match the current filters.`; when that first answer is an error, they show the error.
