@@ -376,22 +376,9 @@ async fn a_full_container_costs_one_process_the_closest_to_its_own_limit() {
     // What the container uses follows the processes, as in a real one.
     let mut twin = lab.app("close", 300);
     let twin_pid = twin.hold(1).await;
-    let resident = |pid: &String| {
-        let text = fs::read_to_string(format!("/proc/{pid}/statm")).unwrap_or_default();
-        let pages = text
-            .split(' ')
-            .nth(1)
-            .and_then(|pages| pages.parse::<u64>().ok());
-        pages.unwrap_or(0) * 4096
-    };
-    let all: Vec<_> = pids.iter().chain([&twin_pid]).collect();
-    let apps: u64 = all.iter().map(|pid| resident(pid)).sum();
-    let edger = 910 * MIB - apps;
-    let started = Instant::now();
-    while started.elapsed() < Duration::from_secs(1) {
-        lab.container_uses(edger + all.iter().map(|pid| resident(pid)).sum::<u64>());
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    let _followed = lab.follow_the_processes(910 - children_mb());
+    lab.until_killed(1).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
 
     assert_eq!(lab.killed(), ["close"], "one process, and it was enough");
     let kill = lab.kills.lock().unwrap()[0].clone();
