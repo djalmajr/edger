@@ -16,7 +16,8 @@ use base64::Engine as _;
 use edger_core::{ExecutionKind, Isolate, WorkerRef};
 use edger_isolation::{DenoProcessIsolate, WasmIsolate};
 use edger_orchestrator::{
-    build_pipeline, load_manifests_from_roots, ControlAuth, OrchestratorState, ServerState,
+    build_pipeline, load_manifests_from_roots, ApiKeyService, ControlAuth, OrchestratorState,
+    ServerState,
 };
 use edger_worker::{IsolateFactory, PoolConfig, WorkerPool};
 use http::{Request, StatusCode};
@@ -75,7 +76,8 @@ impl Lab {
             server,
             pool,
             index,
-            auth: ControlAuth::with_static_key("test-root"),
+            auth: ControlAuth::with_static_key("test-root")
+                .with_key_service(Arc::new(ApiKeyService::in_memory().unwrap())),
         });
         Self {
             _tmp: tmp,
@@ -114,6 +116,35 @@ impl Lab {
             ("content-type", "application/zip"),
         ];
         let (status, text) = self.send(method, uri, &headers, body).await;
+        (status, serde_json::from_str(&text).unwrap_or(Value::Null))
+    }
+
+    /// A key that may do everything, but only on these apps and namespaces.
+    async fn key(&self, workers: &[&str], namespaces: &[&str]) -> String {
+        let body = json!({
+            "name": "scoped",
+            "permissions": edger_core::security::PERMISSION_CATALOG,
+            "workers": workers,
+            "namespaces": namespaces,
+        });
+        let headers = [
+            ("authorization", "Bearer test-root"),
+            ("content-type", "application/json"),
+        ];
+        let body = body.to_string().into_bytes();
+        let (status, text) = self.send("POST", "/api/admin/keys", &headers, body).await;
+        assert_eq!(status, StatusCode::CREATED, "{text}");
+        let created: Value = serde_json::from_str(&text).unwrap();
+        created["rawKey"].as_str().unwrap().to_owned()
+    }
+
+    async fn install_as(&self, key: &str, zip: Vec<u8>) -> (StatusCode, Value) {
+        let bearer = format!("Bearer {key}");
+        let headers = [
+            ("authorization", bearer.as_str()),
+            ("content-type", "application/zip"),
+        ];
+        let (status, text) = self.send("POST", INSTALL, &headers, zip).await;
         (status, serde_json::from_str(&text).unwrap_or(Value::Null))
     }
 
@@ -319,6 +350,118 @@ async fn an_install_over_mcp_without_its_file_is_refused_before_any_write() {
     assert_eq!(body["result"]["isError"], false, "{text}");
 }
 
+// --- The refusals of the credential come before the files ------------------
+
+/// The answer of `lab` to `key` is `status` and `code`, the same with and
+/// without the main file in the package, and nothing is written.
+async fn assert_credential_first(
+    lab: &Lab,
+    key: &str,
+    manifest: &str,
+    extra: &[(&str, &str)],
+    status: StatusCode,
+    code: &str,
+) -> Value {
+    let manifest = format!("version: \"1.0.0\"\nkind: fetch\nentrypoint: index.ts\n{manifest}");
+    let before = lab.photo();
+    let mut files = vec![("manifest.yaml", manifest.as_str())];
+    files.extend_from_slice(extra);
+    let without = lab.install_as(key, zip(&files)).await;
+    files.push(("index.ts", ""));
+    let with = lab.install_as(key, zip(&files)).await;
+    assert_eq!(without.0, status, "{}", without.1);
+    assert_eq!(without.1["code"], code, "{}", without.1);
+    for field in ["code", "message"] {
+        assert_eq!(without.1[field], with.1[field]);
+    }
+    assert_eq!(with.0, status);
+    assert_eq!(lab.state(), before);
+    without.1
+}
+
+#[tokio::test]
+async fn a_core_app_is_refused_before_the_files_are_looked_at() {
+    let lab = Lab::new();
+    let key = lab.key(&["*"], &["*"]).await;
+    let forbidden = StatusCode::FORBIDDEN;
+    let manifest = "name: cpanel\n";
+    assert_credential_first(&lab, &key, manifest, &[], forbidden, "CORE_REQUIRES_ROOT").await;
+}
+
+#[tokio::test]
+async fn an_app_out_of_the_key_is_refused_before_the_files_are_looked_at() {
+    let lab = Lab::new();
+    let key = lab.key(&["mine"], &["*"]).await;
+    let forbidden = StatusCode::FORBIDDEN;
+    let body =
+        assert_credential_first(&lab, &key, "name: demo\n", &[], forbidden, "FORBIDDEN").await;
+    assert_eq!(body["message"], "api key is not scoped to worker: demo");
+}
+
+#[tokio::test]
+async fn a_namespace_out_of_the_key_is_refused_before_the_files_are_looked_at() {
+    let lab = Lab::new();
+    let key = lab.key(&["*"], &["@acme"]).await;
+    let forbidden = StatusCode::FORBIDDEN;
+    for (name, namespace) in [("@other/app", "@other"), ("app", "(root)")] {
+        let manifest = format!("name: \"{name}\"\n");
+        let body =
+            assert_credential_first(&lab, &key, &manifest, &[], forbidden, "FORBIDDEN").await;
+        let expected = format!("principal cannot install into namespace {namespace}");
+        assert_eq!(body["message"], expected.as_str());
+    }
+    // The namespace of the key goes on to the check of the files.
+    let own = [(
+        "manifest.yaml",
+        "name: \"@acme/app\"\nentrypoint: gone.ts\n",
+    )];
+    let (status, body) = lab.install_as(&key, zip(&own)).await;
+    assert_refused(status, &body, &["gone.ts"]);
+}
+
+#[tokio::test]
+async fn a_host_out_of_the_key_is_refused_before_the_files_are_looked_at() {
+    let lab = Lab::new();
+    let key = lab.key(&["demo"], &["*"]).await;
+    let manifest = "name: demo\nhosts: [new.test]\n";
+    let forbidden = StatusCode::FORBIDDEN;
+    assert_credential_first(&lab, &key, manifest, &[], forbidden, "HOST_NOT_ALLOWED").await;
+}
+
+#[tokio::test]
+async fn a_release_of_another_than_root_is_refused_before_the_files_are_looked_at() {
+    let lab = Lab::new();
+    let key = lab.key(&["*"], &["*"]).await;
+    // The second manifest declares it: the one in effect has no `release`,
+    // which would skip the check of the files.
+    let second = "name: demo\nversion: \"1.0.0\"\nrelease: \"true\"\n";
+    assert_credential_first(
+        &lab,
+        &key,
+        "name: demo\n",
+        &[("manifest.yml", second)],
+        StatusCode::FORBIDDEN,
+        "RELEASE_REQUIRES_ROOT",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn another_identity_is_refused_before_the_files_are_looked_at() {
+    let lab = Lab::new();
+    let key = lab.key(&["*"], &["*"]).await;
+    let second = "name: other\nversion: \"1.0.0\"\n";
+    assert_credential_first(
+        &lab,
+        &key,
+        "name: demo\n",
+        &[("manifest.yml", second)],
+        StatusCode::BAD_REQUEST,
+        "MANIFEST_IDENTITY_CHANGED",
+    )
+    .await;
+}
+
 // --- E2 and E3: the file of each kind --------------------------------------
 
 /// The manifest, the other files of the package and what is expected.
@@ -442,6 +585,57 @@ async fn a_site_whose_assets_cover_every_path_needs_no_ssr_file() {
 }
 
 #[tokio::test]
+async fn a_client_folder_that_leaves_paths_to_the_app_does_not_excuse_the_ssr_file() {
+    const REST: &str = "ssrEntrypoint: gone.ts\nclientDir: client\n";
+    let site = [("client/index.html", ""), ("client/assets/a.js", "")];
+    let refused: &[&str] = &["ssrEntrypoint", "gone.ts"];
+    assert_all_refused(&[
+        (
+            &format!("kind: fullstack\nadapter: hono\n{REST}"),
+            &site,
+            refused,
+        ),
+        (
+            &format!("kind: fullstack\nadapter: hono\nassetPrefixes: [/assets/]\n{REST}"),
+            &site,
+            refused,
+        ),
+        // TanStack keeps `/api` for the app even with this prefix.
+        (
+            &format!("kind: fullstack\nadapter: tanstack\nassetPrefixes: [/]\n{REST}"),
+            &site,
+            refused,
+        ),
+    ])
+    .await;
+}
+
+#[tokio::test]
+async fn a_client_folder_out_of_the_package_does_not_excuse_the_ssr_file() {
+    let lab = Lab::new();
+    let there = lab.apps.to_str().unwrap().to_owned();
+    let mut answers = Vec::new();
+    for dir in [
+        &there,
+        &format!("{there}/gone"),
+        "..",
+        "../gone",
+        "_site/../_site",
+    ] {
+        let manifest = format!(
+            "kind: fullstack\nadapter: lume\nssrEntrypoint: gone.html\nclientDir: {}\n",
+            json!(dir)
+        );
+        let zip = package("1.0.0", &manifest, &[("_site/index.html", "")]);
+        let (status, body) = lab.admin("POST", INSTALL, zip).await;
+        assert_refused(status, &body, &["ssrEntrypoint", "gone.html"]);
+        answers.push(body["message"].clone());
+    }
+    answers.dedup();
+    assert_eq!(answers.len(), 1, "{answers:?}");
+}
+
+#[tokio::test]
 async fn every_spelling_that_the_runtime_opens_is_accepted() {
     let ok = js("ok");
     assert_answers(&[
@@ -510,6 +704,39 @@ async fn hostile_paths_are_refused() {
             assert_all_refused(&[(&manifest, &files, &["entrypoint"])]).await;
         }
     }
+}
+
+#[tokio::test]
+async fn a_long_path_is_repeated_only_in_part() {
+    let lab = Lab::new();
+    // One to four bytes each; the first and the last grow when escaped.
+    for unit in ["\u{1}", "a", "\u{e9}", "\u{20ac}", "\u{10ffff}"] {
+        for (kind, start, field) in [
+            ("fetch", "", "entrypoint"),
+            ("fetch", "..", "entrypoint"),
+            ("fullstack\nadapter: hono", "", "ssrEntrypoint"),
+        ] {
+            let path = format!("{start}{}", unit.repeat(100_000));
+            let manifest = format!("kind: {kind}\n{field}: {}\n", json!(path));
+            let (status, body) = lab
+                .admin("POST", INSTALL, package("1.0.0", &manifest, &[]))
+                .await;
+            assert_refused(status, &body, &[field, "\u{2026}\""]);
+            let message = body["message"].as_str().unwrap();
+            assert!(message.len() < 2048, "{} bytes", message.len());
+            // Cut before the escape: only whole escaped characters are left.
+            let quoted = message.rsplit_once(": \"").unwrap().1;
+            let kept = quoted.strip_suffix("\u{2026}\"").unwrap();
+            let escaped: String = unit.escape_debug().collect();
+            let count = kept.matches(escaped.as_str()).count();
+            assert_eq!(kept, format!("{start}{}", escaped.repeat(count)));
+            assert!((100..200).contains(&count), "{count} characters");
+        }
+    }
+    // A path of an ordinary size is repeated whole.
+    let path = format!("{}.ts", "a".repeat(120));
+    let manifest = format!("kind: fetch\nentrypoint: {path}\n");
+    assert_all_refused(&[(&manifest, &[], &[&format!("{path:?}")])]).await;
 }
 
 #[tokio::test]
@@ -652,12 +879,38 @@ async fn a_version_already_on_disk_without_its_file_loads_and_switches_as_before
         }
     });
     assert_eq!(lab.versions().await, ["demo@1.0.0", "demo@2.0.0"]);
-    for uri in [
-        "/api/admin/workers/rescan",
-        "/api/admin/workers/demo/promote?version=1.0.0",
-    ] {
-        let (status, body) = lab.admin("POST", uri, Vec::new()).await;
-        assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+    let before = lab.state().0;
+    let headers = [
+        ("authorization", "Bearer test-root"),
+        ("content-type", "application/json"),
+    ];
+    let (status, text) = lab
+        .send(
+            "POST",
+            "/api/admin/workers/rescan",
+            &headers,
+            json!({ "dryRun": false }).to_string().into_bytes(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let report: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(report["dryRun"], false, "{text}");
+    assert_eq!(report["unchanged"], 2, "{text}");
+    assert_eq!(lab.state().0, before);
+
+    for version in ["1.0.0", "2.0.0"] {
+        let uri = format!("/api/admin/workers/demo/promote?version={version}");
+        let (status, body) = lab.admin("POST", &uri, Vec::new()).await;
+        assert_eq!(status, StatusCode::OK, "{version}: {body}");
+        assert_eq!(body["defaultVersion"], version, "{body}");
+        let (_, listed) = lab.admin("GET", "/api/admin/workers", Vec::new()).await;
+        let defaults: Vec<_> = listed["workers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|worker| worker["defaultVersion"].as_str().unwrap())
+            .collect();
+        assert_eq!(defaults, [version; 2], "{listed}");
     }
     assert_eq!(lab.versions().await, ["demo@1.0.0", "demo@2.0.0"]);
 }
