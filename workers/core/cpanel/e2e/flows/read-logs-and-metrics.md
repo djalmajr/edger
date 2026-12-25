@@ -20,7 +20,7 @@ Achar as visitas de um app, com e sem erro, e entender uma falha.
 4. **feche os detalhes e escolha Error no filtro de níveis** → a visita com falha continua e as três boas somem.
 5. **busque um texto que não existe** → aparece `No events match the current filters.`; ao limpar a busca, a visita com falha volta.
 6. **clique na aba Observability** → Requests mostra 4 e Errors mostra 1.
-7. **volte a Workers e abra Observability e depois Logs do app sem visitas** → Requests e Errors mostram 0, e os logs mostram a mensagem de lista vazia.
+7. **volte a Workers e abra Observability e depois Logs do app sem visitas** → enquanto a resposta não chega, as duas telas mostram que estão carregando; depois Requests e Errors mostram 0, e os logs mostram a mensagem de lista vazia.
 
 ## Expected result
 

@@ -14,6 +14,12 @@ function stat(pid: number): { parent: number; startTime: string; state: string }
   }
 }
 
+/** The process that has this PID now. */
+export function identify(pid: number): ProcessId | undefined {
+  const info = stat(pid);
+  return info && { pid, startTime: info.startTime };
+}
+
 /** Every live process below `root` in the process tree (Linux). */
 export function descendants(root: number): ProcessId[] {
   const children = new Map<number, ProcessId[]>();
@@ -40,4 +46,44 @@ export function descendants(root: number): ProcessId[] {
 export function isAlive(process: ProcessId): boolean {
   const info = stat(process.pid);
   return info !== undefined && info.startTime === process.startTime && info.state !== "Z";
+}
+
+/**
+ * The same as `descendants`, but for one process and not for whatever has its
+ * PID: a process that ended has none.
+ */
+export function descendantsOf(process: ProcessId): ProcessId[] {
+  const found = descendants(process.pid);
+  // Checked after the read: alive now, it was alive while its children were listed.
+  return isAlive(process) ? found : [];
+}
+
+/**
+ * Every live process started with this environment variable. It also finds the
+ * ones whose parent ended, which `descendants` cannot see.
+ */
+export function startedWith(name: string, value: string): ProcessId[] {
+  const found: ProcessId[] = [];
+  for (const entry of readdirSync("/proc")) {
+    if (!/^\d+$/.test(entry)) continue;
+    const process = identify(Number(entry));
+    if (!process) continue;
+    try {
+      const variables = readFileSync(`/proc/${entry}/environ`, "utf8").split("\0");
+      if (variables.includes(`${name}=${value}`) && isAlive(process)) found.push(process);
+    } catch {
+      // It ended, or it belongs to another user.
+    }
+  }
+  return found;
+}
+
+/** SIGKILL, unless the process ended: its PID can belong to another program now. */
+export function end(target: ProcessId): void {
+  if (!isAlive(target)) return;
+  try {
+    process.kill(target.pid, "SIGKILL");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+  }
 }

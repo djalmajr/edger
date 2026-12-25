@@ -78,6 +78,7 @@ import {
   SheetHeader,
   SheetTitle,
 } from "@edger/ui/components/ui/sheet";
+import { Skeleton } from "@edger/ui/components/ui/skeleton";
 import {
   Sidebar,
   SidebarContent,
@@ -335,7 +336,8 @@ function MetricCard({
   description: string;
   icon: React.ComponentType<{ className?: string }>;
   label: string;
-  value: string;
+  /** Without it the card shows that the value is not known yet. */
+  value?: string;
 }) {
   return (
     <Card aria-label={label} role="group">
@@ -344,9 +346,13 @@ function MetricCard({
           <Icon className="size-4" />
           {label}
         </div>
-        <strong className="mt-3 block truncate font-heading text-2xl font-semibold">
-          {value}
-        </strong>
+        {value === undefined ? (
+          <Skeleton className="mt-3 h-8 w-20" />
+        ) : (
+          <strong className="mt-3 block truncate font-heading text-2xl font-semibold">
+            {value}
+          </strong>
+        )}
         <p className="mt-1 text-xs text-muted-foreground">{description}</p>
       </CardContent>
     </Card>
@@ -957,6 +963,7 @@ function Observability({
   data: RuntimeData;
   target?: Target;
 }) {
+  const { t } = useI18n();
   const seriesQuery = useQuery({
     queryKey: ["cpanel", "series", apiKey, target],
     queryFn: () =>
@@ -976,6 +983,9 @@ function Observability({
     refetchInterval: 5000,
   });
   const points = seriesQuery.data?.points ?? [];
+  // A count is a fact about the app, so it waits for the first answer.
+  const measured = (value: string) =>
+    seriesQuery.data ? value : seriesQuery.isError ? "No data" : undefined;
   const chartData = points.map((point) => ({
     at: new Date(point.startMs).toLocaleTimeString([], {
       minute: "2-digit",
@@ -1011,24 +1021,34 @@ function Observability({
   } satisfies ChartConfig;
   return (
     <div className="grid gap-4">
+      {seriesQuery.isPending && (
+        <p className="sr-only" role="status">
+          {t("observability.loading")}
+        </p>
+      )}
+      {!seriesQuery.data && seriesQuery.error && (
+        <p className="text-sm text-destructive" role="alert">
+          {seriesQuery.error.message}
+        </p>
+      )}
       <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
         <MetricCard
           description="Five-minute local window"
           icon={GaugeIcon}
           label="Requests"
-          value={String(requests)}
+          value={measured(String(requests))}
         />
         <MetricCard
           description="Latest observed bucket"
           icon={ActivityIcon}
           label="P95 latency"
-          value={p95 ? `${p95} ms` : "No data"}
+          value={measured(p95 ? `${p95} ms` : "No data")}
         />
         <MetricCard
           description="Failed dispatches"
           icon={CircleAlertIcon}
           label="Errors"
-          value={String(errors)}
+          value={measured(String(errors))}
         />
         <MetricCard
           description="Current process snapshot"
@@ -1048,36 +1068,40 @@ function Observability({
           </CardAction>
         </CardHeader>
         <CardContent>
-          <ChartContainer className="h-72 w-full" config={config}>
-            <LineChart data={chartData}>
-              <CartesianGrid vertical={false} />
-              <XAxis
-                dataKey="at"
-                tickLine={false}
-                axisLine={false}
-                minTickGap={24}
-              />
-              <ChartTooltip content={<ChartTooltipContent />} />
-              <Line
-                dataKey="requests"
-                stroke="var(--color-requests)"
-                strokeWidth={2}
-                dot={false}
-              />
-              <Line
-                dataKey="errors"
-                stroke="var(--color-errors)"
-                strokeWidth={2}
-                dot={false}
-              />
-              <Line
-                dataKey="latency"
-                stroke="var(--color-latency)"
-                strokeWidth={2}
-                dot={false}
-              />
-            </LineChart>
-          </ChartContainer>
+          {seriesQuery.isPending ? (
+            <Skeleton className="h-72 w-full" />
+          ) : (
+            <ChartContainer className="h-72 w-full" config={config}>
+              <LineChart data={chartData}>
+                <CartesianGrid vertical={false} />
+                <XAxis
+                  dataKey="at"
+                  tickLine={false}
+                  axisLine={false}
+                  minTickGap={24}
+                />
+                <ChartTooltip content={<ChartTooltipContent />} />
+                <Line
+                  dataKey="requests"
+                  stroke="var(--color-requests)"
+                  strokeWidth={2}
+                  dot={false}
+                />
+                <Line
+                  dataKey="errors"
+                  stroke="var(--color-errors)"
+                  strokeWidth={2}
+                  dot={false}
+                />
+                <Line
+                  dataKey="latency"
+                  stroke="var(--color-latency)"
+                  strokeWidth={2}
+                  dot={false}
+                />
+              </LineChart>
+            </ChartContainer>
+          )}
         </CardContent>
       </Card>
     </div>
@@ -1085,6 +1109,7 @@ function Observability({
 }
 
 function Logs({ apiKey, target }: { apiKey: string; target?: Target }) {
+  const { t } = useI18n();
   const [levels, setLevels] = React.useState<string[]>([]);
   const [query, setQuery] = React.useState("");
   const [selectedEvent, setSelectedEvent] =
@@ -1290,14 +1315,27 @@ function Logs({ apiKey, target }: { apiKey: string; target?: Target }) {
         </CardAction>
       </CardHeader>
       <CardContent className="px-0">
-        <DataGrid
-          emptyText="No events match the current filters."
-          onRowClick={setSelectedEvent}
-          rowLabel={(event) =>
-            `View details for ${event.kind ?? event.source ?? "event"}`
-          }
-          table={table}
-        />
+        {eventsQuery.data ? (
+          <DataGrid
+            emptyText="No events match the current filters."
+            onRowClick={setSelectedEvent}
+            rowLabel={(event) =>
+              `View details for ${event.kind ?? event.source ?? "event"}`
+            }
+            table={table}
+          />
+        ) : eventsQuery.error ? (
+          <p className="text-sm text-destructive" role="alert">
+            {eventsQuery.error.message}
+          </p>
+        ) : (
+          <div className="grid gap-2">
+            <p className="text-sm text-foreground" role="status">
+              {t("logs.loading")}
+            </p>
+            <Skeleton className="h-24 w-full" />
+          </div>
+        )}
       </CardContent>
       </Card>
       <Sheet

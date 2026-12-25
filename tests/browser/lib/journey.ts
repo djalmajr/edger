@@ -1,4 +1,4 @@
-import { mkdir } from "node:fs/promises";
+import { closeSync, mkdirSync, openSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 import { test as base } from "@e2e-dev/web";
@@ -12,6 +12,8 @@ type Call = { body?: unknown; key?: string; method?: string; zip?: Buffer };
 
 /** The EdgeR of one test, with calls that do not go through the browser. */
 export type Runtime = Edger & {
+  /** File with the output of this EdgeR. */
+  readonly logFile: string;
   readonly rootKey: string;
   /** Password of the console user `root`. */
   readonly rootPassword: string;
@@ -19,9 +21,10 @@ export type Runtime = Edger & {
   call(path: string, options?: Call): Promise<Answer>;
 };
 
-function withCalls(edger: Edger, rootKey: string, rootPassword: string): Runtime {
+function withCalls(edger: Edger, logFile: string, rootKey: string, rootPassword: string): Runtime {
   return {
     ...edger,
+    logFile,
     rootKey,
     rootPassword,
     async call(path, { body, key, method = "GET", zip } = {}) {
@@ -48,19 +51,35 @@ function withCalls(edger: Edger, rootKey: string, rootPassword: string): Runtime
 const LOGS = resolve(import.meta.dirname, "../.logs");
 
 /**
+ * Creates `.logs/<journey>-<n>.log`, with the first `n` that is free. The files
+ * decide, not a counter: after a failed test the runner can go on in a new process.
+ */
+export function newLogFile(id: string): string {
+  mkdirSync(LOGS, { recursive: true });
+  for (let n = 1; ; n += 1) {
+    const path = join(LOGS, `${id}-${n}.log`);
+    try {
+      closeSync(openSync(path, "wx"));
+      return path;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+  }
+}
+
+/**
  * The `test` of one journey. Each test that names `edger` gets its own EdgeR
- * with empty state, so the tests run in any order. The log goes to
- * `.logs/<journey>.log`.
+ * with empty state, so the tests run in any order, and its own log file.
  */
 export function journey(id: string) {
   return base.extend<{ edger: Runtime }>({
     edger: async ({}, use) => {
-      await mkdir(LOGS, { recursive: true });
+      const logFile = newLogFile(id);
       const rootKey = newSecret();
       const rootPassword = newSecret();
-      const edger = await startEdger({ logFile: join(LOGS, `${id}.log`), rootKey, rootPassword });
+      const edger = await startEdger({ logFile, rootKey, rootPassword });
       try {
-        await use(withCalls(edger, rootKey, rootPassword));
+        await use(withCalls(edger, logFile, rootKey, rootPassword));
       } finally {
         await edger.stop();
       }

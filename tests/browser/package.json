@@ -7,7 +7,7 @@
   },
   "scripts": {
     "redact": "node lib/redact-results.ts",
-    "test": "e2e run",
+    "test": "rm -rf .logs && mkdir .logs && e2e run",
     "typecheck": "tsc"
   },
   "dependencies": {

@@ -1,12 +1,12 @@
 import { type ChildProcess, spawn } from "node:child_process";
-import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, open, rm, writeFile } from "node:fs/promises";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdir, open, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
-import { descendants, isAlive } from "./processes.ts";
+import { descendantsOf, end, identify, isAlive, type ProcessId, startedWith } from "./processes.ts";
 
 const REPO = resolve(import.meta.dirname, "../../..");
 const CORE_APPS = ["cpanel", "webide"];
@@ -31,7 +31,10 @@ export type Edger = {
   readonly dir: string;
   readonly pid: number;
   readonly url: string;
-  /** SIGTERM, wait for the exit, remove the directory, refuse a process left behind. */
+  /**
+   * SIGTERM, wait for the exit, remove the directory. A process left behind is
+   * ended and is an error; so is an EdgeR that ended before this call.
+   */
   stop(): Promise<void>;
 };
 
@@ -76,97 +79,145 @@ async function waitUntil(condition: () => boolean, limitMs: number): Promise<boo
   return true;
 }
 
+/**
+ * EdgeR and what it started: each of them gets the directory of the run as
+ * TMPDIR, and that name is never used again.
+ */
+function processesOf(dir: string): ProcessId[] {
+  return startedWith("TMPDIR", dir);
+}
+
+/** What is left to do when the runner ends without `stop`, for example on Ctrl-C: nothing here can wait for a promise. */
+function discard(dir: string): void {
+  const clock = new Int32Array(new SharedArrayBuffer(4));
+  const deadline = Date.now() + 5_000;
+  // Again until none is left: one of them can start another before it ends.
+  for (let left = processesOf(dir); left.length > 0 && Date.now() < deadline; left = processesOf(dir)) {
+    left.forEach(end);
+    Atomics.wait(clock, 0, 0, 10);
+  }
+  rmSync(dir, { force: true, maxRetries: 3, recursive: true });
+}
+
 /** Starts the real binary on a free port of 127.0.0.1, with everything it writes in one temporary directory. */
 export async function startEdger(options: EdgerOptions): Promise<Edger> {
   const binary = resolve(REPO, options.binary ?? process.env.EDGER_BIN ?? "target/debug/edger");
   const coreDir = resolve(REPO, options.coreDir ?? "workers/core");
   requireBuild(binary, coreDir);
 
-  const dir = await mkdtemp(join(tmpdir(), "edger-browser-"));
-  const paths = {
-    apps: join(dir, "apps"),
-    deno: join(dir, "deno"),
-    overlays: join(dir, "overlays"),
-    state: join(dir, "state"),
-  };
-  for (const path of Object.values(paths)) await mkdir(path);
-
-  const port = await freePort();
-  // Built from nothing: a variable of the developer's shell never changes a test.
-  const env: NodeJS.ProcessEnv = {
-    DENO_DIR: paths.deno,
-    EDGER_API_KEYS_DB: join(paths.state, "api-keys.db"),
-    EDGER_BIND: "127.0.0.1",
-    EDGER_CORE_WORKER_DIR: coreDir,
-    EDGER_CORE_WORKER_OVERLAY_DIR: paths.overlays,
-    HOME: paths.state,
-    PATH: process.env.PATH,
-    PORT: String(port),
-    ROOT_API_KEY: options.rootKey,
-    RUNTIME_WORKER_DIRS: paths.apps,
-    TMPDIR: dir,
-  };
-  if (process.env.EDGER_DENO_BIN) env.EDGER_DENO_BIN = process.env.EDGER_DENO_BIN;
-  if (options.rootPassword !== undefined) {
-    const file = join(paths.state, "root-password");
-    await writeFile(file, options.rootPassword, { mode: 0o600 });
-    env.EDGER_ROOT_PASSWORD_FILE = file;
-  }
-
-  const log = await open(options.logFile, "w");
-  const child = spawn(binary, [], { cwd: paths.state, env, stdio: ["ignore", log.fd, log.fd] });
-  let spawnError: Error | undefined;
-  child.once("error", (error) => {
-    spawnError = error;
-  });
-  await log.close();
-  // The runner can end before `stop`, for example on Ctrl-C.
-  const onRunnerExit = () => child.kill("SIGTERM");
+  // No `await` until the exit handler is on: an interruption finds the directory or finds nothing.
+  const dir = mkdtempSync(join(tmpdir(), "edger-browser-"));
+  const onRunnerExit = () => discard(dir);
   process.once("exit", onRunnerExit);
 
+  let child: ChildProcess | undefined;
+  let self: ProcessId | undefined;
+  let ready = false;
+  const shutDown = async (edger: ChildProcess): Promise<string[]> => {
+    const problems: string[] = [];
+    const running = self !== undefined && isAlive(self);
+    const children = self === undefined ? [] : descendantsOf(self);
+    if (running) edger.kill("SIGTERM");
+    if (!(await waitUntil(() => hasExited(edger), STOP_LIMIT_MS))) {
+      problems.push(`it was still running ${STOP_LIMIT_MS} ms after SIGTERM`);
+      edger.kill("SIGKILL");
+      await waitUntil(() => hasExited(edger), 5_000);
+    }
+    const how = edger.exitCode ?? edger.signalCode;
+    if (ready && !running) problems.push(`it had ended by itself before, with ${how}`);
+    // It can also end by itself right when SIGTERM is sent.
+    else if (ready && problems.length === 0 && how !== 0 && how !== "SIGTERM") problems.push(`it ended with ${how}`);
+    const left = () => {
+      const found = [...children.filter(isAlive), ...processesOf(dir)];
+      return [...new Map(found.map((process) => [process.pid, process])).values()];
+    };
+    if (!(await waitUntil(() => left().length === 0, 2_000))) {
+      const ended = left();
+      ended.forEach(end);
+      await waitUntil(() => left().length === 0, 5_000);
+      problems.push(`it left ${ended.length} child process(es) running`);
+    }
+    return problems;
+  };
   let stopping: Promise<void> | undefined;
   const stop = () => {
     stopping ??= (async () => {
-      const problems: string[] = [];
-      if (child.pid !== undefined) {
-        const children = descendants(child.pid);
-        if (!hasExited(child)) child.kill("SIGTERM");
-        if (!(await waitUntil(() => hasExited(child), STOP_LIMIT_MS))) {
-          problems.push(`it was still running ${STOP_LIMIT_MS} ms after SIGTERM`);
-          child.kill("SIGKILL");
-          await waitUntil(() => hasExited(child), 5_000);
-        }
-        if (!(await waitUntil(() => !children.some(isAlive), 2_000))) {
-          const left = children.filter(isAlive);
-          for (const { pid } of left) process.kill(pid, "SIGKILL");
-          problems.push(`it left ${left.length} child process(es) running`);
-        }
-      }
-      process.off("exit", onRunnerExit);
+      const problems = child?.pid === undefined ? [] : await shutDown(child);
       await rm(dir, { force: true, recursive: true });
+      process.off("exit", onRunnerExit);
       if (problems.length > 0) throw new Error(`EdgeR did not stop cleanly: ${problems.join("; ")}`);
     })();
     return stopping;
   };
 
-  const url = `http://127.0.0.1:${port}`;
-  const deadline = Date.now() + READY_LIMIT_MS;
-  while (true) {
-    const ready = await fetch(`${url}/ready`).then(
-      (response) => response.ok,
-      () => false,
-    );
-    if (ready && !hasExited(child)) break;
-    if (spawnError || hasExited(child) || Date.now() > deadline) {
-      const reason = spawnError
-        ? spawnError.message
-        : hasExited(child)
-          ? `it exited with ${child.exitCode ?? child.signalCode}`
-          : `/ready did not answer in ${READY_LIMIT_MS} ms`;
-      await stop().catch(() => undefined);
-      throw new Error(`EdgeR did not start: ${reason}. Log: ${options.logFile}`);
+  try {
+    const paths = {
+      apps: join(dir, "apps"),
+      deno: join(dir, "deno"),
+      overlays: join(dir, "overlays"),
+      state: join(dir, "state"),
+    };
+    for (const path of Object.values(paths)) await mkdir(path);
+
+    const port = await freePort();
+    // Built from nothing: a variable of the developer's shell never changes a test.
+    const env: NodeJS.ProcessEnv = {
+      DENO_DIR: paths.deno,
+      EDGER_API_KEYS_DB: join(paths.state, "api-keys.db"),
+      EDGER_BIND: "127.0.0.1",
+      EDGER_CORE_WORKER_DIR: coreDir,
+      EDGER_CORE_WORKER_OVERLAY_DIR: paths.overlays,
+      HOME: paths.state,
+      PATH: process.env.PATH,
+      PORT: String(port),
+      ROOT_API_KEY: options.rootKey,
+      RUNTIME_WORKER_DIRS: paths.apps,
+      TMPDIR: dir,
+    };
+    if (process.env.EDGER_DENO_BIN) env.EDGER_DENO_BIN = process.env.EDGER_DENO_BIN;
+    if (options.rootPassword !== undefined) {
+      const file = join(paths.state, "root-password");
+      await writeFile(file, options.rootPassword, { mode: 0o600 });
+      env.EDGER_ROOT_PASSWORD_FILE = file;
     }
-    await delay(50);
+
+    const log = await open(options.logFile, "w");
+    let spawnError: Error | undefined;
+    try {
+      child = spawn(binary, [], { cwd: paths.state, env, stdio: ["ignore", log.fd, log.fd] });
+      child.once("error", (error) => {
+        spawnError = error;
+      });
+      if (child.pid !== undefined) self = identify(child.pid);
+    } finally {
+      await log.close();
+    }
+
+    const url = `http://127.0.0.1:${port}`;
+    const deadline = Date.now() + READY_LIMIT_MS;
+    while (true) {
+      const answered = await fetch(`${url}/ready`).then(
+        (response) => response.ok,
+        () => false,
+      );
+      if (answered && !hasExited(child)) break;
+      if (spawnError || hasExited(child) || Date.now() > deadline) {
+        const reason = spawnError
+          ? spawnError.message
+          : hasExited(child)
+            ? `it exited with ${child.exitCode ?? child.signalCode}`
+            : `/ready did not answer in ${READY_LIMIT_MS} ms`;
+        throw new Error(`EdgeR did not start: ${reason}. Log: ${options.logFile}`);
+      }
+      await delay(50);
+    }
+    ready = true;
+    return { dir, pid: child.pid!, stop, url };
+  } catch (error) {
+    // The first error is the one to read; what the stop found goes with it.
+    await stop().catch((problem: Error) => {
+      if (error instanceof Error) error.message += ` ${problem.message}`;
+    });
+    throw error;
   }
-  return { dir, pid: child.pid!, stop, url };
 }
