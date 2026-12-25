@@ -2272,7 +2272,7 @@ async fn a_running_release_keeps_the_files_busy() {
     let fixture = boot_with(|user| {
         write_job(
             user,
-            "release: touch started; while [ ! -f go ]; do sleep 0.05; done\n",
+            "release: touch started; while [ -f started ] && [ ! -f go ]; do sleep 0.05; done\n",
         );
     });
     let token = key(&fixture.app, &["job"]).await;
