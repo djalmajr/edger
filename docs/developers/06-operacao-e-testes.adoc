@@ -94,8 +94,9 @@
 
 | `RUST_LOG`
 | Filtro fallback de logs/tracing. Quando `EDGER_LOG` e `RUST_LOG` estão
-  ausentes, o default é
-  `edger_orchestrator=info,edger_worker=info,edger_isolation=info`.
+  ausentes, o default é `info` para o programa principal (`edger`), os crates
+  `edger_*` e `edger.dispatch`; `edger.operational` e `edger.stream` ficam
+  desligados.
 
 | `OTEL_EXPORTER_OTLP_ENDPOINT`
 | Endpoint OTLP opcional. A exportação real exige que o binário tenha sido
