@@ -69,6 +69,53 @@ jobs:
           test "$refinement_status" -eq 0
           SCRATCH="$scratch" planning/edger/scripts/run-gates.sh
 
+  browser:
+    name: Browser tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      E2E_TELEMETRY_DISABLED: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: oven-sh/setup-bun@v2
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: 2.9.8
+      - uses: dtolnay/rust-toolchain@1.99
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build -p edger-orchestrator --bin edger
+      - name: Build the console
+        working-directory: workers
+        run: bun install --frozen-lockfile && bun run build
+      - name: Install the test tools and Chromium
+        working-directory: tests/browser
+        run: bun install --frozen-lockfile && npx e2e-web install chromium --with-deps
+      - run: bun run typecheck
+        working-directory: tests/browser
+      - name: Run the browser tests
+        id: tests
+        working-directory: tests/browser
+        run: bun run test
+      # Without a clean redaction nothing is uploaded.
+      - name: Remove the generated keys from the results
+        id: redact
+        if: failure() && steps.tests.outcome == 'failure'
+        working-directory: tests/browser
+        run: bun run redact
+      - uses: actions/upload-artifact@v7
+        if: failure() && steps.redact.outcome == 'success'
+        with:
+          name: browser-tests
+          path: |
+            tests/browser/.e2e
+            tests/browser/.logs
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 7
+
   helm:
     name: Helm and Rancher assets
     runs-on: ubuntu-latest
@@ -125,7 +172,7 @@ jobs:
     name: Publish container image and Helm chart
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
-    needs: [rust, otel, project-gates, helm, image, secrets, dependencies]
+    needs: [rust, otel, project-gates, browser, helm, image, secrets, dependencies]
     permissions:
       contents: read
       packages: write

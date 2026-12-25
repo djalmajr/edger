@@ -1,0 +1,21 @@
+{
+  "name": "@edger/browser-tests",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24.8.0 <25"
+  },
+  "scripts": {
+    "redact": "node lib/redact-results.ts",
+    "test": "e2e run",
+    "typecheck": "tsc"
+  },
+  "dependencies": {
+    "@e2e-dev/web": "0.17.2",
+    "e2e": "0.26.1"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.5",
+    "typescript": "5.9.3"
+  }
+}

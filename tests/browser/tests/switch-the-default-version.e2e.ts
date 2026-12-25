@@ -1,0 +1,61 @@
+import { expect } from "e2e";
+
+import { appPackage, install } from "../lib/apps.ts";
+import { appHeader, chooseAction, openApp, signIn, versionRow } from "../lib/console.ts";
+import { journey } from "../lib/journey.ts";
+
+const test = journey("switch-the-default-version");
+
+test("switch-the-default-version: the address without a version follows each change of the default", async ({
+  app,
+  edger,
+  screen,
+}) => {
+  await install(edger, "shop", "1.0.0");
+  const served = async (path: string) => (await edger.call(path)).body.version;
+  const defaultInApi = async () => {
+    const { body } = await edger.call("/api/admin/workers", { key: edger.rootKey });
+    return body.workers.find((worker: { name: string }) => worker.name === "shop").defaultVersion;
+  };
+
+  await test.step("1. The first version is the default", async () => {
+    await signIn(app, screen, edger, edger.rootKey);
+    await openApp(screen, "shop");
+    await expect(versionRow(screen, "1.0.0")).toContainText("Default");
+    expect(await served("/shop")).toBe("1.0.0");
+  });
+
+  await test.step("2. The second version becomes the default when it is published", async () => {
+    await screen.getByRole("button", "Deploy app").tap();
+    const dialog = screen.getByRole("dialog", "Deploy an app");
+    await dialog.getByRole("button", /Drop a zip package/).setInputFiles({
+      buffer: appPackage("shop", "1.1.0"),
+      mimeType: "application/zip",
+      name: "shop.zip",
+    });
+    await dialog.getByRole("button", "Deploy").tap();
+    await expect(dialog).toHaveCount(0);
+    await expect(appHeader(screen, "shop")).toContainText("2 versions");
+    await expect(versionRow(screen, "1.1.0")).toContainText("Default");
+    await expect(versionRow(screen, "1.0.0")).toContainText("Enabled");
+    expect(await served("/shop")).toBe("1.1.0");
+  });
+
+  await test.step("3. Set as default moves the address to the first version", async () => {
+    await chooseAction(screen, "1.0.0", "Set as default");
+    await expect(versionRow(screen, "1.0.0")).toContainText("Default");
+    await expect(versionRow(screen, "1.1.0")).toContainText("Enabled");
+    expect(await defaultInApi()).toBe("1.0.0");
+    expect(await served("/shop")).toBe("1.0.0");
+    expect(await served("/shop@1.1.0")).toBe("1.1.0");
+  });
+
+  await test.step("4. Set as default moves it back to the second version", async () => {
+    await chooseAction(screen, "1.1.0", "Set as default");
+    await expect(versionRow(screen, "1.1.0")).toContainText("Default");
+    await expect(versionRow(screen, "1.0.0")).toContainText("Enabled");
+    expect(await defaultInApi()).toBe("1.1.0");
+    expect(await served("/shop")).toBe("1.1.0");
+    expect(await served("/shop@1.0.0")).toBe("1.0.0");
+  });
+});

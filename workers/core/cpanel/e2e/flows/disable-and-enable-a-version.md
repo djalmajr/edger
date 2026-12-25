@@ -1,0 +1,23 @@
+---
+id: disable-and-enable-a-version
+name: Desabilitar e habilitar uma versão
+entry: "http://127.0.0.1:19080/cpanel"
+preconditions:
+  - EdgeR em execução no entry point
+  - Sessão aberta com a chave root
+  - Um app com as versões 1.0.0 e 1.1.0 habilitadas, a 1.1.0 como padrão
+---
+
+## User goal
+
+Tirar uma versão do ar sem apagar nada e colocá-la de volta.
+
+## Steps (each step is a UI ACTION + the expected result)
+
+1. No entry point, **abra Workers e expanda o app** → 1.1.0 aparece como Default, 1.0.0 como Enabled, e as duas respondem.
+2. **abra Worker actions da 1.1.0 e clique em Disable version** → ela aparece como Disabled, sem Open URL; o endereço dela responde 404 e o endereço sem versão passa para 1.0.0.
+3. **abra Worker actions da 1.1.0 e clique em Enable version** → ela volta a responder no próprio endereço e, por ser a mais nova, também no endereço sem versão.
+
+## Expected result
+
+A versão desabilitada não responde em endereço nenhum, e volta a responder quando é habilitada.

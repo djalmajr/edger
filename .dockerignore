@@ -9,6 +9,8 @@ AGENTS.md
 CLAUDE.md
 .worktrees
 planning
+tests
+workers/core/*/e2e
 target
 .local
 **/node_modules

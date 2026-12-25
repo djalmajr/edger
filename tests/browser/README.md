@@ -1,0 +1,44 @@
+# Browser tests
+
+The console in a real, headless Chromium against the real `edger` binary. No AI
+model is involved. Each test starts its own EdgeR on a free port of 127.0.0.1,
+with a root key made on the spot and every file in one temporary directory
+that is removed at the end, so the tests run in any order.
+
+One test per journey of `workers/core/cpanel/e2e/flows/`; the title starts with
+the `id` of the journey.
+
+## Prepare
+
+Node 24, Bun, Deno 2.9.8 on `PATH` (or `EDGER_DENO_BIN`), Rust and Linux.
+
+```sh
+cargo build -p edger-orchestrator --bin edger
+(cd workers && bun install --frozen-lockfile && bun run build)
+cd tests/browser
+bun install --frozen-lockfile
+npx e2e-web install chromium   # on a bare Linux: add --with-deps
+```
+
+After a change in the console or in the server, build that part again. To test
+another binary, set `EDGER_BIN` (a relative path starts at the repository root).
+
+## Run
+
+```sh
+bun run test                                     # everything
+bun run test tests/publish-an-app.e2e.ts         # one file
+bun run typecheck
+```
+
+## See a failure
+
+- `.e2e/results/<test>/trace.md`: each step, the screen and the screenshot at the failure.
+- `.logs/<journey>.log`: the output of the EdgeR of that test.
+
+`bun run redact` removes the generated keys, passwords and sessions from those
+files. CI runs it before the upload of the `browser-tests` artifact, which
+exists only for a failed run.
+
+A test marked `test.fail` describes a known defect of the product. It starts to
+fail when the defect is fixed: remove the mark then.

@@ -1,0 +1,31 @@
+---
+id: publish-an-app
+name: Publicar um app pela tela
+entry: "http://127.0.0.1:19080/cpanel"
+preconditions:
+  - EdgeR em execução no entry point
+  - Sessão aberta com a chave root
+  - Um zip válido, um zip sem entrypoint e um zip com um campo inválido no `manifest.yaml`
+---
+
+## User goal
+
+Publicar um pacote, vê-lo na lista e abrir o app; saber o motivo quando o pacote é recusado.
+
+## Steps (each step is a UI ACTION + the expected result)
+
+1. No entry point, **abra Workers e clique em Deploy app** → o diálogo Deploy an app abre com o botão Deploy desabilitado.
+2. **escolha o zip sem entrypoint** → o diálogo explica que nenhum entrypoint foi achado e Deploy continua desabilitado.
+3. **escolha o zip com o campo inválido e clique em Deploy** → o diálogo continua aberto com o motivo da recusa, e nenhum app é criado.
+4. **escolha o zip válido e clique em Deploy** → o diálogo mostra nome e versão do pacote e fecha quando termina.
+5. **expanda o app novo na lista** → a versão publicada aparece como Default, e o pacote recusado não está na lista.
+6. **clique em Open URL na linha da versão** → o app abre em outra aba com a resposta esperada.
+
+## Expected result
+
+Só o pacote válido vira app, e ele responde no próprio endereço. O pacote recusado mostra o motivo.
+
+## Known defect
+
+Um pacote que declara em `entrypoint` um arquivo que não existe é aceito como válido, e o
+app responde 500. O teste dessa parte está marcado como falha esperada.
