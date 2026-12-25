@@ -500,6 +500,110 @@ test("deploy-and-preview: a rename in the dashboard keeps the result that came w
   expect(saved.previewUrl).toBe(`/${PROJECT}@1.0.0`);
 });
 
+test("deploy-and-preview: a rename in the dashboard stays when the deploy ends after it", async ({
+  app,
+  browser,
+  edger,
+  screen,
+}) => {
+  const dialog = screen.getByRole("dialog", "Rename project");
+  await signIn(app, screen, edger, edger.rootKey);
+  await openWebIde(app, screen, edger);
+  await createProject(screen);
+  await duringDeploy(browser, () => deployButton(screen).tap(), async () => {
+    await screen.getByRole("button", { exact: true, name: "Dashboard" }).tap();
+    await screen.getByRole("button", `Rename ${PROJECT}`).tap();
+    await dialog.getByRole("textbox", "Project name").fill("renamed-app");
+    await dialog.getByRole("button", { exact: true, name: "Rename" }).tap();
+    await expect(dialog).toHaveCount(0);
+  });
+  const row = screen.getByRole("table").getByRole("row").filter({ has: screen.getByText("renamed-app") });
+  await expect(row).toContainText(`Deployed at /${PROJECT}@1.0.0`);
+  const saved = (await savedProject(browser)) as Draft;
+  expect(saved.name).toBe("renamed-app");
+  expect(saved.files["manifest.yaml"]).toContain("name: renamed-app\n");
+  expect(saved.deployments.map(({ status }) => status)).toEqual(["Succeeded"]);
+});
+
+test("deploy-and-preview: back and forward at once open the project with its last text", async ({
+  app,
+  browser,
+  edger,
+  screen,
+}) => {
+  await openWebIde(app, screen, edger);
+  await createProject(screen);
+  // The old copy came back in 7 of 10 turns, so one turn is not enough.
+  const leaveAndReturn = async (name: string, pages: number) => {
+    for (let turn = 1; turn <= 15; turn += 1) {
+      const text = `<p>${name}, turn ${turn}</p>`;
+      await editor(screen, "index.html").fill(text);
+      await browser.evaluate(async (distance) => {
+        const before = document.querySelector("textarea");
+        for (const step of [-distance, distance]) {
+          const arrived = new Promise((done) => window.addEventListener("popstate", done, { once: true }));
+          history.go(step);
+          await arrived;
+        }
+        // The project was closed, and it is open again.
+        while ([null, before].includes(document.querySelector("textarea")))
+          await new Promise((done) => requestAnimationFrame(done));
+        return true;
+      }, pages);
+      expect(await editor(screen, "index.html").inputValue()).toBe(text);
+      await browser.keyboard.press("Control+s");
+      await expect(screen.getByText("Draft saved locally")).toBeVisible();
+      expect((await savedProjects(browser))[name]!.files["index.html"]).toBe(text);
+    }
+  };
+  // By the dashboard, and then straight to the other project.
+  await leaveAndReturn(PROJECT, 1);
+  await screen.getByRole("button", { exact: true, name: "Dashboard" }).tap();
+  await screen.getByRole("heading", "Build at the edge").waitFor();
+  await createProject(screen);
+  await leaveAndReturn(`${PROJECT}-2`, 2);
+});
+
+test("deploy-and-preview: a project with a file of 5 MB is deployed", async ({ app, browser, edger, screen }) => {
+  const size = 5 * 1024 * 1024;
+  await signIn(app, screen, edger, edger.rootKey);
+  await openWebIde(app, screen, edger);
+  await createProject(screen);
+  await edit(browser, screen, "index.html", page("1.0.0"));
+  await screen.getByRole("button", { exact: true, name: "Dashboard" }).tap();
+  await screen.getByRole("heading", "Build at the edge").waitFor();
+  // Put in the saved project: the text field of the editor is not what is tested.
+  await browser.evaluate(
+    (length) =>
+      new Promise<boolean>((done, fail) => {
+        const opening = indexedDB.open("edger-webide");
+        opening.onerror = () => fail(opening.error);
+        opening.onsuccess = () => {
+          const change = opening.result.transaction("projects", "readwrite");
+          const store = change.objectStore("projects");
+          const reading = store.getAll();
+          reading.onsuccess = () => {
+            const [project] = reading.result;
+            project.files["big.txt"] = "x".repeat(length);
+            store.put(project);
+          };
+          change.onerror = () => fail(change.error);
+          change.oncomplete = () => {
+            opening.result.close();
+            done(true);
+          };
+        };
+      }),
+    size,
+  );
+  await screen.getByRole("table").getByText(PROJECT, { exact: true }).tap();
+  await deployButton(screen).tap();
+  await expectPreview(browser, "1.0.0");
+  const { body, status } = await edger.call(`/${PROJECT}@1.0.0/big.txt`);
+  expect(status).toBe(200);
+  expect(body === "x".repeat(size)).toBe(true);
+});
+
 test("deploy-and-preview: a reload during a deploy keeps the draft and frees the deploy button", async ({
   app,
   browser,

@@ -247,3 +247,39 @@ for (const [name, answer, message] of [
     await expectOnlyHealthyVersion(edger);
   });
 }
+
+test("failed-deploy-preserves-preview: a deploy without an answer ends after 10 minutes", async ({
+  app,
+  browser,
+  edger,
+  screen,
+}) => {
+  const message = /^No answer from EdgeR after 10 minutes\. .*check Workers in the console before deploying again\.$/;
+  await browser.clock.install();
+  await deployHealthyVersion({ app, browser, edger, screen });
+  let arrived = false;
+  let release!: () => void;
+  const released = new Promise<void>((done) => (release = done));
+  await browser.route("**/api/admin/workers/install", async (route) => {
+    arrived = true;
+    await released;
+    await route.abort();
+  });
+  try {
+    await deployButton(screen).tap();
+    await expect.poll(() => arrived).toBe(true);
+    await browser.clock.fastForward("09:30");
+    await expect(deployButton(screen)).toBeDisabled();
+    await expect(screen.getByText(message)).toHaveCount(0);
+    await browser.clock.fastForward("00:31");
+    await expect(deployButton(screen)).toBeEnabled();
+  } finally {
+    release();
+  }
+  await expect(screen.getByText(message).last()).toBeVisible();
+  await openPanel(screen, "deployments");
+  await expect(screen.getByText("Upload: failed")).toBeVisible();
+  await expect(screen.getByText("Failed", { exact: true })).toHaveCount(1);
+  expect((await savedProject(browser)).deployments.map(({ status }) => status)).toEqual(["Failed", "Succeeded"]);
+  await expectPreview(browser, "1.0.0");
+});

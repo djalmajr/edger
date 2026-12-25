@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { LoadedProject, Project, ProjectChange } from "./projects";
 
 /** What the project code uses of IndexedDB: one store, transactions in order, everything asynchronous. */
-function fakeIndexedDb(rows: Map<string, Project>) {
+function fakeIndexedDb(rows: Map<string, Project>, fails: () => boolean) {
   const later = (run: () => void) => void setTimeout(run, 0);
   const request = (result?: unknown) => {
     const pending: { onsuccess?: () => void; result: unknown } = { result };
@@ -17,12 +17,23 @@ function fakeIndexedDb(rows: Map<string, Project>) {
           delete: (id: string) => request(rows.delete(id)),
           get: (id: string) => request(structuredClone(rows.get(id))),
           getAll: () => request(structuredClone([...rows.values()])),
-          put: (row: Project) =>
-            request(void rows.set(row.id, structuredClone(row))),
+          put: (row: Project) => {
+            if (fails()) transaction.error = new Error("The disk is full");
+            else rows.set(row.id, structuredClone(row));
+            return request();
+          },
         }),
+        error: null as Error | null,
+        onabort: undefined as (() => void) | undefined,
         oncomplete: undefined as (() => void) | undefined,
       };
-      later(() => later(() => transaction.oncomplete?.()));
+      later(() =>
+        later(() =>
+          transaction.error
+            ? transaction.onabort?.()
+            : transaction.oncomplete?.(),
+        ),
+      );
       return transaction;
     },
   };
@@ -31,22 +42,33 @@ function fakeIndexedDb(rows: Map<string, Project>) {
 type Answer = { body?: unknown; status?: number } | Error;
 
 const rows = new Map<string, Project>();
+/** How many of the next writes fail. */
+let failingWrites = 0;
 let projects: typeof import("./projects");
 let publish: typeof import("./publish");
 /** The packages sent to EdgeR, each one waiting for its answer. */
-let sent: Array<{ answer(value: Answer): void; body: Blob }>;
+let sent: Array<{
+  answer(value: Answer): void;
+  body: Blob;
+  respond(response: Response): void;
+  signal: AbortSignal;
+}>;
 
 beforeEach(async () => {
   rows.clear();
   sent = [];
+  failingWrites = 0;
   vi.resetModules();
-  vi.stubGlobal("indexedDB", fakeIndexedDb(rows));
+  vi.stubGlobal(
+    "indexedDB",
+    fakeIndexedDb(rows, () => failingWrites > 0 && Boolean(failingWrites--)),
+  );
   vi.stubGlobal("document", { baseURI: "http://edger.test/webide/" });
   vi.stubGlobal("sessionStorage", { getItem: () => "key" });
   vi.stubGlobal("localStorage", { removeItem: () => undefined });
   vi.stubGlobal(
     "fetch",
-    (_url: URL, { body }: { body: Blob }) =>
+    (_url: URL, { body, signal }: { body: Blob; signal: AbortSignal }) =>
       new Promise((resolve, reject) =>
         sent.push({
           answer: (value) =>
@@ -58,13 +80,18 @@ beforeEach(async () => {
                   }),
                 ),
           body,
+          respond: resolve,
+          signal,
         }),
       ),
   );
   projects = await import("./projects");
   publish = await import("./publish");
 });
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
 
 async function newProject(name = "app"): Promise<Project> {
   const project = projects.createProject("StaticSpa", name);
@@ -305,4 +332,193 @@ describe("saveProject", () => {
     await Promise.all([old, last]);
     expect(rows.get(project.id)!.files["index.html"]).toBe("new");
   });
+});
+
+describe("an answer that takes long", () => {
+  const MINUTE = 60_000;
+  const NO_ANSWER =
+    /^No answer .*10 minutes.*may have been installed.*Workers in the console before deploying again/;
+
+  /** A publication on a simulated clock, with its package sent. */
+  async function waitForAnswer() {
+    const project = await newProject();
+    const other = await newProject("other");
+    vi.useFakeTimers();
+    const running = publish.publishProject(project, { preserveLogs: true })!;
+    return { id: project.id, other, running };
+  }
+
+  async function expectNoAnswer(id: string) {
+    expect(publish.getPublication()?.outcome).toMatchObject({
+      message: expect.stringMatching(NO_ANSWER),
+      ok: false,
+    });
+    expect(rows.get(id)!.deployments).toMatchObject([
+      { message: expect.stringMatching(NO_ANSWER), status: "Failed" },
+    ]);
+    expect(rows.get(id)!.logs.at(-1)).toMatchObject({
+      level: "error",
+      message: expect.stringMatching(NO_ANSWER),
+    });
+  }
+
+  it("is a success until just before the deadline", async () => {
+    const { id, running } = await waitForAnswer();
+    await vi.advanceTimersByTimeAsync(10 * MINUTE - 1);
+    expect(publish.getPublication()?.outcome).toBeNull();
+    sent[0].answer({});
+    await vi.advanceTimersByTimeAsync(1000);
+    await running;
+    // The deadline that passes later changes nothing.
+    await vi.advanceTimersByTimeAsync(20 * MINUTE);
+    expect(rows.get(id)!.deployments).toMatchObject([{ status: "Succeeded" }]);
+    expect(publish.getPublication()?.outcome?.ok).toBe(true);
+    expect(sent[0].signal.aborted).toBe(false);
+  });
+
+  it("ends as a failure at the deadline, frees the lock and ignores what comes later", async () => {
+    const { id, other, running } = await waitForAnswer();
+    await vi.advanceTimersByTimeAsync(10 * MINUTE + 1000);
+    await running;
+    await expectNoAnswer(id);
+    expect(sent[0].signal.aborted).toBe(true);
+    const before = structuredClone(rows.get(id));
+
+    const next = publish.publishProject(other, { preserveLogs: true });
+    expect(next).not.toBeNull();
+    sent[0].answer({});
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(rows.get(id)).toEqual(before);
+    expect(publish.getPublication()).toMatchObject({
+      outcome: null,
+      projectId: other.id,
+    });
+    sent[1].answer({});
+    await vi.advanceTimersByTimeAsync(1000);
+    await next;
+  });
+
+  it("has the same deadline when only the body never ends", async () => {
+    const { id, running } = await waitForAnswer();
+    sent[0].respond(new Response(new ReadableStream(), { status: 201 }));
+    await vi.advanceTimersByTimeAsync(10 * MINUTE - 1);
+    expect(publish.getPublication()?.outcome).toBeNull();
+    await vi.advanceTimersByTimeAsync(1000);
+    await running;
+    await expectNoAnswer(id);
+  });
+
+  it("says so only then, not after a refusal or a network failure", async () => {
+    const { id, running } = await waitForAnswer();
+    sent[0].answer({ body: { message: "refused" }, status: 422 });
+    await vi.advanceTimersByTimeAsync(1000);
+    await running;
+    const second = publish.publishProject(rows.get(id)!, {
+      preserveLogs: true,
+    });
+    sent[1].answer(new TypeError("Failed to fetch"));
+    await vi.advanceTimersByTimeAsync(20 * MINUTE);
+    await second;
+    expect(rows.get(id)!.deployments.map(({ message }) => message)).toEqual([
+      "Failed to fetch",
+      "refused",
+    ]);
+  });
+});
+
+describe("a success over a project that changed meanwhile", () => {
+  it("keeps the name given in the dashboard and adds the rest", async () => {
+    const { id } = await newProject();
+    const running = publish.publishProject(rows.get(id)!, {
+      preserveLogs: true,
+    });
+    await projects.recordChange(id, (current) => ({
+      ...current,
+      name: "renamed",
+    }));
+    sent[0].answer({});
+    await running;
+    expect(rows.get(id)).toMatchObject({
+      name: "renamed",
+      previewUrl: "/app@1.0.0",
+      version: "1.0.0",
+    });
+  });
+
+  it("takes the name and version of the manifest that was published", async () => {
+    const project = await newProject();
+    const running = publish.publishProject(
+      {
+        ...project,
+        files: {
+          "index.html": "",
+          "manifest.yaml": 'name: other\nversion: "2.0.0"\nentrypoint: index.html\n',
+        },
+      },
+      { preserveLogs: true },
+    );
+    sent[0].answer({});
+    await running;
+    expect(rows.get(project.id)).toMatchObject({
+      name: "other",
+      previewUrl: "/other@2.0.0",
+      version: "2.0.0",
+    });
+  });
+
+  it("drops only the older logs, also when the browser had fewer of them", async () => {
+    const { id } = await newProject();
+    const screen = await openProject(id);
+    failingWrites = 1;
+    const lost = publish.logLine("VALIDATE", "success", "not stored");
+    await projects
+      .recordChange(id, (current) => ({
+        ...current,
+        logs: [...current.logs, lost],
+      }))
+      .catch(() => undefined);
+    const running = publish.publishProject(screen.project, {
+      preserveLogs: false,
+    });
+    sent[0].answer({});
+    await running;
+    for (const project of [screen.project, rows.get(id)!])
+      expect(messages(project)).toEqual([
+        "Manifest and project files validated.",
+        expect.stringMatching(/^Deterministic archive created/),
+        "Deployment completed. Preview now targets /app@1.0.0.",
+      ]);
+  });
+});
+
+describe("a write that fails", () => {
+  it("tells its caller and does not stop the next ones", async () => {
+    const project = await newProject();
+    failingWrites = 1;
+    const failed = projects.saveProject({ ...project, name: "first" });
+    const next = projects.saveProject({ ...project, name: "second" });
+    await expect(failed).rejects.toThrow("The disk is full");
+    await next;
+    expect(rows.get(project.id)!.name).toBe("second");
+    expect(await projects.loadProjects()).toHaveLength(1);
+  });
+
+  for (const [end, answer, outcome] of [
+    ["succeeds", {}, { message: "The disk is full", ok: true }],
+    ["fails", { status: 500 }, { message: "Deploy failed (500)", ok: false }],
+  ] as const)
+    it(`frees the lock when the publication ${end}, and shows the error`, async () => {
+      const project = await newProject();
+      failingWrites = Infinity;
+      const running = publish.publishProject(project, { preserveLogs: true });
+      sent[0].answer(answer);
+      await running;
+      expect(publish.getPublication()?.outcome).toEqual(outcome);
+      failingWrites = 0;
+      const next = publish.publishProject(project, { preserveLogs: true });
+      expect(next).not.toBeNull();
+      sent[1].answer({});
+      await next;
+      expect(rows.get(project.id)!.deployments).toHaveLength(1);
+    });
 });
