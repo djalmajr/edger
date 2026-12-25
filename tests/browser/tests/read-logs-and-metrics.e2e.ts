@@ -84,3 +84,143 @@ test("read-logs-and-metrics: the visits to an app appear in Logs and Observabili
     await expect(visits).toHaveCount(0);
   });
 });
+
+test("read-logs-and-metrics: a failing API shows its error, and later marks the data as outdated", async ({
+  app,
+  browser,
+  edger,
+  screen,
+}) => {
+  await install(edger, "shop", "1.0.0");
+  expect((await edger.call("/shop")).status).toBe(200);
+  const visits = screen.getByRole("row", "View details for dispatch");
+  const requests = screen.getByRole("group", "Requests").getByText("1");
+  const alert = screen.getByRole("alert");
+  const outdated = alert.filter({ hasText: /^Outdated data\. Last update: / });
+  const tab = (name: string) => screen.getByRole("tab", name);
+  const OBSERVABILITY = /\/api\/admin\/observability\//;
+  let failures = 0;
+  const failing = () =>
+    browser.route(OBSERVABILITY, async (route) => {
+      failures += 1;
+      await route.fulfill({ json: { message: "store unavailable" }, status: 500 });
+    });
+
+  /**
+   * Watches the page from inside while the API fails `count` more times, and
+   * returns every text that the notices and loading states had meanwhile.
+   */
+  const textsDuring = async (count: number) => {
+    await browser.evaluate(() => {
+      const page = window as unknown as { seen: string[]; watcher: MutationObserver };
+      const read = () => {
+        const texts = Array.from(document.querySelectorAll('[role="alert"], [role="status"], [data-slot="skeleton"]'));
+        page.seen.push(texts.map((element) => element.textContent || "skeleton").join(" | "));
+      };
+      page.seen = [];
+      page.watcher = new MutationObserver(read);
+      page.watcher.observe(document.body, { characterData: true, childList: true, subtree: true });
+      read();
+      return true;
+    });
+    const until = failures + count;
+    await expect.poll(() => failures, { timeout: 40_000 }).toBeGreaterThanOrEqual(until);
+    return browser.evaluate(() => {
+      const page = window as unknown as { seen: string[]; watcher: MutationObserver };
+      page.watcher.disconnect();
+      return [...new Set(page.seen)];
+    });
+  };
+
+  await signIn(app, screen, edger, edger.rootKey);
+  await failing();
+
+  await test.step("8. The first error stays on the screen until there is data", async () => {
+    await openApp(screen, "shop");
+    await chooseAction(screen, "1.0.0", "Observability");
+    await expect(alert).toHaveText("store unavailable");
+    // One attempt asks twice: two more requests are one more attempt of the interval.
+    expect(await textsDuring(2)).toEqual(["store unavailable"]);
+    await tab("Logs").tap();
+    await expect(alert).toHaveText("store unavailable");
+    expect(await textsDuring(2)).toEqual(["store unavailable"]);
+
+    await browser.unroute(OBSERVABILITY);
+    await expect(visits).toHaveCount(1);
+    await expect(alert).toHaveCount(0);
+    await tab("Observability").tap();
+    await expect(requests).toBeVisible();
+    await expect(alert).toHaveCount(0);
+  });
+
+  await test.step("9. Data already shown stays, with a notice, until the API answers again", async () => {
+    await failing();
+    await expect(outdated).toHaveCount(1);
+    await expect(requests).toBeVisible();
+    const said = await outdated.textContent();
+    expect(await textsDuring(2)).toEqual([said]);
+
+    await browser.unroute(OBSERVABILITY);
+    await expect(alert).toHaveCount(0);
+    await expect(requests).toBeVisible();
+    await tab("Logs").tap();
+    await expect(visits).toHaveCount(1);
+  });
+
+  await test.step("10. An EdgeR that ended leaves the console open, with the data and the notice", async () => {
+    await edger.stop();
+    await expect(outdated).toHaveCount(1);
+    await expect(visits).toHaveCount(1);
+    await section(screen, "Overview").tap();
+    await expect(outdated).toHaveCount(1);
+    await expect(screen.getByRole("group", "Apps")).toBeVisible();
+  });
+});
+
+test("read-logs-and-metrics: the search and the level filter fit a narrow screen", async ({
+  app,
+  browser,
+  edger,
+  screen,
+}) => {
+  await install(edger, "shop", "1.0.0");
+  expect((await edger.call("/shop")).status).toBe(200);
+  expect((await edger.call("/shop/fail")).status).toBe(500);
+  const visits = screen.getByRole("row", "View details for dispatch");
+  await signIn(app, screen, edger, edger.rootKey);
+  await openApp(screen, "shop");
+  await chooseAction(screen, "1.0.0", "View logs");
+  await expect(visits).toHaveCount(2);
+
+  for (const width of [390, 700, 1280]) {
+    await test.step(`11. At ${width} px both controls are inside the screen`, async () => {
+      await browser.setViewport({ height: 844, width });
+      const outside = await browser.evaluate(() => {
+        const controls = Array.from(
+          document.querySelectorAll('[aria-label="Search logs"], [aria-label="Filter by log levels"]'),
+        );
+        const page = document.scrollingElement!;
+        const main = document.querySelector('[data-slot="page-actions"]')!.parentElement!.parentElement!;
+        return {
+          controls: controls.length,
+          cut: controls.filter((control) => {
+            const box = control.getBoundingClientRect();
+            return box.width < 80 || box.left < 0 || box.right > innerWidth;
+          }).length,
+          mainScrolls: main.scrollWidth > main.clientWidth,
+          pageScrolls: page.scrollWidth > page.clientWidth,
+        };
+      });
+      expect(outside).toEqual({ controls: 2, cut: 0, mainScrolls: false, pageScrolls: false });
+    });
+  }
+
+  await test.step("11. At 390 px the level filter works", async () => {
+    await browser.setViewport({ height: 844, width: 390 });
+    await screen.getByRole("combobox", "Filter by log levels").tap();
+    await screen.getByRole("option", "Error").tap();
+    await screen.getByRole("listbox").press("Escape");
+    await expect(visits).toHaveCount(1);
+    await expect(visits).toContainText("http_5xx");
+  });
+});

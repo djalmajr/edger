@@ -3,7 +3,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import type { Principal } from "../lib/api";
 import type { AdminSession } from "./console-sessions";
 
-const { cleanup, render, screen, waitFor, within } = await import(
+const { act, cleanup, render, screen, waitFor, within } = await import(
   "@testing-library/react"
 );
 const { default: userEvent } = await import("@testing-library/user-event");
@@ -447,6 +447,40 @@ describe("ConsoleSessions", () => {
     await user.click(screen.getByRole("button", { name: "Try again" }));
     await screen.findByText("analyst-01");
     expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("keeps the first error during the next attempts, and the rows when a later one fails", async () => {
+    vi.useFakeTimers({ now: new Date("2026-12-25T12:00:00Z") });
+    try {
+      const pass = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+      let answer = () => Promise.resolve(jsonResponse({ message: "boom" }, 500));
+      const slow = async () => {
+        await new Promise((done) => setTimeout(done, 2000));
+        return answer();
+      };
+      globalThis.fetch = vi.fn(slow) as unknown as typeof fetch;
+      renderSessions();
+      await pass(2100);
+      for (let step = 0; step < 33; step += 1) {
+        expect(screen.getByRole("alert").textContent).toBe(
+          "The active sessions could not be read.",
+        );
+        expect(screen.queryByRole("status")).toBeNull();
+        await pass(1000);
+      }
+
+      answer = async () => jsonResponse({ sessions: [makeSession()], truncated: false });
+      await pass(32_000);
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(screen.getByText("analyst-01")).toBeTruthy();
+
+      answer = async () => jsonResponse({ message: "boom" }, 500);
+      await pass(65_000);
+      expect(screen.getByRole("alert").textContent).toMatch(/^Outdated data\. Last update: /);
+      expect(screen.getByText("analyst-01")).toBeTruthy();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

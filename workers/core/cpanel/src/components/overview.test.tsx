@@ -39,7 +39,12 @@ const runtimeData: RuntimeData = {
       },
     ],
   },
-  principal: { name: "operator-1", namespaces: ["store"], role: "admin" },
+  principal: {
+    name: "operator-1",
+    namespaces: ["store"],
+    permissions: ["observability:read"],
+    role: "admin",
+  },
   workerErrors: { checkout: { count: 2, latest: { code: "UPSTREAM_503" } } },
   workers: [
     {

@@ -167,6 +167,7 @@ import {
   type TranslationKey,
   useI18n,
 } from "./lib/i18n";
+import { dataStaleSince, oldest, useLiveQuery } from "./lib/live-query";
 import {
   adminSession,
   apiDownload,
@@ -176,11 +177,13 @@ import {
   canManageKeys,
   clearSession,
   compareSemver,
+  isCredentialRefused,
   isPasswordChangeRequired,
   isSessionToken,
   isUserManager,
   kindLabel,
   loadAll,
+  missingReason,
   SESSION_KEY,
   type OperationalEvent,
   type Principal,
@@ -199,6 +202,8 @@ import {
   type FileEntry,
   type FilesDeleteResponse,
 } from "./lib/files";
+import { LoadError, StaleNotice } from "./components/live-state";
+import { MetricCard } from "./components/metric-card";
 import {
   cpanelBasePath,
   readRoute,
@@ -327,38 +332,6 @@ function PageActions({ children }: { children: React.ReactNode }) {
   return target ? createPortal(children, target) : null;
 }
 
-function MetricCard({
-  description,
-  icon: Icon,
-  label,
-  value,
-}: {
-  description: string;
-  icon: React.ComponentType<{ className?: string }>;
-  label: string;
-  /** Without it the card shows that the value is not known yet. */
-  value?: string;
-}) {
-  return (
-    <Card aria-label={label} role="group">
-      <CardContent className="p-4">
-        <div className="flex items-center gap-2 text-sm text-muted-foreground">
-          <Icon className="size-4" />
-          {label}
-        </div>
-        {value === undefined ? (
-          <Skeleton className="mt-3 h-8 w-20" />
-        ) : (
-          <strong className="mt-3 block truncate font-heading text-2xl font-semibold">
-            {value}
-          </strong>
-        )}
-        <p className="mt-1 text-xs text-muted-foreground">{description}</p>
-      </CardContent>
-    </Card>
-  );
-}
-
 // Explains the group attention badge (disabled versions + registered
 // errors). The badge span itself is the tooltip trigger (rendered outside
 // the header button via the render prop): tabIndex makes it keyboard-
@@ -396,11 +369,13 @@ function Workers({
   data,
   onOpen,
   onRefresh,
+  staleSince,
 }: {
   apiKey: string;
   data: RuntimeData;
   onOpen(worker: Worker, view: "files" | "logs" | "observability"): void;
   onRefresh(): Promise<void>;
+  staleSince?: number;
 }) {
   const [query, setQuery] = React.useState("");
   const [kind, setKind] = React.useState("all");
@@ -519,7 +494,7 @@ function Workers({
   })();
   return (
     <div className="grid gap-4">
-      <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2">
         <InputGroup className="w-64">
           <InputGroupAddon>
             <SearchIcon />
@@ -575,6 +550,19 @@ function Workers({
           {actionError}
         </p>
       )}
+      <StaleNotice
+        since={oldest(
+          staleSince,
+          data.metricsFailure?.since,
+          data.workerErrorsFailure?.since,
+        )}
+      />
+      <LoadError
+        messages={[
+          missingReason(data.metricsFailure),
+          missingReason(data.workerErrorsFailure),
+        ]}
+      />
       <div className="grid gap-2">
         {rows.map((group) => {
           const open = expanded.has(group.name);
@@ -647,8 +635,12 @@ function Workers({
                         <TableHead>Version</TableHead>
                         <TableHead>Pathname</TableHead>
                         <TableHead>Routing</TableHead>
-                        <TableHead>Health</TableHead>
-                        <TableHead>Processes</TableHead>
+                        {canObserve && (
+                          <>
+                            <TableHead>Health</TableHead>
+                            <TableHead>Processes</TableHead>
+                          </>
+                        )}
                         <TableHead>
                           <span className="sr-only">Actions</span>
                         </TableHead>
@@ -708,14 +700,18 @@ function Workers({
                                 <span className="text-primary">Enabled</span>
                               )}
                             </TableCell>
-                            <TableCell>
-                              <Health health={runtime?.health} />
-                            </TableCell>
-                            <TableCell>
-                              {runtime
-                                ? `${runtime.activeProcesses ?? 0} active · ${runtime.idleProcesses ?? 0} idle`
-                                : "—"}
-                            </TableCell>
+                            {canObserve && (
+                              <>
+                                <TableCell>
+                                  <Health health={runtime?.health} />
+                                </TableCell>
+                                <TableCell>
+                                  {runtime
+                                    ? `${runtime.activeProcesses ?? 0} active · ${runtime.idleProcesses ?? 0} idle`
+                                    : "—"}
+                                </TableCell>
+                              </>
+                            )}
                             <TableCell>
                               <div className="flex justify-end">
                                 {canBrowseFiles && (
@@ -957,14 +953,16 @@ function Health({ health }: { health?: RuntimeWorker["health"] }) {
 function Observability({
   apiKey,
   data,
+  staleSince,
   target,
 }: {
   apiKey: string;
   data: RuntimeData;
+  staleSince?: number;
   target?: Target;
 }) {
   const { t } = useI18n();
-  const seriesQuery = useQuery({
+  const seriesQuery = useLiveQuery({
     queryKey: ["cpanel", "series", apiKey, target],
     queryFn: () =>
       apiJson<{
@@ -985,7 +983,7 @@ function Observability({
   const points = seriesQuery.data?.points ?? [];
   // A count is a fact about the app, so it waits for the first answer.
   const measured = (value: string) =>
-    seriesQuery.data ? value : seriesQuery.isError ? "No data" : undefined;
+    seriesQuery.data ? value : seriesQuery.error ? "No data" : undefined;
   const chartData = points.map((point) => ({
     at: new Date(point.startMs).toLocaleTimeString([], {
       minute: "2-digit",
@@ -1021,16 +1019,24 @@ function Observability({
   } satisfies ChartConfig;
   return (
     <div className="grid gap-4">
-      {seriesQuery.isPending && (
+      <StaleNotice
+        since={oldest(
+          staleSince,
+          data.metricsFailure?.since,
+          seriesQuery.staleSince,
+        )}
+      />
+      {seriesQuery.loading && (
         <p className="sr-only" role="status">
           {t("observability.loading")}
         </p>
       )}
-      {!seriesQuery.data && seriesQuery.error && (
-        <p className="text-sm text-destructive" role="alert">
-          {seriesQuery.error.message}
-        </p>
-      )}
+      <LoadError
+        messages={[
+          seriesQuery.error?.message,
+          missingReason(data.metricsFailure),
+        ]}
+      />
       <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
         <MetricCard
           description="Five-minute local window"
@@ -1054,7 +1060,9 @@ function Observability({
           description="Current process snapshot"
           icon={CpuIcon}
           label="Processes"
-          value={`${active} active · ${idle} idle`}
+          value={
+            data.metricsStats ? `${active} active · ${idle} idle` : "No data"
+          }
         />
       </div>
       <Card>
@@ -1068,7 +1076,7 @@ function Observability({
           </CardAction>
         </CardHeader>
         <CardContent>
-          {seriesQuery.isPending ? (
+          {seriesQuery.loading ? (
             <Skeleton className="h-72 w-full" />
           ) : (
             <ChartContainer className="h-72 w-full" config={config}>
@@ -1123,7 +1131,7 @@ function Logs({ apiKey, target }: { apiKey: string; target?: Target }) {
     info: "Info",
     warn: "Warning",
   };
-  const eventsQuery = useQuery({
+  const eventsQuery = useLiveQuery({
     queryKey: ["cpanel", "events", apiKey, target],
     queryFn: () => {
       const params = new URLSearchParams({ limit: "500" });
@@ -1269,15 +1277,15 @@ function Logs({ apiKey, target }: { apiKey: string; target?: Target }) {
     <>
       <Card className="gap-3 overflow-visible rounded-none bg-transparent py-0 ring-0">
       <CardHeader className="px-0">
-        <CardTitle>
+        <CardTitle className="col-start-1">
           {target ? `${target.name}@${target.version} logs` : "Runtime logs"}
         </CardTitle>
-        <CardDescription>
+        <CardDescription className="col-start-1">
           Bounded operational events retained by this EdgeR process.
         </CardDescription>
-        <CardAction>
+        <CardAction className="@max-xl/card-header:col-span-full @max-xl/card-header:col-start-1 @max-xl/card-header:row-span-1 @max-xl/card-header:row-start-3 @max-xl/card-header:w-full">
           <div className="flex gap-2">
-            <InputGroup className="w-56">
+            <InputGroup className="w-56 min-w-0 @max-xl/card-header:flex-1">
               <InputGroupAddon>
                 <SearchIcon />
               </InputGroupAddon>
@@ -1314,7 +1322,8 @@ function Logs({ apiKey, target }: { apiKey: string; target?: Target }) {
           </div>
         </CardAction>
       </CardHeader>
-      <CardContent className="px-0">
+      <CardContent className="grid gap-3 px-0">
+        <StaleNotice since={eventsQuery.staleSince} />
         {eventsQuery.data ? (
           <DataGrid
             emptyText="No events match the current filters."
@@ -1325,9 +1334,7 @@ function Logs({ apiKey, target }: { apiKey: string; target?: Target }) {
             table={table}
           />
         ) : eventsQuery.error ? (
-          <p className="text-sm text-destructive" role="alert">
-            {eventsQuery.error.message}
-          </p>
+          <LoadError messages={[eventsQuery.error.message]} />
         ) : (
           <div className="grid gap-2">
             <p className="text-sm text-foreground" role="status">
@@ -2114,12 +2121,15 @@ function Shell({
   logout,
   onNewSession,
   onRequireLogin,
+  staleSince,
 }: {
   apiKey: string;
   data: RuntimeData;
   logout(): void;
   onNewSession(token: string): void;
   onRequireLogin(): void;
+  /** When `data` was read, set only while it is not up to date. */
+  staleSince?: number;
 }) {
   const { t } = useI18n();
   const queryClient = useQueryClient();
@@ -2269,7 +2279,9 @@ function Shell({
           <PageActionsContext.Provider value={pageActionsElement}>
             <div
               className={
-                ["workers", "users", "keys", "sessions", "settings"].includes(route.view)
+                ["workers", "users", "keys", "sessions", "settings"].includes(route.view) ||
+                (route.view === "overview" &&
+                  !can(data.principal, "workers:install"))
                   ? "hidden"
                   : "mb-4 flex min-h-8 items-center gap-3"
               }
@@ -2339,6 +2351,7 @@ function Shell({
                   })
                 }
                 onWorkers={() => navigate({ path: "", view: "workers" })}
+                staleSince={staleSince}
               />
             )}
             {route.view === "workers" && (
@@ -2353,6 +2366,7 @@ function Shell({
                   })
                 }
                 onRefresh={refresh}
+                staleSince={staleSince}
               />
             )}
             {route.view === "keys" && (
@@ -2379,6 +2393,7 @@ function Shell({
               <Observability
                 apiKey={apiKey}
                 data={data}
+                staleSince={staleSince}
                 target={route.target}
               />
             )}
@@ -2428,9 +2443,18 @@ function CpanelApp() {
     queryFn: ({ signal }) => adminSession(apiKey, signal),
     enabled: Boolean(apiKey),
   });
+  const runtimeKey = ["cpanel", "runtime", apiKey];
   const runtime$ = useQuery({
-    queryKey: ["cpanel", "runtime", apiKey],
-    queryFn: ({ signal }) => loadAll(apiKey, undefined, signal),
+    queryKey: runtimeKey,
+    queryFn: ({ signal }) => {
+      const last = queryClient.getQueryState<RuntimeData>(runtimeKey);
+      return loadAll(
+        apiKey,
+        undefined,
+        signal,
+        last?.data && { data: last.data, updatedAt: last.dataUpdatedAt },
+      );
+    },
     enabled:
       identity$.data !== undefined &&
       identity$.data.mustChangePassword === false,
@@ -2438,7 +2462,13 @@ function CpanelApp() {
     refetchOnWindowFocus: true,
   });
   React.useEffect(() => {
-    const error = identity$.error ?? runtime$.error;
+    // Once the console shows data, a server that does not answer is no reason
+    // to sign out: the data stays, marked as outdated. A refused credential is.
+    const error = [identity$, runtime$].find(
+      (query) =>
+        query.error &&
+        (query.data === undefined || isCredentialRefused(query.error)),
+    )?.error;
     if (!error || !apiKey) return;
     if (isPasswordChangeRequired(error)) {
       // The credential is still valid: the operator marked the password as
@@ -2450,7 +2480,14 @@ function CpanelApp() {
     }
     sessionStorage.removeItem(SESSION_KEY);
     setApiKey("");
-  }, [apiKey, identity$.error, runtime$.error, queryClient]);
+  }, [
+    apiKey,
+    identity$.data,
+    identity$.error,
+    runtime$.data,
+    runtime$.error,
+    queryClient,
+  ]);
   function applyCredential(token: string) {
     // A credential switch must never render the previous one's cached data:
     // drop every ["cpanel", …] query before the new credential's queries
@@ -2517,6 +2554,11 @@ function CpanelApp() {
       }}
       onNewSession={(token) => onNewSession(token, apiKey)}
       onRequireLogin={endSession}
+      staleSince={dataStaleSince(
+        queryClient,
+        runtimeKey,
+        runtime$,
+      )}
     />
   );
 }

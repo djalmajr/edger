@@ -1,0 +1,590 @@
+import { ensureAppDom } from "./app.dom";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+
+// Root-app test under a simulated clock: importing ./main mounts the REAL app.
+// Story: the console reads the API every 5 s, and the API fails before or
+// after the first answer. Each test starts with a fresh sign-in.
+vi.useFakeTimers({ now: new Date("2026-12-25T12:00:00Z") });
+
+const { act, fireEvent, screen, within } = await import("@testing-library/react");
+const { SESSION_KEY } = await import("./lib/api");
+
+const originalFetch = globalThis.fetch;
+const SERIES = "/api/admin/observability/series";
+const EVENTS = "/api/admin/observability/events";
+const WORKERS = "/api/admin/workers";
+const SUMMARY = "/api/admin/workers/error-summary";
+const STATS = "/metrics/stats";
+
+type Answer = () => Promise<Response> | Response;
+// The body of a real Response is read outside the simulated clock.
+const answer = (body: string, status: number): Answer => () =>
+  ({
+    ok: status < 400,
+    status,
+    statusText: "",
+    text: async () => body,
+  }) as Response;
+const json = (body: unknown, status = 200) =>
+  answer(JSON.stringify(body), status);
+const down: Answer = () => Promise.reject(new TypeError("Failed to fetch"));
+const broken = json({ message: "store unavailable" }, 500);
+const never: Answer = () => new Promise<Response>(() => {});
+
+const good: Record<string, Answer> = {
+  "/api/admin/login-options": json({ passwordEnabled: true, rootSeeded: true }),
+  "/api/admin/session": json({
+    mustChangePassword: false,
+    principal: { isRoot: true, name: "root", role: "admin" },
+  }),
+  [EVENTS]: json({
+    events: [{ atMs: 1, id: 1, kind: "worker.deploy", level: "info" }],
+  }),
+  [SERIES]: json({
+    points: [{ durationP95Ms: 18, errorCount: 3, requestCount: 41, startMs: 0 }],
+  }),
+  [STATS]: json({
+    pool: { spawnLatencyMsP50: 14 },
+    workers: [{ activeProcesses: 2, idleProcesses: 5, name: "shop", version: "1.0.0" }],
+  }),
+  [SUMMARY]: json({ summary: { shop: { count: 7, latest: { code: "UPSTREAM_503" } } } }),
+  [WORKERS]: json({
+    workers: [
+      { kind: "fetch", name: "shop", origin: "user", status: "enabled", version: "1.0.0" },
+    ],
+  }),
+};
+const shopAndDisabledBlog = json({
+  workers: [
+    { kind: "fetch", name: "shop", origin: "user", status: "enabled", version: "1.0.0" },
+    { kind: "fetch", name: "blog", origin: "user", status: "disabled", version: "2.0.0" },
+  ],
+});
+let api = { ...good };
+
+globalThis.fetch = vi.fn(async (input: RequestInfo | URL) =>
+  (api[new URL(String(input)).pathname] ?? json({}))(),
+) as typeof fetch;
+
+localStorage.clear();
+sessionStorage.clear();
+localStorage.setItem("edger.cpanel.locale", "en-US");
+await import("./main");
+
+// React renders at the end of each act, so the time goes by in small steps.
+const pass = async (ms: number) => {
+  for (let left = ms; left > 0; left -= 50)
+    await act(() => vi.advanceTimersByTimeAsync(Math.min(left, 50)));
+};
+const click = async (element: HTMLElement) => {
+  fireEvent.click(element);
+  await pass(10);
+};
+const text = () => document.body.textContent ?? "";
+const card = (label: string) => screen.getByRole("group", { name: label });
+const alerts = () => screen.queryAllByRole("alert").map((alert) => alert.textContent);
+const headers = () =>
+  screen.getAllByRole("columnheader").map((header) => header.textContent);
+/** The items of Needs attention, or `null` without the block. */
+const attention = () => {
+  const block = screen
+    .queryByText("Needs attention")
+    ?.closest('[data-slot="card"]')
+    ?.querySelector('[data-slot="card-content"]');
+  return block
+    ? Array.from(block.querySelectorAll("button"), (item) => item.textContent)
+    : null;
+};
+const skeletons = () => document.querySelectorAll('[data-slot="skeleton"]').length;
+const notice = (time: number) =>
+  `Outdated data. Last update: ${new Date(time).toLocaleString("en-US")}.`;
+
+const SCREENS = {
+  Logs: async () => {
+    await click(screen.getByRole("button", { name: "Observability" }));
+    await click(screen.getByRole("tab", { name: "Logs" }));
+  },
+  Observability: () => click(screen.getByRole("button", { name: "Observability" })),
+  Overview: () => click(screen.getByRole("button", { name: "Overview" })),
+  Workers: () => click(screen.getByRole("button", { name: "Workers" })),
+};
+
+/** Signs in. The console opens on Overview. */
+async function signIn() {
+  const token = screen.queryByLabelText("Token") ?? undefined;
+  if (!token) await click(screen.getByRole("button", { name: "Sign in with token" }));
+  const field = screen.getByLabelText("Token");
+  fireEvent.change(field, { target: { value: "root-key" } });
+  fireEvent.submit(field.closest("form") as HTMLFormElement);
+  await pass(500);
+}
+
+/** The credential has no observability:read, and the server refuses what needs it. */
+function restrict() {
+  api["/api/admin/session"] = json({
+    mustChangePassword: false,
+    principal: {
+      isRoot: false,
+      name: "operator-01",
+      permissions: ["workers:read", "workers:toggle"],
+      role: "operator",
+    },
+  });
+  for (const path of [EVENTS, SERIES, STATS])
+    api[path] = json({ message: "permission required: observability:read" }, 403);
+}
+
+async function signOut() {
+  api = { ...good };
+  if (!sessionStorage.getItem(SESSION_KEY)) return;
+  api["/api/admin/session"] = json({ message: "unauthorized" }, 401);
+  await pass(8000);
+  expect(sessionStorage.getItem(SESSION_KEY)).toBeNull();
+  api = { ...good };
+}
+
+describe("screens that read the API every 5 s", () => {
+  beforeAll(() => ensureAppDom());
+  beforeEach(async () => {
+    await signOut();
+    history.replaceState(null, "", "/cpanel/");
+    dispatchEvent(new PopStateEvent("popstate"));
+    await pass(50);
+  });
+  afterAll(async () => {
+    await signOut();
+    globalThis.fetch = originalFetch;
+    vi.useRealTimers();
+  });
+
+  it.each([
+    ["Logs", EVENTS, "Loading logs", "worker.deploy"],
+    ["Observability", SERIES, "Loading metrics", "41"],
+  ] as const)(
+    "E1 %s keeps the first error on the screen until there is data",
+    async (name, path, loading, data) => {
+      api[path] = broken;
+      await signIn();
+      await SCREENS[name]();
+      expect(text()).toContain(loading);
+      await pass(1500);
+      for (let step = 0; step < 40; step += 1) {
+        expect(alerts()).toEqual(["store unavailable"]);
+        expect(text()).not.toContain(loading);
+        expect(skeletons()).toBe(0);
+        await pass(500);
+      }
+
+      // Leaving and coming back does not bring the loading state either.
+      await SCREENS.Workers();
+      await pass(12_000);
+      await SCREENS[name]();
+      expect(alerts()).toEqual(["store unavailable"]);
+      expect(text()).not.toContain(loading);
+
+      api[path] = good[path];
+      await pass(6000);
+      expect(alerts()).toEqual([]);
+      expect(text()).toContain(data);
+    },
+  );
+
+  it("E1 Logs opens with the error that came while it was closed", async () => {
+    await signIn();
+    api[EVENTS] = () =>
+      new Promise((_, fail) => setTimeout(fail, 500, new Error("store unavailable")));
+    await SCREENS.Logs();
+    expect(text()).toContain("Loading logs");
+    await SCREENS.Workers();
+    await pass(5000);
+    await SCREENS.Logs();
+    expect(alerts()).toEqual(["store unavailable"]);
+    expect(text()).not.toContain("Loading logs");
+  });
+
+  it("E2 Overview shows that the numbers are loading, never 0", async () => {
+    api[SERIES] = never;
+    api[EVENTS] = never;
+    await signIn();
+    await pass(3000);
+    const requests = card("Requests · 5 min");
+    expect(requests.textContent).toBe("Requests · 5 min");
+    expect(requests.querySelector('[data-slot="skeleton"]')).not.toBeNull();
+    expect(text()).toContain("Loading metrics");
+    expect(text()).toContain("Loading logs");
+    expect(text()).not.toContain("No recent operational events.");
+    expect(alerts()).toEqual([]);
+  });
+
+  it("E2 Overview shows 0 when the API says 0", async () => {
+    api[SERIES] = json({ points: [] });
+    api[EVENTS] = json({ events: [] });
+    await signIn();
+    expect(within(card("Requests · 5 min")).getByText("0")).toBeTruthy();
+    expect(text()).toContain("No recent operational events.");
+    expect(text()).not.toContain("Loading");
+    expect(alerts()).toEqual([]);
+  });
+
+  it("E2 Overview shows the error of the first answer, and no number", async () => {
+    api[SERIES] = broken;
+    api[EVENTS] = json({ message: "events unavailable" }, 500);
+    api[STATS] = json({ message: "stats unavailable" }, 500);
+    api[SUMMARY] = json({ message: "summary unavailable" }, 500);
+    await signIn();
+    await pass(1500);
+    for (let step = 0; step < 24; step += 1) {
+      expect(alerts()).toEqual([
+        "store unavailable · stats unavailable · summary unavailable",
+        "events unavailable",
+      ]);
+      expect(card("Requests · 5 min").textContent).toBe("Requests · 5 minNo data");
+      expect(card("Processes").textContent).toBe("ProcessesNo data");
+      expect(text()).not.toContain("No recent operational events.");
+      expect(text()).not.toContain("No disabled, degraded or failing versions");
+      expect(text()).not.toContain("Loading");
+      await pass(500);
+    }
+  });
+
+  it.each([
+    ["Overview", "41"],
+    ["Observability", "41"],
+    ["Logs", "worker.deploy"],
+    ["Workers", "shop"],
+  ] as const)(
+    "E3 %s keeps the data with a notice while the whole API is down",
+    async (name, data) => {
+      await signIn();
+      await SCREENS[name]();
+      await pass(5100);
+      expect(alerts()).toEqual([]);
+      const before = Date.now();
+
+      for (const path of Object.keys(api)) api[path] = down;
+      await pass(12_000);
+      const shown = screen.getByRole("alert");
+      const said = shown.textContent;
+      // The time is that of the last good answer, not of the failure.
+      const times = Array.from({ length: 6 }, (_, back) => notice(before - back * 1000));
+      expect(times).toContain(said);
+
+      // Nothing changes at the next failures, so nothing is announced again.
+      const changes = vi.fn();
+      const observer = new MutationObserver(changes);
+      observer.observe(shown, {
+        characterData: true,
+        childList: true,
+        subtree: true,
+      });
+      for (let step = 0; step < 40; step += 1) {
+        await pass(500);
+        expect(screen.getByRole("alert")).toBe(shown);
+        expect(shown.textContent).toBe(said);
+        expect(text()).toContain(data);
+      }
+      observer.disconnect();
+      expect(changes).not.toHaveBeenCalled();
+      expect(sessionStorage.getItem(SESSION_KEY)).toBe("root-key");
+
+      api = { ...good };
+      await pass(6000);
+      expect(alerts()).toEqual([]);
+      expect(text()).toContain(data);
+    },
+  );
+
+  it.each([
+    ["Overview", SERIES, "41"],
+    ["Overview", EVENTS, "worker.deploy"],
+    ["Overview", STATS, "2 active · 5 idle"],
+    ["Overview", SUMMARY, "7 recent errors"],
+    ["Overview", WORKERS, "shop@1.0.0"],
+    ["Observability", SERIES, "41"],
+    ["Observability", STATS, "2 active · 5 idle"],
+    ["Observability", WORKERS, "2 active · 5 idle"],
+    ["Logs", EVENTS, "worker.deploy"],
+  ] as const)(
+    "E3 %s keeps the data with a notice when only %s fails",
+    async (name, path, data) => {
+      await signIn();
+      await SCREENS[name]();
+      await pass(5100);
+      api[path] = broken;
+      await pass(12_000);
+      const said = alerts();
+      expect(said).toHaveLength(1);
+      expect(said[0]).toMatch(/^Outdated data\. Last update: /);
+      await pass(10_000);
+      expect(alerts()).toEqual(said);
+      expect(text()).toContain(data);
+
+      api[path] = good[path];
+      await pass(6000);
+      expect(alerts()).toEqual([]);
+      expect(text()).toContain(data);
+    },
+  );
+
+  it("E3 the data has the notice while the browser is offline", async () => {
+    await signIn();
+    await pass(5100);
+    dispatchEvent(new Event("offline"));
+    await pass(6000);
+    expect(alerts()).toHaveLength(1);
+    expect(alerts()[0]).toMatch(/^Outdated data\. Last update: /);
+    expect(text()).toContain("41");
+    dispatchEvent(new Event("online"));
+    await pass(6000);
+    expect(alerts()).toEqual([]);
+  });
+
+  it("without observability:read, Overview and Workers leave out what it gives and do not ask for it", async () => {
+    restrict();
+    const asked = vi.mocked(globalThis.fetch);
+    asked.mockClear();
+    await signIn();
+    await pass(12_000);
+
+    expect(alerts()).toEqual([]);
+    expect(card("Apps").textContent).toContain("1 routable version");
+    expect(card("Worker versions").textContent).toContain("1");
+    expect(text()).toContain("Access context");
+    // No empty row above the cards: this profile has no page action.
+    expect(
+      document.querySelector('[data-slot="page-actions"]')?.parentElement?.className,
+    ).toBe("hidden");
+    expect(headers()).toEqual(["Worker"]);
+    for (const left of [
+      "Requests",
+      "Processes",
+      "Runtime capacity",
+      "Health distribution",
+      "Recent activity",
+      "Highest request volume",
+      "No data",
+      "Loading",
+    ])
+      expect(text()).not.toContain(left);
+
+    // Disabled versions and recent errors need only workers:read.
+    expect(attention()).toEqual(["shop7 recent errors · UPSTREAM_503"]);
+    expect(text()).toContain("Routing and recent errors.");
+    expect(text()).not.toMatch(/health|capacity/i);
+
+    // The row leads to a screen that this profile has.
+    await click(screen.getByText("shop@1.0.0"));
+    expect(screen.getByRole("heading", { name: "Workers" })).toBeTruthy();
+    await click(screen.getByRole("button", { name: /^shop/ }));
+    expect(headers()).toEqual(["Version", "Pathname", "Routing", "Actions"]);
+    for (const row of screen.getAllByRole("row"))
+      expect(row.querySelectorAll("th, td")).toHaveLength(4);
+    expect(text()).not.toMatch(/—|Unobserved/i);
+    // The recent errors need only workers:read.
+    expect(screen.getByRole("button", { name: /^shop/ }).parentElement?.textContent).toMatch(/7$/);
+    await pass(12_000);
+
+    expect(alerts()).toEqual([]);
+    const paths = asked.mock.calls.map(([input]) => new URL(String(input)).pathname);
+    expect(paths.filter((path) => path === WORKERS).length).toBeGreaterThan(3);
+    expect(paths.filter((path) => [EVENTS, SERIES, STATS].includes(path))).toEqual([]);
+  });
+
+  it("without observability:read, the items of Needs attention come and go, and lead to Workers", async () => {
+    restrict();
+    api[SUMMARY] = json({ summary: {} });
+    await signIn();
+    await pass(6000);
+    expect(attention()).toBeNull();
+
+    api[SUMMARY] = good[SUMMARY];
+    api[WORKERS] = shopAndDisabledBlog;
+    await pass(6000);
+    expect(attention()).toEqual([
+      "blog@2.0.0Version is not routable",
+      "shop7 recent errors · UPSTREAM_503",
+    ]);
+    for (const item of ["blog@2.0.0", "shop"]) {
+      await SCREENS.Overview();
+      const found = screen.getAllByRole("button").find((button) =>
+        button.querySelector("strong")?.textContent === item);
+      await click(found as HTMLElement);
+      expect(screen.getByRole("heading", { name: "Workers" })).toBeTruthy();
+    }
+
+    await SCREENS.Overview();
+    api = { ...api, [SUMMARY]: json({ summary: {} }), [WORKERS]: good[WORKERS] };
+    await pass(6000);
+    expect(attention()).toBeNull();
+    expect(alerts()).toEqual([]);
+  });
+
+  it("without observability:read, a failure of the recent errors is an error first and a notice later", async () => {
+    restrict();
+    api[SUMMARY] = broken;
+    api[WORKERS] = shopAndDisabledBlog;
+    await signIn();
+    for (let step = 0; step < 24; step += 1) {
+      expect(alerts()).toEqual(["store unavailable"]);
+      expect(attention()).toEqual(["blog@2.0.0Version is not routable"]);
+      await pass(500);
+    }
+
+    api[SUMMARY] = good[SUMMARY];
+    await pass(6000);
+    expect(alerts()).toEqual([]);
+    expect(attention()).toHaveLength(2);
+
+    api[SUMMARY] = broken;
+    await pass(6000);
+    const said = alerts();
+    expect(said).toHaveLength(1);
+    expect(said[0]).toMatch(/^Outdated data\. Last update: /);
+    await pass(12_000);
+    expect(alerts()).toEqual(said);
+    expect(attention()).toHaveLength(2);
+
+    api[SUMMARY] = good[SUMMARY];
+    await pass(6000);
+    expect(alerts()).toEqual([]);
+  });
+
+  it("with observability:read, Needs attention is the whole list and stays when it is empty", async () => {
+    api[STATS] = json({
+      pool: {},
+      workers: [{ health: { status: "failing" }, name: "shop", queued: 4, version: "1.0.0" }],
+    });
+    api[WORKERS] = shopAndDisabledBlog;
+    await signIn();
+    expect(text()).toContain("Routing, passive health, recent errors and capacity pressure.");
+    expect(attention()).toEqual([
+      "blog@2.0.0Version is not routable",
+      "shop@1.0.0Passive health is failing",
+      "shop@1.0.04 queued · 0 rejected · 0 timed out",
+      "shop7 recent errors · UPSTREAM_503",
+    ]);
+    await click(screen.getByText("7 recent errors · UPSTREAM_503"));
+    expect(screen.getByRole("tab", { name: "Logs" }).getAttribute("aria-selected")).toBe("true");
+
+    await SCREENS.Overview();
+    await click(screen.getByText("Passive health is failing"));
+    expect(screen.getByRole("heading", { name: "shop" })).toBeTruthy();
+
+    await SCREENS.Overview();
+    api = { ...good, [SUMMARY]: json({ summary: {} }) };
+    await pass(6000);
+    expect(attention()).toEqual([]);
+    expect(text()).toContain("No disabled, degraded or failing versions");
+  });
+
+  it("Overview follows a permission that is taken away and given back", async () => {
+    await signIn();
+    expect(text()).toContain("2 active · 5 idle");
+    restrict();
+    await pass(6000);
+    expect(alerts()).toEqual([]);
+    expect(text()).not.toMatch(/41|2 active|worker\.deploy/);
+    expect(attention()).toEqual(["shop7 recent errors · UPSTREAM_503"]);
+    expect(card("Apps")).toBeTruthy();
+
+    // What was read before does not come back while the new reads run.
+    api = { ...good, [EVENTS]: never, [SERIES]: never };
+    await pass(6000);
+    expect(text()).toContain("2 active · 5 idle");
+    expect(text()).not.toMatch(/41|worker\.deploy/);
+    expect(text()).toContain("Loading logs");
+  });
+
+  it.each([
+    ["Overview", SERIES, "41"],
+    ["Overview", EVENTS, "worker.deploy"],
+    ["Overview", STATS, "2 active"],
+    ["Observability", SERIES, "41"],
+    ["Observability", STATS, "2 active"],
+    ["Logs", EVENTS, "worker.deploy"],
+    ["Workers", STATS, "2 active"],
+  ] as const)(
+    "%s drops the data of %s and says why when the server refuses it",
+    async (name, path, data) => {
+      await signIn();
+      await SCREENS[name]();
+      if (name === "Workers") await click(screen.getByRole("button", { name: /^shop/ }));
+      expect(text()).toContain(data);
+      for (const status of [401, 403]) {
+        api[path] = json({ message: `refused ${status}` }, status);
+        // The reason takes the place of the data at once, with no loading state.
+        for (let step = 0; step < 24; step += 1) {
+          await pass(250);
+          expect(text()).not.toContain("Loading");
+        }
+        for (let step = 0; step < 10; step += 1) {
+          await pass(500);
+          expect(alerts()).toEqual([`refused ${status}`]);
+          expect(text()).not.toContain(data);
+        }
+        // A failure of another kind does not bring the refused data back.
+        api[path] = broken;
+        await pass(8000);
+        expect(alerts()).toEqual(["store unavailable"]);
+        expect(text()).not.toContain(data);
+
+        api[path] = good[path];
+        await pass(6000);
+        expect(alerts()).toEqual([]);
+        expect(text()).toContain(data);
+      }
+    },
+  );
+
+  it.each(["Overview", "Observability", "Logs", "Workers"] as const)(
+    "%s does not render again at equal answers after a failure",
+    async (name) => {
+      await signIn();
+      await SCREENS[name]();
+      await pass(5100);
+      for (const path of Object.keys(api)) api[path] = down;
+      await pass(8000);
+      expect(alerts()).toHaveLength(1);
+      api = { ...good };
+      await pass(12_000);
+      expect(alerts()).toEqual([]);
+
+      const changes: MutationRecord[] = [];
+      const observer = new MutationObserver((records) => changes.push(...records));
+      observer.observe(document.body, {
+        attributes: true,
+        characterData: true,
+        childList: true,
+        subtree: true,
+      });
+      await pass(30_000);
+      expect(changes).toHaveLength(0);
+
+      // The screen is still alive: a different answer changes it.
+      api[WORKERS] = json({ workers: [] });
+      api[EVENTS] = json({ events: [] });
+      api[SERIES] = json({ points: [] });
+      await pass(6000);
+      observer.disconnect();
+      expect(changes.length).toBeGreaterThan(0);
+    },
+  );
+
+  it("a credential that the server refuses still ends the session", async () => {
+    await signIn();
+    // A proxy in front may refuse with HTML.
+    api["/api/admin/session"] = answer("<h1>401</h1>", 401);
+    await pass(8000);
+    expect(sessionStorage.getItem(SESSION_KEY)).toBeNull();
+    expect(screen.getByRole("button", { name: "Sign in with token" })).toBeTruthy();
+  });
+
+  it("data that the credential may no longer read does not stay", async () => {
+    await signIn();
+    expect(text()).toContain("2 active · 5 idle");
+    api[STATS] = json({ message: "missing permission" }, 403);
+    await pass(6000);
+    expect(text()).not.toContain("2 active · 5 idle");
+    expect(alerts()).toEqual(["missing permission"]);
+  });
+});
