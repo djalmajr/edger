@@ -1,4 +1,4 @@
 name: webide
-version: "0.3.2-rc.37"
+version: "0.3.2-rc.38"
 entrypoint: dist/index.html
 injectBase: true

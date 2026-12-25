@@ -4,20 +4,6 @@ All notable changes to EdgeR will be documented here.
 
 ## [Unreleased]
 
-- **Check before updating if an app with a service worker (a PWA) has no host of its own.** On an address shared with the console, the service worker of an app now controls only the path of that app (`/<name>/`, `/<name>@<version>/` or its `base`): EdgeR removes `Service-Worker-Allowed` from the answers of the app, and answers 403 `SERVICE_WORKER_SCOPE` when a browser asks for a service worker script that is not inside that path, such as `/<name>` without the final slash. Without that header the scope is the directory of the script, so keep the script at the root of the app (`/<name>/sw.js`). To use a wider scope, give the app its own host with `hosts` in the manifest: there nothing changes. A service worker already registered with a wider scope stays in the browser until its data for the site is cleared or the app unregisters it.
-
-- The Preview of the WebIDE has an isolated origin: there an app has no `localStorage`, cookies or calls to its own API, and Open preview, in its own tab, has them all. For the Preview to load module scripts and fonts, a `GET` or `HEAD` with exactly `Origin: null` for a static file that EdgeR itself serves for a user app (static SPA, or the static part of a fullstack app) is answered with `Access-Control-Allow-Origin: *`, never with credentials, and those files always carry `Vary: Origin`. The control plane, the console, the WebIDE and what the code of an app answers are unchanged.
-
-- Three journeys of the WebIDE are also tested in the real browser: the first project, deploy and preview, and a failed deploy that keeps the last good preview.
-
-- A complete response of the egress guard is no longer recorded as an error (`reason=worker_disconnected`) when it has no declared length and the app closes the connection before the end of the framing, as Deno does after the last byte of a gzip body, for example with the managed database. The guard now waits up to 1 s for the destination to end the response before it writes the `worker.egress` event; a response that was really cut is still an error (EDG-134).
-
-- The console is tested in a real browser against the real `edger` binary, on every pull request: signing in and out, publishing an app, switching the default version, disabling and enabling a version, reading logs and metrics, and what each profile may see and do (`tests/browser/`). The metric cards of Observability now have an accessible name.
-
-- Observability and Logs in the console show that they are loading until the first answer of the API, instead of `0` and `No events match the current filters.`; when that first answer is an error, they show the error.
-
-- CI runs the ignored tests, which start the real `edger` binary with Deno, sqld and Go modules, on every pull request and before a release is published (EDG-126). `scripts/build-wasm-fixtures.sh` builds the Go modules and the fullstack package with a record of their sources, which the tests check instead of a fixed SHA-256, and `scripts/real-tests.sh` runs the groups and fails on an ignored test that is neither in a group nor excluded with a reason.
-
 - WASM isolates share one process Engine and an eight-module SHA-256 LRU cache, so ephemeral (`ttl: 0`) workers reuse resident compilations while import policy, HTTP grants, secrets, env and guest state remain per execution.
 
 - Managed database backups use HTTP/1.0 with a bounded lexical completion check and aggregate SQLD fragments into byte-bounded 1 MiB messages and use `max(256 MiB, 4 × app quota)` from the ledger; size and deadline failures return static `SQLD_BACKUP_TOO_LARGE` (507) and `SQLD_BACKUP_TIMEOUT` (504). Failures before publication preserve prior copies; a deadline observed after successful `finish()` can return timeout after publishing the complete copy and running retention. Existing cancellation, deadlines, atomic publication and retention remain.
@@ -1062,6 +1048,16 @@ zero-downtime host switch, 21/21 probes 200 across four promotes).
   `OTEL_*` variables. Upstream change kept: the OTLP exporters now retry a
   failed export up to 3 times with backoff (off the request path, in the
   batch processor).
+
+## [0.3.2-rc.38]
+
+- **Check before updating if an app with a service worker (a PWA) has no host of its own.** On an address shared with the console, the service worker of an app now controls only the path of that app (`/<name>/`, `/<name>@<version>/` or its `base`): EdgeR removes `Service-Worker-Allowed` from the answers of the app, and answers 403 `SERVICE_WORKER_SCOPE` when a browser asks for a service worker script that is not inside that path, such as `/<name>` without the final slash. Without that header the scope is the directory of the script, so keep the script at the root of the app (`/<name>/sw.js`). To use a wider scope, give the app its own host with `hosts` in the manifest: there nothing changes. A service worker already registered with a wider scope stays in the browser until its data for the site is cleared or the app unregisters it.
+- The Preview of the WebIDE has an isolated origin: there an app has no `localStorage`, cookies or calls to its own API, and Open preview, in its own tab, has them all. For the Preview to load module scripts and fonts, a `GET` or `HEAD` with exactly `Origin: null` for a static file that EdgeR itself serves for a user app (static SPA, or the static part of a fullstack app) is answered with `Access-Control-Allow-Origin: *`, never with credentials, and those files always carry `Vary: Origin`. The control plane, the console, the WebIDE and what the code of an app answers are unchanged.
+- Three journeys of the WebIDE are also tested in the real browser: the first project, deploy and preview, and a failed deploy that keeps the last good preview.
+- A complete response of the egress guard is no longer recorded as an error (`reason=worker_disconnected`) when it has no declared length and the app closes the connection before the end of the framing, as Deno does after the last byte of a gzip body, for example with the managed database. The guard now waits up to 1 s for the destination to end the response before it writes the `worker.egress` event; a response that was really cut is still an error (EDG-134).
+- The console is tested in a real browser against the real `edger` binary, on every pull request: signing in and out, publishing an app, switching the default version, disabling and enabling a version, reading logs and metrics, and what each profile may see and do (`tests/browser/`). The metric cards of Observability now have an accessible name.
+- Observability and Logs in the console show that they are loading until the first answer of the API, instead of `0` and `No events match the current filters.`; when that first answer is an error, they show the error.
+- CI runs the ignored tests, which start the real `edger` binary with Deno, sqld and Go modules, on every pull request and before a release is published (EDG-126). `scripts/build-wasm-fixtures.sh` builds the Go modules and the fullstack package with a record of their sources, which the tests check instead of a fixed SHA-256, and `scripts/real-tests.sh` runs the groups and fails on an ignored test that is neither in a group nor excluded with a reason.
 
 ## [0.3.2-rc.37]
 
