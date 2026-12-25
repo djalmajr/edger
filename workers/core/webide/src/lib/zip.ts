@@ -15,7 +15,9 @@ function u32(value: number) {
 }
 export function deterministicZip(files: Record<string, string>) {
   const encoder = new TextEncoder();
-  const local: number[] = [];
+  // Each file is its own part: spreading its bytes as arguments of a call
+  // overflows the stack from about 130,000 bytes.
+  const local: Uint8Array<ArrayBuffer>[] = [];
   const central: number[] = [];
   let offset = 0;
   const entries = Object.entries(files).sort(([a], [b]) => a.localeCompare(b));
@@ -37,7 +39,7 @@ export function deterministicZip(files: Record<string, string>) {
       ...u16(0),
       ...filename,
     ];
-    local.push(...header, ...data);
+    local.push(new Uint8Array(header), data);
     central.push(
       ...u32(0x02014b50),
       ...u16(20),
@@ -67,10 +69,10 @@ export function deterministicZip(files: Record<string, string>) {
     ...u16(entries.length),
     ...u16(entries.length),
     ...u32(central.length),
-    ...u32(local.length),
+    ...u32(offset),
     ...u16(0),
   ];
-  return new Blob([new Uint8Array([...local, ...central, ...end])], {
+  return new Blob([...local, new Uint8Array([...central, ...end])], {
     type: "application/zip",
   });
 }

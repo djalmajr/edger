@@ -40,6 +40,7 @@ function WebIdeApp() {
   }
   return (
     <Workbench
+      key={projectId}
       projectId={projectId}
       onHome={() => openPage("")}
     />

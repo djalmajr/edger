@@ -18,6 +18,12 @@ const STEPS = [
   "Complete",
 ];
 const MAX_DEPLOYMENTS = 50;
+// An answer that never comes must not hold the only publication of the page.
+// EdgeR gives a release command 300 s (RELEASE_TIMEOUT) and answers after it,
+// so this has to stay well above that.
+const INSTALL_TIMEOUT_MS = 10 * 60_000;
+const NO_ANSWER =
+  "No answer from EdgeR after 10 minutes. The version may have been installed: check Workers in the console before deploying again.";
 
 export type PublicationStep = {
   label: string;
@@ -76,7 +82,28 @@ function addDeployment(project: Project, deployment: Deployment): Project {
   };
 }
 
+/** Sends the package, with one deadline for the answer and its body. */
 async function install(archive: Blob): Promise<Record<string, unknown>> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      // First the reason, then the abort: what the request does later is ignored.
+      reject(new Error(NO_ANSWER));
+      controller.abort();
+    }, INSTALL_TIMEOUT_MS);
+  });
+  try {
+    return await Promise.race([request(archive, controller.signal), deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function request(
+  archive: Blob,
+  signal: AbortSignal,
+): Promise<Record<string, unknown>> {
   // Resolve from the base href's parent: behind a stripping proxy the
   // runtime root is not "/" (an absolute path would escape the prefix).
   const response = await fetch(
@@ -87,6 +114,7 @@ async function install(archive: Blob): Promise<Record<string, unknown>> {
         "x-api-key": sessionStorage.getItem("edger.cpanel.apiKey") ?? "",
       },
       body: archive,
+      signal,
     },
   );
   const payload = ((await response.json().catch(() => null)) ?? {}) as Record<
@@ -122,7 +150,9 @@ async function run(project: Project, preserveLogs: boolean) {
   const files = structuredClone(project.files);
   // Only a success drops the older logs: after a failure they still explain
   // the Preview, which stays.
-  const olderLogs = preserveLogs ? 0 : project.logs.length;
+  const olderLogs = new Set(
+    preserveLogs ? [] : project.logs.map((line) => JSON.stringify(line)),
+  );
   let step = 0;
   let storageError = "";
   const record = (change: ProjectChange) =>
@@ -164,8 +194,11 @@ async function run(project: Project, preserveLogs: boolean) {
       addDeployment(
         {
           ...current,
-          logs: current.logs.slice(olderLogs),
-          name,
+          logs: current.logs.filter(
+            (line) => !olderLogs.has(JSON.stringify(line)),
+          ),
+          // A name given meanwhile in the dashboard is newer than this one.
+          name: current.name === project.name ? name : current.name,
           previewUrl,
           version,
         },

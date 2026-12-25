@@ -213,6 +213,8 @@ function buildTree(project: Project, excluded: string[]): TreeNode[] {
   return sort(root.children);
 }
 
+let openings = 0;
+
 export function Workbench({
   projectId,
   onHome,
@@ -220,9 +222,11 @@ export function Workbench({
   projectId: string;
   onHome(): void;
 }) {
-  // Read again each time a project opens: a cached copy may miss later edits.
+  // A key of its own for each opening, so the cache never answers with the copy
+  // of the opening before, which may miss later edits.
+  const [opening] = React.useState(() => (openings += 1));
   const projectQuery = useQuery({
-    queryKey: ["webide", "project", projectId],
+    queryKey: ["webide", "project", projectId, opening],
     queryFn: () => loadProject(projectId),
     gcTime: 0,
     staleTime: 0,
