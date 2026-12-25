@@ -4947,6 +4947,7 @@ pub(crate) fn map_error_status(err: &CoreError) -> StatusCode {
         | "KEY_NOT_REVOKED"
         | "SQLD_CONFLICT"
         | "SECRETS_LIMIT" => StatusCode::CONFLICT,
+        "SERVICE_WORKER_NOT_MODIFIED" => StatusCode::BAD_GATEWAY,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
