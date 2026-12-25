@@ -72,6 +72,9 @@ spec:
             - --enable-namespaces
             - --admin-listen-addr=0.0.0.0:9090
             - --auth-jwt-key-file=/etc/sqld/jwt-public-key
+            # Tira o checkpoint automático de junto das gravações: nele, a fila de
+            # escrita do sqld pode travar até reiniciar (tursodatabase/libsql#2286).
+            - --checkpoint-interval-s=300
           env:
             - name: LIBSQL_ADMIN_AUTH_KEY
               valueFrom:
