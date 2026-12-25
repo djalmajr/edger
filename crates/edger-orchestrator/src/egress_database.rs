@@ -122,7 +122,8 @@ impl EgressDatabaseGrant {
     /// Whether this grant covers `request_url` for `ctx`: the owner must
     /// match and the request must be a plain-HTTP URL without userinfo
     /// or fragment whose NORMALIZED origin (scheme, host, fixed port)
-    /// equals the grant's. Path and query are free. A pure predicate: no
+    /// equals the grant's. The method, the path and the query are for
+    /// [`query_path`], which the guard applies next. A pure predicate: no
     /// DNS, no network, no secret lookup, and it never rewrites a URL of
     /// another origin — admin port, https, subdomain and credentials are
     /// all denials.
@@ -226,6 +227,40 @@ fn parse_sqld_origin(origin: &str) -> Result<url::Url, EgressDatabaseGrantError>
         return Err(invalid);
     }
     Ok(url)
+}
+
+/// What a query client asks of the service (EDG-104): the probe of each
+/// protocol version, the pipeline of statements and, from version 3, the
+/// cursor. The rest of the service is not for an app; EdgeR reaches the dump
+/// and the admin API with its own clients, outside the guard.
+const QUERY_REQUESTS: [(&str, &str); 8] = [
+    ("GET", "/v2"),
+    ("POST", "/v2/pipeline"),
+    ("GET", "/v3"),
+    ("POST", "/v3/pipeline"),
+    ("POST", "/v3/cursor"),
+    ("GET", "/v3-protobuf"),
+    ("POST", "/v3-protobuf/pipeline"),
+    ("POST", "/v3-protobuf/cursor"),
+];
+
+/// The path of [`QUERY_REQUESTS`] that `request_url` asks for, or `None`.
+/// Everything after the authority is compared as it was written, before a URL
+/// parser resolves segments or removes characters: any other spelling, a query
+/// or a fragment is not a query request. The caller sends the path returned
+/// here, never the text of the app.
+pub(crate) fn query_path(method: &http::Method, request_url: &str) -> Option<&'static str> {
+    const SCHEME: &str = "http://";
+    let scheme = request_url.get(..SCHEME.len())?;
+    if !scheme.eq_ignore_ascii_case(SCHEME) {
+        return None;
+    }
+    let rest = &request_url[SCHEME.len()..];
+    let target = &rest[rest.find(['/', '\\', '?', '#'])?..];
+    QUERY_REQUESTS
+        .iter()
+        .find(|(allowed, path)| method.as_str() == *allowed && target == *path)
+        .map(|(_, path)| *path)
 }
 
 /// (EDG-52/54 07d2b) The host binding of the private SQLD transport: the

@@ -956,26 +956,84 @@ pub(crate) async fn invoke_worker(
 /// the app or the shape of the answer.
 async fn dispatch_worker(
     state: &OrchestratorState,
-    req: Request<Body>,
+    mut req: Request<Body>,
     params: DispatchParams,
     pending: &mut PendingRequest,
 ) -> Result<Response<Body>, DispatchError> {
-    // (EDG-135) Away from its own host, an app shares the origin with the
-    // console: its service worker stays inside the path of the app.
-    let shared_origin = params.owned_host.is_none() && !is_core_app(&params.worker.name);
-    if shared_origin {
+    // (EDG-135, EDG-136) Away from its own host, an app shares the origin with
+    // the console: its service worker stays inside the path of the app, and no
+    // header of its answers acts on the whole origin.
+    if params.owned_host.is_some() || is_core_app(&params.worker.name) {
+        return dispatch_to_worker(state, req, params, pending).await;
+    }
+    let script = crate::service_worker::asks_for_script(req.headers());
+    if script {
         let path = req.uri().path();
         let base_path = params
             .base_path
             .clone()
             .unwrap_or_else(|| worker_base_path(&params.worker, path));
-        crate::service_worker::refuse_wide_script(req.headers(), path, &base_path)?;
+        if let Err(err) = crate::service_worker::refuse_wide_script(path, &base_path) {
+            record_refused_script(state, &req, &params, &err);
+            return Err(err.into());
+        }
+        crate::service_worker::drop_validators(req.headers_mut());
     }
     let mut response = dispatch_to_worker(state, req, params, pending).await?;
-    if shared_origin {
-        crate::service_worker::strip_allowed_scope(response.headers_mut());
+    crate::shared_origin::strip_whole_origin_headers(response.headers_mut());
+    if script {
+        crate::service_worker::finish_script(&mut response)?;
     }
     Ok(response)
+}
+
+/// (EDG-136) The operational event of a refused service worker script, at most
+/// one per app and version in a minute.
+fn record_refused_script(
+    state: &OrchestratorState,
+    req: &Request<Body>,
+    params: &DispatchParams,
+    err: &CoreError,
+) {
+    let worker = &params.worker;
+    if !state
+        .server
+        .service_worker_refusals()
+        .admits(&worker.name, &worker.version)
+    {
+        return;
+    }
+    // The same path as the one of the `dispatch` event: relative to the app,
+    // without the query, and hidden by `logPath: redacted` (EDG-96).
+    let path = match worker.config.log_path {
+        LogPathMode::Full => params.rewritten_path.split('?').next().unwrap_or(""),
+        LogPathMode::Redacted => crate::operational_log::REDACTED_PATH,
+    };
+    state
+        .server
+        .operational_events()
+        .record(OperationalEventInput {
+            source: OperationalEventSource::Orchestrator,
+            kind: "worker.service_worker_scope".into(),
+            level: OperationalEventLevel::Warn,
+            namespace: worker.namespace.clone(),
+            worker: Some(worker.name.clone()),
+            version: Some(worker.version.clone()),
+            process_id: None,
+            request_id: Some(params.request_id.clone()),
+            trace_id: trace_id_from_headers(req.headers()),
+            outcome: Some("refused".into()),
+            status: Some(map_error_status(err).as_u16()),
+            duration_ms: None,
+            timeout_ms: None,
+            code: Some(err.code.clone()),
+            message: Some(err.message.clone()),
+            truncated: None,
+            dropped_count: None,
+            method: Some(req.method().to_string()),
+            path: Some(path.to_owned()),
+            content_type: None,
+        });
 }
 
 #[tracing::instrument(
@@ -1883,6 +1941,7 @@ fn map_error_status(err: &CoreError) -> StatusCode {
         "HEADER_INVALID" => StatusCode::BAD_REQUEST,
         "WORKER_QUEUE_FULL" => StatusCode::TOO_MANY_REQUESTS,
         "RATE_LIMITED" => StatusCode::TOO_MANY_REQUESTS,
+        "SERVICE_WORKER_NOT_MODIFIED" => StatusCode::BAD_GATEWAY,
         "WORKER_QUEUE_TIMEOUT"
         | "TENANT_IDENTITY_UNAVAILABLE"
         | "LOCK_ERROR"

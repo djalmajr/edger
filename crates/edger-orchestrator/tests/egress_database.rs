@@ -10,7 +10,7 @@
 //! the guard's existing `EgressResolver` test API (or use an IP-literal
 //! origin).
 //!
-//! Matrix: positive POST (path/query/body + forged guest credential and
+//! Matrix: positive POST (path/body + forged guest credential and
 //! `Connection` headers, exact host namespace/auth), rotation A->B
 //! without recreating the bridge, a common 4xx; foreign owner/namespace/
 //! origin/admin port/userinfo/fragment denied without lookup or dial;
@@ -214,6 +214,9 @@ fn header_opt<'a>(headers: &'a HeaderMap, name: &HeaderName) -> Option<&'a str> 
     headers.get(name).and_then(|v| v.to_str().ok())
 }
 
+/// The header that names the answer of the upstream.
+const SCENARIO: &str = "x-scenario";
+
 async fn upstream_service(
     req: Request<Incoming>,
     state: Arc<UpstreamState>,
@@ -226,7 +229,14 @@ async fn upstream_service(
         .map(|pq| pq.as_str())
         .unwrap_or("/")
         .to_string();
-    let path = req.uri().path().to_string();
+    // The guard lets only the paths of a query client in, so a test names the
+    // answer it wants in a header.
+    let scenario = match req.uri().path() {
+        "/elsewhere" => "elsewhere".to_string(),
+        _ => header_opt(req.headers(), &HeaderName::from_static(SCENARIO))
+            .unwrap_or("ready")
+            .to_string(),
+    };
     let host = header_opt(req.headers(), &HeaderName::from_static("host")).map(str::to_owned);
     let authorization = header_opt(req.headers(), &AUTHORIZATION).map(str::to_owned);
     let namespace_bin =
@@ -259,8 +269,8 @@ async fn upstream_service(
     };
     state.seen.lock().unwrap().push(seen);
 
-    match path.as_str() {
-        "/ready" => {
+    match scenario.as_str() {
+        "ready" => {
             let text = String::from_utf8_lossy(&body);
             Ok(cl_response(
                 200,
@@ -268,12 +278,12 @@ async fn upstream_service(
                 format!("ok:{text}").into_bytes(),
             ))
         }
-        "/error404" => Ok(cl_response(
+        "error404" => Ok(cl_response(
             404,
             "application/json",
             br#"{"error":"not-found"}"#.to_vec(),
         )),
-        "/redir" => {
+        "redir" => {
             let mut response = Response::new(full_body(Vec::new()));
             *response.status_mut() = StatusCode::from_u16(302).unwrap();
             response.headers_mut().insert(
@@ -282,20 +292,20 @@ async fn upstream_service(
             );
             Ok(response)
         }
-        "/elsewhere" => {
+        "elsewhere" => {
             state.second_hop_hits.fetch_add(1, Ordering::SeqCst);
             Ok(cl_response(200, "text/plain", b"second-hop".to_vec()))
         }
-        "/redir304" | "/redir300" => {
-            let status = if path == "/redir304" { 304 } else { 300 };
+        "redir304" | "redir300" => {
+            let status = if scenario == "redir304" { 304 } else { 300 };
             let mut response = Response::new(full_body(Vec::new()));
             *response.status_mut() = StatusCode::from_u16(status).unwrap();
             Ok(response)
         }
         // `Content-Length` 2048: over the 1024 guest cap, under the guard's
         // 10 MiB — the effective min cap must refuse it before the head.
-        "/cl-big" => Ok(cl_response(200, "text/plain", vec![b'x'; 2048])),
-        "/chunky" => {
+        "cl-big" => Ok(cl_response(200, "text/plain", vec![b'x'; 2048])),
+        "chunky" => {
             let mut response = Response::new(
                 ChunkBody {
                     remaining: vec![b'y'; 2048],
@@ -305,12 +315,12 @@ async fn upstream_service(
             *response.status_mut() = StatusCode::from_u16(200).unwrap();
             Ok(response)
         }
-        "/slowhead" => {
+        "slowhead" => {
             state.head_signal.notify_one();
             tokio::time::sleep(Duration::from_secs(30)).await;
             Ok(cl_response(200, "text/plain", b"late".to_vec()))
         }
-        "/slowbody" => {
+        "slowbody" => {
             let mut response = Response::new(
                 StallBody {
                     first: true,
@@ -540,6 +550,17 @@ fn db_request(
     }
 }
 
+/// A query request that asks the upstream for the answer `scenario`.
+fn scenario_request(origin: &str, scenario: &str, request_id: &str) -> WasmHttpRequest {
+    db_request(
+        "POST",
+        &format!("{origin}v2/pipeline"),
+        &[(SCENARIO, scenario)],
+        &[],
+        request_id,
+    )
+}
+
 const DB_BODY_LIMIT: usize = 1024 * 1024;
 
 async fn db_fetch(
@@ -626,12 +647,12 @@ fn assert_event(
 // The tests
 // ---------------------------------------------------------------------------
 
-/// 1. The positive path: POST with path/query/body, forged guest
+/// 1. The positive path: POST with path/body, forged guest
 /// credential and `Connection` headers; the host's sensitive
-/// `Authorization` and `x-namespace-bin` win, the legit path/query are
+/// `Authorization` and `x-namespace-bin` win, the path is
 /// preserved and the destination `Host` is the grant's origin.
 #[tokio::test]
-async fn positive_post_preserves_path_query_body_and_injects_host_headers() {
+async fn positive_post_preserves_path_body_and_injects_host_headers() {
     let upstream = spawn_upstream().await;
     let port = upstream.addr.port();
     let origin = format!("http://127.0.0.1:{port}/");
@@ -648,7 +669,7 @@ async fn positive_post_preserves_path_query_body_and_injects_host_headers() {
         &bridge,
         db_request(
             "POST",
-            &format!("http://127.0.0.1:{port}/ready?q=1&ns=a"),
+            &format!("http://127.0.0.1:{port}/v2/pipeline"),
             &[
                 ("authorization", "Bearer forged-guest"),
                 ("cookie", "session=forged"),
@@ -675,7 +696,7 @@ async fn positive_post_preserves_path_query_body_and_injects_host_headers() {
     // The upstream saw exactly the host-sanitized request.
     let seen = seen(&upstream.state, 0);
     assert_eq!(seen.method, "POST");
-    assert_eq!(seen.target, "/ready?q=1&ns=a", "the legit path/query");
+    assert_eq!(seen.target, "/v2/pipeline");
     assert_eq!(
         seen.host.as_deref(),
         Some(format!("127.0.0.1:{port}").as_str()),
@@ -722,12 +743,9 @@ async fn positive_post_preserves_path_query_body_and_injects_host_headers() {
         .with_writer(sink)
         .with_ansi(false)
         .set_default();
-    let response = db_fetch(
-        &bridge,
-        db_request("GET", &format!("{origin}ready"), &[], &[], "db-req-2"),
-    )
-    .await
-    .expect("a second call answers");
+    let response = db_fetch(&bridge, scenario_request(&origin, "ready", "db-req-2"))
+        .await
+        .expect("a second call answers");
     assert_eq!(response.status, 200);
     wait_events(&store, "db-req-2", 1).await;
     let logs = String::from_utf8_lossy(&buf.lock().unwrap()).to_string();
@@ -751,12 +769,9 @@ async fn rotation_without_recreating_the_bridge_updates_the_authorization() {
     let bridge = db_bridge(&guard, &ctx, default_db_settings(), grant);
 
     for (request_id, expected) in [("db-rot-1", "Bearer alpha"), ("db-rot-2", "Bearer beta")] {
-        let response = db_fetch(
-            &bridge,
-            db_request("GET", &format!("{origin}ready"), &[], &[], request_id),
-        )
-        .await
-        .expect("the rotated call answers");
+        let response = db_fetch(&bridge, scenario_request(&origin, "ready", request_id))
+            .await
+            .expect("the rotated call answers");
         assert_eq!(response.status, 200);
         let index = vault.calls.load(Ordering::SeqCst) - 1;
         assert_eq!(
@@ -796,12 +811,9 @@ async fn common_4xx_is_a_normal_response() {
     );
     let bridge = db_bridge(&guard, &ctx, default_db_settings(), grant);
 
-    let response = db_fetch(
-        &bridge,
-        db_request("GET", &format!("{origin}error404"), &[], &[], "db-404"),
-    )
-    .await
-    .expect("the 404 is a normal response, not a refusal");
+    let response = db_fetch(&bridge, scenario_request(&origin, "error404", "db-404"))
+        .await
+        .expect("the 404 is a normal response, not a refusal");
     assert_eq!(response.status, 404);
     assert_eq!(response.body.as_ref(), br#"{"error":"not-found"}"#);
     let event = &wait_events(&store, "db-404", 1).await[0];
@@ -835,7 +847,7 @@ async fn foreign_owner_origin_port_userinfo_fragment_denied_without_lookup_or_di
         let error = db_refusal(
             db_fetch(
                 &other_bridge,
-                db_request("GET", &format!("{origin}ready"), &[], &[], request_id),
+                scenario_request(&origin, "ready", request_id),
             )
             .await,
             request_id,
@@ -859,16 +871,19 @@ async fn foreign_owner_origin_port_userinfo_fragment_denied_without_lookup_or_di
     // (c)-(f): hostile URL shapes on the owner's bridge: another origin,
     // the admin port 9090, userinfo and a fragment.
     for (request_id, url) in [
-        ("db-den-3", "http://other-host.example/ready"),
-        ("db-den-4", "http://127.0.0.1:9090/ready"),
+        ("db-den-3", "http://other-host.example/v2/pipeline"),
+        ("db-den-4", "http://127.0.0.1:9090/v2/pipeline"),
         (
             "db-den-5",
-            &format!("http://user:pw@127.0.0.1:{port}/ready"),
+            &format!("http://user:pw@127.0.0.1:{port}/v2/pipeline"),
         ),
-        ("db-den-6", &format!("http://127.0.0.1:{port}/ready#frag")),
+        (
+            "db-den-6",
+            &format!("http://127.0.0.1:{port}/v2/pipeline#frag"),
+        ),
     ] {
         let error = db_refusal(
-            db_fetch(&bridge, db_request("GET", url, &[], &[], request_id)).await,
+            db_fetch(&bridge, db_request("POST", url, &[], &[], request_id)).await,
             request_id,
         );
         assert_eq!(error, WasmHttpError::Transport);
@@ -921,11 +936,7 @@ async fn missing_credential_answers_auth_unavailable_without_dial_and_frees_the_
 
     for request_id in ["db-auth-1", "db-auth-2"] {
         let error = db_refusal(
-            db_fetch(
-                &bridge,
-                db_request("GET", &format!("{origin}ready"), &[], &[], request_id),
-            )
-            .await,
+            db_fetch(&bridge, scenario_request(&origin, "ready", request_id)).await,
             request_id,
         );
         assert_eq!(error, WasmHttpError::Transport);
@@ -977,11 +988,7 @@ async fn service_redirects_are_refused_without_a_second_hop() {
         ("db-red-3", "redir300"),
     ] {
         let error = db_refusal(
-            db_fetch(
-                &bridge,
-                db_request("GET", &format!("{origin}{path}"), &[], &[], request_id),
-            )
-            .await,
+            db_fetch(&bridge, scenario_request(&origin, path, request_id)).await,
             request_id,
         );
         assert_eq!(error, WasmHttpError::Transport);
@@ -1006,12 +1013,9 @@ async fn service_redirects_are_refused_without_a_second_hop() {
         upstream.state.closed_conns.load(Ordering::SeqCst) >= 3,
         "each refused 3xx closed its upstream connection"
     );
-    let response = db_fetch(
-        &bridge,
-        db_request("GET", &format!("{origin}ready"), &[], &[], "db-red-4"),
-    )
-    .await
-    .expect("the slot recovered after the redirect refusals");
+    let response = db_fetch(&bridge, scenario_request(&origin, "ready", "db-red-4"))
+        .await
+        .expect("the slot recovered after the redirect refusals");
     assert_eq!(response.status, 200);
 }
 
@@ -1039,10 +1043,7 @@ async fn content_length_and_chunked_over_the_effective_cap_are_not_partial_succe
     let error = db_refusal(
         within(
             "the cl-big fetch",
-            capped_fetch(
-                &bridge,
-                db_request("GET", &format!("{origin}cl-big"), &[], &[], "db-cap-1"),
-            ),
+            capped_fetch(&bridge, scenario_request(&origin, "cl-big", "db-cap-1")),
         )
         .await,
         "cl-big",
@@ -1062,10 +1063,7 @@ async fn content_length_and_chunked_over_the_effective_cap_are_not_partial_succe
     let error = db_refusal(
         within(
             "the chunky fetch",
-            capped_fetch(
-                &bridge,
-                db_request("GET", &format!("{origin}chunky"), &[], &[], "db-cap-2"),
-            ),
+            capped_fetch(&bridge, scenario_request(&origin, "chunky", "db-cap-2")),
         )
         .await,
         "chunky",
@@ -1084,10 +1082,7 @@ async fn content_length_and_chunked_over_the_effective_cap_are_not_partial_succe
     // (c) Control: a body under the cap is a full success.
     let response = within(
         "the small fetch",
-        capped_fetch(
-            &bridge,
-            db_request("GET", &format!("{origin}ready"), &[], &[], "db-cap-3"),
-        ),
+        capped_fetch(&bridge, scenario_request(&origin, "ready", "db-cap-3")),
     )
     .await
     .expect("a body under the cap answers");
@@ -1121,14 +1116,11 @@ async fn cancellation_during_lookup_head_and_body_reports_once_and_frees_the_slo
             .unwrap(),
     );
     let bridge = db_bridge(&guard, &ctx, settings.clone(), grant.clone());
-    let in_flight = origin.clone();
+    let in_flight = scenario_request(&origin, "ready", "db-cxl-1");
     let handle = tokio::spawn(async move {
         within(
             "the in-flight lookup",
-            bridge.fetch(
-                db_request("GET", &in_flight, &[], &[], "db-cxl-1"),
-                DB_BODY_LIMIT,
-            ),
+            bridge.fetch(in_flight, DB_BODY_LIMIT),
         )
         .await
     });
@@ -1146,14 +1138,11 @@ async fn cancellation_during_lookup_head_and_body_reports_once_and_frees_the_slo
     // (b) During the head: the service received the request and stalls.
     let bridge2 = db_bridge(&guard, &ctx, settings.clone(), grant.clone());
     let head_signal = Arc::clone(&upstream.state.head_signal);
-    let in_flight = format!("{origin}slowhead");
+    let in_flight = scenario_request(&origin, "slowhead", "db-cxl-2");
     let handle = tokio::spawn(async move {
         within(
             "the in-flight head",
-            bridge2.fetch(
-                db_request("GET", &in_flight, &[], &[], "db-cxl-2"),
-                DB_BODY_LIMIT,
-            ),
+            bridge2.fetch(in_flight, DB_BODY_LIMIT),
         )
         .await
     });
@@ -1166,14 +1155,11 @@ async fn cancellation_during_lookup_head_and_body_reports_once_and_frees_the_slo
     // (c) During the body: one chunk was delivered, then the drop.
     let bridge3 = db_bridge(&guard, &ctx, settings.clone(), grant.clone());
     let chunk_signal = Arc::clone(&upstream.state.chunk_signal);
-    let in_flight = format!("{origin}slowbody");
+    let in_flight = scenario_request(&origin, "slowbody", "db-cxl-3");
     let handle = tokio::spawn(async move {
         within(
             "the in-flight body",
-            bridge3.fetch(
-                db_request("GET", &in_flight, &[], &[], "db-cxl-3"),
-                DB_BODY_LIMIT,
-            ),
+            bridge3.fetch(in_flight, DB_BODY_LIMIT),
         )
         .await
     });
@@ -1185,12 +1171,9 @@ async fn cancellation_during_lookup_head_and_body_reports_once_and_frees_the_slo
 
     // The slot survived all three drops: the next request passes.
     let bridge4 = db_bridge(&guard, &ctx, settings, grant);
-    let response = db_fetch(
-        &bridge4,
-        db_request("GET", &format!("{origin}ready"), &[], &[], "db-cxl-4"),
-    )
-    .await
-    .expect("the next request passes after the cancellations");
+    let response = db_fetch(&bridge4, scenario_request(&origin, "ready", "db-cxl-4"))
+        .await
+        .expect("the next request passes after the cancellations");
     assert_eq!(response.status, 200);
 }
 
@@ -1252,14 +1235,11 @@ async fn the_same_worker_version_slot_is_shared_with_other_bridges_and_general_e
     );
     let bridge_a = db_bridge(&guard, &ctx, settings.clone(), grant.clone());
     let bridge_b = db_bridge(&guard, &ctx, settings.clone(), grant.clone());
-    let in_flight = origin.clone();
+    let in_flight = scenario_request(&origin, "ready", "db-share-1");
     let handle = tokio::spawn(async move {
         within(
             "the in-flight bridge A",
-            bridge_a.fetch(
-                db_request("GET", &in_flight, &[], &[], "db-share-1"),
-                DB_BODY_LIMIT,
-            ),
+            bridge_a.fetch(in_flight, DB_BODY_LIMIT),
         )
         .await
     });
@@ -1273,11 +1253,7 @@ async fn the_same_worker_version_slot_is_shared_with_other_bridges_and_general_e
     })
     .await;
     let error = db_refusal(
-        db_fetch(
-            &bridge_b,
-            db_request("GET", &format!("{origin}ready"), &[], &[], "db-share-2"),
-        )
-        .await,
+        db_fetch(&bridge_b, scenario_request(&origin, "ready", "db-share-2")).await,
         "bridge B",
     );
     assert_eq!(error, WasmHttpError::Transport);
@@ -1314,11 +1290,7 @@ async fn the_same_worker_version_slot_is_shared_with_other_bridges_and_general_e
     })
     .await;
     let error = db_refusal(
-        db_fetch(
-            &bridge,
-            db_request("GET", &format!("{origin}ready"), &[], &[], "db-share-3"),
-        )
-        .await,
+        db_fetch(&bridge, scenario_request(&origin, "ready", "db-share-3")).await,
         "the bridge during the general DNS",
     );
     assert_eq!(error, WasmHttpError::Transport);
@@ -1342,14 +1314,150 @@ async fn the_same_worker_version_slot_is_shared_with_other_bridges_and_general_e
         wait_for_event(&store, |e| e.code.as_deref() == Some("EGRESS_TIMEOUT")),
     )
     .await;
-    let response = db_fetch(
-        &bridge,
-        db_request("GET", &format!("{origin}ready"), &[], &[], "db-share-4"),
-    )
-    .await
-    .expect("the bridge passes once the general call released the slot");
+    let response = db_fetch(&bridge, scenario_request(&origin, "ready", "db-share-4"))
+        .await
+        .expect("the bridge passes once the general call released the slot");
     assert_eq!(response.status, 200);
     serve_task.abort();
+}
+
+/// The requests of the query clients (`@libsql/hrana-client` and the Go module
+/// of the example), written out here on purpose.
+const QUERY_REQUESTS: [(&str, &str); 8] = [
+    ("GET", "/v2"),
+    ("POST", "/v2/pipeline"),
+    ("GET", "/v3"),
+    ("POST", "/v3/pipeline"),
+    ("POST", "/v3/cursor"),
+    ("GET", "/v3-protobuf"),
+    ("POST", "/v3-protobuf/pipeline"),
+    ("POST", "/v3-protobuf/cursor"),
+];
+
+/// What can follow the authority, close to a query request, and is not one.
+/// The method of each one is valid for the path it resembles.
+const OTHER_TARGETS: &[(&str, &str)] = &[
+    // Another path of the service.
+    ("GET", ""),
+    ("GET", "/"),
+    ("POST", "/"),
+    ("GET", "/dump"),
+    ("GET", "/health"),
+    ("GET", "/version"),
+    ("POST", "/v1/execute"),
+    ("POST", "/v2/cursor"),
+    ("GET", "/v4"),
+    // A prefix or a suffix.
+    ("GET", "/v2/"),
+    ("GET", "/v2x"),
+    ("POST", "/v2/pipeline/"),
+    ("POST", "/v2/pipeline/x"),
+    ("POST", "/v2/pipelines"),
+    ("POST", "/x/v2/pipeline"),
+    ("POST", "/v2/pipelin"),
+    // Repeated slashes, dot segments and backslashes.
+    ("POST", "//v2/pipeline"),
+    ("POST", "/v2//pipeline"),
+    ("POST", "/v2/pipeline//"),
+    ("POST", "/./v2/pipeline"),
+    ("POST", "/v2/./pipeline"),
+    ("POST", "/v2/x/../pipeline"),
+    ("POST", "/../v2/pipeline"),
+    ("POST", "/v2/pipeline/."),
+    ("POST", "/v2/pipeline/../../dump"),
+    ("POST", "/v2/%2e/pipeline"),
+    ("POST", "/x/%2E%2e/v2/pipeline"),
+    ("POST", "\\v2\\pipeline"),
+    ("POST", "/v2\\pipeline"),
+    // Another encoding or case.
+    ("POST", "/v2%2fpipeline"),
+    ("POST", "/v2%2Fpipeline"),
+    ("POST", "/v2/%70ipeline"),
+    ("POST", "/v2/%2570ipeline"),
+    ("POST", "/V2/pipeline"),
+    ("POST", "/v2/Pipeline"),
+    ("POST", "/v2/pipeline%00"),
+    ("POST", "/v2/pipeline%20"),
+    // A query or a parameter.
+    ("POST", "/v2/pipeline?"),
+    ("POST", "/v2/pipeline?x=1"),
+    ("GET", "?/v2"),
+    ("GET", "/dump?/v2"),
+    ("POST", "/v2/pipeline;x"),
+    // Characters that a URL parser removes.
+    ("POST", "/v2/pipe\tline"),
+    ("GET", "/\tv2"),
+    ("POST", "/v2/pipeline "),
+];
+
+/// (EDG-104) A query request arrives with the same method and path, and any
+/// other one is refused before the credential, the slot and the dial.
+#[tokio::test]
+async fn only_the_requests_of_a_query_client_reach_the_service() {
+    let upstream = spawn_upstream().await;
+    let port = upstream.addr.port();
+    let base = format!("http://127.0.0.1:{port}");
+    let (guard, store) = spawn_db_guard(FakeResolver::new(&[], Duration::ZERO));
+    let ctx = db_ctx("sqld-app", Some("team"));
+    let vault = VaultScript::new(&["alpha"; 8], Duration::ZERO);
+    let grant = Arc::new(
+        EgressDatabaseGrant::new(&ctx, &base, "sqlns", "SQLD_TOKEN", Some(vault.clone())).unwrap(),
+    );
+    let bridge = db_bridge(&guard, &ctx, default_db_settings(), grant);
+
+    let mut refused: Vec<(&str, String)> = OTHER_TARGETS
+        .iter()
+        .map(|(method, target)| (*method, format!("{base}{target}")))
+        .collect();
+    for (allowed, path) in QUERY_REQUESTS {
+        for method in ["GET", "POST", "HEAD", "PUT", "DELETE", "OPTIONS", "post"] {
+            if method != allowed {
+                refused.push((method, format!("{base}{path}")));
+            }
+        }
+    }
+    // A URL parser reads the same origin in each one.
+    for url in [
+        format!(" {base}/v2/pipeline"),
+        format!("http:/127.0.0.1:{port}/v2/pipeline"),
+        format!("http:\\\\127.0.0.1:{port}/v2/pipeline"),
+        format!("http:/127.0.0.1:{port}/x://y/v2/pipeline"),
+    ] {
+        refused.push(("POST", url));
+    }
+    for (index, (method, url)) in refused.iter().enumerate() {
+        let id = format!("db-path-{index}");
+        let case = format!("{method} {url:?}");
+        let error = db_refusal(
+            db_fetch(&bridge, db_request(method, url, &[], &[], &id)).await,
+            &case,
+        );
+        assert_eq!(error, WasmHttpError::Transport, "{case}");
+        let event = &wait_events(&store, &id, 1).await[0];
+        assert_eq!(
+            (event.code.as_deref(), event.status),
+            (Some("EGRESS_DATABASE_PATH_DENIED"), Some(403)),
+            "{case}"
+        );
+        assert_eq!(event.outcome.as_deref(), Some("blocked"), "{case}");
+        let message = event.message.clone().unwrap_or_default();
+        assert!(message.contains("reason=database_path_denied"), "{message}");
+        assert!(!message.contains("pipeline"), "{message}");
+    }
+    assert_eq!(vault.calls(), 0, "no credential for a refused request");
+    assert!(upstream.state.seen.lock().unwrap().is_empty());
+
+    // The controls, with the scheme in either case.
+    for (index, (method, path)) in QUERY_REQUESTS.into_iter().enumerate() {
+        let url = format!("{base}{path}").replacen("http", ["http", "HTTP"][index % 2], 1);
+        let id = format!("db-query-{index}");
+        let response = db_fetch(&bridge, db_request(method, &url, &[], &[], &id))
+            .await
+            .unwrap_or_else(|error| panic!("{method} {path}: {error:?}"));
+        assert_eq!(response.status, 200, "{method} {path}");
+        let seen = seen(&upstream.state, index);
+        assert_eq!((seen.method.as_str(), seen.target.as_str()), (method, path));
+    }
 }
 
 /// One general-egress call over the Unix socket (the real worker

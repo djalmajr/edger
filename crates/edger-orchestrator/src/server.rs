@@ -96,6 +96,8 @@ struct ServerStateInner {
     sse_broker: std::sync::OnceLock<std::sync::Arc<crate::sse_broker::SseBroker>>,
     /// (EDG-115) Whether this instance may change the shared state.
     leadership: crate::leadership::Leadership,
+    /// (EDG-136) When each version last had a refused script recorded.
+    service_worker_refusals: crate::service_worker::RefusalLimit,
 }
 
 /// Shared application state for health/readiness and future pipeline wiring.
@@ -127,6 +129,7 @@ impl ServerState {
                 egress_metrics: std::sync::OnceLock::new(),
                 sse_broker: std::sync::OnceLock::new(),
                 leadership: crate::leadership::Leadership::default(),
+                service_worker_refusals: crate::service_worker::RefusalLimit::default(),
             }),
         }
     }
@@ -344,6 +347,10 @@ impl ServerState {
     /// (EDG-115) The leader, unless the binary put this instance on standby.
     pub fn leadership(&self) -> crate::leadership::Leadership {
         self.inner.leadership.clone()
+    }
+
+    pub(crate) fn service_worker_refusals(&self) -> &crate::service_worker::RefusalLimit {
+        &self.inner.service_worker_refusals
     }
 
     pub fn operational_events(&self) -> crate::observability::OperationalStore {

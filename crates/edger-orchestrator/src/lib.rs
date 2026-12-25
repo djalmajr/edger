@@ -37,6 +37,7 @@ pub mod routing_policy;
 pub mod security;
 pub mod server;
 mod service_worker;
+mod shared_origin;
 pub mod sqld_admin;
 pub mod sqld_backup;
 pub mod sqld_managed_config;

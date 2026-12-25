@@ -744,6 +744,49 @@ async fn the_sink_refuses_a_context_that_is_not_the_bound_identity() {
     spy.stop().await;
 }
 
+/// (EDG-104) The socket of a Deno process has the same list as the WASM
+/// transport: a query request goes on to the credential (denied here, the
+/// binding is not ready) and any other one stops before it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_managed_socket_lets_only_query_requests_go_on() {
+    let spy = FakeOrigin::start(Mode::Ok).await;
+    let svc = build_svc("http://127.0.0.1:1", "http://127.0.0.1:2");
+    let (_, guard) = store_and_guard();
+    let worker = worker_ref("sock-paths", "1.0.0", Some(RBAC));
+    svc.registry
+        .ensure_intent(&reg_owner(&worker), QUOTA)
+        .unwrap();
+    let egress = ManagedDatabaseEgress::new(
+        Arc::clone(&svc.service),
+        Arc::clone(&guard),
+        &worker,
+        &spy.base(),
+    )
+    .unwrap();
+    let served = serve_managed(&egress, &worker, Some(limits()), limits());
+    for (method, target, code) in [
+        ("POST", "/v2/pipeline", "EGRESS_DATABASE_DENIED"),
+        ("GET", "/v3-protobuf", "EGRESS_DATABASE_DENIED"),
+        ("GET", "/v2/pipeline", "EGRESS_DATABASE_PATH_DENIED"),
+        ("GET", "/dump", "EGRESS_DATABASE_PATH_DENIED"),
+        ("POST", "//v2/pipeline", "EGRESS_DATABASE_PATH_DENIED"),
+        ("POST", "/v2/x/../pipeline", "EGRESS_DATABASE_PATH_DENIED"),
+        ("POST", "/v2/%70ipeline", "EGRESS_DATABASE_PATH_DENIED"),
+        ("POST", "/v2/pipeline/x", "EGRESS_DATABASE_PATH_DENIED"),
+        ("POST", "/v2/pipeline?x=1", "EGRESS_DATABASE_PATH_DENIED"),
+        ("POST", "/v2/pipe\tline", "EGRESS_DATABASE_PATH_DENIED"),
+    ] {
+        let r = served
+            .call(method, &format!("{}{target}", spy.base()), b"", &[])
+            .await;
+        assert_eq!(r.status, 403, "{method} {target}");
+        assert_eq!(r.error_code().as_deref(), Some(code), "{method} {target}");
+    }
+    served.stop().await;
+    assert_eq!(spy.connections.load(Ordering::SeqCst), 0);
+    spy.stop().await;
+}
+
 // ═════════════════════ real SQLD: the WASM transport ═════════════════════
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1145,7 +1188,7 @@ async fn fake_origin_scenario(user_base: String, admin_base: String) {
     // 1. impose: the guest's credentials are replaced by the service's.
     let ok = FakeOrigin::start(Mode::Ok).await;
     let t = make(&ok.base(), limits());
-    let mut request = pipeline_request(
+    let request = pipeline_request(
         &ok.base(),
         "SELECT 1",
         &[
@@ -1155,7 +1198,15 @@ async fn fake_origin_scenario(user_base: String, admin_base: String) {
         ],
         "impose",
     );
-    request.url.push_str("?q=guest-query-secret");
+    // A query is refused before the call, and is not in the event.
+    let mut with_query = pipeline_request(&ok.base(), "SELECT 1", &[], "with-query");
+    with_query.url.push_str("?q=guest-query-secret");
+    assert!(t.fetch(with_query, 4096).await.is_err());
+    assert_eq!(
+        event_for(&store, "with-query").code.as_deref(),
+        Some("EGRESS_DATABASE_PATH_DENIED")
+    );
+    assert_eq!(ok.connections.load(Ordering::SeqCst), 0);
     let response = t.fetch(request, 4096).await.expect("fake origin answers");
     assert_eq!(response.status, 200);
     let heads = ok.heads.lock().unwrap().clone();
@@ -2004,6 +2055,50 @@ async fn none_some_scenario(user_base: String, admin_base: String, proxy: Arc<Sq
         .await;
     assert_eq!(r.error_code().as_deref(), Some("EGRESS_DATABASE_DENIED"));
     assert_ne!(r.status, 200);
+    // Only a query request passes: the refusal has its own code, and the
+    // versions that the query clients probe answer from the real SQLD.
+    let queries = serve_managed(&ea, &a, Some(general.clone()), general.clone());
+    for (method, target) in [
+        ("GET", "/dump"),
+        ("GET", "/v2/pipeline"),
+        ("POST", "/v2/x/../pipeline"),
+    ] {
+        let r = queries
+            .call(method, &format!("{user_base}{target}"), b"", &[])
+            .await;
+        assert_eq!(
+            r.error_code().as_deref(),
+            Some("EGRESS_DATABASE_PATH_DENIED"),
+            "{method} {target}"
+        );
+    }
+    for path in ["/v2", "/v3", "/v3-protobuf"] {
+        let r = queries
+            .call("GET", &format!("{user_base}{path}"), b"", &[])
+            .await;
+        assert_eq!((r.status, r.error_code()), (200, None), "{path}");
+    }
+    let r = queries
+        .call(
+            "POST",
+            &format!("{user_base}/v3/pipeline"),
+            pipeline("SELECT 3").as_bytes(),
+            &[],
+        )
+        .await;
+    assert_eq!(first_cell(&r.body).as_deref(), Some("3"));
+    let batch = json!({"batch": {"steps": [{"stmt": {"sql": "SELECT 4"}}]}}).to_string();
+    let r = queries
+        .call(
+            "POST",
+            &format!("{user_base}/v3/cursor"),
+            batch.as_bytes(),
+            &[],
+        )
+        .await;
+    assert_eq!(r.status, 200);
+    assert!(String::from_utf8_lossy(&r.body).contains("step_end"));
+    queries.stop().await;
     // userinfo/fragment on the DB origin is routed to the DB and refused THERE.
     let with_user = user_base.replace("http://", "http://u:p@");
     let some_i = serve_managed(&ea, &a, Some(general.clone()), general.clone());
@@ -2236,7 +2331,7 @@ async fn none_some_scenario(user_base: String, admin_base: String, proxy: Arc<Sq
 
 const READ_WAIT: Duration = Duration::from_secs(20);
 
-/// One fake data origin with a path per behavior; `/stream` holds its second
+/// One fake data origin with a behavior per `x-scenario`; `stream` holds its second
 /// chunk behind a barrier (`release`), bounded by `READ_WAIT`.
 struct ModalOrigin {
     port: u16,
@@ -2307,13 +2402,19 @@ impl ModalOrigin {
                             })
                             .collect(),
                     ));
+                    let scenario = req
+                        .headers
+                        .iter()
+                        .find(|x| x.name.eq_ignore_ascii_case("x-scenario"))
+                        .map(|x| String::from_utf8_lossy(x.value).into_owned())
+                        .unwrap_or_default();
                     let block = [b'x'; 4096];
-                    match path.as_str() {
-                        "/redirect" => {
+                    match scenario.as_str() {
+                        "redirect" => {
                             let head = format!("HTTP/1.1 302 Found\r\nlocation: {redirect_to}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
                             let _ = tcp.write_all(head.as_bytes()).await;
                         }
-                        "/big" => {
+                        "big" => {
                             // No Content-Length: the cap is a mid-stream cut.
                             let _ = tcp
                                 .write_all(b"HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n")
@@ -2324,7 +2425,7 @@ impl ModalOrigin {
                                 }
                             }
                         }
-                        "/big-cl" => {
+                        "big-cl" => {
                             let _ = tcp
                                 .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 262144\r\nconnection: close\r\n\r\n")
                                 .await;
@@ -2334,7 +2435,7 @@ impl ModalOrigin {
                                 }
                             }
                         }
-                        "/hang" => {
+                        "hang" => {
                             // No answer; ends when the guard closes the peer.
                             let closed = tokio::time::timeout(READ_WAIT, async {
                                 loop {
@@ -2351,7 +2452,7 @@ impl ModalOrigin {
                             }
                             return;
                         }
-                        "/stream" => {
+                        "stream" => {
                             let _ = tcp
                                 .write_all(b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\nx-origin-marker: streamed\r\nconnection: close\r\n\r\n")
                                 .await;
@@ -3200,10 +3301,14 @@ async fn proxy_cleanup_cancels_and_awaits_listener_and_held_connection_on_failur
 
 const DENO_DB_WORKER: &str = r#"
 const db = Deno.env.get("SQLD_URL");
-async function probe(path) {
+// The path is always the one of a query client; the origin answers by scenario.
+function query(scenario) {
+  return fetch(db + "/v2/pipeline", { method: "POST", headers: { "x-scenario": scenario } });
+}
+async function probe(scenario) {
   const out = { status: null, egressError: null, got: 0, fetchError: null, readError: null };
   let r;
-  try { r = await fetch(db + path); } catch (e) { out.fetchError = e.name; return out; }
+  try { r = await query(scenario); } catch (e) { out.fetchError = e.name; return out; }
   out.status = r.status;
   out.egressError = r.headers.get("x-edger-egress-error");
   try {
@@ -3219,11 +3324,11 @@ Deno.serve(async (req) => {
   const u = new URL(req.url);
   switch (u.pathname) {
     case "/relay": {
-      const r = await fetch(db + u.searchParams.get("path"));
+      const r = await query(u.searchParams.get("scenario"));
       return new Response(r.body, { status: r.status, headers: r.headers });
     }
     case "/probe":
-      return Response.json(await probe(u.searchParams.get("path")));
+      return Response.json(await probe(u.searchParams.get("scenario")));
     case "/db": {
       const r = await fetch(db + "/v2/pipeline", {
         method: "POST",
@@ -3368,7 +3473,7 @@ async fn deno_db_stream_scenario(user_base: String, admin_base: String) {
         fx.get("/pid").await;
         let request = SerializedRequest {
             method: "GET".into(),
-            uri: "/relay?path=/stream".into(),
+            uri: "/relay?scenario=stream".into(),
             headers: vec![],
             body: None,
             request_id: "dp-stream-1".into(),
@@ -3426,7 +3531,7 @@ async fn deno_db_stream_scenario(user_base: String, admin_base: String) {
             let heads = origin.heads.lock().unwrap();
             assert_eq!(heads.len(), 1);
             let (path, headers) = &heads[0];
-            assert_eq!(path, "/stream");
+            assert_eq!(path, "/v2/pipeline");
             let value = |name: &str| -> Vec<&str> {
                 headers
                     .iter()
@@ -3492,7 +3597,7 @@ async fn deno_db_limits_scenario(user_base: String, admin_base: String) {
         fx.get("/pid").await;
 
         // control: a small answer works and takes the (only) slot briefly.
-        let v = fx.get("/probe?path=/ok").await;
+        let v = fx.get("/probe?scenario=ok").await;
         assert_eq!(v["status"], 200, "{v}");
         assert_eq!(v["got"], 2, "{v}");
         assert!(v["readError"].is_null(), "{v}");
@@ -3500,7 +3605,7 @@ async fn deno_db_limits_scenario(user_base: String, admin_base: String) {
         assert_eq!(events[0].outcome.as_deref(), Some("ok"));
 
         // 3xx: refused, never followed (the redirect target sees nothing).
-        let v = fx.get("/probe?path=/redirect").await;
+        let v = fx.get("/probe?scenario=redirect").await;
         eprintln!("managed-evidence: redirect => {v}");
         assert_eq!(v["status"], 403, "{v}");
         assert_eq!(v["egressError"], "EGRESS_DATABASE_DENIED", "{v}");
@@ -3515,7 +3620,7 @@ async fn deno_db_limits_scenario(user_base: String, admin_base: String) {
 
         // Over the cap, no Content-Length: cut with an error, never a clean
         // truncated success (a read error / error answer, <= cap bytes).
-        let v = fx.get("/probe?path=/big").await;
+        let v = fx.get("/probe?scenario=big").await;
         eprintln!("managed-evidence: big => {v}");
         assert_eq!(v["status"], 200, "the head was already sent: {v}");
         assert!(
@@ -3527,7 +3632,7 @@ async fn deno_db_limits_scenario(user_base: String, admin_base: String) {
         assert_eq!(events[2].outcome.as_deref(), Some("error"));
 
         // Over the cap, declared Content-Length.
-        let v = fx.get("/probe?path=/big-cl").await;
+        let v = fx.get("/probe?scenario=big-cl").await;
         eprintln!("managed-evidence: big-cl => {v}");
         assert_eq!(v["status"], 502, "{v}");
         assert_eq!(v["egressError"], "EGRESS_RESPONSE_TOO_LARGE", "{v}");
@@ -3538,7 +3643,7 @@ async fn deno_db_limits_scenario(user_base: String, admin_base: String) {
 
         // A hung origin ends under the deadline (headers 1 s / total 3 s).
         let started = std::time::Instant::now();
-        let v = fx.get("/probe?path=/hang").await;
+        let v = fx.get("/probe?scenario=hang").await;
         let took = started.elapsed();
         eprintln!("managed-evidence: hang => {v} in {took:?}");
         assert!(took < Duration::from_secs(10), "deadline held: {took:?}");
@@ -3556,7 +3661,7 @@ async fn deno_db_limits_scenario(user_base: String, admin_base: String) {
         assert_eq!(origin.hang_closed.load(Ordering::SeqCst), 1, "peer closed");
 
         // The slot (max_concurrent 1) is free again after every failure.
-        let v = fx.get("/probe?path=/ok").await;
+        let v = fx.get("/probe?scenario=ok").await;
         assert_eq!(v["status"], 200, "slot released: {v}");
         assert_eq!(v["got"], 2);
         let events = wait_events(&store, "dp-limits", 6).await;

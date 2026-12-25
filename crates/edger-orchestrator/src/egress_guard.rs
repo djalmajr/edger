@@ -129,7 +129,7 @@ use tokio_rustls::TlsConnector;
 use tracing::{info, warn};
 use url::{Host, Url};
 
-use crate::egress_database::EgressDatabaseGrant;
+use crate::egress_database::{query_path, EgressDatabaseGrant};
 use crate::metrics::EgressMetrics;
 use crate::observability::{
     OperationalEventInput, OperationalEventLevel, OperationalEventSource, OperationalStore,
@@ -185,6 +185,9 @@ pub const EGRESS_REQUEST_TOO_LARGE: &str = "EGRESS_REQUEST_TOO_LARGE";
 /// (EDG-52/54 07d2b) the private SQLD authority refused the request
 /// (a foreign owner or origin, or a service redirect).
 pub const EGRESS_DATABASE_DENIED: &str = "EGRESS_DATABASE_DENIED";
+/// (EDG-104) the request to the private SQLD origin is not one of a query
+/// client (method and exact path).
+pub const EGRESS_DATABASE_PATH_DENIED: &str = "EGRESS_DATABASE_PATH_DENIED";
 /// (EDG-52/54 07d2b) the SQLD credential cannot be produced.
 pub const EGRESS_DATABASE_AUTH_UNAVAILABLE: &str = "EGRESS_DATABASE_AUTH_UNAVAILABLE";
 
@@ -326,6 +329,17 @@ impl Refusal {
             status: 403,
             code: EGRESS_DATABASE_DENIED,
             message: "database_denied".to_string(),
+            outcome: EgressOutcome::Blocked,
+        }
+    }
+
+    /// (EDG-104) The origin is the database, but the method and the path are
+    /// not of a query client: a static payload, without the path.
+    fn database_path_denied() -> Self {
+        Self {
+            status: 403,
+            code: EGRESS_DATABASE_PATH_DENIED,
+            message: "database_path_denied".to_string(),
             outcome: EgressOutcome::Blocked,
         }
     }
@@ -1251,20 +1265,24 @@ impl EgressGuard {
         // 2. The exact owner AND origin of the authority — before any
         //    credential lookup, DNS or dial (a pure predicate: no
         //    network, no secret). A foreign owner, another origin, the
-        //    admin port, userinfo or a fragment all refuse statically.
-        if !authority.permits(&ctx, &request.url) {
-            let refusal = Refusal::database_denied();
-            let error = wasm_error_for_code(refusal.code);
-            self.refuse(
-                &ctx,
-                started,
-                refusal,
-                database_target_hint(&request.url),
-                0,
-                request_id.as_deref(),
-            );
-            return Err(error);
-        }
+        //    admin port, userinfo or a fragment all refuse statically, and
+        //    so does anything but a request of a query client (EDG-104).
+        let destination =
+            match database_destination(authority.as_ref(), &ctx, &meta.method, &request.url) {
+                Ok(destination) => destination,
+                Err(refusal) => {
+                    let error = wasm_error_for_code(refusal.code);
+                    self.refuse(
+                        &ctx,
+                        started,
+                        refusal,
+                        database_target_hint(&request.url),
+                        0,
+                        request_id.as_deref(),
+                    );
+                    return Err(error);
+                }
+            };
 
         // 3. The concurrency slot (the SAME (worker, version) semaphore as
         //    the general egress and every other bridge of this guard);
@@ -1329,7 +1347,7 @@ impl EgressGuard {
                 authority.as_ref(),
                 &ctx,
                 &effective,
-                &request.url,
+                &destination,
                 meta.method,
                 meta.headers,
                 body,
@@ -1361,7 +1379,7 @@ impl EgressGuard {
         authority: &dyn DatabaseAuthority,
         ctx: &EgressWorkerContext,
         settings: &EgressSettings,
-        request_url: &str,
+        url: &Url,
         method: Method,
         mut forwarded: HeaderMap,
         body: Bytes,
@@ -1377,11 +1395,11 @@ impl EgressGuard {
         let credentials = match timeout_at_opt(total_deadline, authority.credentials(ctx)).await {
             Ok(Ok(credentials)) => credentials,
             Ok(Err(DatabaseAuthorityError::Denied)) => {
-                let target = database_target_hint(request_url);
+                let target = database_target_hint(url.as_str());
                 return self.refuse_admitted(&call, Refusal::database_denied(), target.as_ref(), 0);
             }
             _ => {
-                let target = database_target_hint(request_url);
+                let target = database_target_hint(url.as_str());
                 return self.refuse_admitted(
                     &call,
                     Refusal::database_auth_unavailable(),
@@ -1391,17 +1409,13 @@ impl EgressGuard {
             }
         };
 
-        // 2. The destination: ONLY the authority's origin (already
-        //    checked by `permits`) — plain HTTP, the fixed port. The host
-        //    is resolved absolute (the trailing dot, like the general
-        //    hop) and the first IP is pinned on the connection — the name
-        //    is never resolved again. No classifier and no `allow_cidrs`
-        //    here: this authority alone admits the private/loopback
-        //    origin.
-        let Ok(url) = Url::parse(request_url) else {
-            let target = database_target_hint(request_url);
-            return self.refuse_admitted(&call, Refusal::database_denied(), target.as_ref(), 0);
-        };
+        // 2. The destination: ONLY the authority's origin and a path of the
+        //    list (built by `database_destination`), plain HTTP and the fixed
+        //    port. The host is resolved absolute (the trailing dot, like the
+        //    general hop) and the first IP is pinned on the connection — the
+        //    name is never resolved again. No classifier and no
+        //    `allow_cidrs` here: this authority alone admits the
+        //    private/loopback origin.
         let port = url.port().unwrap_or(80);
         let (host_text, ip) = match url.host() {
             Some(Host::Domain(domain)) => {
@@ -1418,7 +1432,7 @@ impl EgressGuard {
                 {
                     Ok(Ok(ips)) if !ips.is_empty() => ips,
                     Ok(_) => {
-                        let target = database_target_hint(request_url);
+                        let target = database_target_hint(url.as_str());
                         return self.refuse_admitted(
                             &call,
                             Refusal::dns_error(),
@@ -1427,7 +1441,7 @@ impl EgressGuard {
                         );
                     }
                     Err(_) => {
-                        let target = database_target_hint(request_url);
+                        let target = database_target_hint(url.as_str());
                         return self.refuse_admitted(&call, Refusal::timeout(), target.as_ref(), 0);
                     }
                 };
@@ -1436,7 +1450,7 @@ impl EgressGuard {
             Some(Host::Ipv4(ip)) => (ip.to_string(), IpAddr::V4(ip)),
             Some(Host::Ipv6(ip)) => (ip.to_string(), IpAddr::V6(ip)),
             None => {
-                let target = database_target_hint(request_url);
+                let target = database_target_hint(url.as_str());
                 return self.refuse_admitted(&call, Refusal::database_denied(), target.as_ref(), 0);
             }
         };
@@ -1458,8 +1472,7 @@ impl EgressGuard {
         forwarded.remove(NAMESPACE_BIN_HEADER);
         forwarded.insert(AUTHORIZATION, credentials.authorization);
         forwarded.insert(NAMESPACE_BIN_HEADER, credentials.namespace);
-        let Some(upstream_request) = build_upstream_request(&method, &url, &forwarded, &body)
-        else {
+        let Some(upstream_request) = build_upstream_request(&method, url, &forwarded, &body) else {
             return self.refuse_admitted(
                 &call,
                 Refusal::bad_target("invalid_egress_url"),
@@ -1592,11 +1605,16 @@ impl EgressGuard {
         let url_text = meta.egress_url.clone().unwrap_or_default();
         let total_deadline = deadline_after(started, limits.total_timeout_ms);
 
-        // 3. The exact identity + origin predicate (pure), then the slot.
-        if !authority.permits(&ctx, &url_text) {
-            let target = database_target_hint(&url_text);
-            return self.refuse(&ctx, started, Refusal::database_denied(), target, 0, None);
-        }
+        // 3. The exact identity + origin predicate and the list of query
+        //    requests (pure), then the slot.
+        let destination =
+            match database_destination(authority.as_ref(), &ctx, &meta.method, &url_text) {
+                Ok(destination) => destination,
+                Err(refusal) => {
+                    let target = database_target_hint(&url_text);
+                    return self.refuse(&ctx, started, refusal, target, 0, None);
+                }
+            };
         let Some(permit) = self.acquire_permit(&ctx, &limits) else {
             let target = database_target_hint(&url_text);
             return self.refuse(&ctx, started, Refusal::limit(), target, 0, None);
@@ -1638,7 +1656,7 @@ impl EgressGuard {
             authority.as_ref(),
             &ctx,
             &limits,
-            &url_text,
+            &destination,
             meta.method,
             meta.headers,
             body,
@@ -2920,6 +2938,24 @@ fn hint_target((host, port): (Option<String>, Option<u16>)) -> Option<HopTarget>
         port: port.unwrap_or(0),
         ip: None,
     })
+}
+
+/// The destination of a request to the private database: the origin of the
+/// authority with a path of [`query_path`]. No part of it is the text of the
+/// app, so nothing reads that text a second time. Pure: no DNS, no lookup.
+fn database_destination(
+    authority: &dyn DatabaseAuthority,
+    ctx: &EgressWorkerContext,
+    method: &Method,
+    request_url: &str,
+) -> Result<Url, Refusal> {
+    if !authority.permits(ctx, request_url) {
+        return Err(Refusal::database_denied());
+    }
+    let path = query_path(method, request_url).ok_or_else(Refusal::database_path_denied)?;
+    let mut destination = authority.origin().clone();
+    destination.set_path(path);
+    Ok(destination)
 }
 
 /// (EDG-52/54 07d2b) The telemetry target of a database-entry refusal

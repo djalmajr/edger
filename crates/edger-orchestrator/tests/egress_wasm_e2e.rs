@@ -1146,8 +1146,8 @@ struct DbHit {
 /// the TLS upstream of this file), counting every TCP accept (a pre-dial
 /// refusal leaves it untouched) and recording every hit (method, target,
 /// the `authorization` and `x-namespace-bin` headers as received and the
-/// body). Fixed routes: `/query` (200 `db-ok`), `/echo` (200, the
-/// received body), `/redir` (302 -> `/elsewhere`) and the default 404 —
+/// body). Fixed routes: `/v2/pipeline` (200 `db-ok`), `/echo` (200, the
+/// received body), `/v3/pipeline` (302 -> `/elsewhere`) and the default 404 —
 /// a service redirect the DB entry must refuse, never follow.
 #[derive(Clone)]
 struct DatabaseHttpServer {
@@ -1275,13 +1275,13 @@ async fn serve_db_conn(tcp: &mut TcpStream, server: &DatabaseHttpServer) {
 /// The fixed local routes of the database fixture.
 async fn respond_db(tcp: &mut TcpStream, path: &str, body: &[u8]) {
     match path {
-        "/query" => {
+        "/v2/pipeline" => {
             write_db_response(tcp, 200, &[("content-type", "text/plain")], b"db-ok").await;
         }
         "/echo" => {
             write_db_response(tcp, 200, &[("content-type", "text/plain")], body).await;
         }
-        "/redir" => {
+        "/v3/pipeline" => {
             write_db_response(tcp, 302, &[("location", "/elsewhere")], b"").await;
         }
         "/elsewhere" => {
@@ -1414,7 +1414,7 @@ fn sqlns_header() -> String {
 /// loopback). The real WAT guest reaches the plain-HTTP database through
 /// the new assembly's private service binding ONLY: the host imposes the
 /// grant's own `authorization` and `x-namespace-bin` (the guest's forged
-/// ones never reach the fixture), the path/query/body are preserved, the
+/// ones never reach the fixture), the path and the body are preserved, the
 /// credential is resolved fresh per execution (rotation), and nothing in
 /// the per-call config, the `WasiConfig` or the env maps gains a value.
 #[tokio::test]
@@ -1426,7 +1426,7 @@ async fn db_only_grant_reaches_the_service_under_the_strict_guard() {
 
     // The guest forges the credential and the SQLD namespace; the host
     // must impose the grant's own.
-    let url = format!("http://127.0.0.1:{db_port}/query?fixture=db");
+    let url = format!("http://127.0.0.1:{db_port}/v2/pipeline");
     let headers = vec![
         (
             "authorization".to_string(),
@@ -1469,7 +1469,7 @@ async fn db_only_grant_reaches_the_service_under_the_strict_guard() {
     assert_eq!(hits.len(), 1, "exactly one database hit");
     let hit = &hits[0];
     assert_eq!(hit.method, "POST");
-    assert_eq!(hit.target, "/query?fixture=db");
+    assert_eq!(hit.target, "/v2/pipeline");
     assert_eq!(hit.body, b"db-body-canary");
     assert_eq!(
         hit.authorization.as_deref(),
@@ -1558,7 +1558,7 @@ async fn db_grant_fails_closed_without_the_guard_the_owner_or_the_origin() {
     let store = OperationalStore::default();
     let guard = strict_guard(&store);
 
-    let url = format!("http://127.0.0.1:{db_port}/query");
+    let url = format!("http://127.0.0.1:{db_port}/v2/pipeline");
     let wat = echo_wat(&url, &[], b"");
     let dir = wasm_worker_dir(&wat);
     let manifest = no_grant_manifest("wasm-db-deny");
@@ -1687,7 +1687,7 @@ async fn db_grant_fails_closed_without_the_guard_the_owner_or_the_origin() {
 
     // (d) A DIFFERENT origin (another host — nothing listens on
     // 127.0.0.2): the static origin refusal, no network at all.
-    let wat = echo_wat(&format!("http://127.0.0.2:{db_port}/query"), &[], b"");
+    let wat = echo_wat(&format!("http://127.0.0.2:{db_port}/v2/pipeline"), &[], b"");
     let dir = wasm_worker_dir(&wat);
     let manifest = no_grant_manifest("wasm-db-deny");
     let worker_ref = fixture_worker_ref(dir.path(), &manifest, Some("nsDb"));
@@ -1754,7 +1754,7 @@ async fn the_router_serves_both_transports_and_revocation_is_per_execution() {
         ("x-namespace-bin".to_string(), "Zm9yZ2Vk".to_string()),
     ];
     let wat_db = echo_wat(
-        &format!("http://127.0.0.1:{db_port}/query?fixture=db"),
+        &format!("http://127.0.0.1:{db_port}/v2/pipeline"),
         &db_headers,
         b"db-body-canary",
     );
@@ -1809,7 +1809,7 @@ async fn the_router_serves_both_transports_and_revocation_is_per_execution() {
     let hits = db.hits();
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].method, "POST");
-    assert_eq!(hits[0].target, "/query?fixture=db");
+    assert_eq!(hits[0].target, "/v2/pipeline");
     assert_eq!(hits[0].body, b"db-body-canary");
     assert_eq!(
         hits[0].authorization.as_deref(),
@@ -1892,7 +1892,7 @@ async fn the_router_serves_both_transports_and_revocation_is_per_execution() {
 
 /// (EDG-52/54 07d3b) A database error never falls back to the general
 /// transport: with both grants bound (the router on the general field),
-/// the fixture's service redirect (`/redir` -> 302 `/elsewhere`) is
+/// the fixture's service redirect (`/v3/pipeline` -> 302 `/elsewhere`) is
 /// refused by the DB bridge (every 3xx refuses and closes the upstream)
 /// — no second hop, no fallback to the general bridge (the TLS upstream
 /// stays untouched), the guest observes the stable transport code, the
@@ -1906,7 +1906,7 @@ async fn a_database_error_does_not_fall_back_to_the_general_transport() {
     let store = OperationalStore::default();
     let guard = guard_allow_local(&store);
 
-    let wat = echo_wat(&format!("http://127.0.0.1:{db_port}/redir"), &[], b"");
+    let wat = echo_wat(&format!("http://127.0.0.1:{db_port}/v3/pipeline"), &[], b"");
     let dir = wasm_worker_dir(&wat);
     let manifest = grant_manifest("wasm-both-err", &[443, upstream.addr.port()]);
     let worker = fixture_worker_ref(dir.path(), &manifest, Some("nsBoth"));
@@ -1933,8 +1933,8 @@ async fn a_database_error_does_not_fall_back_to_the_general_transport() {
     // followed (no `/elsewhere` hit) and the general transport was never
     // consulted (the TLS upstream is untouched).
     let hits = db.hits();
-    assert_eq!(hits.len(), 1, "exactly the /redir hit");
-    assert_eq!(hits[0].target, "/redir");
+    assert_eq!(hits.len(), 1, "exactly the hit that redirects");
+    assert_eq!(hits[0].target, "/v3/pipeline");
     assert_eq!(
         hits.into_iter()
             .filter(|h| h.target.split('?').next() == Some("/elsewhere"))

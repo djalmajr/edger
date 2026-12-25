@@ -40,6 +40,8 @@ Campos allowlisted: ID monotônico, timestamp, source, kind, level, identidade, 
 
 O evento `dispatch` e a linha `edger.dispatch` do log também levam o caminho da requisição, sem a query. Um app cujo caminho carrega segredo (link com token) declara `logPath: redacted` no manifesto (alias `log_path`; o padrão é `full`), e a versão que atendeu a requisição passa a gravar `[redacted]` no lugar do caminho (EDG-96). Método, status, código, mensagem, duração, content-type e console do app não mudam; se o próprio app escrever o caminho no console ou na mensagem de erro, ele continua visível. Há três limites: com `EDGER_LOG` em `debug` para `edger_orchestrator` ou `tower_http`, o caminho ainda aparece (escolha do operador); o log de acesso do proxy à frente do EdgeR é outro lugar, que este campo não alcança; e as linhas de cron mantêm o caminho do job, que vem do `cron[]` do manifesto e não de uma visita.
 
+Um script de service worker recusado (`SERVICE_WORKER_SCOPE`, EDG-136) grava o evento `worker.service_worker_scope` (`warn`), com app, versão, código, método e o caminho pela mesma regra do `logPath`. É no máximo um por app e versão por minuto em cada instância; as recusas seguintes continuam respondendo 403, sem evento.
+
 ### Limites
 
 - Store, captura de console, SSE e exporter usam filas bounded.

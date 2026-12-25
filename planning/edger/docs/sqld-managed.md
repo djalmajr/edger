@@ -257,6 +257,18 @@ Limites da prova da renovação:
   SHA-256(worker, namespace RBAC). Não há classificador de IP privado nesse caminho:
   a concessão do host é que admite uma origem privada ou loopback. Recusas usam
   `EGRESS_DATABASE_DENIED` ou `EGRESS_DATABASE_AUTH_UNAVAILABLE`.
+- **Caminhos aceitos (EDG-104):** só os pedidos dos clientes de consulta:
+
+  | Método | Caminhos |
+  |---|---|
+  | `GET` | `/v2`, `/v3`, `/v3-protobuf` |
+  | `POST` | `/v2/pipeline`, `/v3/pipeline`, `/v3-protobuf/pipeline`, `/v3/cursor`, `/v3-protobuf/cursor` |
+
+  O texto depois da autoridade é comparado como foi escrito, sem decodificar nem
+  resolver segmentos, e uma query também é recusada. O resto dá 403
+  `EGRESS_DATABASE_PATH_DENIED` antes da vaga, da credencial e da conexão. O destino
+  é montado com a origem configurada e o caminho da lista. O provisionamento e o
+  backup do EdgeR usam clientes próprios, fora do guard.
 - Outros destinos: só se o manifest declarou `egress`; a origem do banco nunca cai
   no caminho geral.
 - Na release 0.3.2-rc.31, `deploy/production/sqld.yaml` configura o
