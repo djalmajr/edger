@@ -9,7 +9,8 @@ runner does not, and leaves `edger-browser-*` in the temporary directory.
 
 Each journey of `workers/core/cpanel/e2e/flows/`, and each of the three of
 `workers/core/webide/e2e/flows/` that its README lists, has one test or more;
-their titles start with the `id` of the journey.
+their titles start with the `id` of the journey. `service-worker-scope` is not a
+journey: it tests a rule of the server that only a browser can show.
 
 ## Prepare
 
