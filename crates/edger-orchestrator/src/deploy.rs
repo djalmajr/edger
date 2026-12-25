@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use edger_core::{
     create_worker_ref, principal_can_access_optional_namespace, ApiKeyPrincipal, CoreError,
-    WorkerConfig, WorkerManifest, WorkerOrigin, WorkerRef, WorkerVisibility,
+    ExecutionKind, WorkerConfig, WorkerManifest, WorkerOrigin, WorkerRef, WorkerVisibility,
 };
 use edger_worker::{WorkerError, WorkerPool};
 use serde::Serialize;
@@ -616,7 +616,8 @@ pub fn install_worker_from_zip(
         &inspected_package_dir,
         package_name_hint.as_deref(),
     )?;
-    let inspected_worker = create_worker_ref(inspected_package_dir.clone(), inspected_manifest)?;
+    let inspected_worker =
+        create_worker_ref(inspected_package_dir.clone(), inspected_manifest.clone())?;
     // EDG-107: before the key scope, so a core app always gets this answer.
     require_core_root(principal, &inspected_worker.name)?;
     // Escopo por worker da key, ANTES de qualquer efeito no root de install:
@@ -651,6 +652,13 @@ pub fn install_worker_from_zip(
         &inspected_package_dir,
         Some(&inspected_worker.name),
     )?;
+    validate_package_manifest(
+        &inspected_manifest,
+        &inspected_worker,
+        inspected_package_dir != inspection.path()
+            || package_name_hint.is_some()
+            || package_declares_name(&inspected_package_dir)?,
+    )?;
     let root = install_root(index, core)?;
     let staging = tempfile::Builder::new()
         .prefix(".edger-install-")
@@ -661,13 +669,6 @@ pub fn install_worker_from_zip(
 
     let mut manifest =
         load_worker_manifest_with_name_fallback(&package_dir, package_name_hint.as_deref())?;
-    validate_package_manifest(
-        &manifest,
-        &package_dir,
-        package_dir != staging.path()
-            || package_name_hint.is_some()
-            || package_declares_name(&package_dir)?,
-    )?;
     if manifest.enabled == Some(false) {
         return Err(CoreError::new(
             "DEPLOY_INVALID_PACKAGE",
@@ -2317,11 +2318,14 @@ fn package_root(staging: &Path) -> Result<PathBuf, CoreError> {
     }
 }
 
+/// `worker` is the reference built from `manifest`, with the package as its
+/// directory.
 fn validate_package_manifest(
     manifest: &WorkerManifest,
-    package_dir: &Path,
+    worker: &WorkerRef,
     has_stable_name: bool,
 ) -> Result<(), CoreError> {
+    let package_dir = worker.dir.as_path();
     if !has_stable_name || manifest.name.trim().is_empty() {
         return Err(CoreError::new(
             "DEPLOY_INVALID_PACKAGE",
@@ -2365,7 +2369,81 @@ fn validate_package_manifest(
             "package has no entrypoint (manifest entrypoint, ssrEntrypoint or index.{html,ts,js,mjs,wasm,wat})",
         ));
     }
-    Ok(())
+    refuse_missing_main_file(manifest, worker)
+}
+
+/// (EDG-129) Refuse a package without the file the runtime opens to start the
+/// app: `config.entrypoint`, which for a JS fullstack is `ssrEntrypoint` only
+/// when there is no `entrypoint`. The path is judged as the runtime of each
+/// kind resolves it, so `./index.ts`, `src//index.ts` and a link that ends
+/// inside the package are fine.
+fn refuse_missing_main_file(
+    manifest: &WorkerManifest,
+    worker: &WorkerRef,
+) -> Result<(), CoreError> {
+    // The command runs after the files are in place and may create the file.
+    let has_release = worker
+        .config
+        .release_command
+        .as_deref()
+        .is_some_and(|command| !command.trim().is_empty());
+    if has_release || host_answers_every_path(worker) {
+        return Ok(());
+    }
+    let Some(entry) = worker.config.entrypoint.as_deref() else {
+        // Only `ssrEntrypoint` was declared, and there is no `index.*` either.
+        return Err(CoreError::new(
+            "DEPLOY_INVALID_PACKAGE",
+            "package has no entrypoint: ssrEntrypoint is used only by kind fullstack; declare entrypoint or include index.{html,ts,js,mjs,wasm,wat}",
+        ));
+    };
+    let climbs = match worker.kind {
+        ExecutionKind::WasmModule { .. } => Path::new(entry)
+            .components()
+            .any(|component| component == Component::ParentDir),
+        _ => entry.contains(".."),
+    };
+    if !climbs && is_file_inside(&worker.dir, entry) {
+        return Ok(());
+    }
+    let field = if manifest.entrypoint.is_none() {
+        "ssrEntrypoint"
+    } else if worker.dir.join("package.json").is_file() {
+        "entrypoint (or module/main of package.json)"
+    } else {
+        "entrypoint"
+    };
+    Err(CoreError::new(
+        "DEPLOY_INVALID_PACKAGE",
+        if climbs {
+            format!("the path declared in {field} cannot contain \"..\": {entry:?}")
+        } else {
+            format!("package is missing the file declared in {field}: {entry:?}")
+        },
+    ))
+}
+
+/// A fullstack app whose assets cover every path (Lume by default) is a static
+/// site: EdgeR never opens its `ssrEntrypoint`. TanStack keeps its server
+/// routes out of the assets.
+fn host_answers_every_path(worker: &WorkerRef) -> bool {
+    worker.config.fullstack.as_ref().is_some_and(|fullstack| {
+        fullstack.adapter != "tanstack"
+            && fullstack
+                .client_dir
+                .as_deref()
+                .is_some_and(|dir| worker.dir.join(dir).is_dir())
+            && fullstack.asset_prefixes.iter().any(|prefix| prefix == "/")
+    })
+}
+
+/// `rel` ends, links followed, in a regular file inside `root`.
+fn is_file_inside(root: &Path, rel: &str) -> bool {
+    let path = root.join(rel);
+    path.is_file()
+        && fs::canonicalize(root).is_ok_and(|root| {
+            fs::canonicalize(&path).is_ok_and(|resolved| resolved.starts_with(root))
+        })
 }
 
 /// `rel` names a regular file inside `root`: relative, no `..`/absolute
@@ -2741,6 +2819,43 @@ mod release_tests {
         assert!(!is_release_marker_name("release-notes.txt"));
         assert!(!is_enabled_marker_name("manifest.yaml"));
         assert!(!is_release_marker_name(".edger-release-abc")); // sem o sufixo .tmp
+    }
+}
+
+#[cfg(test)]
+mod main_file_tests {
+    use super::*;
+
+    // A zip never creates a link, so this rule is only reachable here.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_counts_only_when_it_ends_in_a_file_inside_the_package() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("package");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/app.ts"), "").unwrap();
+        fs::write(tmp.path().join("outside.ts"), "").unwrap();
+        symlink("src/app.ts", root.join("inside.ts")).unwrap();
+        symlink("../outside.ts", root.join("outside.ts")).unwrap();
+        symlink("gone.ts", root.join("broken.ts")).unwrap();
+        symlink("src", root.join("folder.ts")).unwrap();
+
+        for fine in ["src/app.ts", "inside.ts", "./inside.ts", "folder.ts/app.ts"] {
+            assert!(is_file_inside(&root, fine), "{fine}");
+        }
+        let absolute = tmp.path().join("outside.ts");
+        for refused in [
+            "outside.ts",
+            "broken.ts",
+            "folder.ts",
+            "src",
+            "",
+            absolute.to_str().unwrap(),
+        ] {
+            assert!(!is_file_inside(&root, refused), "{refused}");
+        }
     }
 }
 

@@ -24,8 +24,3 @@ Publicar um pacote, vê-lo na lista e abrir o app; saber o motivo quando o pacot
 ## Expected result
 
 Só o pacote válido vira app, e ele responde no próprio endereço. O pacote recusado mostra o motivo.
-
-## Known defect
-
-Um pacote que declara em `entrypoint` um arquivo que não existe é aceito como válido, e o
-app responde 500. O teste dessa parte está marcado como falha esperada.
