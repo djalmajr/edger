@@ -5,7 +5,7 @@ import {
   RouterProvider,
 } from "@tanstack/react-router";
 import { NuqsAdapter } from "nuqs/adapters/react";
-import { StrictMode } from "react";
+import { StrictMode, useSyncExternalStore } from "react";
 import { createRoot } from "react-dom/client";
 
 import { TooltipProvider } from "@edger/ui/components/ui/tooltip";
@@ -14,23 +14,34 @@ import "./app.css";
 import { Dashboard } from "./components/dashboard";
 import { Workbench } from "./components/workbench";
 
+// Without a page load: a publication in progress must live through the change.
+function openPage(search: string) {
+  window.history.pushState(null, "", `${window.location.pathname}${search}`);
+  window.dispatchEvent(new PopStateEvent("popstate"));
+}
+
+function followAddress(onChange: () => void) {
+  window.addEventListener("popstate", onChange);
+  return () => window.removeEventListener("popstate", onChange);
+}
+
 function WebIdeApp() {
-  const projectId = new URLSearchParams(window.location.search).get("project");
+  const search = useSyncExternalStore(
+    followAddress,
+    () => window.location.search,
+  );
+  const projectId = new URLSearchParams(search).get("project");
   if (!projectId) {
     return (
       <Dashboard
-        onOpenProject={(id) =>
-          window.location.assign(
-            `${window.location.pathname}?project=${encodeURIComponent(id)}`,
-          )
-        }
+        onOpenProject={(id) => openPage(`?project=${encodeURIComponent(id)}`)}
       />
     );
   }
   return (
     <Workbench
       projectId={projectId}
-      onHome={() => window.location.assign(window.location.pathname)}
+      onHome={() => openPage("")}
     />
   );
 }

@@ -24,9 +24,6 @@ const test = journey("failed-deploy-preserves-preview");
 const MISSING = "Manifest entrypoint must exist in the project";
 const broken = manifest("1.0.1", { entrypoint: "missing.js" });
 
-// For an expected failure: the deploy has already ended when the screen is read.
-const SETTLED = { timeout: 2_000 };
-
 type Fixtures = Pick<TestFixtures, "app" | "screen"> & { browser: Browser; edger: Runtime };
 
 /** A project with version 1.0.0 deployed and shown in the Preview. */
@@ -45,7 +42,7 @@ async function failValidation(fixtures: Fixtures): Promise<void> {
   await deployHealthyVersion(fixtures);
   await edit(browser, screen, "manifest.yaml", broken);
   await deployButton(screen).tap();
-  await expect(screen.getByText(MISSING)).toBeVisible();
+  await expect(screen.getByText(MISSING).first()).toBeVisible();
 }
 
 async function expectOnlyHealthyVersion(edger: Runtime): Promise<void> {
@@ -81,7 +78,7 @@ test("failed-deploy-preserves-preview: an invalid draft never replaces the healt
   await test.step("4. The deploy fails in the validation", async () => {
     await openPanel(screen, "deployments");
     await deployButton(screen).tap();
-    await expect(screen.getByText(MISSING)).toBeVisible();
+    await expect(screen.getByText(MISSING).first()).toBeVisible();
     await expect(deployButton(screen)).toBeEnabled();
     await expectOnlyHealthyVersion(edger);
   });
@@ -89,6 +86,7 @@ test("failed-deploy-preserves-preview: an invalid draft never replaces the healt
   await test.step("5. The failed attempt is not a success in the history", async () => {
     await openPanel(screen, "deployments");
     await expect(succeeded).toHaveCount(1);
+    await expect(screen.getByText("Failed", { exact: true })).toHaveCount(1);
   });
 
   await test.step("6. Logs has no activation of the failed version", async () => {
@@ -123,6 +121,7 @@ test("failed-deploy-preserves-preview: an invalid draft never replaces the healt
     await expectPreview(browser, "1.0.0");
     await openPanel(screen, "deployments");
     await expect(succeeded).toHaveCount(1);
+    await expect(screen.getByText("Failed", { exact: true })).toHaveCount(1);
   });
 });
 
@@ -135,7 +134,7 @@ test("failed-deploy-preserves-preview: a draft that EdgeR refuses never replaces
   await deployHealthyVersion({ app, browser, edger, screen });
   await edit(browser, screen, "manifest.yaml", manifest("1.0.1", { extra: "logPath: sometimes\n" }));
   await deployButton(screen).tap();
-  await expect(screen.getByText(/unknown variant `sometimes`/)).toBeVisible();
+  await expect(screen.getByText(/unknown variant `sometimes`/).first()).toBeVisible();
   await openPanel(screen, "deployments");
   await expect(screen.getByText("Upload: failed")).toBeVisible();
   await expect(screen.getByText("Complete: pending")).toBeVisible();
@@ -154,12 +153,9 @@ test("failed-deploy-preserves-preview: the failed attempt stays in the history",
   await openPanel(screen, "deployments");
   await expect(screen.getByText("Succeeded", { exact: true })).toHaveCount(1);
 
-  await edger.stop();
-  // Marked only here, as in the tests below: a failure of any step above is still a failure.
-  test.fail("A failed deploy is not recorded: Deployments shows only the successes");
-  await expect(screen.getByText("Failed", { exact: true })).toHaveCount(1, SETTLED);
+  await expect(screen.getByText("Failed", { exact: true })).toHaveCount(1);
   await expect
-    .poll(async () => (await savedProject(browser)).deployments.map(({ status }) => status), SETTLED)
+    .poll(async () => (await savedProject(browser)).deployments.map(({ status }) => status))
     .toEqual(["Failed", "Succeeded"]);
 });
 
@@ -175,9 +171,7 @@ test("failed-deploy-preserves-preview: Logs has the error of the failed attempt"
   await openPanel(screen, "logs");
   await expect(screen.getByText("DEPLOY", { exact: true }).first()).toBeVisible();
 
-  await edger.stop();
-  test.fail("The error of a failed deploy is only in the header, never in Logs");
-  await expect(screen.getByText(MISSING)).toBeVisible(SETTLED);
+  await expect(screen.getByText(MISSING).first()).toBeVisible();
 });
 
 test("failed-deploy-preserves-preview: the steps show a failure in Validation", async ({
@@ -190,9 +184,9 @@ test("failed-deploy-preserves-preview: the steps show a failure in Validation", 
   await openPanel(screen, "deployments");
   await expect(screen.getByText(/^Validation: /)).toBeVisible();
 
-  await edger.stop();
-  test.fail("The steps still say that the deploy before is done, up to Complete");
-  await expect(screen.getByText("Validation: failed")).toBeVisible(SETTLED);
+  await expect(screen.getByText("Validation: failed")).toBeVisible();
+  await expect(screen.getByText(/^[A-Z].*: done$/)).toHaveCount(0);
+  await expect(screen.getByText(/^[A-Z].*: pending$/)).toHaveCount(6);
 });
 
 test("failed-deploy-preserves-preview: Logs has the success of Validate project", async ({
@@ -206,7 +200,50 @@ test("failed-deploy-preserves-preview: Logs has the success of Validate project"
   await expect(screen.getByText(`Created ${PROJECT} from StaticSpa.`)).toBeVisible();
   await validate(screen);
 
-  await edger.stop();
-  test.fail("The result of Validate project is only in the header, never in Logs");
-  await expect(screen.getByText("VALIDATE", { exact: true })).toBeVisible(SETTLED);
+  await expect(screen.getByText("VALIDATE", { exact: true })).toBeVisible();
+  await expect(screen.getByText("Project validation passed.")).toBeVisible();
 });
+
+test("failed-deploy-preserves-preview: Logs has the failure of Validate project, also after a reload", async ({
+  app,
+  browser,
+  edger,
+  screen,
+}) => {
+  await openWebIde(app, screen, edger);
+  await createProject(screen);
+  await edit(browser, screen, "manifest.yaml", broken);
+  await screen.getByRole("button", "Validate project").tap();
+  await expect(screen.getByText("VALIDATE", { exact: true })).toBeVisible();
+  await browser.reload();
+  await openPanel(screen, "logs");
+  await expect(screen.getByText(MISSING)).toBeVisible();
+  expect((await savedProject(browser)).deployments).toEqual([]);
+  expect(await installedVersions(edger)).toEqual([]);
+});
+
+for (const [name, answer, message] of [
+  ["EdgeR answers 503 without JSON", { body: "down", status: 503 }, "Deploy failed (503)"],
+  ["the network fails", null, "Failed to fetch"],
+] as const) {
+  test(`failed-deploy-preserves-preview: the attempt is recorded when ${name}`, async ({
+    app,
+    browser,
+    edger,
+    screen,
+  }) => {
+    await deployHealthyVersion({ app, browser, edger, screen });
+    await edit(browser, screen, "manifest.yaml", manifest("1.0.1"));
+    await browser.route("**/api/admin/workers/install", (route) => (answer ? route.fulfill(answer) : route.abort()));
+    await deployButton(screen).tap();
+    await openPanel(screen, "deployments");
+    await expect(screen.getByText("Upload: failed")).toBeVisible();
+    await expect(screen.getByText("Failed", { exact: true })).toHaveCount(1);
+    await expect.poll(async () => (await savedProject(browser)).deployments[0]).toMatchObject({ message, status: "Failed" });
+    await openPanel(screen, "logs");
+    await expect(screen.getByText(message).last()).toBeVisible();
+    await expect(deployButton(screen)).toBeEnabled();
+    await expectPreview(browser, "1.0.0");
+    await expectOnlyHealthyVersion(edger);
+  });
+}

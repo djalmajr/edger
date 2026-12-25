@@ -1,4 +1,4 @@
-import { useMutation, useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import * as React from "react";
 
 import { Badge } from "@edger/ui/components/ui/badge";
@@ -85,12 +85,23 @@ import {
   USER_SETTINGS_KEY,
 } from "../lib/settings";
 import {
-  loadProjects,
+  followProject,
+  type LoadedProject,
+  loadProject,
   type Project,
+  type ProjectChange,
+  recordChange,
   saveProject,
+  updateProject,
   validateFilePath,
   validateProject,
 } from "../lib/projects";
+import {
+  getPublication,
+  logLine,
+  publishProject,
+  subscribeToPublication,
+} from "../lib/publish";
 import { SettingsDialog } from "./settings-dialog";
 
 const FOOTER_TABS = ["problems", "logs", "terminal", "deployments"] as const;
@@ -202,83 +213,6 @@ function buildTree(project: Project, excluded: string[]): TreeNode[] {
   return sort(root.children);
 }
 
-function crc32(bytes: Uint8Array) {
-  let crc = 0xffffffff;
-  for (const byte of bytes) {
-    crc ^= byte;
-    for (let index = 0; index < 8; index += 1)
-      crc = (crc >>> 1) ^ (0xedb88320 & -(crc & 1));
-  }
-  return (crc ^ 0xffffffff) >>> 0;
-}
-function u16(value: number) {
-  return [value & 255, (value >>> 8) & 255];
-}
-function u32(value: number) {
-  return [...u16(value), ...u16(value >>> 16)];
-}
-function deterministicZip(files: Record<string, string>) {
-  const encoder = new TextEncoder();
-  const local: number[] = [];
-  const central: number[] = [];
-  let offset = 0;
-  const entries = Object.entries(files).sort(([a], [b]) => a.localeCompare(b));
-  for (const [name, content] of entries) {
-    const filename = encoder.encode(name);
-    const data = encoder.encode(content);
-    const crc = crc32(data);
-    const header = [
-      ...u32(0x04034b50),
-      ...u16(20),
-      ...u16(0x0800),
-      ...u16(0),
-      ...u16(0),
-      ...u16(33),
-      ...u32(crc),
-      ...u32(data.length),
-      ...u32(data.length),
-      ...u16(filename.length),
-      ...u16(0),
-      ...filename,
-    ];
-    local.push(...header, ...data);
-    central.push(
-      ...u32(0x02014b50),
-      ...u16(20),
-      ...u16(20),
-      ...u16(0x0800),
-      ...u16(0),
-      ...u16(0),
-      ...u16(33),
-      ...u32(crc),
-      ...u32(data.length),
-      ...u32(data.length),
-      ...u16(filename.length),
-      ...u16(0),
-      ...u16(0),
-      ...u16(0),
-      ...u16(0),
-      ...u32(0),
-      ...u32(offset),
-      ...filename,
-    );
-    offset += header.length + data.length;
-  }
-  const end = [
-    ...u32(0x06054b50),
-    ...u16(0),
-    ...u16(0),
-    ...u16(entries.length),
-    ...u16(entries.length),
-    ...u32(central.length),
-    ...u32(local.length),
-    ...u16(0),
-  ];
-  return new Blob([new Uint8Array([...local, ...central, ...end])], {
-    type: "application/zip",
-  });
-}
-
 export function Workbench({
   projectId,
   onHome,
@@ -286,20 +220,20 @@ export function Workbench({
   projectId: string;
   onHome(): void;
 }) {
-  const projectsQuery = useQuery({
-    queryKey: ["webide", "projects"],
-    queryFn: loadProjects,
+  // Read again each time a project opens: a cached copy may miss later edits.
+  const projectQuery = useQuery({
+    queryKey: ["webide", "project", projectId],
+    queryFn: () => loadProject(projectId),
+    gcTime: 0,
+    staleTime: 0,
   });
-  const sourceProject = projectsQuery.data?.find(
-    (candidate) => candidate.id === projectId,
-  );
-  if (projectsQuery.isLoading)
+  if (projectQuery.isLoading)
     return (
       <div className="grid min-h-screen place-items-center text-muted-foreground">
         Opening workspace…
       </div>
     );
-  if (!sourceProject)
+  if (!projectQuery.data)
     return (
       <div className="grid min-h-screen place-items-center gap-3">
         <p>Project not found.</p>
@@ -308,20 +242,23 @@ export function Workbench({
     );
   return (
     <LoadedWorkbench
-      key={sourceProject.id}
-      initialProject={sourceProject}
+      key={projectId}
+      initial={projectQuery.data}
       onHome={onHome}
     />
   );
 }
 
 function LoadedWorkbench({
-  initialProject,
+  initial,
   onHome,
 }: {
-  initialProject: Project;
+  initial: LoadedProject;
   onHome(): void;
 }) {
+  const [loaded] = React.useState(initial);
+  const initialProject = loaded.project;
+  const queryClient = useQueryClient();
   const saved = readStored<{ openTabs?: string[]; selected?: string }>(
     workbenchStateKey(initialProject.id),
     {},
@@ -381,11 +318,21 @@ function LoadedWorkbench({
   const [terminalInput, setTerminalInput] = React.useState("");
   const [message, setMessage] = React.useState("Draft ready");
   const [refreshKey, setRefreshKey] = React.useState(0);
-  const [deploySteps, setDeploySteps] = React.useState<
-    Array<{ label: string; status: string }>
-  >([]);
+  const publication = React.useSyncExternalStore(
+    subscribeToPublication,
+    getPublication,
+  );
+  const publishing = publication?.outcome === null;
+  const deploySteps =
+    publication?.projectId === project.id ? publication.steps : [];
   const { setTheme } = useTheme();
   const saveReady = React.useRef(false);
+  const saveTimer = React.useRef<number>(undefined);
+  const unsaved = React.useRef(false);
+  // The newest state, also for what runs outside of a render.
+  const latest = React.useRef(project);
+  const view = React.useRef({ openTabs, selected });
+  view.current = { openTabs, selected };
   const editorRef = React.useRef<HTMLTextAreaElement>(null);
   const syntaxRef = React.useRef<HTMLPreElement>(null);
   const linesRef = React.useRef<HTMLDivElement>(null);
@@ -444,6 +391,27 @@ function LoadedWorkbench({
       String(settings.editor.tabSize),
     );
   }, [settings.editor]);
+  const changeProject = React.useCallback((change: ProjectChange) => {
+    latest.current = change(latest.current);
+    setProject(latest.current);
+  }, []);
+  const saveNow = React.useCallback(async () => {
+    window.clearTimeout(saveTimer.current);
+    unsaved.current = false;
+    try {
+      await saveProject({ ...latest.current, ...view.current });
+      if (!unsaved.current) setMessage("Draft saved locally");
+    } catch (reason) {
+      unsaved.current = true;
+      setMessage(reason instanceof Error ? reason.message : String(reason));
+    }
+  }, []);
+  React.useEffect(
+    () => followProject(loaded, changeProject),
+    [changeProject, loaded],
+  );
+  // Only what the person changes starts an autosave: logs and deployments are
+  // stored when they are recorded.
   React.useEffect(() => {
     localStorage.setItem(
       workbenchStateKey(project.id),
@@ -453,128 +421,93 @@ function LoadedWorkbench({
       saveReady.current = true;
       return;
     }
+    unsaved.current = true;
     setMessage("Unsaved local changes");
-    const timer = window.setTimeout(
-      () =>
-        void saveProject({ ...project, openTabs, selected })
-          .then(() => setMessage("Draft saved locally"))
-          .catch((reason) =>
-            setMessage(
-              reason instanceof Error ? reason.message : String(reason),
-            ),
-          ),
+    saveTimer.current = window.setTimeout(
+      () => void saveNow(),
       settings.files.autoSaveDelay,
     );
-    return () => window.clearTimeout(timer);
-  }, [openTabs, project, selected, settings.files.autoSaveDelay]);
+    return () => window.clearTimeout(saveTimer.current);
+  }, [
+    openTabs,
+    project.files,
+    project.folders,
+    project.id,
+    project.settings,
+    saveNow,
+    selected,
+    settings.files.autoSaveDelay,
+  ]);
+  // Leaving for another project must not drop the edit that waits for the autosave.
+  React.useLayoutEffect(
+    () => () => {
+      if (!unsaved.current) return;
+      unsaved.current = false;
+      const draft = { ...latest.current, ...view.current };
+      updateProject(draft.id, () => draft).catch((reason) =>
+        console.error("The draft was not saved", reason),
+      );
+    },
+    [],
+  );
+  React.useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey)
+        return;
+      if (event.key.toLowerCase() !== "s") return;
+      event.preventDefault();
+      if (!event.repeat) void saveNow();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [saveNow]);
 
-  const deployMutation = useMutation({
-    mutationFn: async () => {
-      const next = structuredClone(project);
-      const manifest = validateProject(next);
-      const steps = [
-        "Validation",
-        "Packaging",
-        "Upload",
-        "Release / migrations",
-        "Health check",
-        "Activation",
-        "Complete",
-      ];
-      setDeploySteps(
-        steps.map((label, index) => ({
-          label,
-          status: index === 0 ? "active" : "pending",
-        })),
-      );
-      if (!settings.logs.preserveAcrossRestarts) next.logs = [];
-      next.logs.push({
-        at: new Date().toISOString(),
-        level: "info",
-        message: "Manifest and project files validated.",
-        source: "VALIDATE",
-      });
-      setDeploySteps(
-        steps.map((label, index) => ({
-          label,
-          status: index === 0 ? "done" : index === 1 ? "active" : "pending",
-        })),
-      );
-      const archive = deterministicZip(next.files);
-      next.logs.push({
-        at: new Date().toISOString(),
-        level: "info",
-        message: `Deterministic archive created (${archive.size} bytes).`,
-        source: "PACKAGE",
-      });
-      setDeploySteps(
-        steps.map((label, index) => ({
-          label,
-          status: index < 2 ? "done" : index === 2 ? "active" : "pending",
-        })),
-      );
-      // Resolve from the base href's parent: behind a stripping proxy the
-      // runtime root is not "/" (an absolute path would escape the prefix).
-      const response = await fetch(new URL("api/admin/workers/install", new URL("..", document.baseURI)), {
-        method: "POST",
-        headers: {
-          "x-api-key": sessionStorage.getItem("edger.cpanel.apiKey") ?? "",
-        },
-        body: archive,
-      });
-      const payload = (await response.json().catch(() => ({}))) as Record<
-        string,
-        unknown
-      >;
-      if (!response.ok)
-        throw new Error(
-          typeof payload.message === "string"
-            ? payload.message
-            : `Deploy failed (${response.status})`,
-        );
-      next.name = manifest.name!;
-      next.version = manifest.version!;
-      next.previewUrl = `/${manifest.name}@${manifest.version}`;
-      next.deployments.unshift({
-        at: new Date().toISOString(),
-        ...payload,
-        previewUrl: next.previewUrl,
-        status: "Succeeded",
-      });
-      next.logs.push({
-        at: new Date().toISOString(),
-        level: "success",
-        message: `Deployment completed. Preview now targets ${next.previewUrl}.`,
-        source: "DEPLOY",
-      });
-      next.deployments = next.deployments.slice(0, 50);
-      await saveProject(next);
-      return next;
-    },
-    onSuccess: (next) => {
-      setProject(next);
-      setDeploySteps((steps) =>
-        steps.map((step) => ({ ...step, status: "done" })),
-      );
-      setFooterTab("deployments");
-      setFooterVisible(true);
-      if (settings.preview.autoPreview) {
-        setPreviewVisible(true);
-        setRefreshKey((value) => value + 1);
-      }
-      setMessage(`Deployed ${next.name}@${next.version}`);
-    },
-    onError: (reason) => {
-      setDeploySteps((steps) =>
-        steps.map((step) =>
-          step.status === "active" ? { ...step, status: "failed" } : step,
-        ),
-      );
-      setMessage(reason instanceof Error ? reason.message : String(reason));
-      setFooterTab("logs");
-      setFooterVisible(true);
-    },
-  });
+  // Every control that deploys calls this. publishProject refuses a second
+  // publication by itself; the disabled buttons only show it.
+  function deploy() {
+    const publishing = publishProject(latest.current, {
+      preserveLogs: settings.logs.preserveAcrossRestarts,
+    });
+    void publishing?.then(() =>
+      queryClient.invalidateQueries({ queryKey: ["webide", "projects"] }),
+    );
+    return Boolean(publishing);
+  }
+  const outcome =
+    publication?.projectId === project.id ? publication.outcome : null;
+  const shownOutcome = React.useRef(outcome);
+  React.useEffect(() => {
+    if (!outcome || shownOutcome.current === outcome) return;
+    shownOutcome.current = outcome;
+    setMessage(outcome.message);
+    setFooterTab(outcome.ok ? "deployments" : "logs");
+    setFooterVisible(true);
+    if (outcome.ok && settings.preview.autoPreview) {
+      setPreviewVisible(true);
+      setRefreshKey((value) => value + 1);
+    }
+  }, [outcome, settings.preview.autoPreview]);
+
+  function validate() {
+    let error = "";
+    try {
+      validateProject(latest.current);
+    } catch (reason) {
+      error = reason instanceof Error ? reason.message : String(reason);
+    }
+    setMessage(error || "Validation passed");
+    setFooterTab("logs");
+    setFooterVisible(true);
+    const line = error
+      ? logLine("VALIDATE", "error", error)
+      : logLine("VALIDATE", "success", "Project validation passed.");
+    recordChange(project.id, (current) => ({
+      ...current,
+      logs: [...current.logs, line],
+    })).catch((reason) =>
+      setMessage(reason instanceof Error ? reason.message : String(reason)),
+    );
+  }
 
   function selectFile(path: string) {
     setSelected(path);
@@ -591,7 +524,7 @@ function LoadedWorkbench({
     });
   }
   function updateFile(value: string) {
-    setProject((current) => ({
+    changeProject((current) => ({
       ...current,
       files: { ...current.files, [selected]: value },
     }));
@@ -612,7 +545,7 @@ function LoadedWorkbench({
         return next;
       });
     } else
-      setProject((current) => ({
+      changeProject((current) => ({
         ...current,
         settings: updatePartialSettings(
           current.settings as PartialSettings,
@@ -633,7 +566,7 @@ function LoadedWorkbench({
         return next;
       });
     } else
-      setProject((current) => ({
+      changeProject((current) => ({
         ...current,
         settings: unsetPartialSetting(
           current.settings as PartialSettings,
@@ -667,7 +600,7 @@ function LoadedWorkbench({
       if (fileDialog.kind === "file") {
         if (project.files[nextPath] !== undefined)
           throw new Error("A file with this path already exists.");
-        setProject((current) => ({
+        changeProject((current) => ({
           ...current,
           files: { ...current.files, [nextPath]: "" },
         }));
@@ -675,7 +608,7 @@ function LoadedWorkbench({
       } else if (fileDialog.kind === "folder") {
         if (project.folders.includes(nextPath))
           throw new Error("A folder with this path already exists.");
-        setProject((current) => ({
+        changeProject((current) => ({
           ...current,
           folders: [...current.folders, nextPath],
         }));
@@ -684,7 +617,7 @@ function LoadedWorkbench({
           throw new Error("A file with this path already exists.");
         const files = { ...project.files, [nextPath]: project.files[oldPath] };
         delete files[oldPath];
-        setProject((current) => ({ ...current, files }));
+        changeProject((current) => ({ ...current, files }));
         setOpenTabs((tabs) =>
           tabs.map((tab) => (tab === oldPath ? nextPath : tab)),
         );
@@ -698,7 +631,7 @@ function LoadedWorkbench({
             content,
           ]),
         );
-        setProject((current) => ({
+        changeProject((current) => ({
           ...current,
           files,
           folders: current.folders.map((folder) =>
@@ -722,7 +655,7 @@ function LoadedWorkbench({
           ([path]) => path !== node.path && !path.startsWith(`${node.path}/`),
         ),
       );
-      setProject((current) => ({
+      changeProject((current) => ({
         ...current,
         files,
         folders: current.folders.filter(
@@ -734,7 +667,7 @@ function LoadedWorkbench({
     } else {
       const files = { ...project.files };
       delete files[node.path];
-      setProject((current) => ({ ...current, files }));
+      changeProject((current) => ({ ...current, files }));
       closeTab(node.path);
     }
   }
@@ -767,8 +700,8 @@ function LoadedWorkbench({
         );
       }
     } else if (command === "deploy") {
-      void deployMutation.mutateAsync();
-      output("Starting explicit EdgeR deployment…");
+      if (deploy()) output("Starting explicit EdgeR deployment…");
+      else output("A deployment is already in progress.", "error");
     } else if (command === "clear") history.splice(0);
     else output(`Unknown command: ${command}. Type help.`, "error");
     setTerminalHistory(history.slice(-100));
@@ -921,23 +854,14 @@ function LoadedWorkbench({
         </ActionButton>
         <ActionButton
           label="Validate project"
-          onClick={() => {
-            try {
-              validateProject(project);
-              setMessage("Validation passed");
-            } catch (reason) {
-              setMessage(
-                reason instanceof Error ? reason.message : String(reason),
-              );
-            }
-          }}
+          onClick={validate}
         >
           <CheckIcon />
         </ActionButton>
         <ActionButton
           label="Deploy project"
-          disabled={deployMutation.isPending}
-          onClick={() => deployMutation.mutate()}
+          disabled={publishing}
+          onClick={deploy}
         >
           <UploadIcon />
         </ActionButton>
@@ -1235,7 +1159,8 @@ function LoadedWorkbench({
                       </p>
                       <Button
                         className="mt-4"
-                        onClick={() => deployMutation.mutate()}
+                        disabled={publishing}
+                        onClick={deploy}
                       >
                         Deploy project
                       </Button>
@@ -1378,6 +1303,11 @@ function LoadedWorkbench({
                       <span className="ml-3 text-muted-foreground">
                         {new Date(deployment.at).toLocaleString()}
                       </span>
+                      {deployment.status === "Failed" && (
+                        <p className="mt-1 text-destructive">
+                          {deployment.message}
+                        </p>
+                      )}
                     </div>
                   ))}
                   {project.deployments.length === 0 && (

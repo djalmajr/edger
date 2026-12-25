@@ -1,5 +1,5 @@
 import type { Browser } from "@e2e-dev/web";
-import { expect } from "e2e";
+import { expect, type TestFixtures } from "e2e";
 
 import { signIn } from "../lib/console.ts";
 import { journey } from "../lib/journey.ts";
@@ -21,6 +21,8 @@ import {
   savedProject,
   tapInPreview,
 } from "../lib/webide.ts";
+
+type Screen = TestFixtures["screen"];
 
 const test = journey("deploy-and-preview");
 const INSTALL = "**/api/admin/workers/install";
@@ -235,16 +237,41 @@ test("deploy-and-preview: a deploy in progress also blocks the button of the emp
   await openWebIde(app, screen, edger);
   await createProject(screen);
   const button = screen.getByRole("button", "Deploy project").nth(1);
-  let enabled: boolean | undefined;
   await duringDeploy(browser, () => button.tap(), async () => {
     await expect(deployButton(screen)).toBeDisabled();
-    enabled = await button.isEnabled();
+    await expect(button).toBeDisabled();
   });
   await expect(screen.getByText("Succeeded", { exact: true })).toHaveCount(1);
+});
 
-  await edger.stop();
-  test.fail("Only the button of the header is disabled: a second tap here starts a second deploy");
-  expect(enabled).toBe(false);
+test("deploy-and-preview: two taps at once and the terminal start one deploy only", async ({
+  app,
+  browser,
+  edger,
+  screen,
+}) => {
+  await signIn(app, screen, edger, edger.rootKey);
+  await openWebIde(app, screen, edger);
+  await createProject(screen);
+  // Both buttons in one task: the screen has no time to disable the second one.
+  const tapBoth = async () => {
+    await browser.evaluate(() => {
+      const buttons = Array.from(document.querySelectorAll("button")).filter(
+        (button) => (button.getAttribute("aria-label") ?? button.textContent) === "Deploy project",
+      );
+      buttons.forEach((button) => button.click());
+      return buttons.length;
+    });
+  };
+  await duringDeploy(browser, tapBoth, async () => {
+    await screen.getByRole("button", /^terminal/i).tap();
+    await screen.getByRole("textbox", "Terminal command").fill("deploy");
+    await browser.keyboard.press("Enter");
+    await expect(screen.getByText("A deployment is already in progress.")).toBeVisible();
+  });
+  await expect(screen.getByText("Complete: done")).toBeVisible();
+  await expect(screen.getByText("Succeeded", { exact: true })).toHaveCount(1);
+  expect((await savedProject(browser)).deployments.map(({ status }) => status)).toEqual(["Succeeded"]);
 });
 
 test("deploy-and-preview: Ctrl+S saves the draft at once", async ({ app, browser, edger, screen }) => {
@@ -259,9 +286,233 @@ test("deploy-and-preview: Ctrl+S saves the draft at once", async ({ app, browser
   await expect(screen.getByText("Unsaved local changes")).toBeVisible();
   await browser.keyboard.press("Control+s");
 
-  await edger.stop();
-  test.fail("Nothing handles Ctrl+S: only the autosave stores the draft");
   await expect
     .poll(async () => (await savedProject(browser)).files["index.html"], { timeout: 2_000 })
     .toBe(page("1.0.1"));
+  await expect(screen.getByText("Draft saved locally")).toBeVisible();
+});
+
+test("deploy-and-preview: Ctrl+S and Cmd+S write once and never open the dialog of the browser", async ({
+  app,
+  browser,
+  edger,
+  screen,
+}) => {
+  const delay = 1000;
+  await openWebIde(app, screen, edger);
+  await browser.evaluate((autoSaveDelay) => {
+    localStorage.setItem("edger.webide.userSettings", JSON.stringify({ files: { autoSaveDelay } }));
+    return true;
+  }, delay);
+  await createProject(screen);
+  await browser.evaluate(() => {
+    const seen = { prevented: [] as boolean[], written: [] as string[] };
+    Object.assign(window, { seen });
+    const put = IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put = function (...args: Parameters<typeof put>) {
+      seen.written.push(args[0].files["index.html"]);
+      return put.apply(this, args);
+    };
+    // Added after the one of the WebIDE, so it runs after it.
+    window.addEventListener("keydown", (event) => {
+      if (event.key === "s") seen.prevented.push(event.defaultPrevented);
+    });
+    return true;
+  });
+  for (const [keys, text] of [["Control+s", "<p>first</p>"], ["Meta+s", "<p>second</p>"]] as const) {
+    await editor(screen, "index.html").fill(text);
+    await browser.keyboard.press(keys);
+    await expect(screen.getByText("Draft saved locally")).toBeVisible();
+    // Past the autosave that was waiting.
+    await browser.evaluate((wait) => new Promise<boolean>((done) => setTimeout(() => done(true), wait)), delay + 500);
+    expect((await savedProject(browser)).files["index.html"]).toBe(text);
+  }
+  const seen = await browser.evaluate(() => JSON.stringify((window as unknown as { seen: unknown }).seen));
+  expect(JSON.parse(seen)).toEqual({ prevented: [true, true], written: ["<p>first</p>", "<p>second</p>"] });
+});
+
+type Draft = Awaited<ReturnType<typeof savedProject>> & {
+  folders: string[];
+  name: string;
+  previewUrl: string;
+  settings: { logs?: { preserveAcrossRestarts?: boolean } };
+};
+
+async function newEntry(screen: Screen, button: "New file" | "New folder", path: string): Promise<void> {
+  await screen.getByRole("button", button).tap();
+  const dialog = screen.getByRole("dialog", button);
+  await dialog.getByRole("textbox", "Name or path").fill(path);
+  await dialog.getByRole("button", "Apply").tap();
+  await expect(dialog).toHaveCount(0);
+}
+
+async function fileAction(screen: Screen, path: string, action: RegExp): Promise<void> {
+  await screen.getByRole("button", `Actions for ${path}`).tap();
+  await screen.getByRole("menuitem", action).tap();
+}
+
+for (const [end, extra, status] of [
+  ["succeeds", "", "Succeeded"],
+  ["is refused", "logPath: sometimes\n", "Failed"],
+] as const) {
+  test(`deploy-and-preview: what is written during a deploy stays when it ${end}`, async ({
+    app,
+    browser,
+    edger,
+    screen,
+  }) => {
+    const tree = (name: string) => screen.getByRole("button", { exact: true, name });
+    await signIn(app, screen, edger, edger.rootKey);
+    await openWebIde(app, screen, edger);
+    await createProject(screen);
+    await newEntry(screen, "New file", "old-name.js");
+    await newEntry(screen, "New file", "gone.js");
+    await edit(browser, screen, "manifest.yaml", manifest("1.0.0", { extra }));
+    await edit(browser, screen, "index.html", page("1.0.0"));
+
+    await duringDeploy(browser, () => deployButton(screen).tap(), async () => {
+      await newEntry(screen, "New file", "added.js");
+      await newEntry(screen, "New folder", "assets");
+      await fileAction(screen, "gone.js", /Delete/);
+      await fileAction(screen, "old-name.js", /Rename/);
+      const dialog = screen.getByRole("dialog", "Rename");
+      await dialog.getByRole("textbox", "Name or path").fill("new-name.js");
+      await dialog.getByRole("button", "Apply").tap();
+      await screen.getByRole("switch", /Preserve logs/).tap();
+      await edit(browser, screen, "index.html", page("2.0.0"));
+      // Still waiting for the autosave when the deploy ends.
+      await editor(screen, "index.html").fill(page("3.0.0"));
+    });
+
+    const check = async () => {
+      await openPanel(screen, "deployments");
+      await expect(screen.getByText(status, { exact: true })).toHaveCount(1);
+      await expect(editor(screen, "index.html")).toHaveValue(page("3.0.0"));
+      await expect(tree("assets")).toBeVisible();
+      await expect(tree("added.js").first()).toBeVisible();
+      await expect(tree("new-name.js").first()).toBeVisible();
+      await expect(tree("old-name.js")).toHaveCount(0);
+      await expect(tree("gone.js")).toHaveCount(0);
+      await expect(screen.getByRole("switch", /Preserve logs/)).toBeChecked();
+    };
+    await check();
+    await expect.poll(async () => (await savedProject(browser)).files["index.html"]).toBe(page("3.0.0"));
+    const saved = (await savedProject(browser)) as Draft;
+    expect(Object.keys(saved.files).sort()).toEqual(["added.js", "index.html", "manifest.yaml", "new-name.js"]);
+    expect(saved.folders).toEqual(["assets"]);
+    expect(saved.settings.logs?.preserveAcrossRestarts).toBe(true);
+    expect(saved.deployments.map((deployment) => deployment.status)).toEqual([status]);
+    if (status === "Succeeded") {
+      await expectPreview(browser, "1.0.0");
+      await expectAnswer(edger, "1.0.0");
+    } else expect(await installedVersions(edger)).toEqual([]);
+
+    await browser.reload();
+    await check();
+  });
+}
+
+/** Every project of the browser, by name. */
+async function savedProjects(browser: Browser): Promise<Record<string, Draft>> {
+  const text = await browser.evaluate(
+    () =>
+      new Promise<string>((done, fail) => {
+        const opening = indexedDB.open("edger-webide");
+        opening.onerror = () => fail(opening.error);
+        opening.onsuccess = () => {
+          const reading = opening.result.transaction("projects").objectStore("projects").getAll();
+          reading.onerror = () => fail(reading.error);
+          reading.onsuccess = () => {
+            opening.result.close();
+            done(JSON.stringify(reading.result));
+          };
+        };
+      }),
+  );
+  return Object.fromEntries((JSON.parse(text) as Draft[]).map((project) => [project.name, project]));
+}
+
+test("deploy-and-preview: the result goes to the project that was deployed, with another one open", async ({
+  app,
+  browser,
+  edger,
+  screen,
+}) => {
+  const other = `${PROJECT}-2`;
+  await signIn(app, screen, edger, edger.rootKey);
+  await openWebIde(app, screen, edger);
+  await createProject(screen);
+  await edit(browser, screen, "index.html", page("1.0.0"));
+  let before: Draft | undefined;
+  await duringDeploy(browser, () => deployButton(screen).tap(), async () => {
+    // Leaves before the autosave of this text.
+    await editor(screen, "index.html").fill(page("2.0.0"));
+    await screen.getByRole("button", { exact: true, name: "Dashboard" }).tap();
+    await screen.getByRole("heading", "Build at the edge").waitFor();
+    await createProject(screen);
+    await expect(screen.getByText(other, { exact: true })).toBeVisible();
+    await expect(deployButton(screen)).toBeDisabled();
+    before = (await savedProjects(browser))[other];
+  });
+  await expect(deployButton(screen)).toBeEnabled();
+  await openPanel(screen, "deployments");
+  await expect(screen.getByText("No deployments yet.")).toBeVisible();
+  await expect(screen.getByRole("heading", "No deployment to preview")).toBeVisible();
+  const saved = await savedProjects(browser);
+  expect(saved[other]).toEqual(before);
+  expect(saved[PROJECT]!.previewUrl).toBe(`/${PROJECT}@1.0.0`);
+  expect(saved[PROJECT]!.deployments.map(({ status }) => status)).toEqual(["Succeeded"]);
+  expect(saved[PROJECT]!.files["index.html"]).toBe(page("2.0.0"));
+
+  await browser.back();
+  await screen.getByRole("heading", "Build at the edge").waitFor();
+  await screen.getByRole("table").getByText(PROJECT, { exact: true }).tap();
+  await expect(editor(screen, "index.html")).toHaveValue(page("2.0.0"));
+  await expectPreview(browser, "1.0.0");
+});
+
+test("deploy-and-preview: a rename in the dashboard keeps the result that came with its dialog open", async ({
+  app,
+  browser,
+  edger,
+  screen,
+}) => {
+  const dialog = screen.getByRole("dialog", "Rename project");
+  await signIn(app, screen, edger, edger.rootKey);
+  await openWebIde(app, screen, edger);
+  await createProject(screen);
+  await edit(browser, screen, "index.html", page("1.0.0"));
+  await duringDeploy(browser, () => deployButton(screen).tap(), async () => {
+    await screen.getByRole("button", { exact: true, name: "Dashboard" }).tap();
+    await screen.getByRole("button", `Rename ${PROJECT}`).tap();
+    await dialog.getByRole("textbox", "Project name").fill("renamed-app");
+  });
+  await expect
+    .poll(async () => (await savedProject(browser)).deployments.map(({ status }) => status))
+    .toEqual(["Succeeded"]);
+  await dialog.getByRole("button", { exact: true, name: "Rename" }).tap();
+  await expect(dialog).toHaveCount(0);
+  const saved = (await savedProject(browser)) as Draft;
+  expect(saved.name).toBe("renamed-app");
+  expect(saved.files["manifest.yaml"]).toContain("name: renamed-app\n");
+  expect(saved.files["index.html"]).toBe(page("1.0.0"));
+  expect(saved.deployments.map(({ status }) => status)).toEqual(["Succeeded"]);
+  expect(saved.previewUrl).toBe(`/${PROJECT}@1.0.0`);
+});
+
+test("deploy-and-preview: a reload during a deploy keeps the draft and frees the deploy button", async ({
+  app,
+  browser,
+  edger,
+  screen,
+}) => {
+  await signIn(app, screen, edger, edger.rootKey);
+  await openWebIde(app, screen, edger);
+  await createProject(screen);
+  await duringDeploy(browser, () => deployButton(screen).tap(), async () => {
+    await edit(browser, screen, "index.html", page("2.0.0"));
+    await browser.reload();
+    await expect(editor(screen, "index.html")).toHaveValue(page("2.0.0"));
+    await expect(deployButton(screen)).toBeEnabled();
+  });
 });
