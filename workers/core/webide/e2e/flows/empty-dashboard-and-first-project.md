@@ -21,7 +21,7 @@ prévia.
 3. **clique em Dashboard e depois em New project** → o seletor de templates abre em Frontend.
 4. **clique em Static SPA** → o primeiro projeto é criado e abre no workbench com manifesto e entrypoint válidos.
 5. **edite uma linha de `index.html` e aguarde o autosave** → o rascunho fica salvo localmente sem deployment.
-6. **clique no logo para retornar ao dashboard** → a tabela Recent projects substitui o empty state e mostra o projeto como Local draft.
+6. **clique em Dashboard, no canto superior esquerdo, para retornar ao dashboard** → a tabela Recent projects substitui o empty state e mostra o projeto como Local draft.
 7. **recarregue a página** → o primeiro projeto continua listado, provando a persistência inicial.
 8. **clique na linha inteira do projeto** → o workbench volta a abrir com a edição restaurada.
 

@@ -54,8 +54,8 @@ pub use error::{
     IsolationBackendError, CONTAINER_MEMORY_CODE, MEMORY_LIMIT_CODE, OUTSIDE_SYMLINK_CODE,
 };
 pub use fullstack::{
-    dispatch_fullstack_buffered, dispatch_fullstack_stream, prepare_fullstack_request,
-    try_serve_fullstack_asset,
+    dispatch_fullstack_buffered, dispatch_fullstack_stream, is_fullstack_host_route,
+    prepare_fullstack_request, try_serve_fullstack_asset,
 };
 pub use isolate::Isolate;
 pub use kinds::dispatch_execution;

@@ -77,40 +77,11 @@ pub fn try_serve_fullstack_asset(
         if fullstack.adapter != "tanstack" {
             return Ok(None);
         }
-        let Ok(decoded) = percent_decode(path) else {
-            return Ok(None);
-        };
-        if !decoded.starts_with('/') || decoded.contains('\0') {
-            return Ok(None);
-        }
-        let relative = decoded.trim_start_matches('/');
-        if path_has_forbidden_components(relative) {
-            return Ok(None);
-        }
-        // D30: nenhum componente do path decodificado pode começar com "."
-        // (`.well-known` é exceção apenas como PRIMEIRO componente — D6);
-        // e a rota de servidor do TanStack também é checada no path
-        // decodificado (`/%61pi/x` é `/api/x`).
-        if path_has_dotfile_components(Path::new(relative)) {
-            return Ok(None);
-        }
-        if is_tanstack_server_path(&decoded) {
-            return Ok(None);
-        }
-        let (root, client_root) = resolve_client_root(config, client_dir)?;
-        let Some(file_path) =
-            resolve_fullstack_asset(&root, &client_root, relative, &fullstack.adapter)?
+        let Some((client_root, file_path)) =
+            tanstack_public_file(config.worker_dir.as_deref(), client_dir, path)?
         else {
             return Ok(None);
         };
-        // D30: symlinks não podem revelar dotfiles dentro de `clientDir`; a
-        // mesma regra de componentes vale para o caminho canônico resolvido.
-        let Some(canonical_relative) = file_path.strip_prefix(&client_root).ok() else {
-            return Ok(None);
-        };
-        if path_has_dotfile_components(canonical_relative) {
-            return Ok(None);
-        }
         return Ok(Some(serve_fullstack_file(
             req,
             config,
@@ -134,7 +105,7 @@ pub fn try_serve_fullstack_asset(
         return Ok(Some(text_response(404, "not found")));
     }
 
-    let (root, client_root) = resolve_client_root(config, client_dir)?;
+    let (root, client_root) = resolve_client_root(config.worker_dir.as_deref(), client_dir)?;
     let file_path = resolve_fullstack_asset(&root, &client_root, relative, &fullstack.adapter)?
         .unwrap_or_else(|| client_root.join("__not_found__"));
     if !file_path.is_file() {
@@ -148,6 +119,71 @@ pub fn try_serve_fullstack_asset(
         &file_path,
         path,
     )?))
+}
+
+/// Arquivo público do tanstack fora dos prefixes (D27), com a raiz canônica
+/// de `clientDir`; `None` deixa o SSR decidir.
+fn tanstack_public_file(
+    worker_dir: Option<&Path>,
+    client_dir: &str,
+    path: &str,
+) -> Result<Option<(PathBuf, PathBuf)>, IsolationError> {
+    let Ok(decoded) = percent_decode(path) else {
+        return Ok(None);
+    };
+    if !decoded.starts_with('/') || decoded.contains('\0') {
+        return Ok(None);
+    }
+    let relative = decoded.trim_start_matches('/');
+    if path_has_forbidden_components(relative) {
+        return Ok(None);
+    }
+    // D30: nenhum componente do path decodificado pode começar com "."
+    // (`.well-known` é exceção apenas como PRIMEIRO componente — D6);
+    // e a rota de servidor do TanStack também é checada no path
+    // decodificado (`/%61pi/x` é `/api/x`).
+    if path_has_dotfile_components(Path::new(relative)) || is_tanstack_server_path(&decoded) {
+        return Ok(None);
+    }
+    let (root, client_root) = resolve_client_root(worker_dir, client_dir)?;
+    let Some(file_path) = resolve_fullstack_asset(&root, &client_root, relative, "tanstack")?
+    else {
+        return Ok(None);
+    };
+    // D30: symlinks não podem revelar dotfiles dentro de `clientDir`; a
+    // mesma regra de componentes vale para o caminho canônico resolvido.
+    let Some(canonical_relative) = file_path.strip_prefix(&client_root).ok() else {
+        return Ok(None);
+    };
+    if path_has_dotfile_components(canonical_relative) {
+        return Ok(None);
+    }
+    Ok(Some((client_root, file_path)))
+}
+
+/// Whether `try_serve_fullstack_asset` answers this uri, so that the code of
+/// the app never runs for it. The decision is the same one, by route and file:
+/// nothing that the app answers can change it.
+pub fn is_fullstack_host_route(uri: &str, worker_dir: &Path, fullstack: &FullstackConfig) -> bool {
+    if fullstack.adapter == edger_core::execution::WASM_FULLSTACK_ADAPTER {
+        return wasm::is_host_route(uri, fullstack);
+    }
+    let Some(client_dir) = fullstack.client_dir.as_deref() else {
+        return false;
+    };
+    if fullstack.asset_prefixes.is_empty() {
+        return false;
+    }
+    let path = request_path(uri);
+    if fullstack.adapter != "tanstack" {
+        return matches_asset_prefix(path, &fullstack.asset_prefixes);
+    }
+    !is_tanstack_server_path(path)
+        && (matches_asset_prefix(path, &fullstack.asset_prefixes)
+            || matches!(
+                tanstack_public_file(Some(worker_dir), client_dir, path),
+                Ok(Some(_))
+            ))
 }
 
 /// Leitura e montagem da resposta dos dois caminhos de serve (prefixo
@@ -304,10 +340,10 @@ fn resolve_fullstack_asset(
 
 /// The canonical worker directory and the client directory inside it.
 fn resolve_client_root(
-    config: &WorkerConfig,
+    worker_dir: Option<&Path>,
     client_dir: &str,
 ) -> Result<(PathBuf, PathBuf), IsolationError> {
-    let worker_dir = config.worker_dir.as_ref().ok_or_else(|| {
+    let worker_dir = worker_dir.ok_or_else(|| {
         IsolationError::new(
             "FULLSTACK_WORKER_DIR_MISSING",
             "worker_dir is required for fullstack assets",

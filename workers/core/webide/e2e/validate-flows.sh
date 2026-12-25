@@ -117,7 +117,7 @@ coverage=(
   'Validate project'
   'Deploy project'
   'Refresh preview'
-  'Open in new tab'
+  'Open preview'
   'Preserve logs'
   'Terminal'
   'help'
