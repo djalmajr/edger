@@ -4,12 +4,6 @@ All notable changes to EdgeR will be documented here.
 
 ## [Unreleased]
 
-- The `entrypoint` of a static app has to be a file of the app when it is served; anything else answers `SPA_ENTRYPOINT_DENIED` (EDG-138).
-
-- An install (HTTP, MCP, `force` and `staged` included) refuses a package without the file that starts the app, with 400 `DEPLOY_INVALID_PACKAGE` and a message that names the field and the path, before anything is written. Before, the version was accepted, could become the default and answered 500 `UDS_ENTRYPOINT_MISSING`. The file is the one the runtime opens: `entrypoint` (or `module`/`main` of `package.json` when the manifest has none), and `ssrEntrypoint` for a JS fullstack app without an `entrypoint`. A package with `release` is not checked, because the command may create the file, nor is a fullstack site whose files answer every path (Lume with `clientDir`), and versions already installed are unchanged (EDG-129).
-
-- Deploying from the WebIDE no longer erases what is written meanwhile. The end of a deploy only adds its result (name, version, Preview, Deployments and Logs) to the project as it is then, also when another project is open; what was deployed is still the project of the start. A failed deploy is now listed in Deployments with its message, and in Logs, and the steps show where it failed. Validate project leaves its result in Logs, Ctrl+S or Cmd+S saves the draft at once, and only one deploy runs at a time, whatever starts it. Opening a project or going back to the dashboard no longer loads the page again, so a deploy in progress goes on, and an edit that waits for the autosave is kept. A deploy without an answer ends as a failure after 10 minutes, with a message that says to check Workers in the console before deploying again, and a project with a large file (from about 130,000 bytes) can be deployed. A page reload still ends the record of a deploy in progress in the browser (EDG-131, EDG-132).
-
 - WASM isolates share one process Engine and an eight-module SHA-256 LRU cache, so ephemeral (`ttl: 0`) workers reuse resident compilations while import policy, HTTP grants, secrets, env and guest state remain per execution.
 
 - Managed database backups use HTTP/1.0 with a bounded lexical completion check and aggregate SQLD fragments into byte-bounded 1 MiB messages and use `max(256 MiB, 4 × app quota)` from the ledger; size and deadline failures return static `SQLD_BACKUP_TOO_LARGE` (507) and `SQLD_BACKUP_TIMEOUT` (504). Failures before publication preserve prior copies; a deadline observed after successful `finish()` can return timeout after publishing the complete copy and running retention. Existing cancellation, deadlines, atomic publication and retention remain.
@@ -1054,6 +1048,12 @@ zero-downtime host switch, 21/21 probes 200 across four promotes).
   `OTEL_*` variables. Upstream change kept: the OTLP exporters now retry a
   failed export up to 3 times with backoff (off the request path, in the
   batch processor).
+
+## [0.3.2-rc.39]
+
+- The `entrypoint` of a static app has to be a file of the app when it is served; anything else answers `SPA_ENTRYPOINT_DENIED` (EDG-138).
+- An install (HTTP, MCP, `force` and `staged` included) refuses a package without the file that starts the app, with 400 `DEPLOY_INVALID_PACKAGE` and a message that names the field and the path, before anything is written. Before, the version was accepted, could become the default and answered 500 `UDS_ENTRYPOINT_MISSING`. The file is the one the runtime opens: `entrypoint` (or `module`/`main` of `package.json` when the manifest has none), and `ssrEntrypoint` for a JS fullstack app without an `entrypoint`. A package with `release` is not checked, because the command may create the file, nor is a fullstack site whose files answer every path (Lume with `clientDir`), and versions already installed are unchanged (EDG-129).
+- Deploying from the WebIDE no longer erases what is written meanwhile. The end of a deploy only adds its result (name, version, Preview, Deployments and Logs) to the project as it is then, also when another project is open; what was deployed is still the project of the start. A failed deploy is now listed in Deployments with its message, and in Logs, and the steps show where it failed. Validate project leaves its result in Logs, Ctrl+S or Cmd+S saves the draft at once, and only one deploy runs at a time, whatever starts it. Opening a project or going back to the dashboard no longer loads the page again, so a deploy in progress goes on, and an edit that waits for the autosave is kept. A deploy without an answer ends as a failure after 10 minutes, with a message that says to check Workers in the console before deploying again, and a project with a large file (from about 130,000 bytes) can be deployed. A page reload still ends the record of a deploy in progress in the browser (EDG-131, EDG-132).
 
 ## [0.3.2-rc.38]
 
