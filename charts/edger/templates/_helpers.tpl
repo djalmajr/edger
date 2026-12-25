@@ -110,6 +110,18 @@ bytes, base64 or raw) never enters the ConfigMap, release values or logs.
 {{- end }}
 
 {{/*
+O valor de uma chave como texto para o ambiente. O Helm lê todo número do YAML
+como float64, e `quote` escreve 1200000 como "1.2e+06", que o binário não lê.
+*/}}
+{{- define "edger.envValue" -}}
+{{- if and (kindIs "float64" .) (eq (floor .) .) -}}
+{{- printf "%.0f" . -}}
+{{- else if not (kindIs "invalid" .) -}}
+{{- toString . -}}
+{{- end -}}
+{{- end }}
+
+{{/*
 "true" when an update starts the new pod before it stops the old one. A missing
 value (an upgrade with --reuse-values from an older chart) is the default.
 */}}

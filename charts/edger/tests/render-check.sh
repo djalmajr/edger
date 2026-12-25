@@ -160,4 +160,23 @@ grace_limit 41 --set httpDrainMs=2000
 grace_limit 51 --set httpDrainMs=20000
 grace_limit 52 --set-string httpDrainMs=20001
 render --set terminationGracePeriodSeconds=30 >/dev/null
-echo 'RENDER_CHECK_PASS: default, reserved hosts, managed, existingClaim, partial, vault, SSE, shutdown, bundle limits and update strategy'
+# Large numbers without quotes, as Helm reads them from a values file.
+sed 's/budgetBytes: .*/budgetBytes: 5368709120/' "$tmp/managed.yaml" >"$tmp/numbers.yaml"
+cat >>"$tmp/numbers.yaml" <<'YAML'
+httpDrainMs: 1200000
+bundle:
+  timeoutMs: 1300000
+  memoryMb: 1500
+sse:
+  maxConnections: 2000000
+  maxConnectionsPerApp: 1000000
+  heartbeatMs: 1400000
+compression:
+  minBytes: 2097152
+YAML
+render -f "$tmp/numbers.yaml" >"$tmp/numbers-rendered.yaml"
+for value in 5368709120 1200000 1300000 1500 2000000 1000000 1400000; do
+  require "value: \"$value\"" "$tmp/numbers-rendered.yaml"
+done
+require 'EDGER_COMPRESSION_MIN_BYTES: "2097152"' "$tmp/numbers-rendered.yaml"
+echo 'RENDER_CHECK_PASS: default, reserved hosts, managed, existingClaim, partial, vault, SSE, shutdown, bundle limits, update strategy and large numbers'
