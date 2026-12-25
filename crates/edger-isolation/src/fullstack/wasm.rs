@@ -57,6 +57,12 @@ pub(super) fn try_serve(
     }
 }
 
+/// Everything outside `apiPrefix` is answered by the host.
+pub(super) fn is_host_route(uri: &str, fullstack: &FullstackConfig) -> bool {
+    backend(fullstack)
+        .is_ok_and(|backend| backend.strip_api_prefix(super::request_path(uri)).is_none())
+}
+
 pub(super) async fn dispatch<I: Isolate + ?Sized>(
     isolate: &mut I,
     mut req: SerializedRequest,

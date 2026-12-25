@@ -12,6 +12,7 @@ use edger_core::{
     effective_max_body_size_bytes_usize, ApiKeyPrincipal, CoreError, ExecutionKind, LogPathMode,
     SerializedRequest, SerializedResponse, WorkerRef, WorkerResponse, INTERNAL_REQUEST_HEADER,
 };
+use edger_isolation::is_fullstack_host_route;
 use edger_worker::{CompletedResponse, Visit, WorkerError, WorkerPool};
 use serde_json::json;
 use tower_http::compression::predicate::Predicate;
@@ -23,7 +24,8 @@ use crate::compression::{
     compression_layer_with_config, compression_request_scope, count_compression_input,
     mark_app_response, mark_worker_without_encoding, weaken_worker_etag,
 };
-use crate::manifest_index_stub::{admitted_on_public_origin, ManifestIndex};
+use crate::isolated_origin::FileRequest;
+use crate::manifest_index_stub::{admitted_on_public_origin, is_core_app, ManifestIndex};
 use crate::metrics::{
     cron_metrics_prometheus, metrics_stats_response, pool_metrics_prometheus,
     tenant_routing_metrics_prometheus,
@@ -974,6 +976,7 @@ async fn dispatch_worker(
     // dispatch below — the buffered response is turned into a 304 Not
     // Modified at the response conversion using these values.
     let conditional_method = req.method().to_string();
+    let file_request = FileRequest::new(req.method(), req.headers());
     // If-None-Match is a list field and may arrive as several header lines;
     // RFC 9110 §5.2 makes a repeated field equivalent to the comma-joined
     // value in received order, so join every value BEFORE the parser sees it.
@@ -1056,6 +1059,8 @@ async fn dispatch_worker(
         worker_namespace = worker.namespace.as_deref().unwrap_or(""),
         "worker dispatch"
     );
+    // Only the control-plane invoke brings its principal.
+    let control_plane = principal.is_some();
     // Data plane is open, but the `x-edger-internal` marker (used by cron and
     // authenticated control-plane invocation) must stay trustworthy. External
     // callers can present the header only when their control credential is root.
@@ -1124,6 +1129,17 @@ async fn dispatch_worker(
                 owned_host_uri(&serialized.uri, &authority, forwarded_proto.as_deref());
         }
     }
+    // (EDG-130) A file that EdgeR itself serves for a user app, on the data
+    // plane. Decided by the route, never by what the app answers.
+    let host_file = !control_plane
+        && !is_core_app(&worker.name)
+        && match (&worker.kind, &worker.config.fullstack) {
+            (ExecutionKind::StaticSpa { .. }, _) => true,
+            (ExecutionKind::Fullstack { .. }, Some(fullstack)) => {
+                is_fullstack_host_route(&serialized.uri, &worker.dir, fullstack)
+            }
+            _ => false,
+        };
     serialized.base_href = Some(base_href(&public_base_path));
     set_header(&mut serialized.headers, "x-request-id", &request_id);
     set_header(&mut serialized.headers, "x-base", &public_base_path);
@@ -1386,6 +1402,10 @@ async fn dispatch_worker(
         }
         edger_core::WorkerResponse::Streamed(streamed) => crate::wire::streamed_to_axum(streamed)?,
     };
+    if host_file {
+        let status = response.status();
+        file_request.finish(status, response.headers_mut());
+    }
     if let Some(cookie) = cohort_cookie {
         if let Ok(value) = HeaderValue::from_str(&cookie) {
             response.headers_mut().append(header::SET_COOKIE, value);

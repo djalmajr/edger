@@ -8,9 +8,24 @@ As lentes do produto vivem em `e2e/personas/`; elas substituem as personas
 genéricas do skill para representar conhecimento, risco e objetivos próprios de
 uma WebIDE EdgeR. Cada fluxo declara exatamente uma persona primária.
 
-Os fluxos são definições de uso, não testes automatizados de CI. Relatórios de
-execução devem ser adicionados em `e2e/usability/` sem alterar os arquivos em
-`e2e/flows/`.
+Três fluxos têm teste num navegador real, contra o binário do EdgeR, no job
+`Browser tests` do CI. O título do teste começa pelo `id`; mudou o fluxo, mude o
+teste. Como rodar: `tests/browser/README.md`.
+
+- `tests/browser/tests/empty-dashboard-and-first-project.e2e.ts`
+- `tests/browser/tests/deploy-and-preview.e2e.ts`
+- `tests/browser/tests/failed-deploy-preserves-preview.e2e.ts`
+
+Os outros 17 são percorridos à mão. Relatórios de execução devem ser adicionados
+em `e2e/usability/` sem alterar os arquivos em `e2e/flows/`.
+
+## Limite do Preview
+
+O Preview tem origem isolada. Ali a página, os scripts e os demais arquivos
+estáticos do app funcionam, mas o app não tem `localStorage`, `sessionStorage`,
+IndexedDB, cookies nem chamadas à própria API. Um app que depende disso pode
+falhar no Preview e funcionar publicado: para testá-lo, use Open preview, que
+abre a mesma versão em uma aba própria, sem esse limite.
 
 ## Pré-check comum
 

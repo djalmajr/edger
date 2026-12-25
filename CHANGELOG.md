@@ -4,6 +4,10 @@ All notable changes to EdgeR will be documented here.
 
 ## [Unreleased]
 
+- The Preview of the WebIDE has an isolated origin: there an app has no `localStorage`, cookies or calls to its own API, and Open preview, in its own tab, has them all. For the Preview to load module scripts and fonts, a `GET` or `HEAD` with exactly `Origin: null` for a static file that EdgeR itself serves for a user app (static SPA, or the static part of a fullstack app) is answered with `Access-Control-Allow-Origin: *`, never with credentials, and those files always carry `Vary: Origin`. The control plane, the console, the WebIDE and what the code of an app answers are unchanged.
+
+- Three journeys of the WebIDE are also tested in the real browser: the first project, deploy and preview, and a failed deploy that keeps the last good preview.
+
 - The console is tested in a real browser against the real `edger` binary, on every pull request: signing in and out, publishing an app, switching the default version, disabling and enabling a version, reading logs and metrics, and what each profile may see and do (`tests/browser/`). The metric cards of Observability now have an accessible name.
 
 - Observability and Logs in the console show that they are loading until the first answer of the API, instead of `0` and `No events match the current filters.`; when that first answer is an error, they show the error.

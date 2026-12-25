@@ -1217,6 +1217,8 @@ function LoadedWorkbench({
                   <iframe
                     className="size-full border-0"
                     key={refreshKey}
+                    // Isolated origin: never add allow-same-origin here.
+                    sandbox="allow-forms allow-modals allow-popups allow-scripts"
                     src={project.previewUrl}
                     title="Deployed project preview"
                   />

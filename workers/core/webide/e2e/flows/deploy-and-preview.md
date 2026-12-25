@@ -25,8 +25,8 @@ por todo o pipeline.
 4. **acompanhe o painel Deployments** → Validation, Packaging, Upload, Release / migrations, Health check, Activation e Complete aparecem e avançam em ordem.
 5. **aguarde a conclusão** → o histórico registra Succeeded e o Preview passa a renderizar `/<name>@1.0.0` no iframe isolado.
 6. **clique em Refresh preview** → o iframe é recarregado sem iniciar novo deploy.
-7. **clique em Open in new tab** → a mesma versão implantada abre em uma nova aba sem expor a sessão administrativa.
-8. **feche a aba externa, volte ao workbench e altere version no manifesto para `1.0.1`** → o rascunho muda, mas o Preview continua em 1.0.0.
+7. **clique em Open preview** → a mesma versão implantada abre em uma nova aba, com `localStorage`, cookies e a própria API, sem expor a sessão administrativa.
+8. **feche a aba externa, volte ao workbench e altere version no manifesto para `1.0.1` e o texto da página** → o rascunho muda, mas o Preview continua em 1.0.0.
 9. **pressione Ctrl/Cmd+S e clique no ícone Deploy project do header** → um segundo pipeline explícito começa para 1.0.1.
 10. **aguarde a conclusão e abra Deployments** → o novo registro Succeeded aparece antes do anterior.
 11. **observe e interaja com o Preview** → o iframe agora usa `/<name>@1.0.1` e continua funcional.
@@ -36,3 +36,6 @@ por todo o pipeline.
 
 Deploy só ocorre por ação explícita, expõe sete etapas e histórico, e o preview
 isolado muda apenas após sucesso da versão solicitada.
+
+O Preview tem origem isolada: ali o app não tem `localStorage`, cookies nem
+chamadas à própria API. Para testar isso, use Open preview.
