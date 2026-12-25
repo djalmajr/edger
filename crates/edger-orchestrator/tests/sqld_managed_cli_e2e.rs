@@ -3747,21 +3747,23 @@ fn two_edger_processes_race_to_provision_the_same_app() {
                 reply.text()
             );
         }
-        // A 409 is stable and the retry converges to 200.
+        // A 409 only lasts while the other process is in the middle of its PUT:
+        // the retry converges to 200, and nothing but that conflict is retried.
         for (reply, port) in [(&a, first), (&b, second)] {
-            if reply.status == 409 {
-                let retry = http(
-                    port,
-                    "PUT",
-                    "/api/admin/workers/shared/database",
-                    &[
-                        ("Authorization", &format!("Bearer {ROOT_KEY}")),
-                        ("Content-Type", "application/json"),
-                    ],
-                    format!("{{\"quotaBytes\":{QUOTA}}}").as_bytes(),
-                )
-                .unwrap();
-                assert_eq!(retry.status, 200, "{}", retry.text());
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut status = reply.status;
+            while status == 409 {
+                let retry = put_async(port, "shared", QUOTA).join().unwrap().unwrap();
+                status = retry.status;
+                assert!(
+                    status == 200
+                        || (status == 409
+                            && retry.json()["code"] == "SQLD_CONFLICT"
+                            && Instant::now() < deadline),
+                    "the retry did not converge: {status} {}",
+                    retry.text()
+                );
+                std::thread::sleep(Duration::from_millis(50));
             }
         }
         // One namespace, one key, one reservation.
@@ -3773,6 +3775,8 @@ fn two_edger_processes_race_to_provision_the_same_app() {
             stack.remote_key(&ns),
             edger_orchestrator::sqld_admin::SqldRemoteKey::Single(rows[0].public_key)
         );
+        // sqld itself may answer 200 to both CREATEs that meet there. No other
+        // one is sent, retries included.
         let creates: Vec<String> = stack
             .admin()
             .trace()
@@ -3781,12 +3785,9 @@ fn two_edger_processes_race_to_provision_the_same_app() {
                 line.starts_with("POST /v1/namespaces/edger_") && line.contains("/create")
             })
             .collect();
-        assert_eq!(
-            creates
-                .iter()
-                .filter(|line| line.contains("-> 200"))
-                .count(),
-            1,
+        assert_eq!(creates.len(), 2, "{creates:?}");
+        assert!(
+            creates.iter().any(|line| line.contains("-> 200")),
             "{creates:?}"
         );
         // Both processes agree and both serve the same database.
