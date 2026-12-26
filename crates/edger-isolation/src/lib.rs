@@ -24,8 +24,11 @@ pub mod mock;
 mod oom;
 mod outside_links;
 pub mod precompress;
+mod quoted;
 pub mod static_spa;
 pub mod wire;
+#[cfg(feature = "multiproc")]
+pub mod workerd;
 
 #[cfg(any(feature = "deno", feature = "multiproc"))]
 #[path = "deno/bundle.rs"]
@@ -63,6 +66,7 @@ pub use kinds::dispatch_execution;
 pub use limits::{execute_with_limits, CpuTimer, LimitGuard, ResourceLimits};
 pub use mock::MockIsolate;
 pub use outside_links::refuse_outside_links;
+pub use quoted::shortened;
 pub use wire::{decode_frame, encode_frame, validate_request};
 
 #[cfg(feature = "deno")]

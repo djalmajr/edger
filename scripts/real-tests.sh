@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Runs the `#[ignore]` tests of the workspace: the ones that need a real Deno, a
-# real sqld or the Go modules of scripts/build-wasm-fixtures.sh.
+# real sqld, a real workerd or the Go modules of scripts/build-wasm-fixtures.sh.
 #
 #   scripts/real-tests.sh [--check] [group...]     no group = all of them
 #
 # --check only compares the lists below with the tests that exist.
 #
-# Variables: EDGER_SQLD_BIN and the four EDGER_GO_WASM_* that
+# Variables: EDGER_SQLD_BIN, EDGER_WORKERD_BIN and the four EDGER_GO_WASM_* that
 # build-wasm-fixtures.sh prints; EDGER_DENO_BIN (default: the deno on PATH);
 # REAL_TESTS_OUT, the directory of the logs (default: target/real-tests);
 # REAL_TESTS_THREADS (default 3).
@@ -51,6 +51,7 @@ wasm     edger-orchestrator/go_wasm_http
 wasm     edger-orchestrator/go_wasm_sqld
 wasm     edger-orchestrator/sse_binary_e2e
 wasm     edger-orchestrator/wasm_fullstack_binary
+workerd  edger-orchestrator/workerd_e2e
 '
 
 # <crate>/<test target> <test>: <why it does not run here>
@@ -139,7 +140,7 @@ if "$check_only"; then exit 0; fi
 
 # ── Tools ──
 EDGER_DENO_BIN="${EDGER_DENO_BIN:-$(command -v deno || true)}"
-for name in EDGER_DENO_BIN EDGER_SQLD_BIN EDGER_GO_WASM_FIXTURE EDGER_GO_WASM_SSE_FIXTURE \
+for name in EDGER_DENO_BIN EDGER_SQLD_BIN EDGER_WORKERD_BIN EDGER_GO_WASM_FIXTURE EDGER_GO_WASM_SSE_FIXTURE \
   EDGER_GO_WASM_CRUD_FIXTURE EDGER_GO_WASM_FULLSTACK_ZIP; do
   [ -f "${!name:-}" ] || fail "$name does not name a file"
   export "$name=$(realpath "${!name}")"
@@ -149,6 +150,7 @@ PATH="$(dirname "$EDGER_DENO_BIN"):$PATH"
 export PATH
 "$EDGER_DENO_BIN" --version | head -1
 "$EDGER_SQLD_BIN" --version
+"$EDGER_WORKERD_BIN" --version | head -1
 
 # ── Run ──
 failed=()

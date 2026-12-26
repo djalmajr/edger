@@ -16,6 +16,7 @@ use edger_core::{
 
 use crate::apps_origin::{AppsUrl, HostSurface};
 use crate::deploy::shortened;
+use crate::js_engine::JsEngine;
 use crate::router::{PathParser, PluginRef};
 use crate::routing_policy::{
     cohort_bucket, version_for_weight_bucket, RoutingPolicy, RoutingPolicyTable,
@@ -442,6 +443,8 @@ struct ManifestIndexState {
     routing_policies: RoutingPolicyTable,
     /// (EDG-103) Fixed at construction and shared by every clone of the index.
     reserved_hosts: ReservedHosts,
+    /// (EDG-152) Fixed at construction, like the reserved hosts.
+    js_engine: JsEngine,
 }
 
 impl ManifestIndex {
@@ -458,6 +461,19 @@ impl ManifestIndex {
             .expect("manifest index lock")
             .reserved_hosts = reserved;
         index
+    }
+
+    /// (EDG-152) The same index for an installation that runs its JS apps on
+    /// `engine`. Call it before the first version is added.
+    pub fn with_js_engine(self, engine: JsEngine) -> Self {
+        self.inner.write().expect("manifest index lock").js_engine = engine;
+        self
+    }
+
+    pub(crate) fn js_engine(&self) -> JsEngine {
+        // Written only at construction, as in `host_surface`.
+        let state = self.inner.read().unwrap_or_else(PoisonError::into_inner);
+        state.js_engine
     }
 
     pub(crate) fn reserved_hosts(&self) -> ReservedHosts {
@@ -771,6 +787,7 @@ impl ManifestIndex {
         if let Some(enabled) = crate::deploy::read_enabled_override(&worker.dir)? {
             worker.config.enabled = enabled;
         }
+        self.js_engine().complete(&mut worker);
         validate_origin_identity(&worker.name, origin)?;
         let key = worker.name.clone();
         let mut state = self.inner.write().map_err(|_| lock_err())?;
@@ -880,6 +897,7 @@ impl ManifestIndex {
         if let Some(enabled) = crate::deploy::read_enabled_override(&worker.dir)? {
             worker.config.enabled = enabled;
         }
+        self.js_engine().complete(&mut worker);
         validate_origin_identity(&worker.name, origin)?;
         let key = worker.name.clone();
         let (plugin_base, reserved_base) = claimable_base(&manifest, origin);

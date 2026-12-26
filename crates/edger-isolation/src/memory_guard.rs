@@ -300,6 +300,28 @@ impl WatchedChild {
         }
     }
 
+    /// Whether it ended, by itself or not. It is not reaped here.
+    pub(crate) fn has_ended(&self) -> bool {
+        self.child.id().is_none_or(has_exited)
+    }
+
+    /// Kill it for a reason that is not its memory. `false` when it already
+    /// ended or was killed.
+    pub(crate) fn kill_now(&self) -> bool {
+        self.watch
+            .as_ref()
+            .is_some_and(|watch| watch.process.kill(None))
+    }
+
+    /// Ask it to end by itself.
+    pub(crate) fn ask_to_end(&self) {
+        let Some(pid) = self.child.id() else {
+            return;
+        };
+        // SAFETY: our child, not reaped while `self.child` has a PID.
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+    }
+
     /// Resolves when a limit kills the process.
     pub(crate) async fn killed(&self) {
         match &self.watch {

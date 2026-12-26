@@ -22,6 +22,7 @@ pub mod egress_guard;
 pub mod egress_wasm_bridge;
 pub mod handover;
 mod isolated_origin;
+mod js_engine;
 pub mod leadership;
 pub mod log_writer;
 pub mod managed_database_config;
@@ -85,13 +86,14 @@ pub use egress_guard::{
 pub use egress_wasm_bridge::{
     assemble_wasm_isolate, assemble_wasm_isolate_with_database, EgressWasmBridge,
 };
+pub use js_engine::JsEngine;
 pub use manifest_index_stub::{
     versions_to_retire, ManifestEntry, ManifestIndex, ReservedHosts, RetentionCandidate,
 };
 pub use manifest_loader::{
     clear_persisted_routing_policy, discover_worker_dirs, load_manifests_at_boot,
-    load_manifests_from_dirs, load_manifests_from_roots, parse_runtime_worker_dirs,
-    persist_routing_policy,
+    load_manifests_at_boot_with_engine, load_manifests_from_dirs, load_manifests_from_roots,
+    parse_runtime_worker_dirs, persist_routing_policy,
 };
 pub use metrics::{egress_metrics_prometheus, pool_metrics_prometheus, EgressMetrics};
 pub use oidc::{JwksSource, OidcConfig, OidcDiscovery, OidcError, OidcValidator};

@@ -688,6 +688,9 @@ impl WorkerPool {
                     // current generation (retryable `Retired`, never
                     // `Shutdown`).
                     evicted_group.mark_evicted();
+                    self.inner
+                        .factory
+                        .retire(&evicted_key.name, Some(&evicted_key.version));
                     // Capacity eviction must not strand the victim: its idle
                     // instances are drained asynchronously (their TTL timer
                     // tasks hold instance Arcs and would keep the processes
@@ -1756,8 +1759,7 @@ impl WorkerPool {
                 // Terminal count, exactly once, centralized in the guard
                 // (skips synthetic health checks).
                 cancel_guard.finish_error();
-                let _ = Supervisor::on_critical_error(&instance, self).await;
-                self.remove_instance(&instance);
+                self.release_failed(&mut cancel_guard, &config, &err).await;
                 let duration_ms = started.elapsed().as_millis().max(1) as u64;
                 self.inner.metrics.record_request_duration(duration_ms);
                 self.inner
@@ -1878,8 +1880,7 @@ impl WorkerPool {
                 cancel_guard.finish_error();
                 // An isolate failure must not leave the instance stuck in
                 // `Active`: recycle it so the next dispatch gets a fresh worker.
-                let _ = Supervisor::on_critical_error(&instance, self).await;
-                self.remove_instance(&instance);
+                self.release_failed(&mut cancel_guard, &config, &err).await;
                 if record_observation {
                     let duration_ms = started.elapsed().as_millis().max(1) as u64;
                     self.inner.metrics.record_request_duration(duration_ms);
@@ -1923,6 +1924,27 @@ impl WorkerPool {
             return Err(WorkerError::CompletedStreamFailed);
         }
         Ok(res)
+    }
+
+    /// The end of a dispatch that failed: the instance is replaced, unless its
+    /// backend says that this error left it as it was (EDG-152).
+    async fn release_failed(
+        &self,
+        guard: &mut DispatchCancelGuard<'_>,
+        config: &WorkerConfig,
+        err: &edger_core::IsolationError,
+    ) {
+        let instance = Arc::clone(&guard.instance);
+        if self.inner.factory.survives(&instance.worker_ref, err) {
+            guard.protect = true;
+            let kept = Supervisor::on_request_complete(Arc::clone(&instance), config, self).await;
+            guard.protect = false;
+            if kept.is_ok() {
+                return;
+            }
+        }
+        let _ = Supervisor::on_critical_error(&instance, self).await;
+        self.remove_instance(&instance);
     }
 
     fn record_worker_result(&self, worker_ref: &WorkerRef, duration_ms: u64, status: u16) {
@@ -2425,6 +2447,9 @@ impl WorkerPool {
                 group.close_queue();
                 instances.extend(group.instances_snapshot());
             }
+            // (EDG-152) After the record above: an isolate created from here on
+            // is either of the new configuration or never starts.
+            self.inner.factory.retire(name, version);
             instances
         };
         self.inner

@@ -75,7 +75,7 @@ pub struct ConsoleLogRecord {
 
 pub type ConsoleLogSender = mpsc::Sender<ConsoleLogRecord>;
 
-static PROCESS_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+pub(crate) static PROCESS_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum NodeHttpMode {
@@ -270,7 +270,7 @@ impl AbandonDrain {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum DrainOrigin {
+pub(crate) enum DrainOrigin {
     ClientGone,
     MaxDuration,
     /// A per-frame read timeout fired on the streamed body (EDG-17): the
@@ -482,7 +482,7 @@ impl StreamDetachBudget {
         self.total.min(usize::MAX as u64) as usize
     }
 
-    fn record_detached(&self) {
+    pub(crate) fn record_detached(&self) {
         self.stats.detached_total.fetch_add(1, Ordering::AcqRel);
     }
 
@@ -599,7 +599,7 @@ pub struct StreamDetach {
 /// One item of the detach pipeline's internal FIFO queue. The single queue
 /// guarantees order: a newer chunk can never bypass an older one, and the
 /// end/error marker is delivered strictly after the last chunk.
-enum QueueItem {
+pub(crate) enum QueueItem {
     /// A produced chunk awaiting delivery to the body channel. The RAII
     /// `reservations` return the chunk's per-response and global permits
     /// when the item is dropped — on delivery, on discard, or on any early
@@ -619,7 +619,7 @@ enum QueueItem {
 /// after successful delivery, when discarded (consumer gone), or on early
 /// exit (enqueue failure, task unwind) — so every path returns the permits
 /// automatically.
-struct ChunkReservations {
+pub(crate) struct ChunkReservations {
     per_response: Arc<tokio::sync::Semaphore>,
     per_response_permits: u32,
     budget: Arc<StreamDetachBudget>,
@@ -664,7 +664,10 @@ fn hold_permit(permit: tokio::sync::SemaphorePermit<'_>) {
 /// acquisition is cancel-safe, and the guard exists from the FIRST
 /// acquisition, so a cancellation before the global one still returns the
 /// per-response permits.
-async fn reserve_chunk(pipeline: &DetachPipeline, chunk_len: usize) -> Option<ChunkReservations> {
+pub(crate) async fn reserve_chunk(
+    pipeline: &DetachPipeline,
+    chunk_len: usize,
+) -> Option<ChunkReservations> {
     let per_response_permits = permits_for(chunk_len, pipeline.per_response_cap);
     let budget_permits = permits_for(chunk_len, pipeline.budget.total_usize());
     // `cancelled()` needs `&mut`; a cloned receiver observes the same channel.
@@ -743,22 +746,22 @@ fn permits_for(len: usize, cap: usize) -> u32 {
 /// (EDG-17) so the reader can capture the stream age at a frame-timeout
 /// cutoff.
 #[derive(Clone)]
-struct DetachPipeline {
-    per_response: Arc<tokio::sync::Semaphore>,
-    per_response_cap: usize,
-    budget: Arc<StreamDetachBudget>,
-    cancel: watch::Receiver<bool>,
-    abandon_drain: AbandonDrain,
-    max_duration: Option<StreamDuration>,
+pub(crate) struct DetachPipeline {
+    pub(crate) per_response: Arc<tokio::sync::Semaphore>,
+    pub(crate) per_response_cap: usize,
+    pub(crate) budget: Arc<StreamDetachBudget>,
+    pub(crate) cancel: watch::Receiver<bool>,
+    pub(crate) abandon_drain: AbandonDrain,
+    pub(crate) max_duration: Option<StreamDuration>,
     /// Response-header arrival (the stream clock origin, EDG-16/EDG-17).
-    stream_started: TokioInstant,
+    pub(crate) stream_started: TokioInstant,
     /// Milliseconds from `stream_started` to a per-frame-timeout cutoff;
     /// the reader stores it before starting the bounded drain (EDG-17).
-    frame_timeout_elapsed_ms: Arc<std::sync::atomic::AtomicU64>,
+    pub(crate) frame_timeout_elapsed_ms: Arc<std::sync::atomic::AtomicU64>,
 }
 
 #[derive(Clone)]
-struct StreamDuration {
+pub(crate) struct StreamDuration {
     started: TokioInstant,
     limit: Duration,
     elapsed_ms: Arc<AtomicU64>,
@@ -1538,7 +1541,7 @@ impl DenoWorkerProcess {
         }
     }
 
-    fn report_drain_outcome(
+    pub(crate) fn report_drain_outcome(
         budget: &StreamDetachBudget,
         origin: DrainOrigin,
         outcome: AbandonedStream,
@@ -2726,13 +2729,13 @@ async fn spawn_error(
     IsolationError::new("UDS_WORKER_FAILED", format!("{context}: {stderr}"))
 }
 
-fn stderr_tail_text(tail: &Arc<Mutex<VecDeque<String>>>) -> String {
+pub(crate) fn stderr_tail_text(tail: &Arc<Mutex<VecDeque<String>>>) -> String {
     tail.lock()
         .map(|lines| lines.iter().cloned().collect::<Vec<_>>().join(" | "))
         .unwrap_or_default()
 }
 
-async fn drain_console<R>(
+pub(crate) async fn drain_console<R>(
     mut reader: R,
     stream: ConsoleStream,
     sender: Option<ConsoleLogSender>,
@@ -3499,7 +3502,7 @@ impl DenoProcessIsolate {
 }
 
 /// Adapts the pump channel into the core `BodyStream` contract.
-struct ReceiverBody(mpsc::Receiver<Result<Bytes, IsolationError>>);
+pub(crate) struct ReceiverBody(pub(crate) mpsc::Receiver<Result<Bytes, IsolationError>>);
 
 impl futures_core::Stream for ReceiverBody {
     type Item = Result<Bytes, IsolationError>;
