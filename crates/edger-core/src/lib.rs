@@ -43,7 +43,8 @@ pub use egress::{classify_egress_ip, parse_egress_host, EgressBlock, EgressCidr,
 pub use error::{CoreError, IsolationError};
 pub use execution::{normalize_fullstack_adapter, ExecutionKind, SUPPORTED_FULLSTACK_ADAPTERS};
 pub use hosts::{
-    is_dns_name, normalize_host_alias, normalize_host_scope, principal_can_claim_host,
+    is_dns_name, is_readable_authority, normalize_host_alias, normalize_host_scope,
+    principal_can_claim_host,
 };
 pub use isolate::{Isolate, TerminationOutcome, TerminationReport};
 pub use manifest::{

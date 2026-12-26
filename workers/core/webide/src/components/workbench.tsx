@@ -334,6 +334,11 @@ function LoadedWorkbench({
   const previewUrl = appsUrl.isPending
     ? ""
     : previewAddress(project.previewUrl, appsUrl.data);
+  const { refetch: readAppsUrl } = appsUrl;
+  const deployed = publication?.outcome?.ok ? publication.outcome : null;
+  React.useEffect(() => {
+    if (deployed) void readAppsUrl();
+  }, [deployed, readAppsUrl]);
   const deploySteps =
     publication?.projectId === project.id ? publication.steps : [];
   const { setTheme } = useTheme();
@@ -1133,7 +1138,10 @@ function LoadedWorkbench({
                   <ActionButton
                     label="Refresh preview"
                     disabled={!previewUrl}
-                    onClick={() => setRefreshKey((value) => value + 1)}
+                    onClick={() => {
+                      setRefreshKey((value) => value + 1);
+                      void readAppsUrl();
+                    }}
                   >
                     <RefreshCwIcon />
                   </ActionButton>

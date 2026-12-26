@@ -33,6 +33,7 @@ use crate::metrics::{
 };
 use crate::observability::{OperationalEventInput, OperationalEventLevel, OperationalEventSource};
 use crate::operational_log::log_operational_error;
+use crate::request_host::settle_host;
 use crate::router::{
     absent_app, resolve_host_route_with_internal, resolve_route_with_internal,
     resolve_route_with_internal_excluding, ReservedPath, ResolvedRoute,
@@ -94,7 +95,7 @@ pub fn build_pipeline(state: OrchestratorState) -> Router {
         // request-id e tracing continuam envolvendo a requisição.
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
-            owned_host_middleware,
+            host_middleware,
         ));
     // EDG-2/EDG-3/EDG-6: the compression stack is mounted only while
     // `EDGER_COMPRESSION` is on — `off` means no layer at all: no
@@ -237,38 +238,40 @@ async fn metrics_stats_handler(
         .into_response()
 }
 
-/// A autoridade da requisição para fins de roteamento (D20): em HTTP/2 ela
-/// vem do pseudo-header `:authority` — o hyper a expõe em
-/// `uri().authority()` — e o header `Host` pode não existir. No
-/// request-target em forma absoluta a autoridade do URI prevalece sobre o
-/// `Host` (RFC 9112 §3.2.2, RFC 9113 §8.3.1). Do request-target usamos só o
-/// `host[:port]` — `userinfo@` não faz parte da autoridade (D20, revisada);
-/// o ramo do header `Host` continua devolvendo o valor cru, que o
-/// `normalize_host_alias` valida.
+/// A autoridade da requisição para fins de roteamento (D20), já lida e aceita
+/// por `settle_host`, que também traz para o `Host` a do `:authority` do HTTP/2
+/// e a da forma absoluta do URI.
 fn request_authority(req: &Request<Body>) -> Option<String> {
-    if let Some(authority) = req.uri().authority() {
-        return match authority.port_u16() {
-            Some(port) => Some(format!("{}:{}", authority.host(), port)),
-            None => Some(authority.host().to_string()),
-        };
-    }
     req.headers()
         .get(header::HOST)
         .and_then(|value| value.to_str().ok())
         .map(str::to_string)
 }
 
-/// Num Host com dono, o domínio é inteiro do app (D6): a requisição vai
-/// direto para o pipeline do worker dono, sem passar pelas rotas fixas do
-/// control plane. Hosts sem dono seguem o app normal (rotas fixas + fallback),
-/// menos o endereço dos apps (EDG-118), que não tem control plane.
-async fn owned_host_middleware(
+/// What the host of a request decides before any route. (EDG-118) A host that
+/// cannot be read is refused. Num Host com dono, o domínio é inteiro do app
+/// (D6): a requisição vai direto para o pipeline do worker dono, sem passar
+/// pelas rotas fixas do control plane. Hosts sem dono seguem o app normal (rotas
+/// fixas + fallback), menos o endereço dos apps (EDG-118), que não tem control
+/// plane.
+async fn host_middleware(
     State(state): State<OrchestratorState>,
-    req: Request<Body>,
+    mut req: Request<Body>,
     next: axum::middleware::Next,
 ) -> Response<Body> {
+    if let Err(refused) = settle_host(&mut req) {
+        state.server.invalid_hosts().record(&refused);
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "INVALID_HOST",
+            "the Host of the request is repeated or is not a host name or an IP address with an optional port",
+        );
+    }
     let host = request_authority(&req);
     let surface = state.index.host_surface(host.as_deref());
+    if surface == HostSurface::Console && crate::service_worker::asks_for_removal(&req) {
+        return crate::service_worker::removal_script();
+    }
     if !surface.serves_control_plane()
         || host
             .as_deref()

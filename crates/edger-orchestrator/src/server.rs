@@ -98,6 +98,8 @@ struct ServerStateInner {
     leadership: crate::leadership::Leadership,
     /// (EDG-136) When each version last had a refused script recorded.
     service_worker_refusals: crate::service_worker::RefusalLimit,
+    /// (EDG-118) When a refused `Host` last had a line in the log.
+    invalid_hosts: crate::request_host::InvalidHostLog,
 }
 
 /// Shared application state for health/readiness and future pipeline wiring.
@@ -130,6 +132,7 @@ impl ServerState {
                 sse_broker: std::sync::OnceLock::new(),
                 leadership: crate::leadership::Leadership::default(),
                 service_worker_refusals: crate::service_worker::RefusalLimit::default(),
+                invalid_hosts: crate::request_host::InvalidHostLog::default(),
             }),
         }
     }
@@ -351,6 +354,10 @@ impl ServerState {
 
     pub(crate) fn service_worker_refusals(&self) -> &crate::service_worker::RefusalLimit {
         &self.inner.service_worker_refusals
+    }
+
+    pub(crate) fn invalid_hosts(&self) -> &crate::request_host::InvalidHostLog {
+        &self.inner.invalid_hosts
     }
 
     pub fn operational_events(&self) -> crate::observability::OperationalStore {

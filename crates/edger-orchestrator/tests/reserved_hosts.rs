@@ -740,7 +740,7 @@ async fn an_internationalized_name_is_protected_by_its_punycode_form() {
         .headers_mut()
         .insert("host", HeaderValue::from_bytes(unicode.as_bytes()).unwrap());
     let (_, text) = send(&fixture.app, request).await;
-    assert!(text.contains("passwordEnabled"), "{text}");
+    assert!(text.contains("INVALID_HOST"), "{text}");
     assert!(fixture.seen.lock().unwrap().is_empty());
 }
 

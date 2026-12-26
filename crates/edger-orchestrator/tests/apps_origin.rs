@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::ConnectInfo;
-use axum::http::{HeaderMap, Request, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Request, StatusCode};
 use axum::Router;
 use edger_core::{
     Isolate, IsolationError, SerializedRequest, SerializedResponse, WorkerConfig, WorkerRef,
@@ -141,6 +141,10 @@ fn reserved(console: &str, apps_url: &str) -> ReservedHosts {
 
 /// `write` puts the user apps on the volume before the boot.
 fn boot(hosts: ReservedHosts, write: impl FnOnce(&Path)) -> Fixture {
+    boot_with(ControlAuth::with_static_key(ROOT_KEY), hosts, write)
+}
+
+fn boot_with(auth: ControlAuth, hosts: ReservedHosts, write: impl FnOnce(&Path)) -> Fixture {
     let root = tempfile::tempdir().unwrap();
     let (user, core) = (root.path().join("user"), root.path().join("core"));
     for name in ["cpanel", "webide"] {
@@ -157,7 +161,7 @@ fn boot(hosts: ReservedHosts, write: impl FnOnce(&Path)) -> Fixture {
         server,
         pool,
         index: index.clone(),
-        auth: ControlAuth::with_static_key(ROOT_KEY)
+        auth: auth
             .with_key_service(Arc::new(ApiKeyService::in_memory().unwrap()))
             .with_console_service(Arc::new(ConsoleAuthService::in_memory().unwrap())),
     });
@@ -771,6 +775,261 @@ async fn no_header_and_no_key_changes_the_side_of_a_request() {
     fixture.assert_no_app_called();
 }
 
+// --- the text of the host --------------------------------------------------
+
+/// One value or more for each reason to refuse a host, `{}` being the host.
+const UNREADABLE: [(&str, &[&str]); 9] = [
+    ("port", &["{}:abc", "{}:+80", "{}:65536", "{}:80:80", ":80"]),
+    ("user", &["user@{}", "user:80@{}"]),
+    ("path", &["{}/x", "{}?x", "{}#x", "{}\\x"]),
+    ("list", &["{},x", "{}, x"]),
+    ("space", &["a {}", "a\t{}"]),
+    ("percent", &["{}%2e", "%61.{}"]),
+    ("label", &[".{}", "a..{}", "{}..", "."]),
+    ("name", &["*.{}", "[{}]", "'{}'", "{};x"]),
+    (
+        "address",
+        &["::1", "[::1", "[::1]x", "[::1]:abc", "[10.0.0.7]"],
+    ),
+];
+
+const ROUTES: [&str; 8] = [
+    "/",
+    "/demo/",
+    "/loja/",
+    "/cpanel/",
+    "/health",
+    "/metrics",
+    "/api/admin/session",
+    "/no-app/",
+];
+
+#[track_caller]
+fn assert_invalid(reply: &Reply, what: &str) {
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{what}: {reply:?}");
+    assert_eq!(reply.json()["code"], "INVALID_HOST", "{what}: {reply:?}");
+    assert!(!reply.body.contains("example"), "{what}: {reply:?}");
+}
+
+#[tokio::test]
+async fn a_host_that_cannot_be_read_is_refused_on_every_route() {
+    let bearer = format!("Bearer {ROOT_KEY}");
+    for apps_url in [APPS_URL, ""] {
+        let fixture = boot(reserved(CONSOLE, apps_url), write_user_apps);
+        for host in [APPS, CONSOLE, "own.example.com"] {
+            for (reason, forms) in UNREADABLE {
+                for form in forms {
+                    let value = form.replace("{}", host);
+                    for path in ROUTES {
+                        let headers = [
+                            ("host", value.as_str()),
+                            ("authorization", bearer.as_str()),
+                            ("x-edger-internal", "true"),
+                        ];
+                        let reply = fixture.call("GET", path, &headers).await;
+                        assert_invalid(&reply, &format!("{reason} {value:?} {path}"));
+                    }
+                }
+            }
+            let long = format!("{}.{host}", "a".repeat(8192));
+            assert_invalid(&fixture.get(&long, "/demo/").await, "long");
+            // Two fields, the same value included, whatever their order.
+            for other in [host, CONSOLE, APPS, "other.example.com", ""] {
+                for pair in [[host, other], [other, host]] {
+                    let reply = fixture
+                        .call("GET", "/demo/", &pair.map(|value| ("host", value)))
+                        .await;
+                    assert_invalid(&reply, &format!("{pair:?}"));
+                }
+            }
+            let mut bytes = Request::builder()
+                .uri("/demo/")
+                .body(Body::empty())
+                .unwrap();
+            let value = [host.as_bytes(), b"\xff"].concat();
+            bytes
+                .headers_mut()
+                .insert("host", HeaderValue::from_bytes(&value).unwrap());
+            assert_invalid(&fixture.send(bytes).await, "not ASCII");
+        }
+        fixture.assert_no_app_called();
+    }
+}
+
+/// The URI decides, but a `Host` that cannot be read next to it is refused too:
+/// a proxy may have chosen by that one.
+#[tokio::test]
+async fn an_absolute_uri_does_not_excuse_an_unreadable_host() {
+    let fixture = separated();
+    let uri = format!("http://{APPS}/demo/");
+    for host in ["console.example.com:abc", "a b", ".x"] {
+        let reply = fixture.call("GET", &uri, &[("host", host)]).await;
+        assert_invalid(&reply, host);
+    }
+    for authority in [format!("{APPS}:99999"), format!("a..{APPS}")] {
+        let uri = format!("http://{authority}/demo/");
+        assert_invalid(&fixture.call("GET", &uri, &[]).await, &uri);
+    }
+    let reply = fixture.call("GET", &uri, &[("host", "[::1]:80")]).await;
+    assert_app(&reply, "demo@2.0.0", "readable");
+}
+
+#[tokio::test]
+async fn an_ordinary_host_of_a_cluster_is_read() {
+    for apps_url in [APPS_URL, ""] {
+        let fixture = boot(reserved(CONSOLE, apps_url), write_user_apps);
+        for host in [
+            "",
+            "localhost",
+            "localhost:3000",
+            "10.0.0.7",
+            "10.0.0.7:3000",
+            "10.0.0.7:",
+            "[::1]",
+            "[::1]:3000",
+            "edger",
+            "edger.edger.svc",
+            "edger.edger.svc.cluster.local.",
+            "my_edger.default.svc:80",
+        ] {
+            assert_app(&fixture.get(host, "/demo/").await, "demo@2.0.0", host);
+            for path in ["/health", "/ready", "/api/admin/login-options"] {
+                let reply = fixture.get(host, path).await;
+                assert_eq!(reply.status, StatusCode::OK, "{host} {path}: {reply:?}");
+            }
+        }
+    }
+}
+
+/// The app sees the host that chose it, and so does the check of the origin.
+#[tokio::test]
+async fn the_host_of_the_uri_is_the_one_every_reader_sees() {
+    let fixture = separated();
+    let own = fixture
+        .call("GET", "http://own.example.com:8080/x", &[("host", APPS)])
+        .await;
+    assert_app(&own, "own@1.0.0", "own");
+    let seen = fixture.seen.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(seen.1, "http://own.example.com:8080/x");
+
+    let bearer = format!("Bearer {ROOT_KEY}");
+    for (origin, status) in [(CONSOLE, StatusCode::OK), (APPS, StatusCode::FORBIDDEN)] {
+        let headers = [
+            ("host", APPS),
+            ("origin", &format!("https://{origin}")),
+            ("authorization", bearer.as_str()),
+        ];
+        let uri = format!("https://{CONSOLE}/api/admin/workers/demo/disable?version=1.0.0");
+        let reply = fixture.call("POST", &uri, &headers).await;
+        assert_eq!(reply.status, status, "{origin}: {reply:?}");
+    }
+}
+
+// --- what a browser kept from before ----------------------------------------
+
+#[tokio::test]
+async fn the_console_host_answers_a_script_that_removes_itself() {
+    let fixture = separated();
+    let script = |path: &'static str, host: &'static str| {
+        let headers = [("host", host), ("service-worker", "script")];
+        let fixture = &fixture;
+        async move { fixture.call("GET", path, &headers).await }
+    };
+    let expected = script("/no-app/sw.js", CONSOLE).await;
+    assert_eq!(expected.status, StatusCode::OK);
+    assert_eq!(expected.headers["cache-control"], "no-store");
+    assert_eq!(
+        expected.headers["content-type"],
+        "text/javascript; charset=utf-8"
+    );
+    assert_eq!(expected.headers["service-worker-allowed"], "/");
+    assert!(!expected.headers.contains_key("clear-site-data"));
+    for part in ["skipWaiting", "registration.unregister", "navigate"] {
+        assert!(expected.body.contains(part), "{part}");
+    }
+    assert!(!expected.body.contains("claim"), "{}", expected.body);
+    for path in [
+        "/demo/sw.js",
+        "/demo@1.0.0/sw.js",
+        "/@acme/tool/sw.js",
+        "/loja/sw.js",
+        "/own/sw.js",
+        "/sw.js",
+        "/",
+        "/api/none",
+    ] {
+        assert_eq!(script(path, CONSOLE).await, expected, "{path}");
+    }
+    fixture.assert_no_app_called();
+
+    // The core apps, a request for anything else and the other hosts go on.
+    for path in ["/cpanel/sw.js", "/webide/sw.js"] {
+        let reply = script(path, CONSOLE).await;
+        assert!(reply.body.starts_with("app:"), "{path}: {reply:?}");
+    }
+    let page = fixture.get(CONSOLE, "/demo/sw.js").await;
+    assert_absent(&page, "worker not found: demo", "page");
+    let headers = [("host", CONSOLE), ("service-worker", "script")];
+    let post = fixture.call("POST", "/demo/sw.js", &headers).await;
+    assert_absent(&post, "worker not found: demo", "POST");
+    for host in [APPS, "10.0.0.9"] {
+        assert_app(&script("/demo/sw.js", host).await, "demo@2.0.0", host);
+    }
+
+    let shared = boot(reserved(CONSOLE, ""), write_user_apps);
+    let app = shared.call("GET", "/demo/sw.js", &headers).await;
+    assert_app(&app, "demo@2.0.0", "without the option");
+}
+
+#[tokio::test]
+async fn invoke_is_never_a_page_with_the_option() {
+    let path = "/api/admin/workers/demo/invoke/x";
+    let pages = [
+        ("sec-fetch-mode", "navigate"),
+        ("sec-fetch-dest", "document"),
+        ("sec-fetch-dest", "iframe"),
+        ("sec-fetch-dest", "frame"),
+        ("sec-fetch-dest", "fencedframe"),
+        ("sec-fetch-dest", "embed"),
+        ("sec-fetch-dest", "object"),
+    ];
+    let bearer = format!("Bearer {ROOT_KEY}");
+    let credential = ("x-edger-control-authorization", bearer.as_str());
+    // Without any credential configured, and with one.
+    for open in [true, false] {
+        let auth = || match open {
+            true => ControlAuth::new(Default::default()),
+            false => ControlAuth::with_static_key(ROOT_KEY),
+        };
+        let fixture = boot_with(auth(), reserved(CONSOLE, APPS_URL), write_user_apps);
+        for host in [CONSOLE, "10.0.0.9"] {
+            for page in pages {
+                let headers = [("host", host), credential, page];
+                let reply = fixture.call("GET", path, &headers).await;
+                assert_eq!(reply.status, StatusCode::FORBIDDEN, "{page:?}: {reply:?}");
+                assert_eq!(reply.json()["code"], "FORBIDDEN", "{page:?}");
+            }
+        }
+        fixture.assert_no_app_called();
+        for call in [("sec-fetch-dest", "empty"), ("sec-fetch-mode", "cors")] {
+            let headers = [("host", CONSOLE), credential, call];
+            assert_app(
+                &fixture.call("GET", path, &headers).await,
+                "demo@2.0.0",
+                "call",
+            );
+        }
+
+        let shared = boot_with(auth(), reserved(CONSOLE, ""), write_user_apps);
+        let headers = [("host", CONSOLE), credential, pages[0]];
+        assert_app(
+            &shared.call("GET", path, &headers).await,
+            "demo@2.0.0",
+            "off",
+        );
+    }
+}
+
 // --- E6: the apps still share an origin ------------------------------------
 
 #[tokio::test]
@@ -975,4 +1234,48 @@ fn the_addresses_stay_when_a_standby_takes_over() {
     check(&second);
     let free = second.get("free.example.com", "/").unwrap();
     assert!(free.contains("taker-page"), "{free}");
+}
+
+/// The server reads the bytes of the network, so the values that only those
+/// can bring are here. Many of them leave one line in the log.
+#[test]
+fn the_binary_refuses_unreadable_hosts_and_does_not_fill_the_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut edger = Edger::launch(dir.path(), "edger", &[]);
+    edger.wait_ready();
+    let request = |host: &str| format!("GET /health HTTP/1.1\r\n{host}connection: close\r\n\r\n");
+    let long = format!("host: {}\r\n", "a".repeat(8192));
+    for host in [
+        "host: edger.example.com:abc\r\n",
+        "host: edger.example.com%0d%0ax\r\n",
+        "host: \u{e9}dger.example.com\r\n",
+        "host: a.example.com\r\nhost: b.example.com\r\n",
+        long.as_str(),
+    ] {
+        for _ in 0..40 {
+            let reply = edger.raw(&request(host)).unwrap();
+            assert!(reply.starts_with("HTTP/1.1 400"), "{host}: {reply}");
+            assert!(reply.contains("INVALID_HOST"), "{host}: {reply}");
+            assert!(reply.len() < 1024, "{host}: {reply}");
+        }
+    }
+    for host in [
+        "",
+        "host:\r\n",
+        "host: [::1]:3000\r\n",
+        "host: 10.0.0.7:3000\r\n",
+    ] {
+        let version = if host.is_empty() { "1.0" } else { "1.1" };
+        let reply = edger
+            .raw(&request(host).replace("HTTP/1.1", &format!("HTTP/{version}")))
+            .unwrap();
+        assert!(reply.contains(" 200 OK"), "{host:?}: {reply}");
+    }
+    edger.wait("no line", |edger| edger.log().contains("INVALID_HOST"));
+    let log = edger.log();
+    let lines = log
+        .lines()
+        .filter(|line| line.contains("Host cannot be read"));
+    assert_eq!(lines.count(), 1, "{log}");
+    assert!(log.contains("edger.example.com:abc"), "{log}");
 }

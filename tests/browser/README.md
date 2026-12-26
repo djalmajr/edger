@@ -9,10 +9,12 @@ runner does not, and leaves `edger-browser-*` in the temporary directory.
 
 Each journey of `workers/core/cpanel/e2e/flows/`, and each of the three of
 `workers/core/webide/e2e/flows/` that its README lists, has one test or more;
-their titles start with the `id` of the journey. `service-worker-scope` and
-`apps-address` are not journeys: they test rules of the server that only a
-browser can show. The second one gives the apps an address of their own,
-`apps.localhost`, which the browser takes to this machine without DNS.
+their titles start with the `id` of the journey. `service-worker-scope`,
+`apps-address` and `apps-address-switch` are not journeys: they test rules of the
+server that only a browser can show. The last two give the apps an address of
+their own, `apps.localhost`, which the browser takes to this machine without DNS;
+`apps-address-switch` starts EdgeR without it and then again with it, on the same
+port.
 
 ## Prepare
 
