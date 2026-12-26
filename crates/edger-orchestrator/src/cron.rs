@@ -1996,6 +1996,7 @@ mod tests {
         ("0 0 * * 3/2", "2026-06-10T00:00:00", "2026-06-12T00:00:00"),
         ("0 0 * * L", "2026-06-10T00:00:00", "2026-06-13T00:00:00"),
         ("0 0 * * 2L", "2026-06-10T00:00:00", "2026-06-29T00:00:00"),
+        ("0 0 * * TUEL", "2026-06-10T00:00:00", "2026-06-30T00:00:00"),
         ("0 0 * * FRIL", "2026-06-10T00:00:00", "2026-06-26T00:00:00"),
         ("0 0 * * SUNL", "2026-02-10T00:00:00", "2026-02-22T00:00:00"),
         (
@@ -2062,11 +2063,13 @@ mod tests {
         "* * ? * *",
         "* * l * *",
         "* * L-31 * *",
+        "0 0 L-31 * MON",
         "* * L,5 * *",
         "* * 15W,3 * *",
         "* * W * *",
         "* * * JANUARY *",
         "* * * * MON#6",
+        "0 0 1 * MON#6",
         "* * * * MON#1,TUE",
         "* * * * 5-1",
         "* * * * 0L",
@@ -2111,11 +2114,11 @@ mod tests {
         assert_eq!(expression.next_after(monday.as_second()), None);
     }
 
-    /// (EDG-100) `saffron` panicked with these two, and a panic here would
-    /// stop the cron of every app: a range of months that counts past
-    /// December, and a letter whose lowercase starts like an ASCII one.
+    /// (EDG-100) The only two cases without a result of `saffron` to keep: a
+    /// range of months that counts past December has the dates that exist,
+    /// and a letter whose lowercase starts like an ASCII one is refused.
     #[test]
-    fn cron_expressions_that_made_saffron_panic_do_not_panic() {
+    fn cron_expressions_without_a_result_of_saffron_have_one() {
         let schedule = CronSchedule::parse("0 0 1 11-3/2 *").unwrap();
         assert_eq!(
             next_fire_after(&schedule, datetime(2026, 11, 20, 0, 0, 0)),
