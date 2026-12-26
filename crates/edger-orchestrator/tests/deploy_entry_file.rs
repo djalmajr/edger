@@ -813,7 +813,7 @@ async fn every_example_and_core_app_is_accepted() {
     let workers = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../workers");
     let lab = Lab::new();
     let mut accepted = 0;
-    for group in ["examples", "core"] {
+    for group in ["examples", "framework-tests", "core"] {
         for entry in fs::read_dir(workers.join(group)).unwrap() {
             let dir = entry.unwrap().path();
             let name = dir.file_name().unwrap().to_str().unwrap().to_owned();
@@ -913,4 +913,645 @@ async fn a_version_already_on_disk_without_its_file_loads_and_switches_as_before
         assert_eq!(defaults, [version; 2], "{listed}");
     }
     assert_eq!(lab.versions().await, ["demo@1.0.0", "demo@2.0.0"]);
+}
+
+// --- EDG-140: the values and the folder that the runtime cannot use ----------
+
+thread_local! {
+    static CAPTURED: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Runs `work` and returns what `tracing` wrote on this thread meanwhile. One
+/// subscriber for the whole test binary: one per test would race with the
+/// other tests on the interest `tracing` caches for each call site.
+async fn logged<T>(work: impl std::future::Future<Output = T>) -> (T, String) {
+    struct ToThread;
+    impl Write for ToThread {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            CAPTURED.with_borrow_mut(|log| log.extend_from_slice(bytes));
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    static SUBSCRIBER: std::sync::Once = std::sync::Once::new();
+    SUBSCRIBER.call_once(|| {
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(|| ToThread)
+            .init();
+    });
+    CAPTURED.take();
+    let output = work.await;
+    (output, String::from_utf8(CAPTURED.take()).unwrap())
+}
+
+const IGNORED_WARN: &str = "manifest values that EdgeR does not understand";
+
+fn write_version(apps: &Path, version: &str, manifest: &str, files: &[(&str, &str)]) {
+    let dir = apps.join(format!("demo@{version}"));
+    fs::create_dir(&dir).unwrap();
+    let manifest = format!("name: demo\nversion: \"{version}\"\n{manifest}");
+    fs::write(dir.join("manifest.yaml"), manifest).unwrap();
+    for (name, contents) in files {
+        fs::write(dir.join(name), contents).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_js_fullstack_starts_with_ssr_entrypoint_next_to_other_main_files() {
+    const SSR: &str = "kind: fullstack\nadapter: hono\nssrEntrypoint: ssr.ts\n";
+    let (ssr, other) = (js("from ssr"), js("from other"));
+    let page = ("index.html", "<p>from other</p>");
+    let index = ("index.ts", other.as_str());
+    let main = ("package.json", "{\"main\": \"other.ts\"}");
+    let module = ("package.json", "{\"module\": \"other.ts\"}");
+    let server = ("ssr.ts", ssr.as_str());
+    let named = ("other.ts", other.as_str());
+    assert_answers(&[
+        (SSR, &[server, page], "from ssr"),
+        (SSR, &[server, index], "from ssr"),
+        (SSR, &[server, named, main], "from ssr"),
+        (SSR, &[server, named, module], "from ssr"),
+        // An `entrypoint` of the manifest still wins, and the field still
+        // starts nothing in the other kinds.
+        (
+            &format!("{SSR}entrypoint: other.ts\n"),
+            &[server, named],
+            "from other",
+        ),
+        (
+            "kind: fetch\nssrEntrypoint: ssr.ts\n",
+            &[server, index],
+            "from other",
+        ),
+    ])
+    .await;
+    // The check looks at the same file.
+    let refused: &[&str] = &["ssrEntrypoint", "ssr.ts"];
+    assert_all_refused(&[
+        (SSR, &[page], refused),
+        (SSR, &[index], refused),
+        (SSR, &[named, main], refused),
+        (SSR, &[named, module], refused),
+    ])
+    .await;
+
+    let lab = Lab::with_apps(|apps| write_version(apps, "1.0.0", SSR, &[server, index]));
+    assert_eq!(lab.get("/demo/").await, (StatusCode::OK, "from ssr".into()));
+}
+
+const KINDS: &str =
+    "serverless, fetch, routes, backend, spa, static, static-spa, wasm, ssr, fullstack";
+
+#[tokio::test]
+async fn an_unknown_kind_is_refused_by_every_way_to_install() {
+    let lab = Lab::new();
+    let files = [("index.ts", js("draft"))];
+    let files: Vec<_> = files.iter().map(|(n, c)| (*n, c.as_str())).collect();
+    let bad = "visibility: internal\nentrypoint: index.ts\nkind: fech\n";
+    let good = bad.replace("fech", "fetch");
+    let parts: &[&str] = &["kind \"fech\" is not accepted", KINDS];
+
+    let before = lab.photo();
+    for query in ["", "?staged=true"] {
+        let uri = format!("{INSTALL}{query}");
+        let (status, body) = lab.admin("POST", &uri, package("1.0.0", bad, &files)).await;
+        assert_refused(status, &body, parts);
+    }
+    let call = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "edger.install_worker",
+            "arguments": {
+                "zipBase64": base64::engine::general_purpose::STANDARD
+                    .encode(package("1.0.0", bad, &files))
+            }
+        }
+    });
+    let headers = [
+        ("authorization", "Bearer test-root"),
+        ("content-type", "application/json"),
+    ];
+    let (_, text) = lab
+        .send("POST", "/api/mcp", &headers, call.to_string().into_bytes())
+        .await;
+    let body: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(body["result"]["_meta"]["status"], 400, "{text}");
+    let message = body["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(message.contains(KINDS), "{text}");
+    assert_eq!(lab.state(), before);
+    assert!(lab.versions().await.is_empty());
+
+    let (status, body) = lab
+        .admin("POST", INSTALL, package("1.0.0", &good, &files))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let before = lab.photo();
+    let uri = format!("{INSTALL}?force=true");
+    let (status, body) = lab.admin("POST", &uri, package("1.0.0", bad, &files)).await;
+    assert_refused(status, &body, parts);
+    assert_eq!(lab.state(), before);
+}
+
+/// Installs `demo` with an `index.ts` and `line` in the manifest.
+async fn install_with(lab: &Lab, version: &str, line: &str) -> (StatusCode, Value) {
+    let manifest = format!("entrypoint: index.ts\n{line}\n");
+    let bytes = package(version, &manifest, &[("index.ts", "")]);
+    lab.admin("POST", INSTALL, bytes).await
+}
+
+#[tokio::test]
+async fn every_kind_that_worked_is_accepted_and_the_others_are_not() {
+    let lab = Lab::new();
+    let accepted = [
+        "serverless",
+        "fetch",
+        "routes",
+        "backend",
+        "spa",
+        "static",
+        "wasm",
+        "ssr\nadapter: hono",
+        "fullstack\nadapter: hono",
+        "FETCH",
+        "\" Fetch \"",
+        "null",
+        "~",
+        "",
+    ];
+    for (patch, kind) in accepted.iter().enumerate() {
+        let (status, body) =
+            install_with(&lab, &format!("1.0.{patch}"), &format!("kind: {kind}")).await;
+        assert_eq!(status, StatusCode::CREATED, "{kind:?}: {body}");
+    }
+    let before = lab.photo();
+    for kind in ["\"\"", "\" \"", "5", "true", "fetch2", "\"fetch\\0\""] {
+        let (status, body) = install_with(&lab, "2.0.0", &format!("kind: {kind}")).await;
+        assert_refused(status, &body, &["kind ", KINDS]);
+    }
+    for kind in ["[fetch]", "{a: fetch}"] {
+        let (status, body) = install_with(&lab, "2.0.0", &format!("kind: {kind}")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{kind}: {body}");
+        assert_eq!(body["code"], "PARSE_ERROR", "{kind}: {body}");
+    }
+    assert_eq!(lab.state(), before);
+}
+
+#[tokio::test]
+async fn a_duration_or_size_that_became_the_default_is_refused() {
+    const TEXT: [&str; 3] = ["timeout", "idleTimeout", "warmup.timeout"];
+    const ANY: [&str; 5] = [
+        "ttl",
+        "streamTimeout",
+        "shutdownGrace",
+        "cooldown",
+        "queueTimeout",
+    ];
+    let line = |field: &str, value: &str| match field {
+        "warmup.timeout" => format!("warmup:\n  path: /\n  timeout: {value}"),
+        _ => format!("{field}: {value}"),
+    };
+    let lab = Lab::new();
+    let mut patch = 0;
+    for field in TEXT.iter().chain(&ANY).chain(&["maxBodySize"]) {
+        let is_size = *field == "maxBodySize";
+        let accepted: &[&str] = if is_size {
+            &[
+                "0",
+                "4096",
+                "\"4096\"",
+                "10mb",
+                "\"10 MB\"",
+                "1b",
+                "null",
+                "",
+            ]
+        } else {
+            &[
+                "0",
+                "30",
+                "\"30\"",
+                "30s",
+                "500ms",
+                "5m",
+                "1h",
+                "\" 30s \"",
+                "null",
+                "~",
+                "",
+            ]
+        };
+        for value in accepted {
+            patch += 1;
+            let version = format!("1.0.{patch}");
+            let (status, body) = install_with(&lab, &version, &line(field, value)).await;
+            assert_eq!(status, StatusCode::CREATED, "{field}: {value:?}: {body}");
+        }
+    }
+    let before = lab.photo();
+    for field in TEXT.iter().chain(&ANY).chain(&["maxBodySize"]) {
+        let expected = if *field == "maxBodySize" {
+            "or one with b, kb, mb or gb, such as 10mb"
+        } else {
+            "or one with ms, s, m or h, such as 500ms or 30s"
+        };
+        for value in [
+            "abc",
+            "\"\"",
+            "\" \"",
+            "-1",
+            "-5s",
+            "1.5",
+            "1.5s",
+            "1d",
+            "\"30s\\n\\0\"",
+            "true",
+            "30\u{20ac}",
+            "99999999999999999999",
+            "18446744073709551615h",
+            "18446744073709551615gb",
+        ] {
+            let (status, body) = install_with(&lab, "2.0.0", &line(field, value)).await;
+            let start = format!("{field} \"");
+            assert_refused(status, &body, &[&start, "is not accepted", expected]);
+        }
+        for (value, shown) in [("[30s]", "a list"), ("{a: 30s}", "a map")] {
+            let (status, body) = install_with(&lab, "2.0.0", &line(field, value)).await;
+            if ANY.contains(field) {
+                assert_refused(status, &body, &[&format!("{field} {shown:?}"), expected]);
+            } else {
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{field}: {body}");
+                assert_eq!(body["code"], "PARSE_ERROR", "{field}: {body}");
+            }
+        }
+    }
+    // These numbers never became a default: the load itself refuses the rest.
+    for field in ["memoryMb", "rssSoftMb", "cpuSoftMs", "cpuHardMs"] {
+        for value in ["abc", "-1", "1.5", "512mb", "[1]"] {
+            let (status, body) = install_with(&lab, "2.0.0", &line(field, value)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{field}: {value}: {body}");
+            assert_eq!(body["code"], "PARSE_ERROR", "{field}: {value}: {body}");
+        }
+    }
+    assert_eq!(lab.state(), before);
+}
+
+#[tokio::test]
+async fn a_version_on_disk_with_values_that_are_ignored_loads_with_one_warn() {
+    let long = "x".repeat(1_000_000);
+    let manifest = format!(
+        "entrypoint: index.ts\nkind: fech\ntimeout: \"a\\nb\\e\"\nttl: 30\u{20ac}\nmaxBodySize: {long}\n"
+    );
+    let ok = js("ok");
+    let write = |apps: &Path| {
+        write_version(apps, "1.0.0", &manifest, &[("index.ts", &ok)]);
+        write_version(
+            apps,
+            "0.9.0",
+            "kind: fetch\ntimeout: 30s\n",
+            &[("index.ts", &ok)],
+        );
+    };
+    let assert_one_warn = |log: &str, version: &str| {
+        assert_eq!(log.matches(IGNORED_WARN).count(), 1, "{log:.3000}");
+        let line = log
+            .lines()
+            .find(|line| line.contains(IGNORED_WARN))
+            .unwrap();
+        for part in [
+            " WARN ",
+            "\"demo\"",
+            version,
+            "kind",
+            "fech",
+            "timeout",
+            "a\\nb\\u{1b}",
+        ] {
+            assert!(line.contains(part), "no {part:?} in {line:.3000}");
+        }
+        assert!(line.len() < 4_096, "{} bytes", line.len());
+        assert!(!log.contains('\u{1b}'));
+    };
+
+    // The strict load, as in a rescan.
+    let (lab, log) = logged(async { Lab::with_apps(write) }).await;
+    assert_one_warn(&log, "1.0.0");
+    assert_eq!(lab.versions().await, ["demo@0.9.0", "demo@1.0.0"]);
+    assert_eq!(lab.get("/demo/").await, (StatusCode::OK, "ok".into()));
+
+    // The load of the boot leaves nothing out.
+    let (index, log) = logged(async {
+        edger_orchestrator::load_manifests_at_boot(
+            &[],
+            None,
+            std::slice::from_ref(&lab.apps),
+            Default::default(),
+        )
+        .unwrap()
+    })
+    .await;
+    assert_one_warn(&log, "1.0.0");
+    assert_eq!(index.worker_refs().len(), 2);
+    let worker = index
+        .worker_refs()
+        .into_iter()
+        .find(|worker| worker.version == "1.0.0")
+        .unwrap();
+    assert_eq!(worker.kind, ExecutionKind::FetchHandler);
+    assert_eq!(worker.config.timeout_ms, 30_000);
+    assert_eq!(worker.config.max_body_size_bytes, None);
+
+    // A rescan tells of the version it adds, and not of the ones it has.
+    let manifest = manifest.replace("ttl", "cooldown");
+    write_version(&lab.apps, "1.1.0", &manifest, &[("index.ts", &ok)]);
+    // Called directly: the route does it on another thread.
+    let rescan = || logged(async { edger_orchestrator::rescan_workers(&index, false).unwrap() });
+    let (report, log) = rescan().await;
+    assert_eq!(report.added, ["demo@1.1.0"]);
+    assert_one_warn(&log, "1.1.0");
+    let (report, log) = rescan().await;
+    assert_eq!(report.unchanged, 3);
+    assert!(!log.contains(IGNORED_WARN), "{log:.3000}");
+}
+
+#[tokio::test]
+async fn a_js_fullstack_without_its_client_folder_is_refused() {
+    let lab = Lab::new();
+    let there = lab.apps.to_str().unwrap().to_owned();
+    let ok = js("ok");
+    let files = [
+        ("ssr.ts", ok.as_str()),
+        ("client/assets/a.js", "asset"),
+        ("plain", ""),
+    ];
+    for adapter in ["hono", "tanstack", "lume", "astro"] {
+        let app = format!("kind: fullstack\nadapter: {adapter}\nssrEntrypoint: ssr.ts\n");
+        let long = "x".repeat(1_000_000);
+        for dir in [
+            "gone",
+            "plain",
+            "client/assets/a.js",
+            "..",
+            "client/../client",
+            " ",
+            "a\nb\0",
+            &there,
+            &long,
+        ] {
+            let manifest = format!("{app}clientDir: {}\n", json!(dir));
+            let (status, body) = lab
+                .admin("POST", INSTALL, package("1.0.0", &manifest, &files))
+                .await;
+            assert_refused(status, &body, &["clientDir is not a folder of the package"]);
+            assert!(body["message"].as_str().unwrap().len() < 1_024);
+        }
+    }
+    assert!(lab.versions().await.is_empty());
+
+    const HONO: &str = "kind: fullstack\nadapter: hono\nssrEntrypoint: ssr.ts\n";
+    let accepted = [
+        format!("{HONO}clientDir: client\n"),
+        format!("{HONO}clientDir: ./client/\n"),
+        format!("{HONO}clientDir: \".\"\n"),
+        format!("{HONO}clientDir: null\n"),
+        HONO.to_owned(),
+        // Only a fullstack app reads the field.
+        "kind: fetch\nentrypoint: ssr.ts\nclientDir: gone\n".to_owned(),
+    ];
+    for (patch, manifest) in accepted.iter().enumerate() {
+        let version = format!("1.0.{patch}");
+        let (status, body) = lab
+            .admin("POST", INSTALL, package(&version, manifest, &files))
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{manifest}: {body}");
+        if patch < 2 {
+            let asset = lab.get("/demo/assets/a.js").await;
+            assert_eq!(asset, (StatusCode::OK, "asset".into()), "{manifest}");
+        }
+    }
+    // The command may create the folder.
+    let manifest = format!("{HONO}clientDir: built\nrelease: cp -r client built\n");
+    let (status, body) = lab
+        .admin("POST", INSTALL, package("2.0.0", &manifest, &files))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let asset = lab.get("/demo/assets/a.js").await;
+    assert_eq!(asset, (StatusCode::OK, "asset".into()));
+}
+
+#[tokio::test]
+async fn the_refusals_of_the_credential_come_before_the_values_and_the_folder() {
+    let lab = Lab::new();
+    let mine = lab.key(&["mine"], &["*"]).await;
+    let all = lab.key(&["*"], &["*"]).await;
+    let acme = lab.key(&["*"], &["@acme"]).await;
+    let fullstack = "kind: fullstack\nadapter: hono\nssrEntrypoint: index.ts\nclientDir: gone\n";
+    let before = lab.photo();
+    for problem in [
+        "kind: fech\nentrypoint: index.ts\n",
+        "kind: fetch\ntimeout: abc\n",
+        "kind: fetch\nttl: [1]\n",
+        fullstack,
+    ] {
+        for (key, claim, code) in [
+            (&all, "name: cpanel\n", "CORE_REQUIRES_ROOT"),
+            (&mine, "name: demo\n", "FORBIDDEN"),
+            (&acme, "name: \"@other/app\"\n", "FORBIDDEN"),
+            (&mine, "name: mine\nhosts: [new.test]\n", "HOST_NOT_ALLOWED"),
+            (
+                &all,
+                "name: demo\nrelease: \"true\"\n",
+                "RELEASE_REQUIRES_ROOT",
+            ),
+        ] {
+            let manifest = format!("version: \"1.0.0\"\n{claim}{problem}");
+            let files = [("manifest.yaml", manifest.as_str()), ("index.ts", "")];
+            let (status, body) = lab.install_as(key, zip(&files)).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{manifest}: {body}");
+            assert_eq!(body["code"], code, "{manifest}: {body}");
+        }
+        // Without a refusal of the credential the package is judged.
+        let manifest = format!("version: \"1.0.0\"\nname: mine\n{problem}");
+        let files = [("manifest.yaml", manifest.as_str()), ("index.ts", "")];
+        let (status, body) = lab.install_as(&mine, zip(&files)).await;
+        assert_refused(status, &body, &[]);
+    }
+    assert_eq!(lab.state(), before);
+}
+
+// --- EDG-140: a refusal repeats a value of the package only in part ----------
+
+/// The refusal has `code`, starts with `start` and is short.
+fn assert_short(answer: &(StatusCode, Value), code: &str, start: &str) {
+    let (status, body) = answer;
+    let message = body["message"].as_str().unwrap();
+    assert!(status.is_client_error(), "{status}: {message:.300}");
+    assert_eq!(body["code"], code, "{message:.300}");
+    assert!(message.starts_with(start), "{message:.300}");
+    let length = message.chars().count();
+    assert!(length <= 2_000, "{code}: {length} characters");
+}
+
+#[tokio::test]
+async fn an_install_repeats_no_long_value_of_the_package() {
+    let lab = Lab::new();
+    let mine = lab.key(&["mine"], &["*"]).await;
+    let acme = lab.key(&["*"], &["@acme"]).await;
+    for unit in ["a", "\u{1}", "\n", "\u{20ac}"] {
+        // A name or an adapter of blanks only counts as absent.
+        let long = format!("x{}", unit.repeat(1_000_000));
+        let app = |claim: String| {
+            let manifest = format!("version: \"1.0.0\"\nentrypoint: index.ts\n{claim}");
+            zip(&[("manifest.yaml", manifest.as_str()), ("index.ts", "")])
+        };
+        let name = |value: &str| format!("name: {}\n", json!(value));
+        for (key, claim, code, start) in [
+            (
+                mine.as_str(),
+                name(&long),
+                "FORBIDDEN",
+                "api key is not scoped to worker: ",
+            ),
+            (
+                &acme,
+                name(&format!("@{long}/app")),
+                "FORBIDDEN",
+                "principal cannot install into namespace @",
+            ),
+            (
+                "test-root",
+                format!("name: demo\nkind: fullstack\nadapter: {}\n", json!(long)),
+                "VALIDATION_ERROR",
+                "manifest.adapter: unsupported adapter \"",
+            ),
+            (
+                "test-root",
+                format!("name: demo\nvisibility: {}\n", json!(long)),
+                "PARSE_ERROR",
+                "failed to parse ",
+            ),
+            (
+                "test-root",
+                format!("name: demo\nkind: {}\n", json!(long)),
+                "DEPLOY_INVALID_PACKAGE",
+                "kind \"",
+            ),
+            (
+                "test-root",
+                format!("name: demo\ntimeout: {}\n", json!(long)),
+                "DEPLOY_INVALID_PACKAGE",
+                "timeout \"",
+            ),
+            (
+                "test-root",
+                format!("name: demo\nbase: {}\n", json!(format!("/cpanel/{long}"))),
+                "CORE_NAME_RESERVED",
+                "",
+            ),
+        ] {
+            let answer = lab.install_as(key, app(claim)).await;
+            assert_short(&answer, code, start);
+            // The value is cut before the text that follows it.
+            if code == "DEPLOY_INVALID_PACKAGE" {
+                let message = answer.1["message"].as_str().unwrap();
+                assert!(message.contains("\u{2026}\" is not accepted; declare "));
+            }
+        }
+    }
+    let host = "a".repeat(1_000_000);
+    let manifest = format!("name: mine\nversion: 1.0.0\nhosts: [{host}]\n");
+    let files = zip(&[("manifest.yaml", manifest.as_str()), ("index.ts", "")]);
+    let (status, body) = lab.install_as(&mine, files).await;
+    assert!(status.is_client_error(), "{status}");
+    assert!(body["message"].as_str().unwrap().chars().count() <= 2_000);
+
+    let entry = format!("../{}", "a".repeat(60_000));
+    let answer = lab.admin("POST", INSTALL, zip(&[(entry, "")])).await;
+    assert_short(
+        &answer,
+        "DEPLOY_PATH_DENIED",
+        "zip entry escapes package root: ../a",
+    );
+    assert!(lab.versions().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_files_upload_repeats_no_long_value_of_the_package() {
+    let lab = Lab::new();
+    let good = package("1.0.0", "kind: fetch\n", &[("index.ts", "")]);
+    let (status, body) = lab.admin("POST", INSTALL, good).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let before = lab.state().0;
+    let uri = "/api/admin/workers/demo/files?version=1.0.0";
+    let long = "a".repeat(1_000_000);
+    let manifest = |text: String| zip(&[("manifest.yaml", text)]);
+    for (bytes, code, start) in [
+        (
+            manifest(format!("name: {long}\nversion: 1.0.0\n")),
+            "MANIFEST_IDENTITY_CHANGED",
+            "",
+        ),
+        (
+            manifest(format!(
+                "name: demo\nversion: 1.0.0\nbase: /cpanel/{long}\n"
+            )),
+            "CORE_NAME_RESERVED",
+            "",
+        ),
+        (
+            zip(&[(format!("../{}", "a".repeat(60_000)), "")]),
+            "DEPLOY_PATH_DENIED",
+            "zip entry escapes package root: ../a",
+        ),
+    ] {
+        assert_short(&lab.admin("POST", uri, bytes).await, code, start);
+    }
+    assert_eq!(lab.state().0, before);
+}
+
+// The end of the output says what went wrong, so a long message keeps it.
+#[tokio::test]
+async fn a_long_output_of_a_failed_release_keeps_its_start_and_its_end() {
+    let lab = Lab::new();
+    let command =
+        "echo begin >&2; head -c 100000 /dev/zero | tr '\\0' x >&2; echo; echo end >&2; exit 3";
+    let manifest = format!("kind: fetch\nrelease: {}\n", json!(command));
+    let bytes = package("1.0.0", &manifest, &[("index.ts", "")]);
+    let (_, body) = lab.admin("POST", INSTALL, bytes).await;
+    assert_eq!(body["code"], "RELEASE_FAILED");
+    let message = body["message"].as_str().unwrap();
+    assert!(message.starts_with("release command exited with Some(3): begin\n"));
+    assert!(message.ends_with("end"), "{message:.100}");
+    assert_eq!(message.chars().count(), 2_000);
+}
+
+// --- EDG-140: what the WebIDE deploys ----------------------------------------
+
+#[tokio::test]
+async fn every_template_of_the_webide_is_accepted() {
+    let source =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../workers/core/webide/src/lib/projects.ts");
+    let source = fs::read_to_string(source).unwrap();
+    let lab = Lab::new();
+    let mut accepted = 0;
+    for part in source.split("\"manifest.yaml\":").skip(1) {
+        let text = part.split('\'').nth(1).unwrap().replace("\\n", "\n");
+        assert!(text.starts_with("name: "), "{text}");
+        let files = [
+            ("manifest.yaml", text.as_str()),
+            ("index.ts", ""),
+            ("index.html", ""),
+        ];
+        let (status, body) = lab.admin("POST", INSTALL, zip(&files)).await;
+        assert_eq!(status, StatusCode::CREATED, "{text}: {body}");
+        accepted += 1;
+    }
+    let supported = source.matches("supported: true").count();
+    assert_eq!(accepted, supported);
+    assert!(accepted >= 5, "only {accepted} templates were found");
 }

@@ -135,8 +135,9 @@ pub fn validate_worker_manifest(manifest: &WorkerManifest) -> Result<(), crate::
     if let Some(warmup) = manifest.warmup.as_ref() {
         // Same error pattern as `basePath` above: a warmup path is always
         // an absolute worker pathname (the synthetic request is a GET to
-        // that path). An unparseable `timeout` is NOT rejected here — the
-        // normalization falls back to the 10 s default.
+        // that path). An unparseable `timeout` is NOT rejected here, so that a
+        // version already on disk loads with the 10 s default; an install
+        // refuses it (`ignored_manifest_values`).
         let path = warmup.path.trim();
         if path.is_empty() || !path.starts_with('/') {
             return Err(crate::error::CoreError::validation(

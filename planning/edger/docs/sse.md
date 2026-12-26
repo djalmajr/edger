@@ -56,7 +56,7 @@ de `publish`. `HEAD` nunca assina nem publica.
 Onde vale:
 
 - `kind: fetch`, `routes`, `wasm` e `fullstack` sem WASM aceitam `sse`.
-- `kind: static-spa` (inclusive o inferido) recusa a instalação.
+- `kind: static` ou `spa` (inclusive o inferido) recusa a instalação.
 - `kind: fullstack` com `adapter: wasm` exige `wasmBackend.apiPrefix`, e toda
   rota precisa estar sob ele, por segmento inteiro (`/api` e `/api/x` estão sob
   `/api`; `/apix` não).

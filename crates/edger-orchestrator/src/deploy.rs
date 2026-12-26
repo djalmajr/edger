@@ -10,8 +10,9 @@ use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use edger_core::{
-    create_worker_ref, principal_can_access_optional_namespace, ApiKeyPrincipal, CoreError,
-    ExecutionKind, WorkerConfig, WorkerManifest, WorkerOrigin, WorkerRef, WorkerVisibility,
+    create_worker_ref, ignored_manifest_values, principal_can_access_optional_namespace,
+    ApiKeyPrincipal, CoreError, ExecutionKind, WorkerConfig, WorkerManifest, WorkerOrigin,
+    WorkerRef, WorkerVisibility,
 };
 use edger_worker::{WorkerError, WorkerPool};
 use serde::Serialize;
@@ -2358,6 +2359,19 @@ fn validate_package_manifest(
             ),
         ));
     }
+    // (EDG-140) The load ignores these values, so the app would run with the
+    // default of the field and nobody would know.
+    if let Some(ignored) = ignored_manifest_values(manifest).first() {
+        return Err(CoreError::new(
+            "DEPLOY_INVALID_PACKAGE",
+            format!(
+                "{} {:?} is not accepted; declare {}",
+                ignored.field,
+                shortened(&ignored.value),
+                ignored.expected
+            ),
+        ));
+    }
     // EDG-53: `fullstack` + `adapter: wasm` is judged ONLY by its nested
     // contract (`wasmBackend.entrypoint` + `clientDir/index.html`, both
     // present in the package) — the dispatcher executes the nested backend,
@@ -2395,25 +2409,49 @@ fn validate_package_manifest(
             "package has no entrypoint (manifest entrypoint, ssrEntrypoint or index.{html,ts,js,mjs,wasm,wat})",
         ));
     }
-    refuse_missing_main_file(manifest, worker)
-}
-
-/// (EDG-129) Refuse a package without the file the runtime opens to start the
-/// app: `config.entrypoint`, which for a JS fullstack is `ssrEntrypoint` only
-/// when there is no `entrypoint`. The path is judged as the runtime of each
-/// kind resolves it, so `./index.ts`, `src//index.ts` and a link that ends
-/// inside the package are fine.
-fn refuse_missing_main_file(
-    manifest: &WorkerManifest,
-    worker: &WorkerRef,
-) -> Result<(), CoreError> {
-    // The command runs after the files are in place and may create the file.
+    // The command runs after the files are in place and may create them.
     let has_release = worker
         .config
         .release_command
         .as_deref()
         .is_some_and(|command| !command.trim().is_empty());
-    if has_release || host_answers_every_path(worker) {
+    if has_release {
+        return Ok(());
+    }
+    refuse_missing_main_file(manifest, worker)?;
+    refuse_missing_client_dir(worker)
+}
+
+/// (EDG-140) Refuse a JS fullstack package whose `clientDir` is not a folder of
+/// it: every asset would answer an error.
+fn refuse_missing_client_dir(worker: &WorkerRef) -> Result<(), CoreError> {
+    let client_dir = worker
+        .config
+        .fullstack
+        .as_ref()
+        .and_then(|fullstack| fullstack.client_dir.as_deref());
+    match client_dir {
+        Some(dir) if !is_folder_inside(&worker.dir, dir) => Err(CoreError::new(
+            "DEPLOY_INVALID_PACKAGE",
+            format!(
+                "the path declared in clientDir is not a folder of the package: {:?}",
+                shortened(dir)
+            ),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// (EDG-129) Refuse a package without the file the runtime opens to start the
+/// app: `config.entrypoint`, which for a JS fullstack is `ssrEntrypoint` when
+/// the manifest declares no `entrypoint` (`complete_manifest`). The path is
+/// judged as the runtime of each kind resolves it, so `./index.ts`,
+/// `src//index.ts` and a link that ends inside the package are fine.
+fn refuse_missing_main_file(
+    manifest: &WorkerManifest,
+    worker: &WorkerRef,
+) -> Result<(), CoreError> {
+    if host_answers_every_path(worker) {
         return Ok(());
     }
     let Some(entry) = worker.config.entrypoint.as_deref() else {
@@ -2470,12 +2508,31 @@ const MAX_QUOTED_CHARS: usize = 160;
 
 /// `value`, or its start and an ellipsis when it is longer than
 /// `MAX_QUOTED_CHARS`. Call it before the escape of `{:?}`.
-fn shortened(value: &str) -> Cow<'_, str> {
+pub(crate) fn shortened(value: &str) -> Cow<'_, str> {
     if value.chars().nth(MAX_QUOTED_CHARS).is_none() {
         return Cow::Borrowed(value);
     }
     let start = value.chars().take(MAX_QUOTED_CHARS - 1);
     Cow::Owned(start.chain(['\u{2026}']).collect())
+}
+
+/// Longest message, in characters, of a refused install or files upload.
+const MAX_MESSAGE_CHARS: usize = 2_000;
+
+/// (EDG-140) `error` with a message of at most `MAX_MESSAGE_CHARS`: the start
+/// and the end of a longer one, with an ellipsis between them. Many messages
+/// repeat something of the package (a name, a host, a path, the text of a
+/// parser), so the two routes apply this to every refusal. The end stays
+/// because the output of a failed `release` says there what went wrong.
+pub(crate) fn with_bounded_message(mut error: CoreError) -> CoreError {
+    let length = error.message.chars().count();
+    if length > MAX_MESSAGE_CHARS {
+        let half = MAX_MESSAGE_CHARS / 2;
+        let start = error.message.chars().take(half);
+        let end = error.message.chars().skip(length - (half - 1));
+        error.message = start.chain(['\u{2026}']).chain(end).collect();
+    }
+    error
 }
 
 /// `rel` ends, links followed, in a regular file inside `root`.

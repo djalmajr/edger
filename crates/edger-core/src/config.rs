@@ -1,6 +1,8 @@
 //! Normalized worker configuration and parsers.
 
-use crate::execution::{normalize_fullstack_adapter, ExecutionKind, WASM_FULLSTACK_ADAPTER};
+use crate::execution::{
+    normalize_fullstack_adapter, ExecutionKind, ACCEPTED_KINDS, WASM_FULLSTACK_ADAPTER,
+};
 use crate::manifest::{
     DenoCacheMode, DurationValue, EgressManifest, LogPathMode, SseManifest, WorkerHealthCheckMode,
     WorkerIsolation, WorkerManifest, WorkerVisibility,
@@ -322,21 +324,14 @@ pub fn parse_duration_string_to_ms(input: &str) -> Option<u64> {
     if let Some(stripped) = input.strip_suffix("ms") {
         return stripped.parse().ok();
     }
-    let (num_part, unit) = input.split_at(input.len().saturating_sub(1));
-    let num: u64 = num_part.parse().ok()?;
-    // (EDG-36) every multiplication is checked: an overflow yields `None`
-    // (the field's default applies), never a wrap or a panic.
-    match unit {
-        "s" => num.checked_mul(1000),
-        "m" => num
-            .checked_mul(60)
-            .and_then(|minutes| minutes.checked_mul(1000)),
-        "h" => num
-            .checked_mul(60)
-            .and_then(|hours| hours.checked_mul(60))
-            .and_then(|minutes| minutes.checked_mul(1000)),
-        _ => None,
-    }
+    // By suffix and not by position: the last character may take more than one
+    // byte (EDG-140).
+    let (number, unit_ms) = [('s', 1_000), ('m', 60_000), ('h', 3_600_000)]
+        .into_iter()
+        .find_map(|(unit, unit_ms)| Some((input.strip_suffix(unit)?, unit_ms)))?;
+    // (EDG-36) checked: an overflow yields `None` (the field's default
+    // applies), never a wrap or a panic.
+    number.parse::<u64>().ok()?.checked_mul(unit_ms)
 }
 
 /// Parse size string like `10mb` to bytes (Buntime `parseSizeToBytes`). A
@@ -366,6 +361,91 @@ pub fn parse_size_to_bytes(input: &str) -> Option<u64> {
         }
     }
     None
+}
+
+/// A value a manifest declares and the normalization cannot use, so the default
+/// of the field, or the inferred kind, takes its place (EDG-140).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IgnoredValue {
+    /// Name of the field in the manifest, such as `warmup.timeout`.
+    pub field: &'static str,
+    /// What was declared, whole: shorten and escape it before showing it.
+    pub value: String,
+    /// What the field takes.
+    pub expected: String,
+}
+
+/// The `kind`, durations and sizes of `manifest` that `parse_worker_config`
+/// ignores. The ones that `validate_worker_manifest` refuses (`healthCheck`,
+/// `sse`, `egress`) and an absent or `null` field are not here. An install
+/// refuses these values; a version already on disk loads without them.
+pub fn ignored_manifest_values(manifest: &WorkerManifest) -> Vec<IgnoredValue> {
+    let mut ignored = Vec::new();
+    if let Some(kind) = manifest.kind.as_deref() {
+        if ExecutionKind::from_manifest_kind(kind).is_none() {
+            ignored.push(IgnoredValue {
+                field: "kind",
+                value: kind.to_owned(),
+                expected: format!("one of: {}", ACCEPTED_KINDS.join(", ")),
+            });
+        }
+    }
+    let warmup_timeout = manifest
+        .warmup
+        .as_ref()
+        .and_then(|warmup| warmup.timeout.as_ref());
+    for (field, value) in [
+        ("timeout", manifest.timeout.as_ref()),
+        ("idleTimeout", manifest.idle_timeout.as_ref()),
+        ("warmup.timeout", warmup_timeout),
+    ] {
+        if let Some(value) = value.filter(|value| parse_duration_string_to_ms(value).is_none()) {
+            ignored.push(ignored_duration(field, value.clone()));
+        }
+    }
+    for (field, value) in [
+        ("ttl", &manifest.ttl),
+        ("streamTimeout", &manifest.stream_timeout),
+        ("shutdownGrace", &manifest.shutdown_grace),
+        ("cooldown", &manifest.cooldown),
+        ("queueTimeout", &manifest.queue_timeout),
+    ] {
+        let Some(value) = value.as_ref() else {
+            continue;
+        };
+        if matches!(value, DurationValue::Null) || parse_duration_to_ms(value).is_some() {
+            continue;
+        }
+        let declared = match value {
+            DurationValue::Number(number) => number.to_string(),
+            DurationValue::String(text) => text.clone(),
+            DurationValue::Bool(flag) => flag.to_string(),
+            DurationValue::Null => continue,
+            DurationValue::Sequence(_) => "a list".into(),
+            DurationValue::Mapping(_) => "a map".into(),
+        };
+        ignored.push(ignored_duration(field, declared));
+    }
+    if let Some(size) = manifest.max_body_size.as_ref() {
+        if parse_size_to_bytes(size).is_none() {
+            ignored.push(IgnoredValue {
+                field: "maxBodySize",
+                value: size.clone(),
+                expected: "a whole number of bytes, or one with b, kb, mb or gb, such as 10mb"
+                    .into(),
+            });
+        }
+    }
+    ignored
+}
+
+fn ignored_duration(field: &'static str, value: String) -> IgnoredValue {
+    IgnoredValue {
+        field,
+        value,
+        expected: "a whole number of seconds, or one with ms, s, m or h, such as 500ms or 30s"
+            .into(),
+    }
 }
 
 /// Infer execution kind from manifest fields (Buntime getEntrypoint + wrapper rules).
@@ -845,6 +925,47 @@ pub fn parse_worker_config(manifest: &WorkerManifest) -> WorkerConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // (EDG-140) The list that a refusal shows is the list that is accepted.
+    #[test]
+    fn every_accepted_kind_is_known_and_declares_nothing_ignored() {
+        for kind in ACCEPTED_KINDS {
+            assert!(ExecutionKind::from_manifest_kind(kind).is_some(), "{kind}");
+            let manifest = WorkerManifest {
+                kind: Some(kind.into()),
+                ..Default::default()
+            };
+            assert_eq!(ignored_manifest_values(&manifest), [], "{kind}");
+        }
+        assert_eq!(ignored_manifest_values(&WorkerManifest::default()), []);
+    }
+
+    #[test]
+    fn a_duration_or_size_that_ends_in_a_wide_character_is_not_accepted() {
+        for text in [
+            "30\u{e9}",
+            "30\u{20ac}",
+            "\u{20ac}",
+            "30s\u{1f600}",
+            "30\u{ff53}",
+        ] {
+            assert_eq!(parse_duration_string_to_ms(text), None, "{text}");
+            assert_eq!(parse_size_to_bytes(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_null_duration_is_absent_and_a_whole_value_is_reported() {
+        let long = "x".repeat(1_000);
+        let manifest = WorkerManifest {
+            ttl: Some(DurationValue::Null),
+            cooldown: Some(DurationValue::String(long.clone())),
+            ..Default::default()
+        };
+        let ignored = ignored_manifest_values(&manifest);
+        assert_eq!(ignored.len(), 1, "{ignored:?}");
+        assert_eq!((ignored[0].field, &ignored[0].value), ("cooldown", &long));
+    }
 
     /// (EDG-36) a duration string whose millisecond value overflows `u64`
     /// is invalid (`None`) — not a panic (debug) nor a wrapped value

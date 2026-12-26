@@ -6,6 +6,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 
+use edger_core::config::fullstack_config_from_manifest;
 use edger_core::{AdminWorkerInfo, CoreError, WorkerManifest, WorkerOrigin, WorkerVisibility};
 use serde::{Deserialize, Serialize};
 
@@ -1622,7 +1623,12 @@ fn complete_manifest(
 ) -> Result<WorkerManifest, CoreError> {
     let package = read_package_json(worker_dir)?;
     complete_identity(worker_dir, &mut manifest, package.as_ref(), name_fallback);
-    if manifest.entrypoint.is_none() {
+    // (EDG-140) A JS fullstack app that declares only `ssrEntrypoint` starts with
+    // it: nothing is inferred, so `config.entrypoint` is that file for the
+    // process and for the check of an install (`refuse_missing_main_file`).
+    let starts_with_ssr = fullstack_config_from_manifest(&manifest)
+        .is_some_and(|fullstack| fullstack.ssr_entrypoint.is_some());
+    if manifest.entrypoint.is_none() && !starts_with_ssr {
         manifest.entrypoint = package
             .and_then(|package| package.module.or(package.main))
             .or_else(|| infer_entrypoint(worker_dir));

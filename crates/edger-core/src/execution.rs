@@ -32,6 +32,20 @@ pub const SUPPORTED_FULLSTACK_ADAPTERS: [&str; 10] = [
     "tanstack",
 ];
 
+/// Every value of `kind` that `ExecutionKind::from_manifest_kind` takes.
+pub const ACCEPTED_KINDS: [&str; 10] = [
+    "serverless",
+    "fetch",
+    "routes",
+    "backend",
+    "spa",
+    "static",
+    "static-spa",
+    "wasm",
+    "ssr",
+    "fullstack",
+];
+
 /// Fullstack adapter whose backend is a WASM module instead of a JS process
 /// (EDG-53). Additional to `SUPPORTED_FULLSTACK_ADAPTERS`, which keeps the
 /// ten JS/TS adapters unchanged.
@@ -75,7 +89,7 @@ impl ExecutionKind {
         match kind.trim().to_ascii_lowercase().as_str() {
             "serverless" | "fetch" => Some(Self::FetchHandler),
             "routes" | "backend" => Some(Self::RoutesTable),
-            "spa" | "static" => Some(Self::StaticSpa { inject_base: true }),
+            "spa" | "static" | "static-spa" => Some(Self::StaticSpa { inject_base: true }),
             "wasm" => Some(Self::WasmModule { entry: None }),
             "ssr" | "fullstack" => {
                 let adapter = adapter.and_then(normalize_fullstack_adapter).unwrap_or("");

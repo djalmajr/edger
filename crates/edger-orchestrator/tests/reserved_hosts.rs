@@ -1178,7 +1178,7 @@ fn the_binary_reads_the_variable_and_warns_once_per_version() {
         fs::write(
             app.join("manifest.yaml"),
             format!(
-                "name: site\nversion: \"{version}\"\nentrypoint: index.html\nkind: static-spa\nbase: /cpanel/\nhosts: [console.example, free.example]\n"
+                "name: site\nversion: \"{version}\"\nentrypoint: index.html\nkind: static\nbase: /cpanel/\nhosts: [console.example, free.example]\n"
             ),
         )
         .unwrap();

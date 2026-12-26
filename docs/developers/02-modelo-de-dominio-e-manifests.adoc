@@ -30,17 +30,32 @@ entrypoints convencionais na ordem `index.html`, `index.ts`, `index.js`,
 
 | `entrypoint`
 | Arquivo executável, como `index.html`, `index.ts`, `index.js`, `index.wasm`
-  ou `index.wat`.
+  ou `index.wat`. Sem ele no manifesto, vale o `module`/`main` do
+  `package.json` e depois `index.*`; no fullstack JS com `ssrEntrypoint` nada é
+  inferido.
+
+| `ssrEntrypoint`
+| Arquivo que o processo de um app `fullstack` JS abre, mesmo com um `index.*` na
+  raiz ou `main`/`module` no `package.json`. Um `entrypoint` escrito no manifesto
+  vale mais.
+
+| `clientDir`
+| Pasta dos assets de um app `fullstack`, dentro da versão.
 
 | `kind`
 | Hint explícito: `serverless`, `fetch`, `routes`, `backend`, `spa`, `static`,
-  `wasm`, `ssr` ou `fullstack`.
+  `wasm`, `ssr` ou `fullstack`. Sem ele, o kind vem da extensão do `entrypoint`.
 
-| `ttl`, `timeout`, `idleTimeout`, `maxRequests`
-| Configurações de lifecycle e timeout normalizadas para milissegundos.
+| `timeout`, `idleTimeout`, `warmup.timeout`, `ttl`, `streamTimeout`, `shutdownGrace`, `cooldown`, `queueTimeout`
+| Durações normalizadas para milissegundos: número inteiro de segundos (`30`) ou
+  inteiro com `ms`, `s`, `m` ou `h` (`500ms`, `30s`).
+
+| `maxRequests`
+| Requests que um processo atende antes de ser trocado; `0` não limita.
 
 | `maxBodySize`
-| Limite de body parseado de valores como `10mb`.
+| Limite de body: número inteiro de bytes ou inteiro com `b`, `kb`, `mb` ou `gb`
+  (`10mb`).
 
 | `publicRoutes`
 | Bypass de auth/hooks para rotas públicas do worker.
@@ -71,6 +86,14 @@ entrypoints convencionais na ordem `index.html`, `index.ts`, `index.js`,
 | Habilita injeção de `<base href>` para SPA/shell. StaticSpa production ainda
   está pendente.
 |===
+
+A instalação (HTTP, MCP, `force` e `staged`) recusa, com `400`
+`DEPLOY_INVALID_PACKAGE` e antes de gravar, um `kind` que não está na lista, uma
+duração ou um tamanho que não segue os formatos acima e, no fullstack JS, um
+`clientDir` que não é uma pasta do pacote. Os arquivos de um pacote com `release`
+não são conferidos, porque o comando pode criá-los; os valores são. Uma versão que
+já está no disco carrega com o padrão do campo e um `warn` no log a cada carga. O
+envio de arquivos (`files`) não faz essas conferências.
 
 ==== WorkerConfig normalizado
 
