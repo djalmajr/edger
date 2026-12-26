@@ -352,6 +352,9 @@ Todo manifesto na raiz de uma versão segue uma regra só, `refuse_manifest_clai
 | não declara host registrado por outro app
 | `409` `COLLISION`
 
+| não declara a `base` de outro app (qualquer versão instalada dele conta)
+| `409` `COLLISION`
+
 | não declara host novo que a credencial não pode dar
 | `403` `HOST_NOT_ALLOWED`
 

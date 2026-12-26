@@ -17,12 +17,15 @@ use edger_worker::{WorkerError, WorkerPool};
 use serde::Serialize;
 use tokio::sync::watch;
 
-use crate::manifest_index_stub::{is_core_app, require_core_root, ManifestIndex, ManifestOwner};
+use crate::manifest_index_stub::{
+    is_core_app, is_routable_version, require_core_root, ManifestEntry, ManifestIndex,
+    ManifestOwner,
+};
 use crate::manifest_loader::{
     clear_persisted_default_version, load_worker_manifest_with_name_fallback,
     read_persisted_routing_policies, refuse_outside_links, refuse_package_claims, release_on_disk,
     reload_persisted_default_versions_except, reload_routing_policies_for_rescan,
-    scan_worker_manifests,
+    scan_worker_manifests, settle_claims,
 };
 use crate::observability::{
     OperationalEventInput, OperationalEventLevel, OperationalEventSource, OperationalStore,
@@ -562,7 +565,7 @@ pub struct InstallTransaction {
 struct ReplacementBackup {
     path: PathBuf,
     manifest: WorkerManifest,
-    origin: WorkerOrigin,
+    entry: Box<ManifestEntry>,
 }
 
 impl InstallTransaction {
@@ -850,9 +853,8 @@ pub fn install_worker_from_zip(
             ));
         }
         refuse_package_claims(index, &owner, &package_dir, &target, None)?;
-        let mut previous_manifest =
+        let previous_manifest =
             load_worker_manifest_with_name_fallback(&target, Some(&worker.name))?;
-        previous_manifest.enabled = Some(existing.config.enabled);
         let backup = replacement_backup_path(&target)?;
         fs::rename(&target, &backup)
             .map_err(|err| deploy_io(format!("failed to stage current deployment: {err}")))?;
@@ -880,16 +882,19 @@ pub fn install_worker_from_zip(
             return Err(error);
         }
         manifest.enabled = Some(false);
-        if let Err(error) = index.replace_with_origin(target.clone(), manifest.clone(), info.origin)
-        {
-            let _ = fs::remove_dir_all(&target);
-            let _ = fs::rename(&backup, &target);
-            return Err(error);
-        }
+        let previous_entry =
+            match index.replace_installed(target.clone(), manifest.clone(), info.origin) {
+                Ok(entry) => entry,
+                Err(error) => {
+                    let _ = fs::remove_dir_all(&target);
+                    let _ = fs::rename(&backup, &target);
+                    return Err(error);
+                }
+            };
         replacement = Some(ReplacementBackup {
             path: backup,
             manifest: previous_manifest,
-            origin: info.origin,
+            entry: Box::new(previous_entry),
         });
         target
     } else {
@@ -916,8 +921,7 @@ pub fn install_worker_from_zip(
             hook(index);
         }
         let mut mutable_index = index.clone();
-        if let Err(error) =
-            mutable_index.insert_with_origin(target.clone(), manifest.clone(), origin)
+        if let Err(error) = mutable_index.insert_installed(target.clone(), manifest.clone(), origin)
         {
             let _ = fs::remove_dir_all(&target);
             return Err(error);
@@ -949,8 +953,20 @@ pub fn install_worker_from_zip(
     })
 }
 
-pub fn commit_install(transaction: InstallTransaction) -> Result<InstalledWorker, CoreError> {
+pub fn commit_install(
+    index: &ManifestIndex,
+    transaction: InstallTransaction,
+) -> Result<InstalledWorker, CoreError> {
     if let Some(replacement) = &transaction.replacement {
+        // From here on the replaced version does not come back: what only it
+        // declared is free, even if its files cannot be removed.
+        let installed = &transaction.installed;
+        settle_claims(
+            index,
+            &installed.name,
+            &installed.version,
+            Path::new(&installed.source),
+        );
         fs::remove_dir_all(&replacement.path).map_err(|error| {
             deploy_io(format!(
                 "failed to remove replacement backup {}: {error}",
@@ -996,11 +1012,7 @@ pub fn rollback_install(
             target.display()
         )));
     }
-    if let Err(error) = index.replace_with_origin(
-        target.clone(),
-        replacement.manifest.clone(),
-        replacement.origin,
-    ) {
+    if let Err(error) = index.restore_replaced(&replacement.entry, &replacement.manifest) {
         let _ = fs::rename(&target, &replacement.path);
         let _ = fs::rename(&rejected, &target);
         return Err(error);
@@ -2335,6 +2347,17 @@ fn validate_package_manifest(
             "package name could not be inferred; include a name in manifest.yaml or package.json, wrap the files in a named folder, or send x-edger-package-name",
         ));
     }
+    // The rule of the routes: a version they cannot compare would leave the
+    // whole app without its address.
+    if !is_routable_version(&worker.version) {
+        return Err(CoreError::new(
+            "DEPLOY_INVALID_PACKAGE",
+            format!(
+                "version {:?} is not accepted; declare a full semantic version with three numbers without leading zeros, such as 1.0.0 or 1.0.0-rc.1, or latest",
+                shortened(&worker.version)
+            ),
+        ));
+    }
     // EDG-53: `fullstack` + `adapter: wasm` is judged ONLY by its nested
     // contract (`wasmBackend.entrypoint` + `clientDir/index.html`, both
     // present in the package) — the dispatcher executes the nested backend,
@@ -3146,11 +3169,11 @@ mod host_race_tests {
     use super::*;
     use edger_core::root_principal;
 
-    fn package(name: &str) -> Vec<u8> {
+    fn package(name: &str, claim: &str) -> Vec<u8> {
         let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
         let options = zip::write::SimpleFileOptions::default();
         let manifest = format!(
-            "name: {name}\nversion: \"1.0.0\"\nentrypoint: index.ts\nkind: fetch\nhosts: [\"livre.test\"]\n"
+            "name: {name}\nversion: \"1.0.0\"\nentrypoint: index.ts\nkind: fetch\n{claim}\n"
         );
         for (file, contents) in [("manifest.yaml", manifest.as_str()), ("index.ts", "")] {
             writer.start_file(file, options).unwrap();
@@ -3164,7 +3187,8 @@ mod host_race_tests {
         key.is_root = false;
         key.workers = vec![name.to_string()];
         key.hosts = Some(vec!["livre.test".to_string()]);
-        install_worker_from_zip(index, &key, &package(name), None, false, false, None)
+        let package = package(name, "hosts: [\"livre.test\"]");
+        install_worker_from_zip(index, &key, &package, None, false, false, None)
     }
 
     /// Both keys may claim the free host and both installs pass the check;
@@ -3183,11 +3207,61 @@ mod host_race_tests {
         assert_eq!(error.code, "COLLISION");
         assert_eq!(index.host_owner("livre.test").as_deref(), Some("segundo"));
         assert_eq!(index.worker_refs().len(), 1);
-        let left: Vec<_> = fs::read_dir(root.path())
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-            .collect();
+        let left = left_in(root.path());
         assert_eq!(left.len(), 1, "{left:?}");
         assert!(left[0].starts_with("segundo"), "{left:?}");
+    }
+
+    fn install_based(index: &ManifestIndex, name: &str) -> Result<InstallTransaction, CoreError> {
+        let package = package(name, "base: /shop");
+        install_worker_from_zip(index, &root_principal(), &package, None, false, false, None)
+    }
+
+    fn left_in(root: &Path) -> Vec<String> {
+        fs::read_dir(root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect()
+    }
+
+    /// (EDG-101) The same for one `base`.
+    #[test]
+    fn two_installs_that_pass_the_check_for_one_base_leave_a_single_owner() {
+        let _plane = TEST_MUTATION_PLANE_LOCK.blocking_lock();
+        let root = tempfile::tempdir().unwrap();
+        let index =
+            crate::manifest_loader::load_manifests_from_dirs(&[root.path().to_path_buf()]).unwrap();
+        index.set_install_before_insert_for_test(Box::new(|index| {
+            install_based(index, "segundo").unwrap();
+        }));
+
+        let error = install_based(&index, "primeiro").unwrap_err();
+        assert_eq!(error.code, "COLLISION");
+        assert_eq!(index.worker_refs().len(), 1);
+        let left = left_in(root.path());
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert!(left[0].starts_with("segundo"), "{left:?}");
+    }
+
+    /// (EDG-116) A files upload that registers the host between the check and
+    /// the insertion of an install keeps it.
+    #[test]
+    fn an_upload_during_an_install_keeps_the_host_it_registered() {
+        let _plane = TEST_MUTATION_PLANE_LOCK.blocking_lock();
+        let root = tempfile::tempdir().unwrap();
+        let index =
+            crate::manifest_loader::load_manifests_from_dirs(&[root.path().to_path_buf()]).unwrap();
+        install_based(&index, "segundo").unwrap();
+        index.set_install_before_insert_for_test(Box::new(|index| {
+            let uploaded = WorkerManifest {
+                hosts: vec!["livre.test".into()],
+                ..Default::default()
+            };
+            index
+                .reserve_disk_claims("segundo", "1.0.0", &[uploaded])
+                .unwrap();
+        }));
+        assert_eq!(install(&index, "primeiro").unwrap_err().code, "COLLISION");
+        assert_eq!(left_in(root.path()).len(), 1);
     }
 }

@@ -73,6 +73,77 @@ pub struct ManifestEntry {
     /// pertence ao nome do worker; a versão que responde precisa listá-lo.
     /// Nunca contém um host reservado pelo operador (EDG-103).
     pub hosts: Vec<String>,
+    /// (EDG-116) What the manifest now on disk declares. It counts for the
+    /// ownership only; the version is served as it was loaded.
+    pub(crate) on_disk: DiskClaims,
+}
+
+/// (EDG-116) The hosts and the `base` declared by the root manifest of a
+/// version on disk, which a files upload or delete can change after the load.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DiskClaims {
+    hosts: Vec<String>,
+    bases: Vec<String>,
+}
+
+impl DiskClaims {
+    /// An alias that does not normalize is left for the index validation, and
+    /// a reserved host or `base` is never owned.
+    fn declared(
+        state: &ManifestIndexState,
+        manifest: &WorkerManifest,
+        origin: WorkerOrigin,
+    ) -> Self {
+        let aliases = manifest
+            .hosts
+            .iter()
+            .filter_map(|host| normalize_host_alias(host).ok().flatten())
+            .collect();
+        Self {
+            hosts: state.reserved_hosts.split(aliases).0,
+            bases: claimable_base(manifest, origin).0.into_iter().collect(),
+        }
+    }
+
+    /// Add everything `entry` declares, as loaded and on disk.
+    fn keep_all_of(&mut self, entry: &ManifestEntry) {
+        self.hosts
+            .extend(entry.hosts.iter().chain(&entry.on_disk.hosts).cloned());
+        self.bases.extend(
+            entry
+                .plugin_base
+                .iter()
+                .chain(&entry.on_disk.bases)
+                .cloned(),
+        );
+    }
+}
+
+impl ManifestEntry {
+    fn declares_host(&self, host: &str) -> bool {
+        self.hosts
+            .iter()
+            .chain(&self.on_disk.hosts)
+            .any(|declared| declared == host)
+    }
+
+    fn declares_base(&self, base: &str) -> bool {
+        self.plugin_base
+            .iter()
+            .chain(&self.on_disk.bases)
+            .any(|declared| base_owner_key(declared) == base_owner_key(base))
+    }
+}
+
+/// (EDG-101) Whether an index insertion may give an app a `base` that another
+/// app declares.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BaseClaim {
+    /// An install: refused with `COLLISION`.
+    New,
+    /// What is already on disk (boot, rescan, undone delete): kept, with a `warn`,
+    /// so that no app goes down because of it.
+    Loaded,
 }
 
 /// One flag assignment of an enable/disable operation: the version, the
@@ -303,9 +374,9 @@ struct ManifestIndexState {
     // host normalizado -> nome do worker dono do domínio; a versão que
     // responde é a que o nome serve no momento e precisa declarar o host.
     host_routes: HashMap<String, String>,
+    /// Every declared `base` except `/`, of every version. Which version
+    /// answers is decided per request (`served_base`).
     plugins: Vec<PluginRef>,
-    homepage: Option<WorkerRef>,
-    shell: Option<WorkerRef>,
     core_bundled_roots: Vec<PathBuf>,
     core_overlay_root: Option<PathBuf>,
     user_roots: Vec<PathBuf>,
@@ -386,19 +457,18 @@ impl ManifestIndex {
         if let Ok(Some(enabled)) = crate::deploy::read_enabled_override(dir) {
             entry.worker.config.enabled = enabled;
         }
-        if from.homepage.as_ref().is_some_and(|home| home.dir == dir) {
-            state.homepage = from.homepage.clone();
-            state.shell = from.shell.clone();
-        }
+        let on_disk = std::mem::take(&mut entry.on_disk.hosts);
+        entry.on_disk.hosts = on_disk
+            .into_iter()
+            .filter(|host| !other_app_declares(&state, &name, |entry| entry.declares_host(host)))
+            .collect();
         state.plugins.extend(
             from.plugins
                 .iter()
                 .filter(|plugin| plugin.dir == dir)
                 .cloned(),
         );
-        state
-            .plugins
-            .sort_by_key(|plugin| std::cmp::Reverse(plugin.base.len()));
+        sort_plugins(&mut state.plugins);
         state.entries.entry(name.clone()).or_default().push(entry);
         rebuild_host_routes(&mut state, &name);
         true
@@ -460,7 +530,59 @@ impl ManifestIndex {
         }
         owner.refuse_other_identity(identity)?;
         self.refuse_reserved_claims(manifest, owner.origin)?;
-        self.refuse_hosts(owner, manifest)
+        self.refuse_hosts(owner, manifest)?;
+        let state = self.inner.read().map_err(|_| lock_err())?;
+        let (base, _) = claimable_base(manifest, owner.origin);
+        refuse_taken_base(&state, owner.name, base.as_deref())
+    }
+
+    /// (EDG-116) Make the app the owner of what `manifests` declare, before they
+    /// are written to the version directory. The check and the registration are
+    /// one step, and the current claims of the version stay. The routes do not
+    /// change. `settle_disk_claims` must follow, whatever the write answers.
+    pub(crate) fn reserve_disk_claims(
+        &self,
+        name: &str,
+        version: &str,
+        manifests: &[WorkerManifest],
+    ) -> Result<(), CoreError> {
+        let mut state = self.inner.write().map_err(|_| lock_err())?;
+        let Some(origin) = version_entry(&mut state, name, version).map(|entry| entry.origin)
+        else {
+            return Err(CoreError::new(
+                "NOT_FOUND",
+                format!("worker {name}@{version} not found"),
+            ));
+        };
+        let mut reserved = DiskClaims::default();
+        for manifest in manifests {
+            let declared = DiskClaims::declared(&state, manifest, origin);
+            refuse_taken_hosts(&state, name, &declared.hosts)?;
+            refuse_taken_base(&state, name, declared.bases.first().map(String::as_str))?;
+            reserved.hosts.extend(declared.hosts);
+            reserved.bases.extend(declared.bases);
+        }
+        if let Some(entry) = version_entry(&mut state, name, version) {
+            entry.on_disk.hosts.extend(reserved.hosts);
+            entry.on_disk.bases.extend(reserved.bases);
+        }
+        Ok(())
+    }
+
+    /// (EDG-116) The claims of the version are the ones of `manifest`, the one
+    /// now in effect on disk, next to the ones it was loaded with.
+    pub(crate) fn settle_disk_claims(&self, name: &str, version: &str, manifest: &WorkerManifest) {
+        let Ok(mut state) = self.inner.write() else {
+            return;
+        };
+        let Some(origin) = version_entry(&mut state, name, version).map(|entry| entry.origin)
+        else {
+            return;
+        };
+        let declared = DiskClaims::declared(&state, manifest, origin);
+        if let Some(entry) = version_entry(&mut state, name, version) {
+            entry.on_disk = declared;
+        }
     }
 
     /// Refuse a manifest that declares a host registered by another app
@@ -482,9 +604,9 @@ impl ManifestIndex {
         refuse_taken_hosts(&state, owner.name, &hosts)?;
         let owned = |host: &String| {
             state
-                .host_routes
-                .get(host)
-                .is_some_and(|name| name == owner.name)
+                .entries
+                .get(owner.name)
+                .is_some_and(|bucket| bucket.iter().any(|entry| entry.declares_host(host)))
         };
         // The code is repeated in the message because an MCP tool failure
         // carries only the status and the message.
@@ -504,7 +626,12 @@ impl ManifestIndex {
     }
 
     pub fn with_homepage(self, worker: WorkerRef) -> Self {
-        self.inner.write().expect("manifest index lock").homepage = Some(worker);
+        {
+            let mut state = self.inner.write().expect("manifest index lock");
+            if let Some(entry) = version_entry(&mut state, &worker.name, &worker.version) {
+                entry.plugin_base = Some("/".into());
+            }
+        }
         self
     }
 
@@ -512,11 +639,32 @@ impl ManifestIndex {
         self.insert_with_origin(dir, manifest, WorkerOrigin::User)
     }
 
+    /// Add a version that is already on disk.
     pub fn insert_with_origin(
         &mut self,
         dir: PathBuf,
         manifest: WorkerManifest,
         origin: WorkerOrigin,
+    ) -> Result<(), CoreError> {
+        self.insert_entry(dir, manifest, origin, BaseClaim::Loaded)
+    }
+
+    /// Add a version being installed: a `base` of another app is a `COLLISION`.
+    pub(crate) fn insert_installed(
+        &mut self,
+        dir: PathBuf,
+        manifest: WorkerManifest,
+        origin: WorkerOrigin,
+    ) -> Result<(), CoreError> {
+        self.insert_entry(dir, manifest, origin, BaseClaim::New)
+    }
+
+    fn insert_entry(
+        &mut self,
+        dir: PathBuf,
+        manifest: WorkerManifest,
+        origin: WorkerOrigin,
+        claim: BaseClaim,
     ) -> Result<(), CoreError> {
         let mut worker = create_worker_ref(dir, manifest.clone())?;
         let staged = crate::deploy::worker_is_staged(&worker.dir)?;
@@ -547,22 +695,8 @@ impl ManifestIndex {
         refuse_taken_hosts(&state, &worker.name, &host_aliases)?;
 
         let (plugin_base, reserved_base) = claimable_base(&manifest, origin);
-        if plugin_base.as_deref() == Some("/") {
-            if !staged {
-                state.homepage = Some(worker.clone());
-                state.shell = Some(worker.clone());
-            }
-        } else if let Some(base) = plugin_base.clone() {
-            state.plugins.push(PluginRef {
-                name: worker.name.clone(),
-                base,
-                dir: worker.dir.clone(),
-                manifest: manifest.clone(),
-            });
-            state
-                .plugins
-                .sort_by_key(|a| std::cmp::Reverse(a.base.len()));
-        }
+        let shared_base = admit_base(&state, &worker.name, plugin_base.as_deref(), claim)?;
+        let on_disk = DiskClaims::declared(&state, &manifest, origin);
         // cPanel: o boot carrega o bundled antes do overlay (D8 item 3), então
         // uma versão habilitada e não staged mais ANTIGA não pode desabilitar a
         // versão habilitada e não staged mais NOVA: entra desabilitada e as
@@ -582,20 +716,31 @@ impl ManifestIndex {
         }
 
         let version = worker.version.clone();
-        state
-            .entries
-            .entry(key.clone())
-            .or_default()
-            .push(ManifestEntry {
-                plugin_base,
-                origin,
-                worker,
-                staged,
-                hosts: host_aliases,
-            });
+        let unroutable = worker.config.enabled
+            && !staged
+            && worker.config.visibility == WorkerVisibility::Public
+            && !is_routable_version(&version);
+        let entry = ManifestEntry {
+            plugin_base,
+            origin,
+            worker,
+            staged,
+            hosts: host_aliases,
+            on_disk,
+        };
+        register_plugin(&mut state, &entry, &manifest);
+        state.entries.entry(key.clone()).or_default().push(entry);
         rebuild_host_routes(&mut state, &key);
         drop(state);
         warn_reserved_claims(&key, &version, reserved_base.as_deref(), &reserved_hosts);
+        warn_shared_base(&key, &version, shared_base.as_deref());
+        if unroutable {
+            tracing::warn!(
+                worker = ?key,
+                version = ?version,
+                "this version is not a full semantic version nor `latest`: while it is enabled, the app answers neither `/<name>/` nor its base; install the app again with a full version, such as 1.0.0, and disable or delete this one"
+            );
+        }
         Ok(())
     }
 
@@ -615,9 +760,12 @@ impl ManifestIndex {
             .is_some_and(|entries| has_newer_enabled_non_staged_version(entries, version))
     }
 
-    /// Atomically replace the indexed manifest for one existing version while
-    /// preserving its explicit default-version pointer.
-    pub fn replace_with_origin(
+    /// Atomically replace the indexed manifest for one existing version by the
+    /// one being installed over it, preserving its explicit default-version
+    /// pointer. A `base` of another app is a `COLLISION`. The app goes on owning
+    /// what the previous version declared until `settle_disk_claims` (commit) or
+    /// `restore_replaced` (rollback) with the entry returned here.
+    pub(crate) fn replace_installed(
         &self,
         dir: PathBuf,
         manifest: WorkerManifest,
@@ -625,9 +773,8 @@ impl ManifestIndex {
     ) -> Result<ManifestEntry, CoreError> {
         let mut worker = create_worker_ref(dir, manifest.clone())?;
         let staged = crate::deploy::worker_is_staged(&worker.dir)?;
-        // EDG-21: a persisted operator toggle wins over the manifest value
-        // (a force reinstall lands a fresh dir without the marker; a delete
-        // rollback restores the old dir WITH it).
+        // EDG-21: a persisted operator toggle wins over the manifest value (a
+        // force reinstall lands a fresh dir without the marker).
         if let Some(enabled) = crate::deploy::read_enabled_override(&worker.dir)? {
             worker.config.enabled = enabled;
         }
@@ -671,20 +818,24 @@ impl ManifestIndex {
             ));
         }
         refuse_taken_hosts(&state, &worker.name, &host_aliases)?;
+        refuse_taken_base(&state, &worker.name, plugin_base.as_deref())?;
 
-        unregister_entry_routes(&mut state, &previous);
+        let mut on_disk = DiskClaims::declared(&state, &manifest, origin);
+        on_disk.keep_all_of(&previous);
+        unregister_plugins(&mut state, &key, &previous.worker.dir);
         let replacement = ManifestEntry {
             worker,
             plugin_base,
             origin,
             staged,
             hosts: host_aliases,
+            on_disk,
         };
         state
             .entries
             .get_mut(&key)
             .expect("replacement bucket exists")[position] = replacement.clone();
-        register_entry_routes(&mut state, &replacement, &manifest);
+        register_plugin(&mut state, &replacement, &manifest);
         rebuild_host_routes(&mut state, &key);
         drop(state);
         warn_reserved_claims(
@@ -694,6 +845,30 @@ impl ManifestIndex {
             &reserved_hosts,
         );
         Ok(previous)
+    }
+
+    /// Undo `replace_installed`: the entry it returned goes back as it was, with
+    /// `manifest`, the one of its directory. Nothing is checked again, because
+    /// the app never stopped owning what the entry declares.
+    pub(crate) fn restore_replaced(
+        &self,
+        previous: &ManifestEntry,
+        manifest: &WorkerManifest,
+    ) -> Result<(), CoreError> {
+        let name = &previous.worker.name;
+        let mut state = self.inner.write().map_err(|_| lock_err())?;
+        unregister_plugins(&mut state, name, &previous.worker.dir);
+        let bucket = state.entries.entry(name.clone()).or_default();
+        match bucket
+            .iter_mut()
+            .find(|entry| entry.worker.version == previous.worker.version)
+        {
+            Some(entry) => *entry = previous.clone(),
+            None => bucket.push(previous.clone()),
+        }
+        register_plugin(&mut state, previous, manifest);
+        rebuild_host_routes(&mut state, name);
+        Ok(())
     }
 
     pub fn resolve_worker(
@@ -827,19 +1002,12 @@ impl ManifestIndex {
         }
     }
 
+    /// The version that answers the `base` of `plugin` right now. A default
+    /// change since `plugin_for_path` counts (EDG-101).
     pub fn resolve_plugin_worker(&self, plugin: &PluginRef) -> Result<WorkerRef, CoreError> {
         let state = self.inner.read().map_err(|_| lock_err())?;
         state
-            .entries
-            .get(&plugin.name)
-            .and_then(|entries| {
-                entries.iter().find(|entry| {
-                    entry.worker.config.enabled
-                        && !entry.staged
-                        && entry.worker.dir == plugin.dir
-                        && entry.plugin_base.as_deref() == Some(plugin.base.as_str())
-                })
-            })
+            .served_base(&plugin.name, &plugin.base)
             .map(|entry| entry.worker.clone())
             .ok_or_else(|| {
                 CoreError::new("NOT_FOUND", format!("worker not found: {}", plugin.name))
@@ -863,10 +1031,13 @@ impl ManifestIndex {
     ) -> Option<(PluginRef, String)> {
         let state = self.inner.read().ok()?;
         for plugin in &state.plugins {
-            if excluded_bases.contains(&plugin.base) || !state.plugin_is_enabled(plugin) {
+            if excluded_bases.contains(&plugin.base) {
                 continue;
             }
-            if path == plugin.base || path.starts_with(&format!("{}/", plugin.base)) {
+            let covered = path
+                .strip_prefix(plugin.base.as_str())
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
+            if covered && state.serves_plugin(plugin) {
                 // EDG-103: a base of slashes only (`//`) names no core app but
                 // still prefixes `///cpanel/`, which the parser gives to one.
                 if !CORE_APP_NAMES.contains(&plugin.name.as_str())
@@ -909,13 +1080,11 @@ impl ManifestIndex {
     }
 
     pub fn homepage(&self) -> Option<WorkerRef> {
-        let state = self.inner.read().ok()?;
-        state.root_worker(state.homepage.as_ref()?)
+        self.inner.read().ok()?.root_worker()
     }
 
     pub fn shell(&self) -> Option<WorkerRef> {
-        let state = self.inner.read().ok()?;
-        state.root_worker(state.shell.as_ref()?)
+        self.homepage()
     }
 
     pub fn admin_workers(&self) -> Vec<AdminWorkerInfo> {
@@ -1123,23 +1292,7 @@ impl ManifestIndex {
         // nomeada no snapshot; não há fallback para outra versão do nome.
         let removed_dir = removed.worker.dir.clone();
         rebuild_host_routes(&mut state, name);
-        state
-            .plugins
-            .retain(|plugin| !(plugin.name == name && plugin.dir == removed_dir));
-        if state
-            .homepage
-            .as_ref()
-            .is_some_and(|worker| worker.name == name && worker.dir == removed_dir)
-        {
-            state.homepage = None;
-        }
-        if state
-            .shell
-            .as_ref()
-            .is_some_and(|worker| worker.name == name && worker.dir == removed_dir)
-        {
-            state.shell = None;
-        }
+        unregister_plugins(&mut state, name, &removed_dir);
         Ok(())
     }
 
@@ -1496,7 +1649,7 @@ impl ManifestIndex {
     ) -> Result<(AdminWorkerInfo, Option<String>), CoreError> {
         let mut state = self.inner.write().map_err(|_| lock_err())?;
         let previous_default = public_default_locked(&state, name).ok();
-        let (info, activated_entry) = {
+        let info = {
             let bucket = state
                 .entries
                 .get_mut(name)
@@ -1508,7 +1661,6 @@ impl ManifestIndex {
                     format!("worker {name}@{version} is still staged"),
                 ));
             }
-            let activate_routes = bucket[position].staged;
             if name == "cpanel" {
                 for (index, entry) in bucket.iter_mut().enumerate() {
                     entry.worker.config.enabled = index == position;
@@ -1517,14 +1669,8 @@ impl ManifestIndex {
                 bucket[position].worker.config.enabled = true;
             }
             bucket[position].staged = false;
-            (
-                admin_worker_info(&bucket[position]),
-                activate_routes.then(|| bucket[position].clone()),
-            )
+            admin_worker_info(&bucket[position])
         };
-        if let Some(entry) = activated_entry {
-            activate_staged_entry_routes(&mut state, &entry);
-        }
         state
             .default_versions
             .insert(name.to_string(), version.to_string());
@@ -1713,24 +1859,22 @@ fn validate_promotion_entry(
     Ok(position)
 }
 
-fn unregister_entry_routes(state: &mut ManifestIndexState, entry: &ManifestEntry) {
+fn version_entry<'a>(
+    state: &'a mut ManifestIndexState,
+    name: &str,
+    version: &str,
+) -> Option<&'a mut ManifestEntry> {
+    state
+        .entries
+        .get_mut(name)?
+        .iter_mut()
+        .find(|entry| entry.worker.version == version)
+}
+
+fn unregister_plugins(state: &mut ManifestIndexState, name: &str, dir: &Path) {
     state
         .plugins
-        .retain(|plugin| plugin.name != entry.worker.name || plugin.dir != entry.worker.dir);
-    if state
-        .homepage
-        .as_ref()
-        .is_some_and(|worker| worker.name == entry.worker.name && worker.dir == entry.worker.dir)
-    {
-        state.homepage = None;
-    }
-    if state
-        .shell
-        .as_ref()
-        .is_some_and(|worker| worker.name == entry.worker.name && worker.dir == entry.worker.dir)
-    {
-        state.shell = None;
-    }
+        .retain(|plugin| plugin.name != name || plugin.dir != dir);
 }
 
 /// Existe uma entrada habilitada e não staged com semver estritamente maior
@@ -1797,86 +1941,64 @@ fn served_entry<'a>(state: &'a ManifestIndexState, name: &str) -> Option<&'a Man
         .find(|entry| entry.worker.version == resolved_version)
 }
 
-fn register_entry_routes(
+/// Register the `base` of a version. `/` is not a prefix: `root_worker` reads
+/// it from the entries.
+fn register_plugin(
     state: &mut ManifestIndexState,
     entry: &ManifestEntry,
     manifest: &WorkerManifest,
 ) {
-    if entry.plugin_base.as_deref() == Some("/") {
-        state.homepage = Some(entry.worker.clone());
-        state.shell = Some(entry.worker.clone());
-    } else if let Some(base) = entry.plugin_base.clone() {
-        state.plugins.push(PluginRef {
-            name: entry.worker.name.clone(),
-            base,
-            dir: entry.worker.dir.clone(),
-            manifest: manifest.clone(),
-        });
-        state
-            .plugins
-            .sort_by_key(|left| std::cmp::Reverse(left.base.len()));
-    }
-}
-
-fn activate_staged_entry_routes(state: &mut ManifestIndexState, entry: &ManifestEntry) {
-    if entry.plugin_base.as_deref() == Some("/") {
-        state.homepage = Some(entry.worker.clone());
-        state.shell = Some(entry.worker.clone());
-        return;
-    }
-    let Some(position) = state
-        .plugins
-        .iter()
-        .position(|plugin| plugin.name == entry.worker.name && plugin.dir == entry.worker.dir)
-    else {
+    let Some(base) = entry.plugin_base.clone().filter(|base| base != "/") else {
         return;
     };
-    let plugin = state.plugins.remove(position);
-    state.plugins.insert(0, plugin);
-    state
-        .plugins
-        .sort_by_key(|left| std::cmp::Reverse(left.base.len()));
+    state.plugins.push(PluginRef {
+        name: entry.worker.name.clone(),
+        base,
+        dir: entry.worker.dir.clone(),
+        manifest: manifest.clone(),
+    });
+    sort_plugins(&mut state.plugins);
+}
+
+/// The longest base first. When two apps on disk declare the same one, the
+/// first directory in path order answers, as in the load.
+fn sort_plugins(plugins: &mut [PluginRef]) {
+    plugins.sort_by(|left, right| {
+        (right.base.len().cmp(&left.base.len())).then_with(|| left.dir.cmp(&right.dir))
+    });
 }
 
 impl ManifestIndexState {
-    fn plugin_is_enabled(&self, plugin: &PluginRef) -> bool {
-        self.entries.get(&plugin.name).is_some_and(|entries| {
-            entries.iter().any(|entry| {
-                entry.worker.config.enabled
-                    && !entry.staged
-                    && entry.worker.dir == plugin.dir
-                    && entry.plugin_base.as_deref() == Some(plugin.base.as_str())
-            })
-        })
-    }
-
-    /// The registered root worker (`base: /`) while its version is enabled.
-    /// (EDG-98) The registration follows the last inserted version, which
-    /// the retention may have turned off (or which loads disabled after a
-    /// restart): then the public default of the same app answers, as long
-    /// as it declares the root base too.
-    fn root_worker(&self, registered: &WorkerRef) -> Option<WorkerRef> {
-        if self.worker_ref_is_enabled(registered) {
-            return Some(registered.clone());
-        }
-        let served = public_default_locked(self, &registered.name).ok()?;
+    /// (EDG-101) The single rule for a `base`, `/` included: the version the
+    /// public unversioned route of the app serves answers it, and only when
+    /// that version declares it.
+    fn served_base(&self, name: &str, base: &str) -> Option<&ManifestEntry> {
+        let served = public_default_locked(self, name).ok()?;
         self.entries
-            .get(&registered.name)?
+            .get(name)?
             .iter()
             .find(|entry| entry.worker.version == served)
-            .filter(|entry| entry.plugin_base.as_deref() == Some("/"))
-            .map(|entry| entry.worker.clone())
+            .filter(|entry| entry.plugin_base.as_deref() == Some(base))
     }
 
-    fn worker_ref_is_enabled(&self, worker: &WorkerRef) -> bool {
-        self.entries.get(&worker.name).is_some_and(|entries| {
-            entries.iter().any(|entry| {
-                entry.worker.config.enabled
-                    && !entry.staged
-                    && entry.worker.version == worker.version
-                    && entry.worker.dir == worker.dir
+    fn serves_plugin(&self, plugin: &PluginRef) -> bool {
+        self.served_base(&plugin.name, &plugin.base)
+            .is_some_and(|entry| entry.worker.dir == plugin.dir)
+    }
+
+    /// The worker of `/`. When two apps on disk declare it, the last directory
+    /// in path order answers, as in the load.
+    fn root_worker(&self) -> Option<WorkerRef> {
+        self.entries
+            .iter()
+            .filter(|(_, bucket)| {
+                bucket
+                    .iter()
+                    .any(|entry| entry.plugin_base.as_deref() == Some("/"))
             })
-        })
+            .filter_map(|(name, _)| self.served_base(name, "/"))
+            .max_by(|left, right| left.worker.dir.cmp(&right.worker.dir))
+            .map(|entry| entry.worker.clone())
     }
 }
 
@@ -2122,6 +2244,19 @@ pub(crate) fn require_core_root(principal: &ApiKeyPrincipal, name: &str) -> Resu
     ))
 }
 
+/// Whether a version of an app other than `name` matches. Every version
+/// counts, a disabled, a staged or an internal one too.
+fn other_app_declares(
+    state: &ManifestIndexState,
+    name: &str,
+    declares: impl Fn(&ManifestEntry) -> bool,
+) -> bool {
+    state
+        .entries
+        .iter()
+        .any(|(other, bucket)| other != name && bucket.iter().any(&declares))
+}
+
 /// A host belongs to the name of the app that registered it: another name may
 /// not declare it. Versions of the same name may repeat it.
 fn refuse_taken_hosts(
@@ -2129,17 +2264,72 @@ fn refuse_taken_hosts(
     name: &str,
     hosts: &[String],
 ) -> Result<(), CoreError> {
-    match hosts.iter().find(|host| {
-        state
-            .host_routes
-            .get(*host)
-            .is_some_and(|owner| owner.as_str() != name)
-    }) {
+    match hosts
+        .iter()
+        .find(|host| other_app_declares(state, name, |entry| entry.declares_host(host)))
+    {
         Some(host) => Err(CoreError::new(
             "COLLISION",
             format!("duplicate host route: {host}"),
         )),
         None => Ok(()),
+    }
+}
+
+/// `/shop` and `/shop/` are the same base for the ownership.
+fn base_owner_key(base: &str) -> &str {
+    match base.trim_end_matches('/') {
+        "" => base,
+        trimmed => trimmed,
+    }
+}
+
+/// (EDG-101) A `base` belongs to the app that declares it in any version,
+/// served or not: another app may not start to declare it. An app that already
+/// shares one, from a directory loaded that way, goes on publishing versions.
+fn refuse_taken_base(
+    state: &ManifestIndexState,
+    name: &str,
+    base: Option<&str>,
+) -> Result<(), CoreError> {
+    let Some(base) = base else {
+        return Ok(());
+    };
+    let already_declared = state
+        .entries
+        .get(name)
+        .is_some_and(|bucket| bucket.iter().any(|entry| entry.declares_base(base)));
+    if already_declared || !other_app_declares(state, name, |entry| entry.declares_base(base)) {
+        return Ok(());
+    }
+    Err(CoreError::new(
+        "COLLISION",
+        format!("duplicate base: {base}"),
+    ))
+}
+
+/// The insertion side of `refuse_taken_base`: the `base` when it is kept
+/// although another app declares it too.
+fn admit_base(
+    state: &ManifestIndexState,
+    name: &str,
+    base: Option<&str>,
+    claim: BaseClaim,
+) -> Result<Option<String>, CoreError> {
+    match refuse_taken_base(state, name, base) {
+        Err(_) if claim == BaseClaim::Loaded => Ok(base.map(str::to_owned)),
+        refused => refused.map(|()| None),
+    }
+}
+
+fn warn_shared_base(name: &str, version: &str, base: Option<&str>) {
+    if let Some(base) = base {
+        tracing::warn!(
+            worker = ?name,
+            version = ?version,
+            base = ?base,
+            "another app already declares this base; keep it in only one of them"
+        );
     }
 }
 
@@ -2291,6 +2481,12 @@ fn resolve_version_locked(
             )?),
     };
     Ok(resolved)
+}
+
+/// Whether a route without a version can resolve an app that has `version`: one
+/// that cannot be compared fails the route of the whole app.
+pub(crate) fn is_routable_version(version: &str) -> bool {
+    resolve_semver(vec![version], None).is_ok()
 }
 
 fn resolve_semver(available: Vec<&str>, requested: Option<&str>) -> Result<String, CoreError> {
@@ -2809,6 +3005,42 @@ mod tests {
         assert_eq!(shell.name, "shell-demo");
         assert!(index.plugin_for_path("/todos").is_none());
         assert!(index.homepage().is_some());
+    }
+
+    /// The host of `caiu` that only the disk had went to `dono` meanwhile: the
+    /// adopted version does not claim it again.
+    #[test]
+    fn an_adopted_version_leaves_a_host_that_another_app_took() {
+        let root = tempfile::tempdir().unwrap();
+        let hosted = |name: &str, host: &str| WorkerManifest {
+            hosts: vec![host.into()],
+            ..manifest(name, "1.0.0")
+        };
+        let dir = root.path().join("caiu");
+        let mut serving = ManifestIndex::new();
+        serving
+            .insert(dir.clone(), hosted("caiu", "caiu.test"))
+            .unwrap();
+        for host in ["novo.test", "livre.test"] {
+            serving
+                .reserve_disk_claims("caiu", "1.0.0", &[hosted("caiu", host)])
+                .unwrap();
+        }
+        let mut fresh = ManifestIndex::new();
+        fresh
+            .insert(root.path().join("dono"), hosted("dono", "novo.test"))
+            .unwrap();
+        assert!(fresh.adopt(&serving, &dir));
+
+        let mut next = hosted("dono", "novo.test");
+        next.version = Some("2.0.0".into());
+        fresh.insert(root.path().join("dono-2"), next).unwrap();
+        for host in ["caiu.test", "livre.test"] {
+            let error = fresh
+                .insert(root.path().join("outro"), hosted("outro", host))
+                .unwrap_err();
+            assert_eq!(error.code, "COLLISION", "{host}");
+        }
     }
 
     // Mutation captured: clearing only the name-route staged flag leaves a

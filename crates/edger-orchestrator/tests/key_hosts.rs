@@ -567,6 +567,29 @@ async fn a_files_upload_is_refused_before_any_write() {
     assert_eq!(status, StatusCode::OK, "{body}");
 }
 
+/// A host that the app has only on disk is already its own: the restricted key
+/// may send it again, and still no other one.
+#[tokio::test]
+async fn a_host_owned_only_on_disk_is_not_a_new_one() {
+    let fixture = boot();
+    let token = key(&fixture.app, &["loja"], None).await;
+    let target = "loja/files?version=1.0.0";
+    let own = manifest("loja", "1.0.0", &["loja.test", "novo.test"], "");
+    let files = [("manifest.yaml", own.as_str())];
+    let (status, body) = upload(&fixture.app, &token, target, &files).await;
+    assert_not_allowed(status, &body, "before root gives it");
+    let (status, body) = upload(&fixture.app, ROOT_KEY, target, &files).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = upload(&fixture.app, &token, target, &files).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let zip = app_zip("loja", "2.0.0", &["novo.test"], "");
+    let (status, body) = install(&fixture.app, &token, "", zip).await;
+    assert_installed(status, &body, "next version");
+    let zip = app_zip("loja", "3.0.0", &["outra.test"], "");
+    let (status, body) = install(&fixture.app, &token, "", zip).await;
+    assert_not_allowed(status, &body, "another host");
+}
+
 /// Two uploads in a row, in both orders, end where one upload would.
 #[tokio::test]
 async fn an_upload_in_two_steps_does_not_get_a_new_host() {

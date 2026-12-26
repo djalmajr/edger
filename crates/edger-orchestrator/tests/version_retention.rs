@@ -850,9 +850,14 @@ async fn the_homepage_does_not_fall_to_a_version_without_the_root_base() {
     let root = tempfile::tempdir().unwrap();
     write_version(root.path(), "home", "1.0.0", "base: /\n");
     let (state, app) = app_with(root.path(), "home", &["2.0.0", "3.0.0"]);
-    // Control: while it is enabled, 1.0.0 answers the root.
+    // Control: while it is the default, 1.0.0 answers the root.
+    promote(&app, "home", "1.0.0").await;
     assert_eq!(state.index.homepage().unwrap().version, "1.0.0");
-    let json = promote(&app, "home", "2.0.0").await;
+    // Still enabled, as the previous default (EDG-101).
+    promote(&app, "home", "2.0.0").await;
+    assert!(enabled(&state.index, "home").contains("1.0.0"));
+    assert!(state.index.homepage().is_none());
+    let json = promote(&app, "home", "3.0.0").await;
     assert_eq!(json["retired"], json!(["1.0.0"]));
     for index in [state.index.clone(), load(root.path())] {
         assert!(index.homepage().is_none());
