@@ -42,6 +42,23 @@ impl WorkerErrorLog {
         code: &str,
         message: &str,
     ) {
+        self.record_while(worker, version, request_id, status, code, message, || true);
+    }
+
+    /// [`Self::record`], unless `current` says that the version is no longer the
+    /// one that failed. It is asked with the log locked, so a delete that comes
+    /// in between forgets this error too.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_while(
+        &self,
+        worker: &str,
+        version: &str,
+        request_id: &str,
+        status: u16,
+        code: &str,
+        message: &str,
+        current: impl FnOnce() -> bool,
+    ) {
         let mut trimmed = strip_ansi(message.trim());
         if trimmed.len() > MAX_MESSAGE_LEN {
             trimmed.truncate(MAX_MESSAGE_LEN);
@@ -58,6 +75,9 @@ impl WorkerErrorLog {
         let Ok(mut map) = self.inner.lock() else {
             return;
         };
+        if !current() {
+            return;
+        }
         let bucket = map.entry(worker.to_string()).or_default();
         bucket.push_front(entry);
         bucket.truncate(MAX_PER_WORKER);

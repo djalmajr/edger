@@ -1101,6 +1101,11 @@ async fn a_draft_that_cannot_be_compared_does_not_take_the_app_down() {
         assert_eq!(resolve(Some("latest")).unwrap(), "6.0.0", "{draft}");
         // Whoever asks for the draft itself still gets it.
         assert_eq!(resolve(Some(draft)).unwrap(), draft);
+        // Nor is it in the way of a toggle without a version.
+        for (action, served) in [("disable", "loja@5.0.0"), ("enable", "loja@6.0.0")] {
+            fixture.done(&format!("loja/{action}"), vec![]).await;
+            assert_eq!(answer(&fixture.app, HOST, "/").await, served, "{draft}");
+        }
         fixture.promote("loja", "5.0.0").await;
         assert_eq!(
             answer(&fixture.app, HOST, "/").await,

@@ -1161,6 +1161,7 @@ async fn dispatch_to_worker(
     }
 
     let started = *pending.started.get_or_insert_with(std::time::Instant::now);
+    let dispatched_at = std::time::Instant::now();
     tracing::info!(
         request_id = %request_id,
         worker_name = %worker.name,
@@ -1296,19 +1297,20 @@ async fn dispatch_to_worker(
         Ok(produced) => produced,
         Err(err) => {
             let status = map_error_status(&err).as_u16();
-            let errors = state.server.worker_errors();
-            errors.record(
+            state.server.worker_errors().record_while(
                 &worker.name,
                 &worker.version,
                 &request_id,
                 status,
                 &err.code,
                 &err.message,
+                // Not of a version deleted while this visit ran, installed again
+                // or not.
+                || {
+                    let (name, version) = (&worker.name, &worker.version);
+                    state.index.has_version_since(name, version, dispatched_at)
+                },
             );
-            // Deleted while this visit ran: the delete already forgot the others.
-            if !state.index.has_version(&worker.name, &worker.version) {
-                errors.forget(&worker.name, Some(&worker.version));
-            }
             state
                 .server
                 .operational_events()

@@ -1,4 +1,4 @@
-//! EDG-142 [E5]: a delete takes the recent errors of what it deleted with it,
+//! EDG-141 [E5]: a delete takes the recent errors of what it deleted with it,
 //! the ones that the console shows in "Needs attention".
 
 use std::fs;
@@ -23,7 +23,7 @@ use tower::ServiceExt;
 
 const ROOT_KEY: &str = "errors-root";
 
-/// Every visit fails, once `gate` lets it.
+/// Every visit fails; one to `/slow` once `gate` lets it.
 struct Failing {
     gate: Arc<Semaphore>,
     entered: Arc<Semaphore>,
@@ -42,11 +42,13 @@ impl IsolateFactory for Failing {
 impl Isolate for Failing {
     async fn execute_fetch(
         &mut self,
-        _req: SerializedRequest,
+        req: SerializedRequest,
         _config: &WorkerConfig,
     ) -> Result<SerializedResponse, IsolationError> {
-        self.entered.add_permits(1);
-        let _open = self.gate.acquire().await.unwrap();
+        if req.uri.contains("slow") {
+            self.entered.add_permits(1);
+            let _open = self.gate.acquire().await.unwrap();
+        }
         Err(IsolationError::new("BOOM", "the app is broken"))
     }
 
@@ -155,6 +157,20 @@ impl Fixture {
         }
     }
 
+    /// A visit to `app@2.0.0` that is already in the app.
+    async fn slow_visit(&self) -> tokio::task::JoinHandle<StatusCode> {
+        let app = self.app.clone();
+        let visit = tokio::spawn(async move {
+            let request = Request::get("/app@2.0.0/slow")
+                .header("host", "edger.local")
+                .body(Body::empty())
+                .unwrap();
+            app.oneshot(request).await.unwrap().status()
+        });
+        self.entered.acquire().await.unwrap().forget();
+        visit
+    }
+
     async fn delete(&self, target: &str) {
         let (status, body) = self
             .call("DELETE", &format!("/api/admin/workers/{target}"))
@@ -210,18 +226,45 @@ async fn a_deleted_version_takes_only_its_own_errors() {
 async fn a_visit_that_ends_after_the_delete_leaves_nothing() {
     let fixture = fixture();
     let hold = fixture.gate.acquire().await.unwrap();
-    let app = fixture.app.clone();
-    let visit = tokio::spawn(async move {
-        let request = Request::get("/app@2.0.0/")
-            .header("host", "edger.local")
-            .body(Body::empty())
-            .unwrap();
-        app.oneshot(request).await.unwrap().status()
-    });
-    fixture.entered.acquire().await.unwrap().forget();
+    let visit = fixture.slow_visit().await;
     fixture.state.index.remove_worker("app", "2.0.0").unwrap();
     drop(hold);
     let status = tokio::time::timeout(Duration::from_secs(10), visit).await;
     assert_eq!(status.unwrap().unwrap(), StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(fixture.counts().await, json!({}));
+}
+
+/// [concurrency] The version is installed again while the delete still waits for
+/// a visit of the old one: the errors of the new one stay, and the late error of
+/// the old one is not among them.
+#[tokio::test]
+async fn an_install_during_the_delete_keeps_its_own_errors() {
+    let fixture = fixture();
+    fixture.visits_fail().await;
+    let hold = fixture.gate.acquire().await.unwrap();
+    let visit = fixture.slow_visit().await;
+    let request = Request::delete("/api/admin/workers/app?version=2.0.0")
+        .header("host", "edger.local")
+        .header("authorization", format!("Bearer {ROOT_KEY}"))
+        .body(Body::empty())
+        .unwrap();
+    let delete = tokio::spawn(fixture.app.clone().oneshot(request));
+    let old = fixture.root.path().join("app@2.0.0");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while old.exists() {
+        assert!(tokio::time::Instant::now() < deadline, "not deleted");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(!delete.is_finished(), "it waits for the visit");
+    assert_eq!(fixture.counts().await, json!({ "app": 1, "other": 1 }));
+
+    write_app(fixture.root.path(), "app", "2.0.0");
+    edger_orchestrator::deploy::rescan_workers(&fixture.state.index, false).unwrap();
+    assert_eq!(fixture.call("GET", "/app@2.0.0/").await.0, 500);
+    assert_eq!(fixture.counts().await, json!({ "app": 2, "other": 1 }));
+    drop(hold);
+    let deleted = tokio::time::timeout(Duration::from_secs(20), delete).await;
+    assert_eq!(deleted.unwrap().unwrap().unwrap().status(), StatusCode::OK);
+    assert_eq!(visit.await.unwrap(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(fixture.counts().await, json!({ "app": 2, "other": 1 }));
 }
