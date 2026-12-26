@@ -4,56 +4,6 @@ All notable changes to EdgeR will be documented here.
 
 ## [Unreleased]
 
-- Console: an action that fails now says so, with the focus on the reason. A failed deletion of a key says whether the key still works; a confirmation stays open until its answer and can be tried again. This also covers users, sessions, versions, files, the copy of a new key and Refresh, and without a network an action fails at once instead of running later (EDG-149).
-
-- Console: a refusal that arrives late, from a session that ended, no longer takes the data or the session from the next one (EDG-149).
-
-- WebIDE: a click on a problem takes the cursor to its line and column (EDG-149).
-
-- WebIDE: the search shows how many results it found and marks each one, a regular expression no longer skips the rest of a line, and `$` works in files with Windows line endings (EDG-149).
-
-- WebIDE: without a network, a project opens and the Preview says what happened; below 640 px of width, the buttons of the Preview and of the panel leave the header (EDG-149).
-
-- Console: API Keys, Users and Settings keep their data, with the outdated data notice and a Try again button, when a new read fails; without data, they say what happened and have the same button (EDG-145).
-
-- WebIDE: the Preview says why when the address of the apps cannot be read, with a limit of 30 seconds and a Try again button, instead of staying empty, and it opens no app until it knows the right address (EDG-145).
-
-- WebIDE: the Search icon puts the focus in the field, a search without a match says "No results.", and a result opens the file with the cursor at its line (EDG-145).
-
-- WebIDE: below 640 px of width, the screen says that the editor needs a wider window instead of showing an empty area (EDG-145).
-
-- WebIDE: Problems shows a manifest version that EdgeR would refuse, with the message of the deploy (EDG-145).
-- Deleting, listing and downloading the files of an app, and the markers EdgeR keeps in each version (`.edger-revision`, `.edger-enabled` and `.edger-release`), no longer go through a symbolic link out of the version directory. A delete whose path crosses a link answers `FORBIDDEN` for that path, a link that ends inside the version can still be listed and downloaded, and a marker that is a link counts as one that cannot be read (EDG-41).
-
-- A version has at most 256 folders one inside the other: an install or a files upload that would pass it is refused with 400 before any write, and so is the download of a folder that is deeper. A state export with a folder that it cannot read now fails and names it, instead of leaving it out (EDG-41).
-
-- With a managed database, the boot check that keeps the key files out of the directories that apps can read also resolves the path of the Deno cache by its text (EDG-143, EDG-146).
-
-- The unmaintained `chrono` (RUSTSEC-2026-0543) and `saffron` crates are gone: `jiff` keeps the time, and EdgeR reads the `cron` expressions itself, with the same accepted expressions, the same schedules and the same date texts. No expression can stop the cron of the other apps (EDG-100).
-
-- Console: a read that gets no answer ends after 30 seconds and shows the error, or the outdated data notice when there is data; writes, installs, uploads and downloads keep no limit. The Files tab of an app also says when it is loading or failed, instead of showing an empty folder, and has a button to try again (EDG-141).
-
-- Console: only a credential that EdgeR refuses (401 or 403) ends the session. When the first load gets no answer, a network failure, a 5xx or something that is not the answer of EdgeR, the console keeps the session, says what happened, tries again by itself and has a button for it. The sign-in page says when the credential was refused (EDG-141).
-
-- Console: a screen that the credential may not open says which permission is missing and asks the API for nothing. This now covers Observability, Logs and Files opened by their address, and the Files tab only appears with `files:read` (EDG-141).
-
-- WebIDE: Duplicate copies the project as it is now, also right after coming back to the dashboard, and Ctrl+Shift+F (Cmd on macOS) opens the search of the project with the focus in its field (EDG-139, EDG-142).
-
-- WebIDE: a deploy only succeeds with the answer of the installation of the name and version sent, so a 200 from a proxy is a failure, and the version is checked before the upload by the rule of the server. The reason of a failed deploy or validation appears in full below the header and in Logs (EDG-139).
-- A change made through the admin API or MCP now goes to its end when its client disconnects (EDG-142): an install, with or without `force` or `staged`, finishes or is fully undone even when the connection closes during its `release`, with nothing left in `.edger-swaps` and no version left turned off. The mutation slot and the leader lock are held until then, and the shutdown waits as before. Creating a user, changing or resetting a password and the managed database backup still end with their request.
-
-- An enabled internal draft whose version is not a full semantic version no longer takes the host and the routes of its app out of service when the app has another version that can answer, and `enable` and `disable` without a version leave it out too; the `warn` in the log now covers internal versions too (EDG-142).
-
-- A visit under a `base` looks for the default version once per app instead of once per version (EDG-142).
-
-- An instance on standby that cannot read the app secrets vault or the managed database registry now leads after 60 seconds in a row of that failure, counted from when the leader left, and starts every app process again; a `warn` says so and to restore the file and restart the instance (EDG-122). Any other failure still holds it.
-
-- Deleting an app, or one version of it, also clears its recent errors from "Needs attention" in the console (EDG-141).
-
-- The apps without a domain of their own can have an address apart from the console (EDG-118). The new option `EDGER_APPS_URL` (chart `appsUrl`, empty by default) takes one origin, such as `https://apps.example.com`, and needs the console host in `EDGER_RESERVED_HOSTS`. With it, the hosts of that list answer only the control plane, the console and the WebIDE, and the new address answers only the apps, on the routes they already have (`/<name>/`, `/<name>@<version>/`, `base`, and `/` for the app with `base: /`); anything else there is a 404. Every other host is as before: the domain of an app, the Pod address, the Service name. No app may declare the host of the new address (`HOST_RESERVED`). `GET /api/admin/session` returns `appsUrl`, and "Open URL" in the console and the Preview of the WebIDE open the apps there, existing projects included. A service worker that an app registered before at the console address is removed, by the console, by the WebIDE, or by the first update of its script; a page kept in the HTTP cache of the browser can still open until its `max-age` ends. `invoke` answers 403 when a browser opens it as a page, and its answers carry `Content-Security-Policy: sandbox`. An invalid value stops the boot with the reason. Before turning it on, prepare the DNS name, the certificate and the route of the address: from the restart on, the apps no longer answer at the console address. Without the option nothing changes.
-
-- **Check the proxy in front of EdgeR before updating if it changes the `Host` header.** A request whose host EdgeR cannot read is refused with 400 `INVALID_HOST` before any route, with and without `EDGER_APPS_URL` (EDG-118). It happens with more than one `Host`, bytes outside ASCII, a port that is not a number up to 65535, a user, a path, a list, a space, an empty label, or anything else that is not a DNS name, an IPv4 address or an IPv6 one in brackets, with an optional port. Before, such a request was answered as if its host had no owner. A missing or empty `Host`, a Service name, `localhost`, an address with a port and a final dot are read as before. When a proxy sends such a value, every request that comes through it gets that 400, and the log has one `warn` a minute with `INVALID_HOST`, the start of the value and how many were refused. A request with the host in the URI (`:authority` in HTTP/2, or the absolute form) now has that same host in the `Host` header that the app receives.
-
 - WASM isolates share one process Engine and an eight-module SHA-256 LRU cache, so ephemeral (`ttl: 0`) workers reuse resident compilations while import policy, HTTP grants, secrets, env and guest state remain per execution.
 
 - Managed database backups use HTTP/1.0 with a bounded lexical completion check and aggregate SQLD fragments into byte-bounded 1 MiB messages and use `max(256 MiB, 4 × app quota)` from the ledger; size and deadline failures return static `SQLD_BACKUP_TOO_LARGE` (507) and `SQLD_BACKUP_TIMEOUT` (504). Failures before publication preserve prior copies; a deadline observed after successful `finish()` can return timeout after publishing the complete copy and running retention. Existing cancellation, deadlines, atomic publication and retention remain.
@@ -1098,6 +1048,35 @@ zero-downtime host switch, 21/21 probes 200 across four promotes).
   `OTEL_*` variables. Upstream change kept: the OTLP exporters now retry a
   failed export up to 3 times with backoff (off the request path, in the
   batch processor).
+
+## [0.3.2-rc.40]
+
+- **Check the proxy in front of EdgeR before updating if it changes the `Host` header.** A request whose host EdgeR cannot read is refused with 400 `INVALID_HOST` before any route, with and without `EDGER_APPS_URL` (EDG-118). It happens with more than one `Host`, bytes outside ASCII, a port that is not a number up to 65535, a user, a path, a list, a space, an empty label, or anything else that is not a DNS name, an IPv4 address or an IPv6 one in brackets, with an optional port. Before, such a request was answered as if its host had no owner. A missing or empty `Host`, a Service name, `localhost`, an address with a port and a final dot are read as before. When a proxy sends such a value, every request that comes through it gets that 400, and the log has one `warn` a minute with `INVALID_HOST`, the start of the value and how many were refused. A request with the host in the URI (`:authority` in HTTP/2, or the absolute form) now has that same host in the `Host` header that the app receives.
+- The apps without a domain of their own can have an address apart from the console (EDG-118). The new option `EDGER_APPS_URL` (chart `appsUrl`, empty by default) takes one origin, such as `https://apps.example.com`, and needs the console host in `EDGER_RESERVED_HOSTS`. With it, the hosts of that list answer only the control plane, the console and the WebIDE, and the new address answers only the apps, on the routes they already have (`/<name>/`, `/<name>@<version>/`, `base`, and `/` for the app with `base: /`); anything else there is a 404. Every other host is as before: the domain of an app, the Pod address, the Service name. No app may declare the host of the new address (`HOST_RESERVED`). `GET /api/admin/session` returns `appsUrl`, and "Open URL" in the console and the Preview of the WebIDE open the apps there, existing projects included. A service worker that an app registered before at the console address is removed, by the console, by the WebIDE, or by the first update of its script; a page kept in the HTTP cache of the browser can still open until its `max-age` ends. `invoke` answers 403 when a browser opens it as a page, and its answers carry `Content-Security-Policy: sandbox`. An invalid value stops the boot with the reason. Before turning it on, prepare the DNS name, the certificate and the route of the address: from the restart on, the apps no longer answer at the console address. Without the option nothing changes.
+- Console: an action that fails now says so, with the focus on the reason. A failed deletion of a key says whether the key still works; a confirmation stays open until its answer and can be tried again. This also covers users, sessions, versions, files, the copy of a new key and Refresh, and without a network an action fails at once instead of running later (EDG-149).
+- Console: a refusal that arrives late, from a session that ended, no longer takes the data or the session from the next one (EDG-149).
+- WebIDE: a click on a problem takes the cursor to its line and column (EDG-149).
+- WebIDE: the search shows how many results it found and marks each one, a regular expression no longer skips the rest of a line, and `$` works in files with Windows line endings (EDG-149).
+- WebIDE: without a network, a project opens and the Preview says what happened; below 640 px of width, the buttons of the Preview and of the panel leave the header (EDG-149).
+- Console: API Keys, Users and Settings keep their data, with the outdated data notice and a Try again button, when a new read fails; without data, they say what happened and have the same button (EDG-145).
+- WebIDE: the Preview says why when the address of the apps cannot be read, with a limit of 30 seconds and a Try again button, instead of staying empty, and it opens no app until it knows the right address (EDG-145).
+- WebIDE: the Search icon puts the focus in the field, a search without a match says "No results.", and a result opens the file with the cursor at its line (EDG-145).
+- WebIDE: below 640 px of width, the screen says that the editor needs a wider window instead of showing an empty area (EDG-145).
+- WebIDE: Problems shows a manifest version that EdgeR would refuse, with the message of the deploy (EDG-145).
+- Deleting, listing and downloading the files of an app, and the markers EdgeR keeps in each version (`.edger-revision`, `.edger-enabled` and `.edger-release`), no longer go through a symbolic link out of the version directory. A delete whose path crosses a link answers `FORBIDDEN` for that path, a link that ends inside the version can still be listed and downloaded, and a marker that is a link counts as one that cannot be read (EDG-41).
+- A version has at most 256 folders one inside the other: an install or a files upload that would pass it is refused with 400 before any write, and so is the download of a folder that is deeper. A state export with a folder that it cannot read now fails and names it, instead of leaving it out (EDG-41).
+- With a managed database, the boot check that keeps the key files out of the directories that apps can read also resolves the path of the Deno cache by its text (EDG-143, EDG-146).
+- The unmaintained `chrono` (RUSTSEC-2026-0543) and `saffron` crates are gone: `jiff` keeps the time, and EdgeR reads the `cron` expressions itself, with the same accepted expressions, the same schedules and the same date texts. No expression can stop the cron of the other apps (EDG-100).
+- Console: a read that gets no answer ends after 30 seconds and shows the error, or the outdated data notice when there is data; writes, installs, uploads and downloads keep no limit. The Files tab of an app also says when it is loading or failed, instead of showing an empty folder, and has a button to try again (EDG-141).
+- Console: only a credential that EdgeR refuses (401 or 403) ends the session. When the first load gets no answer, a network failure, a 5xx or something that is not the answer of EdgeR, the console keeps the session, says what happened, tries again by itself and has a button for it. The sign-in page says when the credential was refused (EDG-141).
+- Console: a screen that the credential may not open says which permission is missing and asks the API for nothing. This now covers Observability, Logs and Files opened by their address, and the Files tab only appears with `files:read` (EDG-141).
+- WebIDE: Duplicate copies the project as it is now, also right after coming back to the dashboard, and Ctrl+Shift+F (Cmd on macOS) opens the search of the project with the focus in its field (EDG-139, EDG-142).
+- WebIDE: a deploy only succeeds with the answer of the installation of the name and version sent, so a 200 from a proxy is a failure, and the version is checked before the upload by the rule of the server. The reason of a failed deploy or validation appears in full below the header and in Logs (EDG-139).
+- A change made through the admin API or MCP now goes to its end when its client disconnects (EDG-142): an install, with or without `force` or `staged`, finishes or is fully undone even when the connection closes during its `release`, with nothing left in `.edger-swaps` and no version left turned off. The mutation slot and the leader lock are held until then, and the shutdown waits as before. Creating a user, changing or resetting a password and the managed database backup still end with their request.
+- An enabled internal draft whose version is not a full semantic version no longer takes the host and the routes of its app out of service when the app has another version that can answer, and `enable` and `disable` without a version leave it out too; the `warn` in the log now covers internal versions too (EDG-142).
+- A visit under a `base` looks for the default version once per app instead of once per version (EDG-142).
+- An instance on standby that cannot read the app secrets vault or the managed database registry now leads after 60 seconds in a row of that failure, counted from when the leader left, and starts every app process again; a `warn` says so and to restore the file and restart the instance (EDG-122). Any other failure still holds it.
+- Deleting an app, or one version of it, also clears its recent errors from "Needs attention" in the console (EDG-141).
 
 ## [0.3.2-rc.39]
 
