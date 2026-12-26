@@ -297,7 +297,11 @@ pub(crate) fn remove_entry(dir: &OwnedFd, name: &OsStr) -> std::io::Result<()> {
         if identity(&at)? != parent.identity {
             return Err(std::io::Error::other("the directory was moved"));
         }
-        rustix::fs::unlinkat(&at, &emptied, AtFlags::REMOVEDIR)?;
+        match rustix::fs::unlinkat(&at, &emptied, AtFlags::REMOVEDIR) {
+            // Somebody else removed it.
+            Ok(()) | Err(Errno::NOENT) => {}
+            Err(err) => return Err(err.into()),
+        }
     }
 }
 
@@ -306,7 +310,7 @@ struct Level {
     /// Its name in the level above.
     name: OsString,
     identity: (u64, u64),
-    /// What is still to remove from it.
+    /// What is still to remove from it, the next one last.
     children: Vec<OsString>,
 }
 
@@ -317,7 +321,7 @@ fn identity(dir: &OwnedFd) -> std::io::Result<(u64, u64)> {
 }
 
 /// Removes `name` from `dir`, or opens it when it is a directory that holds
-/// something: then the answer is its descriptor and the names in it.
+/// something: then the answer is its descriptor and its [`Level::children`].
 fn remove_or_enter(
     dir: &OwnedFd,
     name: &OsStr,
@@ -328,8 +332,9 @@ fn remove_or_enter(
         reached(Point::TreeDirSeen);
         match open_subdir(dir, name, READ_DIR) {
             Ok(inner) => {
-                let children = names(&inner)?;
+                let mut children = names(&inner)?;
                 if !children.is_empty() {
+                    children.reverse();
                     return Ok(Some((inner, children)));
                 }
                 flags = AtFlags::REMOVEDIR;
