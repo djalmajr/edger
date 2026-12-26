@@ -70,6 +70,7 @@ import {
   recordChange,
   type Project,
   type ProjectType,
+  renameInManifest,
   saveProject,
   slugify,
   templates,
@@ -267,9 +268,9 @@ export function Dashboard({ onOpenProject }: DashboardProps) {
         name,
         files: {
           ...project.files,
-          "manifest.yaml": project.files["manifest.yaml"].replace(
-            /^name:.*$/m,
-            `name: ${name}`,
+          "manifest.yaml": renameInManifest(
+            project.files["manifest.yaml"],
+            name,
           ),
         },
       }));
@@ -425,7 +426,7 @@ export function Dashboard({ onOpenProject }: DashboardProps) {
           {error && (
             <p
               role="alert"
-              className="rounded-lg border border-destructive/30 bg-destructive/10 px-4 py-3 text-sm text-destructive"
+              className="rounded-lg border border-destructive/30 bg-destructive/10 px-4 py-3 text-sm text-red-700 dark:text-destructive"
             >
               {error}
             </p>

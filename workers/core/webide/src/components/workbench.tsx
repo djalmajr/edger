@@ -931,7 +931,7 @@ function LoadedWorkbench({
 
       <div className="min-w-0">
         {failure && (
-          <div className="flex items-start gap-2 border-b border-destructive/30 bg-destructive/10 px-3 py-1.5 text-sm text-destructive">
+          <div className="flex items-start gap-2 border-b border-destructive/30 bg-destructive/10 px-3 py-1.5 text-sm text-red-700 dark:text-destructive">
             <p
               className="min-w-0 flex-1 break-words rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
               ref={failureRef}

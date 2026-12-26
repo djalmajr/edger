@@ -252,7 +252,7 @@ for (const [name, answer, message] of [
 
 for (const [name, answer] of [
   ["the page of a proxy", { body: "<h1>Sign in</h1>", contentType: "text/html", status: 200 }],
-  ["another JSON", { json: { status: "ok" }, status: 200 }],
+  ["the installation of another version", { json: { name: PROJECT, version: "1.0.0" }, status: 200 }],
 ] as const) {
   test(`failed-deploy-preserves-preview: a 200 with ${name} is not a deploy`, async ({
     app,
@@ -261,7 +261,7 @@ for (const [name, answer] of [
     screen,
   }) => {
     const message =
-      "The answer (200) did not come from an EdgeR installation. The version may have been installed: check Workers in the console before deploying again.";
+      "The answer (200) is not the one of the installation of static-spa-app@1.0.1. The version may have been installed: check Workers in the console before deploying again.";
     const alert = screen.getByRole("alert");
     const focused = () =>
       browser.evaluate(() => document.activeElement?.getAttribute("aria-label") ?? document.activeElement?.textContent ?? "");

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 
+import { lintDocument } from "../editor-tools.js";
 import {
   createProject,
   importProject,
@@ -92,6 +93,34 @@ describe("project model", () => {
     expect(examples).toEqual(["1.0.0", "1.0.0-rc.1"]);
   });
 
+  it.each([
+    "version:\n  1.2.3",
+    "version:\r\n  1.2.3\r",
+    'version:\n  "1.2.3" # quoted',
+    "version: # comment\n\n# another\n   1.2.3 # and another",
+    "version:\n\t1.2.3",
+  ])("reads a value on the next line, indented: %j", (line) => {
+    expect(validateProject(withVersion(line)).version).toBe("1.2.3");
+    const name = line.replace("version", "name").replace("1.2.3", "my-app");
+    expect(
+      parseManifest(`version: 1.0.0\n${name}\nentrypoint: index.ts\n`),
+    ).toMatchObject({ entrypoint: "index.ts", name: "my-app", version: "1.0.0" });
+  });
+
+  it.each([
+    "version:\nkind: fetch",
+    "version:\n  kind: fetch",
+    "version:\n  kind:",
+    "version:\n1.2.3",
+    'version: ""',
+    "version: ''\n  1.2.3",
+  ])("never takes the next key, or a line without indent, as a value: %j", (line) => {
+    expect(parseManifest(`name: app\n${line}\nentrypoint: index.ts\n`).version).toBeUndefined();
+    expect(() => validateProject(withVersion(line))).toThrow(
+      "Manifest name and version are required",
+    );
+  });
+
   it("reads a value without its comment, and never the next line", () => {
     expect(validateProject(withVersion("version: 1.2.3 # next")).version).toBe("1.2.3");
     expect(validateProject(withVersion('version: "1.2.3" # next')).version).toBe("1.2.3");
@@ -99,6 +128,17 @@ describe("project model", () => {
       expect(() => validateProject(withVersion(line))).toThrow(
         "Manifest name and version are required",
       );
+  });
+
+  it.each([
+    ["version: 1.2.3 # next", []],
+    ["version:\n  1.2.3", []],
+    ["version:", ["Manifest version is required."]],
+    ["version:\nkind: fetch", ["Manifest version is required."]],
+  ])("Problems reads the manifest in the same way: %j", (line, messages) => {
+    const { files } = withVersion(line);
+    const found = lintDocument("manifest.yaml", files["manifest.yaml"], files);
+    expect(found.map(({ message }: { message: string }) => message)).toEqual(messages);
   });
 
   it("still imports a folder whose version has to be fixed", async () => {

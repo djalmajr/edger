@@ -22,7 +22,9 @@ Entrar no console só com a credencial certa e ter certeza de que sair encerra a
 6. **abra Account e clique em Log out** → a página de entrada volta.
 7. **recarregue a página** → a página de entrada continua, e a API recusa a sessão antiga com 401.
 8. **entre com a chave root em Sign in with token, clique em Log out e recarregue a página** → a página de entrada continua: o console esqueceu a chave.
+9. **entre de novo e recarregue a página enquanto o EdgeR não responde, responde 500 ou está fora de alcance** → aparece `The console did not open` com o motivo (sem resposta, depois de 30 s), e a sessão fica guardada; Try again, ou a tentativa automática, abre o console quando o EdgeR volta, e Log out leva à página de entrada.
+10. **recarregue a página com uma credencial que o EdgeR recusa** → a página de entrada volta com `Sign in again. EdgeR refused your credential.`.
 
 ## Expected result
 
-Credencial errada nunca abre o console. Sair encerra a sessão no navegador e no servidor.
+Credencial errada nunca abre o console. Sair encerra a sessão no navegador e no servidor. Um EdgeR que falha ou não responde nunca encerra a sessão.
