@@ -513,6 +513,10 @@ mod tests {
         /// F3: a file that is there and cannot be opened may be held.
         #[test]
         fn a_file_without_permission_is_neither_free_nor_broken() {
+            if rustix::process::geteuid().is_root() {
+                eprintln!("skipped: root opens a file without permission");
+                return;
+            }
             let root = tempfile::tempdir().unwrap();
             let lock = lock_in(root.path());
             let _held = lock.try_acquire().unwrap();
