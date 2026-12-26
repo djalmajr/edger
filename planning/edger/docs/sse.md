@@ -394,7 +394,7 @@ drenagem tem limite de tempo, contado a partir do sinal:
   segura uma conexão não impede mais o encerramento além do limite.
 
 Os prazos padrão do encerramento somam a drenagem HTTP (até 10 s), o cron (até 8 s),
-o empacotamento em curso (até 3 s) e o pool (até 15 s): 36 s. Veja
+o empacotamento em curso (até 3 s), o pool (até 15 s) e o log (até 1 s): 37 s. Veja
 [deployment-k8s.md](deployment-k8s.md#sse-wasm-e-banco-gerenciado) sobre o
 `terminationGracePeriodSeconds`.
 

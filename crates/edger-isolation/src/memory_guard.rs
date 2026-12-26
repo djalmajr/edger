@@ -265,14 +265,14 @@ impl WatchedChild {
                 sampler,
                 CHECK_INTERVAL,
                 |breach| {
-                    eprintln!("[edger] worker pid {pid} soft resource limit reached: {breach:?}");
+                    tracing::warn!("worker pid {pid} soft resource limit reached: {breach:?}");
                 },
                 |breach, usage: ProcessUsage| {
                     if breach == LimitBreach::HardRss {
                         monitored.kill(Some((usage.rss_bytes, MemoryKillCause::Worker)));
                     } else if monitored.kill(None) {
-                        eprintln!(
-                            "[edger] worker pid {pid} hard resource limit exceeded ({breach:?}); killed"
+                        tracing::warn!(
+                            "worker pid {pid} hard resource limit exceeded ({breach:?}); killed"
                         );
                     }
                 },

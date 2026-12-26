@@ -149,14 +149,14 @@ vale o padrão). Ao expirar, as conexões que sobraram morrem com o processo, de
 de um `warn`; o cron e o pool encerram normalmente e a saída é com sucesso. Vale
 para todas as conexões HTTP, não só o SSE. Os prazos padrão somam a drenagem
 (10 s), o cron (8 s: 5 de graça, 1 de abort-wait, 1 de margem e 1 de espera
-pós-abort), o pool (até 15 s) e a parada de um empacotamento em andamento (até
-3 s, EDG-108), ou seja, um teto de 36 s quando `EDGER_HTTP_DRAIN_MS` não é `0`. Depois de abortar o supervisor do cron, a
+pós-abort), o pool (até 15 s), a parada de um empacotamento em andamento (até
+3 s, EDG-108) e as últimas linhas do log (até 1 s, só com o leitor parado, EDG-123), ou seja, um teto de 37 s quando `EDGER_HTTP_DRAIN_MS` não é `0`. Depois de abortar o supervisor do cron, a
 parada espera no máximo mais 1 s e gera `warn` se ele ainda não terminou.
 Na release 0.3.2-rc.31, o chart define
 `terminationGracePeriodSeconds: 45`, configurável pelo valor homônimo, acima
-da soma padrão de 36 s. `httpDrainMs` configura `EDGER_HTTP_DRAIN_MS`; vazio
+da soma padrão de 37 s. `httpDrainMs` configura `EDGER_HTTP_DRAIN_MS`; vazio
 mantém o padrão do binário e zero explícito desliga o limite. Ao aumentar os
-prazos, ajuste também a graça do Pod; dreno sem limite não tem teto de 36 s.
+prazos, ajuste também a graça do Pod; dreno sem limite não tem teto de 37 s.
 Um SIGTERM durante o boot não tem o que drenar: o `edger` para o empacotamento em
 andamento (até 3 s), espera até 30 s pelo comando `release` em andamento, não
 começa nada novo e sai com o código 143 (EDG-108).

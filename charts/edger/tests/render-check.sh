@@ -146,7 +146,7 @@ for mode in Recreate RollingUpdate; do
   refuse 'hpa.enabled deve ser false' --set updateStrategy=$mode --set hpa.enabled=true
   require 'Duas instâncias só convivem durante uma atualização' "$tmp/refused.txt"
 done
-# preStop (5 s) + HTTP drain (10 s, or more when configured) + 26 s. At the
+# preStop (5 s) + HTTP drain (10 s, or more when configured) + 27 s. At the
 # limit it renders; one second less is refused.
 grace_limit() {
   limit=$1
@@ -154,11 +154,11 @@ grace_limit() {
   rolling --set terminationGracePeriodSeconds="$limit" "$@" >/dev/null
   refuse "terminationGracePeriodSeconds deve ser pelo menos $limit " --set updateStrategy=RollingUpdate --set terminationGracePeriodSeconds=$((limit - 1)) "$@"
 }
-grace_limit 41
-grace_limit 41 --set httpDrainMs=0
-grace_limit 41 --set httpDrainMs=2000
-grace_limit 51 --set httpDrainMs=20000
-grace_limit 52 --set-string httpDrainMs=20001
+grace_limit 42
+grace_limit 42 --set httpDrainMs=0
+grace_limit 42 --set httpDrainMs=2000
+grace_limit 52 --set httpDrainMs=20000
+grace_limit 53 --set-string httpDrainMs=20001
 render --set terminationGracePeriodSeconds=30 >/dev/null
 # Large numbers without quotes, as Helm reads them from a values file.
 sed 's/budgetBytes: .*/budgetBytes: 5368709120/' "$tmp/managed.yaml" >"$tmp/numbers.yaml"

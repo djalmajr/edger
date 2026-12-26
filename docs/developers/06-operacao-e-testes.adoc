@@ -332,6 +332,8 @@ Métricas v1:
 * `edger_ephemeral_rejected_total`
 * `edger_cron_executions_total`
 * `edger_cron_failures_total`
+* `edger_log_dropped_lines_total`: linhas de log descartadas porque ninguém lia a
+  saída;
 * `edger_leader` e `edger_leader_changed_timestamp_seconds`: se a instância é a
   líder e desde quando (ver "Troca de instância no mesmo volume");
 * `edger_cron_jobs{state="active"}` e `edger_cron_jobs{state="draining"}`
@@ -1438,7 +1440,7 @@ No `SIGTERM` ou `SIGINT` a líder, nesta ordem: recusa alterações novas (o mes
 `503`), espera as que estão em curso por até `EDGER_HTTP_DRAIN_MS`, para o cron
 (até 8 s) e solta a trava. Até esse ponto ela aceita visitas; depois segue o
 encerramento de sempre. O limite de `EDGER_HTTP_DRAIN_MS` é contado do sinal, e o
-total continua em até 36 s com os valores padrão. Se uma alteração ou uma tarefa
+total continua em até 37 s com os valores padrão. Se uma alteração ou uma tarefa
 do cron não terminar no prazo, a trava fica com o processo até ele sair. Com
 `EDGER_HTTP_DRAIN_MS=0`, uma alteração cujo cliente ainda espera tem o tempo que
 precisar; quando só restam alterações sem cliente (por exemplo, a `release` de um
@@ -1474,7 +1476,7 @@ continua `Recreate`, que tem uma parada.
   memória e CPU para os dois ao mesmo tempo.
 * O pod antigo espera 5 s (`preStop`) antes do sinal, para o Service parar de lhe
   mandar visitas. O chart recusa um `terminationGracePeriodSeconds` menor que
-  esses 5 s mais o teto do encerramento (36 s com os valores padrão).
+  esses 5 s mais o teto do encerramento (37 s com os valores padrão).
 * Um install feito durante a troca pode receber `503 EDGER_STANDBY`: repita.
 * Uma assinatura SSE fica no pod antigo até o sinal, termina sem erro e o cliente
   reconecta no novo. Ele perde o que foi publicado pelo pod novo nesse intervalo,

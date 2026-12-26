@@ -154,11 +154,11 @@ permanent replicas remain unsafe until worker distribution is coordinated.
 {{- if and (kindIs "string" .Values.httpDrainMs) (not (regexMatch "^(0|[1-9][0-9]*)?$" .Values.httpDrainMs)) -}}
 {{- fail (printf "httpDrainMs deve ser um inteiro em milissegundos com updateStrategy=RollingUpdate; recebido: %q" .Values.httpDrainMs) -}}
 {{- end -}}
-{{- /* Teto da saída do binário: drenagem HTTP (10 s por padrão) + 26 s de cron, pool e bundle. */ -}}
+{{- /* Teto da saída do binário: drenagem HTTP (10 s por padrão) + 27 s de cron, pool, bundle e log. */ -}}
 {{- $drain := max 10 (div (add (int64 .Values.httpDrainMs) 999) 1000) -}}
-{{- $needed := add (int (include "edger.preStopSeconds" .)) $drain 26 -}}
+{{- $needed := add (int (include "edger.preStopSeconds" .)) $drain 27 -}}
 {{- if lt (int64 .Values.terminationGracePeriodSeconds) $needed -}}
-{{- fail (printf "terminationGracePeriodSeconds deve ser pelo menos %d com updateStrategy=RollingUpdate (preStop de %s s + drenagem HTTP de %d s + 26 s de encerramento); recebido: %v" $needed (include "edger.preStopSeconds" .) $drain .Values.terminationGracePeriodSeconds) -}}
+{{- fail (printf "terminationGracePeriodSeconds deve ser pelo menos %d com updateStrategy=RollingUpdate (preStop de %s s + drenagem HTTP de %d s + 27 s de encerramento); recebido: %v" $needed (include "edger.preStopSeconds" .) $drain .Values.terminationGracePeriodSeconds) -}}
 {{- end -}}
 {{- end -}}
 {{- if .Values.managedDatabase.enabled -}}
