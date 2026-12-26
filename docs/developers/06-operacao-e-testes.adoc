@@ -79,6 +79,16 @@
 | `EDGER_DENO_BIN`
 | Caminho do binário Deno usado pela Deno CLI bridge. Default: `deno`.
 
+| `EDGER_JS_RUNTIME`
+| Motor dos apps JS da instalação inteira: `deno` (default), `bridge` (fallback
+  de emergência, um processo por request) ou `workerd` (experimental, para apps
+  da Cloudflare Workers). Outro valor gera `warn` e usa o default. Ver
+  `planning/edger/docs/workerd.md`.
+
+| `EDGER_WORKERD_BIN`
+| Caminho do binário workerd, usado só com `EDGER_JS_RUNTIME=workerd`. Default:
+  `workerd` no `PATH`. O boot executa `--version` e termina com erro se falhar.
+
 | `EDGER_LOG`
 | Filtro principal de logs/tracing para o binário `edger`. Quando definido,
   tem precedência sobre `RUST_LOG`.

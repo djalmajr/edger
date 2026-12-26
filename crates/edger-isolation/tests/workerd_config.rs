@@ -221,6 +221,58 @@ fn main_and_assets_stay_in_the_version() {
 }
 
 #[test]
+fn the_public_folder_has_nothing_of_the_app() {
+    let assets = |directory: &str| with("assets", json!({ "directory": directory }));
+    let with_link = |from: &str, to: &str| {
+        let version = Version::new();
+        fs::create_dir_all(version.dir().join("public/deep")).unwrap();
+        fs::write(version.dir().join("manifest.yaml"), "").unwrap();
+        symlink(to, version.dir().join(from)).unwrap();
+        version
+    };
+    // The root, and the folder of the main file, by their names or by a link.
+    for (directory, from, to) in [
+        (".", "unused", "public"),
+        ("./", "unused", "public"),
+        ("dist", "unused", "public"),
+        ("linked", "linked", "."),
+        ("linked", "linked", "dist"),
+        // A link of the public folder is followed when a file is served.
+        ("public", "public/app.js", "../dist/worker.js"),
+        ("public", "public/deep/all", "../.."),
+        ("public", "public/deep/code", "../../dist"),
+        ("public", "public/config", "../wrangler.json"),
+        ("public", "public/manifest", "../manifest.yaml"),
+    ] {
+        let version = with_link(from, to);
+        refused(
+            &version,
+            &assets(directory),
+            "keep the public files in a folder of their own",
+        );
+    }
+    // The main file is a link to one that is public.
+    let version = with_link("main.js", "public/code.js");
+    fs::write(version.dir().join("public/code.js"), "").unwrap();
+    let mut config = assets("public");
+    config["main"] = json!("main.js");
+    refused(&version, &config, "contains the main file");
+
+    // The other links are fine, one that comes back to its own folder included.
+    for (from, to) in [
+        ("public/deep/again", ".."),
+        ("public/deep/other", "../../other"),
+    ] {
+        let version = with_link(from, to);
+        fs::create_dir(version.dir().join("other")).unwrap();
+        version.check_config(&assets("public")).unwrap();
+    }
+    // A name that only starts the same is another folder.
+    let version = with_link("dist-public", "public");
+    version.check_config(&assets("dist-public")).unwrap();
+}
+
+#[test]
 fn a_value_of_the_wrong_type_is_refused() {
     let version = Version::new();
     for (field, value) in [
@@ -451,6 +503,9 @@ fn before_the_release_only_what_is_missing_is_forgiven() {
     assert_eq!(before(Some(with("main", json!("dist/later.js")))), Ok(None));
     let assets = with("assets", json!({ "directory": "later" }));
     assert_eq!(before(Some(assets)), Ok(None));
+    let mut together = with("assets", json!({ "directory": "dist" }));
+    together["main"] = json!("dist/later.js");
+    assert!(before(Some(together)).unwrap_err().contains("is public"));
     assert!(before(Some(config())).unwrap().is_some());
 
     before(Some(with("main", json!("../neighbor/worker.js")))).unwrap_err();

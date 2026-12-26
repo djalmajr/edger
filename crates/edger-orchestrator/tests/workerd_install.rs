@@ -73,6 +73,17 @@ impl Lab {
     }
 
     async fn post(&self, uri: &str, key: &str, body: Vec<u8>) -> (StatusCode, Value) {
+        self.post_over("", uri, key, body).await
+    }
+
+    /// `revision` is the one of the draft that the package replaces.
+    async fn post_over(
+        &self,
+        revision: &str,
+        uri: &str,
+        key: &str,
+        body: Vec<u8>,
+    ) -> (StatusCode, Value) {
         let kind = if body.starts_with(b"{") {
             "application/json"
         } else {
@@ -81,6 +92,7 @@ impl Lab {
         let request = Request::post(uri)
             .header("authorization", format!("Bearer {key}"))
             .header("content-type", kind)
+            .header("x-edger-expected-revision", revision)
             .body(Body::from(body))
             .unwrap();
         let response = self.app.clone().oneshot(request).await.unwrap();
@@ -172,6 +184,11 @@ async fn a_package_that_workerd_cannot_run_is_refused_before_any_write() {
             "",
             changed("assets", json!({ "directory": "/etc" })),
             "assets",
+        ),
+        (
+            "",
+            changed("assets", json!({ "directory": "." })),
+            "a folder of their own",
         ),
         ("", changed(&long, json!(1)), "is not accepted"),
         ("allowNet: []\n", Some(wrangler()), "allowNet"),
@@ -297,6 +314,59 @@ async fn the_index_knows_the_secrets_of_the_wrangler_file() {
     assert_eq!(status, StatusCode::CREATED, "{body}");
     let other = lab.index.resolve_worker("other", None).unwrap();
     assert_eq!(other.config.secrets, ["A", "B"]);
+}
+
+/// `maxProcesses` and `minProcesses` in effect for a manifest, at the boot and
+/// after an install.
+async fn limits(engine: JsEngine, manifest: &str) -> (usize, usize) {
+    // Only a draft can be installed again.
+    let manifest = format!("visibility: internal\nentrypoint: dist/worker.js\n{manifest}");
+    let files = package(&manifest, Some(wrangler()));
+    let booted = Lab::new(engine, |apps| write(apps, "demo", &files));
+    let installed = Lab::new(engine, |_| {});
+    let (status, body) = installed.install(zip(&files)).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    // A new package in the place of the first one.
+    let force = format!("{INSTALL}?force=true");
+    let revision = body["revision"].as_str().unwrap();
+    let (status, body) = installed
+        .post_over(revision, &force, "test-root", zip(&files))
+        .await;
+    assert!(status.is_success(), "{status}: {body}");
+    let [booted, installed] = [booted, installed].map(|lab| {
+        let config = &lab.index.worker_refs()[0].config;
+        (config.max_processes, config.min_processes)
+    });
+    assert_eq!(booted, installed, "{manifest}");
+    booted
+}
+
+#[tokio::test]
+async fn a_version_serves_32_requests_at_once_unless_its_manifest_says_otherwise() {
+    for (manifest, expected) in [
+        ("", (32, 0)),
+        ("minProcesses: 4\n", (32, 4)),
+        // The declared value wins, also when it is a default.
+        ("maxProcesses: 1\n", (1, 0)),
+        ("maxProcesses: 32\n", (32, 0)),
+        ("maxProcesses: 5\nminProcesses: 9\n", (5, 5)),
+        ("concurrency: 3\n", (3, 0)),
+    ] {
+        let limits = limits(JsEngine::Workerd, manifest).await;
+        assert_eq!(limits, expected, "{manifest}");
+    }
+    for (manifest, expected) in [("", (1, 0)), ("maxProcesses: 5\n", (5, 0))] {
+        assert_eq!(limits(JsEngine::Deno, manifest).await, expected);
+    }
+    // A kind that does not run on workerd keeps its own default.
+    let page = Lab::new(JsEngine::Workerd, |apps| {
+        let page = vec![
+            ("manifest.yaml", "name: page\nversion: 1.0.0\n".to_owned()),
+            ("index.html", "hi".to_owned()),
+        ];
+        write(apps, "page", &page);
+    });
+    assert_eq!(page.index.worker_refs()[0].config.max_processes, 1);
 }
 
 /// The binary with an engine that does not run.

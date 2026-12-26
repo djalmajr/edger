@@ -1,6 +1,7 @@
 //! One workerd process: its start, whether it still answers, and its end.
 
 use std::collections::VecDeque;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::Ordering;
@@ -25,9 +26,12 @@ use crate::multiproc::{
 use crate::oom::prefer_for_oom_kill;
 use crate::MemoryGuard;
 
-/// How long a process that is alive may take to refuse a malformed request.
-/// It takes less than 1 ms, and forever while the app is in a loop.
-const ANSWER_LIMIT: Duration = Duration::from_secs(1);
+/// How long a process may take to refuse a malformed request before it counts as
+/// hung. An idle one takes less than 1 ms, one in a loop never answers, and one
+/// that only has a lot to compute answers as soon as it stops.
+const ANSWER_LIMIT: Duration = Duration::from_secs(5);
+/// The same for one try while the process starts, which is repeated.
+const START_TRY_LIMIT: Duration = Duration::from_secs(1);
 /// Not HTTP: workerd answers 400 by itself, and the app never sees it.
 const MALFORMED_REQUEST: &[u8] = b"X\r\n\r\n";
 /// Added to `shutdownGrace`, which may be zero: an idle workerd takes a few
@@ -154,7 +158,7 @@ impl WorkerdProcess {
             if child.was_killed() || child.has_ended() {
                 break "the process ended while it started";
             }
-            if answers(&socket, deadline.min(Instant::now() + ANSWER_LIMIT)).await {
+            if answers(&socket, deadline.min(Instant::now() + START_TRY_LIMIT)).await {
                 return Ok(Self {
                     child,
                     id,
@@ -214,7 +218,8 @@ impl WorkerdProcess {
 
     /// A request ended without its answer: ask the process for one, and kill it
     /// when it gives none. A process that never lets go of the CPU serves
-    /// nobody, and all of its requests fail with it.
+    /// nobody, and all of its requests fail with it. One question at a time for
+    /// the whole process, however many requests end together.
     pub(super) fn suspect(self: &Arc<Self>) {
         let asks = self.health.send_if_modified(|health| {
             let asks = *health == Health::Answers;
@@ -290,8 +295,12 @@ async fn spawn_tied_to_edger(command: Command) -> std::io::Result<Child> {
                 while let Ok((mut command, runtime, reply)) = queue.recv() {
                     let _entered = runtime.enter();
                     kill_with_parent(&mut command);
+                    // A panic would end this thread, and every workerd with it.
+                    let child = catch_unwind(AssertUnwindSafe(|| command.spawn()));
                     // Nobody waiting: the child is dropped here, which kills it.
-                    let _ = reply.send(command.spawn());
+                    let _ = reply.send(child.unwrap_or_else(|_| {
+                        Err(std::io::Error::other("the start of the process failed"))
+                    }));
                 }
             })
             // Reported below, by the closed channel.
@@ -327,3 +336,30 @@ fn kill_with_parent(command: &mut Command) {
 
 #[cfg(not(target_os = "linux"))]
 fn kill_with_parent(_command: &mut Command) {}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    /// `PR_SET_PDEATHSIG` is about the thread that started the process, and one
+    /// of the async runtime may end long before EdgeR.
+    #[test]
+    fn a_process_survives_the_thread_that_asked_for_it() {
+        let asking = std::thread::spawn(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let mut command = Command::new("sleep");
+            command.arg("60");
+            let child = runtime.block_on(spawn_tied_to_edger(command)).unwrap();
+            child.id().unwrap()
+        });
+        let pid = asking.join().unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        // SAFETY: the process is a child of this one, and nobody waited for it.
+        unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+        assert!(stat.contains("(sleep) S"), "it ended: {stat:?}");
+    }
+}
