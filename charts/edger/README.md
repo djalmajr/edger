@@ -463,13 +463,17 @@ restart on, the apps no longer answer at the console address.
   remove every service worker of their address when someone signed in opens them.
   Without that visit, the first one to the old link may still show the old page:
   the browser then looks for the script of the app, gets one that removes itself,
-  and loads the page again, now with the 404.
+  and loads the page again, now with the 404. For that, the proxy has to keep
+  sending the old paths of the apps at the console address to EdgeR; when it
+  answers them itself, only the visit to the console removes the service worker.
 - A page that the app sent with a long `Cache-Control: max-age` can still open
   from the cache of the browser until that time ends or the person reloads it.
   EdgeR cannot take it back. To end it at once, clear the data of the site, which
   also erases the WebIDE projects kept in that browser.
-- With the option, `invoke` refuses to be opened as a page (`403 FORBIDDEN`);
-  calls to it do not change.
+- With the option, `invoke` refuses to be opened as a page (`403 FORBIDDEN`).
+  Over plain HTTP the browser does not tell EdgeR that it opens a page, so every
+  answer of `invoke` also carries `Content-Security-Policy: sandbox`: the page
+  has neither the origin of the console nor scripts. Calls to it do not change.
 - The apps still share the new address among themselves. An app that must be
   apart from the others needs its own `hosts:`.
 - The value is one origin: `http` or `https`, a host, maybe a port. The boot

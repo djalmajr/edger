@@ -2367,7 +2367,18 @@ async fn invoke_worker_route(
     }
     .await;
     match result {
-        Ok(response) => response,
+        Ok(mut response) => {
+            // A browser sends `Sec-Fetch-*` only to HTTPS and to its own
+            // machine. Elsewhere the page opens, but without the origin of the
+            // console and without scripts. One more policy only restricts.
+            if state.index.apps_url().is_some() {
+                response.headers_mut().append(
+                    axum::http::header::CONTENT_SECURITY_POLICY,
+                    HeaderValue::from_static("sandbox"),
+                );
+            }
+            response
+        }
         Err(err) => admin_error(map_error_status(&err), &err, &headers),
     }
 }
