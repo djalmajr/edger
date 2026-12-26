@@ -213,9 +213,9 @@ With `RollingUpdate` the chart also sets:
   proxy that takes longer than that to drop a pod still loses visits; Traefik
   with its default settings takes about 2 seconds;
 - `terminationGracePeriodSeconds` of at least the `preStop` plus the shutdown
-  budgets (5 + 36 s; more when `httpDrainMs` is above `10000`). Less than that
+  budgets (5 + 37 s; more when `httpDrainMs` is above `10000`). Less than that
   fails the render. With `httpDrainMs: 0` the drain has no limit, so only the
-  usual 36 s are checked: choose the grace period yourself;
+  usual 37 s are checked: choose the grace period yourself;
 - `fsGroupChangePolicy: OnRootMismatch`, unless `podSecurityContext` has its
   own. Without it, some storage drivers open the mode of every file of the
   volume for the new pod, and the leader refuses its database ledger
@@ -521,7 +521,8 @@ connections die with the process after a `warn`; cron and the worker pool still
 shut down normally and the exit is successful. It applies to every HTTP
 connection, not only SSE. The default budgets add up the drain (10 s), cron
 (8 s: 5 grace, 1 abort-wait, 1 margin, 1 post-abort wait), the pool (up to
-15 s) and the stop of a worker bundle in progress (up to 3 s), which is a 36 s
+15 s), the stop of a worker bundle in progress (up to 3 s) and the last lines of
+the log (up to 1 s, only when nobody reads it), which is a 37 s
 ceiling when `EDGER_HTTP_DRAIN_MS` is not `0`.
 After aborting the cron supervisor, shutdown waits at most one more second
 and warns if it still has not stopped. This chart sets

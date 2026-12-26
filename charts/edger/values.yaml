@@ -23,7 +23,7 @@ replicaCount: 1
 # A atualização que liga RollingUpdate ainda corta algumas visitas: o pod que ela
 # encerra nasceu sem o preStop. Ver "Update without downtime" no README.
 # O chart põe um preStop de 5 s e exige terminationGracePeriodSeconds de pelo
-# menos 5 + 36 s (mais, se httpDrainMs passar de 10000).
+# menos 5 + 37 s (mais, se httpDrainMs passar de 10000).
 updateStrategy: Recreate
 
 image:
@@ -270,7 +270,7 @@ bundle:
   timeoutMs: ""
   memoryMb: ""
 
-# Must cover the shutdown budgets: 36 s by default, plus the 5 s preStop with
+# Must cover the shutdown budgets: 37 s by default, plus the 5 s preStop with
 # updateStrategy: RollingUpdate (the render refuses less than the sum there).
 terminationGracePeriodSeconds: 45
 
