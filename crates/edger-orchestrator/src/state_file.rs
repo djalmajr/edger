@@ -87,7 +87,7 @@ pub(crate) fn check_alone(path: &Path) -> Result<(), String> {
         _ => return Ok(()),
     };
     Err(format!(
-        "there is a {left} next to it, which may be of the previous file; move the -wal, the -shm and the -journal away, and put a backup made with VACUUM INTO or by the state export"
+        "there is a {left} next to it, which may be of the previous file; if it is still there after a moment (a change in progress has one too), move the -wal, the -shm and the -journal away, and put a backup made with VACUUM INTO or by the state export"
     ))
 }
 
