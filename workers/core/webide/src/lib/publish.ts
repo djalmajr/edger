@@ -22,8 +22,9 @@ const MAX_DEPLOYMENTS = 50;
 // EdgeR gives a release command 300 s (RELEASE_TIMEOUT) and answers after it,
 // so this has to stay well above that.
 const INSTALL_TIMEOUT_MS = 10 * 60_000;
-const NO_ANSWER =
-  "No answer from EdgeR after 10 minutes. The version may have been installed: check Workers in the console before deploying again.";
+const MAY_BE_INSTALLED =
+  "The version may have been installed: check Workers in the console before deploying again.";
+const NO_ANSWER = `No answer from EdgeR after 10 minutes. ${MAY_BE_INSTALLED}`;
 
 export type PublicationStep = {
   label: string;
@@ -126,6 +127,12 @@ async function request(
       typeof payload.message === "string"
         ? payload.message
         : `Deploy failed (${response.status})`,
+    );
+  // A proxy or a sign-in page can answer 200 in the place of EdgeR, and a
+  // connection can end in the middle of the answer.
+  if (typeof payload.name !== "string" || typeof payload.version !== "string")
+    throw new Error(
+      `The answer (${response.status}) did not come from an EdgeR installation. ${MAY_BE_INSTALLED}`,
     );
   return payload;
 }

@@ -64,7 +64,7 @@ import { appsUrlQuery, previewAddress } from "../lib/apps-url";
 import {
   createProject,
   deleteProject,
-  duplicateProject,
+  duplicateSavedProject,
   importProject,
   loadProjects,
   recordChange,
@@ -339,9 +339,8 @@ export function Dashboard({ onOpenProject }: DashboardProps) {
             <IconButton
               label={`Duplicate ${project.name}`}
               onClick={() =>
-                mutation.mutate(async () =>
-                  saveProject(duplicateProject(project)),
-                )
+                // The row may be older than the last edit.
+                mutation.mutate(() => duplicateSavedProject(project.id))
               }
             >
               <CopyIcon />

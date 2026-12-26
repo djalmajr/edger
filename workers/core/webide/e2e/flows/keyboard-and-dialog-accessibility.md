@@ -23,7 +23,7 @@ Executar as jornadas principais com teclado, nomes acessíveis e foco previsíve
 6. **navegue pelas quatro ações do header** → cada botão anuncia Show/Hide preview, Show/Hide panel, Validate project ou Deploy project.
 7. **foque uma tab do editor e pressione Espaço** → o arquivo correspondente é selecionado.
 8. **passe o ponteiro ou mantenha foco sobre uma tab truncada** → o title revela o path completo.
-9. **pressione Ctrl/Cmd+Shift+F** → SEARCH abre e o input recebe foco.
+9. **pressione Ctrl/Cmd+Shift+F** → SEARCH abre e o input recebe foco; com um dialog aberto, o atalho não faz nada e o foco fica no dialog.
 10. **preencha uma consulta, navegue até um match e pressione Enter** → o arquivo abre e o cursor é posicionado na linha.
 11. **volte ao Explorer, ative New file pelo teclado, preencha um nome e pressione Enter** → o dialog cria o arquivo e fecha.
 12. **abra outro dialog de arquivo e clique em Cancel; abra-o novamente e clique no overlay fora do dialog** → as duas formas fecham o dialog sem aplicar alteração.

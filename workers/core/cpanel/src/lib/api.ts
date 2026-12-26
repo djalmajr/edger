@@ -249,10 +249,68 @@ export function runtimeUrl(path: string): string {
   return new URL(path.replace(/^\/+/, ""), runtimeRoot).toString();
 }
 
-export async function apiJson<T>(
+/** How long a read may take, its body included. */
+export const READ_TIMEOUT_MS = 30_000;
+
+/** A read that got no whole answer in time. */
+export class ReadTimeoutError extends Error {
+  constructor() {
+    super(`No answer from EdgeR after ${READ_TIMEOUT_MS / 1000} seconds.`);
+    this.name = "ReadTimeoutError";
+  }
+}
+
+/** Whether React Query asks again: once, and not after a whole timeout. */
+export function retryRead(failures: number, reason: unknown): boolean {
+  return failures < 1 && !(reason instanceof ReadTimeoutError);
+}
+
+/** Runs a read that ends at the limit, or before it when the caller gives up. */
+async function withinReadTimeout<T>(
+  read: (signal: AbortSignal) => Promise<T>,
+  caller: AbortSignal | null | undefined,
+): Promise<T> {
+  const controller = new AbortController();
+  const giveUp = () => controller.abort(caller?.reason);
+  if (caller?.aborted) giveUp();
+  caller?.addEventListener("abort", giveUp);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      // First the reason, then the abort: what the read does later is ignored.
+      reject(new ReadTimeoutError());
+      controller.abort();
+    }, READ_TIMEOUT_MS);
+  });
+  try {
+    return await Promise.race([read(controller.signal), timeout]);
+  } finally {
+    clearTimeout(timer);
+    caller?.removeEventListener("abort", giveUp);
+  }
+}
+
+/**
+ * Calls the Admin API. Only a read has a time limit: a write that is cut here
+ * may still take effect on the server.
+ */
+export function apiJson<T>(
   apiKey: string,
   path: string,
   init: RequestInit = {},
+): Promise<T> {
+  if ((init.method ?? "GET").toUpperCase() !== "GET")
+    return requestJson(apiKey, path, init);
+  return withinReadTimeout(
+    (signal) => requestJson<T>(apiKey, path, { ...init, signal }),
+    init.signal,
+  );
+}
+
+async function requestJson<T>(
+  apiKey: string,
+  path: string,
+  init: RequestInit,
 ): Promise<T> {
   const headers = new Headers(init.headers);
   headers.set("x-api-key", apiKey);

@@ -1,5 +1,6 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import * as React from "react";
+import { flushSync } from "react-dom";
 
 import { Badge } from "@edger/ui/components/ui/badge";
 import { Button } from "@edger/ui/components/ui/button";
@@ -322,6 +323,10 @@ function LoadedWorkbench({
   >([]);
   const [terminalInput, setTerminalInput] = React.useState("");
   const [message, setMessage] = React.useState("Draft ready");
+  /** Why the last deploy or validation failed. A new object for each failure. */
+  const [failure, setFailure] = React.useState<{ message: string } | null>(
+    null,
+  );
   const [refreshKey, setRefreshKey] = React.useState(0);
   const publication = React.useSyncExternalStore(
     subscribeToPublication,
@@ -350,6 +355,9 @@ function LoadedWorkbench({
   const view = React.useRef({ openTabs, selected });
   view.current = { openTabs, selected };
   const editorRef = React.useRef<HTMLTextAreaElement>(null);
+  const searchRef = React.useRef<HTMLInputElement>(null);
+  const failureRef = React.useRef<HTMLParagraphElement>(null);
+  const startedFrom = React.useRef<Element | null>(null);
   const syntaxRef = React.useRef<HTMLPreElement>(null);
   const linesRef = React.useRef<HTMLDivElement>(null);
 
@@ -477,6 +485,33 @@ function LoadedWorkbench({
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [saveNow]);
+  const dialogOpen = settingsOpen || fileDialog !== null;
+  React.useEffect(() => {
+    if (dialogOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!(event.ctrlKey || event.metaKey) || !event.shiftKey || event.altKey)
+        return;
+      if (event.key.toLowerCase() !== "f") return;
+      event.preventDefault();
+      // The field must be on the page before it can have the focus.
+      flushSync(() => setSidebar("search"));
+      searchRef.current?.focus({ preventScroll: true });
+      searchRef.current?.select();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [dialogOpen]);
+  // The focus goes to the message from the button that started it, never from
+  // where the person is writing by then. role="alert" announces it anyway.
+  React.useEffect(() => {
+    const active = document.activeElement;
+    if (
+      failure &&
+      (active === document.body ||
+        (active instanceof HTMLButtonElement && active === startedFrom.current))
+    )
+      failureRef.current?.focus({ preventScroll: true });
+  }, [failure]);
 
   // Every control that deploys calls this. publishProject refuses a second
   // publication by itself; the disabled buttons only show it.
@@ -484,6 +519,10 @@ function LoadedWorkbench({
     const publishing = publishProject(latest.current, {
       preserveLogs: settings.logs.preserveAcrossRestarts,
     });
+    if (publishing) {
+      startedFrom.current = document.activeElement;
+      setFailure(null);
+    }
     void publishing?.then(() =>
       queryClient.invalidateQueries({ queryKey: ["webide", "projects"] }),
     );
@@ -495,7 +534,8 @@ function LoadedWorkbench({
   React.useEffect(() => {
     if (!outcome || shownOutcome.current === outcome) return;
     shownOutcome.current = outcome;
-    setMessage(outcome.message);
+    setMessage(outcome.ok ? outcome.message : "Deploy failed");
+    if (!outcome.ok) setFailure({ message: outcome.message });
     setFooterTab(outcome.ok ? "deployments" : "logs");
     setFooterVisible(true);
     if (outcome.ok && settings.preview.autoPreview) {
@@ -511,7 +551,9 @@ function LoadedWorkbench({
     } catch (reason) {
       error = reason instanceof Error ? reason.message : String(reason);
     }
-    setMessage(error || "Validation passed");
+    startedFrom.current = document.activeElement;
+    setMessage(error ? "Validation failed" : "Validation passed");
+    setFailure(error ? { message: error } : null);
     setFooterTab("logs");
     setFooterVisible(true);
     const line = error
@@ -828,7 +870,7 @@ function LoadedWorkbench({
     deployments: project.deployments.length,
   };
   return (
-    <main className="grid h-screen min-h-0 grid-rows-[2.5rem_minmax(0,1fr)] overflow-hidden bg-background text-foreground">
+    <main className="grid h-screen min-h-0 grid-cols-[minmax(0,1fr)] grid-rows-[2.5rem_auto_minmax(0,1fr)] overflow-hidden bg-background text-foreground">
       <header className="flex items-center gap-3 border-b bg-card pr-2">
         <div className="flex h-full w-12 shrink-0 items-center border-r pl-2">
           <ActionButton label="Dashboard" onClick={onHome}>
@@ -886,6 +928,29 @@ function LoadedWorkbench({
           <UploadIcon />
         </ActionButton>
       </header>
+
+      <div className="min-w-0">
+        {failure && (
+          <div className="flex items-start gap-2 border-b border-destructive/30 bg-destructive/10 px-3 py-1.5 text-sm text-destructive">
+            <p
+              className="min-w-0 flex-1 break-words rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              ref={failureRef}
+              role="alert"
+              tabIndex={-1}
+            >
+              {failure.message}
+            </p>
+            <Button
+              aria-label="Dismiss message"
+              onClick={() => setFailure(null)}
+              size="icon-xs"
+              variant="ghost"
+            >
+              <XIcon />
+            </Button>
+          </div>
+        )}
+      </div>
 
       <div className="grid min-h-0 grid-cols-[3rem_14rem_minmax(0,1fr)]">
         <aside className="flex min-h-0 flex-col items-center border-r bg-sidebar py-1 text-sidebar-foreground">
@@ -945,6 +1010,7 @@ function LoadedWorkbench({
               <InputGroup>
                 <InputGroupInput
                   aria-label="Search project files"
+                  ref={searchRef}
                   value={search}
                   onChange={(event) => setSearch(event.currentTarget.value)}
                 />

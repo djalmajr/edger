@@ -45,6 +45,7 @@ import {
   DEFAULT_PAGE_SIZE,
 } from "./data-grid";
 import { EditKeyDialog } from "./edit-key-dialog";
+import { MissingPermission } from "./live-state";
 import { PermissionBadges } from "./permission-badges";
 import {
   apiJson,
@@ -394,13 +395,7 @@ export function ApiKeys({
     </>
   );
 
-  if (!manageable) {
-    return (
-      <p className="text-sm text-muted-foreground">
-        {t("keys.noManagement")}
-      </p>
-    );
-  }
+  if (!manageable) return <MissingPermission permission="keys:manage" />;
 
   return (
     <div className="space-y-4">

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   createProject,
+  importProject,
   parseManifest,
   slugify,
   validateFilePath,
@@ -36,5 +37,79 @@ describe("project model", () => {
     expect(() => validateFilePath("../secret.txt")).toThrow(
       "Invalid project file path",
     );
+  });
+
+  const withVersion = (line: string) => ({
+    files: { "index.ts": "", "manifest.yaml": `name: app\n${line}\nentrypoint: index.ts\n` },
+  });
+
+  // The rule of the `semver` crate, which the install uses.
+  it.each([
+    "1.0.0",
+    "0.0.0",
+    "10.20.30",
+    "1.0.0-rc.1",
+    "1.0.0-0a",
+    "1.0.0--",
+    "1.0.0-alpha-1.0.x",
+    "1.0.0+build.007",
+    "1.0.0-rc.1+5",
+    "18446744073709551615.0.0",
+    "latest",
+  ])("accepts the version %s", (version) => {
+    expect(validateProject(withVersion(`version: ${version}`)).version).toBe(version);
+    expect(validateProject(withVersion(`version: "${version}"`)).version).toBe(version);
+  });
+
+  it.each([
+    "1",
+    "1.0",
+    "1.0.0.0",
+    "01.0.0",
+    "1.00.0",
+    "1.0.01",
+    "v1.0.0",
+    "1.0.x",
+    "1.0.0-",
+    "1.0.0-01",
+    "1.0.0-rc..1",
+    "1.0.0-rc_1",
+    "1.0.0+",
+    "1.0.0 beta",
+    "-1.0.0",
+    "18446744073709551616.0.0",
+    "Latest",
+    "newest",
+  ])("refuses the version %s with an example that works", (version) => {
+    let message = "";
+    try {
+      validateProject(withVersion(`version: "${version}"`));
+    } catch (reason) {
+      message = (reason as Error).message;
+    }
+    expect(message).toContain(`"${version}" is not accepted`);
+    const examples = message.match(/\d+\.\d+\.\d+(?:-[a-z.0-9]*\d)?/g)!.slice(-2);
+    expect(examples).toEqual(["1.0.0", "1.0.0-rc.1"]);
+  });
+
+  it("reads a value without its comment, and never the next line", () => {
+    expect(validateProject(withVersion("version: 1.2.3 # next")).version).toBe("1.2.3");
+    expect(validateProject(withVersion('version: "1.2.3" # next')).version).toBe("1.2.3");
+    for (const line of ["version:", "version: # later"])
+      expect(() => validateProject(withVersion(line))).toThrow(
+        "Manifest name and version are required",
+      );
+  });
+
+  it("still imports a folder whose version has to be fixed", async () => {
+    const { files } = withVersion("version: 1.0");
+    const folder = Object.entries(files).map(([path, text]) => ({
+      name: path,
+      text: async () => text,
+      webkitRelativePath: `app/${path}`,
+    }));
+    const project = await importProject(folder as unknown as FileList);
+    expect(project.version).toBe("1.0");
+    expect(() => validateProject(project)).toThrow('"1.0" is not accepted');
   });
 });

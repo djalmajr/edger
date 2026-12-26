@@ -231,4 +231,35 @@ test("permissions-by-profile: root, an operator and a key for one app see and do
     expect(before).toEqual(["blog@1.0.0 loaded", "shop@1.0.0 loaded", "shop@1.1.0 loaded"]);
     expect((await edger.call("/blog")).body).toEqual({ app: "blog", version: "1.0.0" });
   });
+
+  await test.step("11. A screen opened by its address says which permission is missing, and asks for nothing", async () => {
+    const DATA = /^\/api\/admin\/(observability|keys|workers\/shop\/files)/;
+    let asked: string[] = [];
+    await browser.route(/\/api\/admin\//, async (route) => {
+      asked.push(new URL(route.request.url).pathname);
+      await route.continue();
+    });
+    await browser.clock.install();
+    for (const [path, permission] of [
+      ["observability", "observability:read"],
+      ["observability/logs", "observability:read"],
+      ["keys", "keys:manage"],
+      ["workers/shop/1.0.0/observability", "observability:read"],
+      ["workers/shop/1.0.0/logs", "observability:read"],
+      ["workers/shop/1.0.0/files", "files:read"],
+    ]) {
+      asked = [];
+      await app.open(`${edger.url}/cpanel/${path}`);
+      await expect(
+        screen.getByText(`This account does not have the ${permission} permission. Ask the operator for access.`),
+      ).toBeVisible();
+      await expect(screen.getByRole("tab")).toHaveCount(0);
+      await expect(screen.getByRole("alert")).toHaveCount(0);
+      await expect(screen.getByText("No data")).toHaveCount(0);
+      // Another round of the interval: a screen that asks for its data would do it again.
+      await browser.clock.runFor(6_000);
+      await expect.poll(() => asked.filter((path) => path === "/api/admin/workers").length).toBeGreaterThanOrEqual(2);
+      expect(asked.filter((path) => DATA.test(path))).toEqual([]);
+    }
+  });
 });

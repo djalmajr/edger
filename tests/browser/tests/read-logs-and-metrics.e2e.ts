@@ -177,6 +177,61 @@ test("read-logs-and-metrics: a failing API shows its error, and later marks the 
   });
 });
 
+test("read-logs-and-metrics: a read that never gets an answer ends as an error after 30 seconds", async ({
+  app,
+  browser,
+  edger,
+  screen,
+}) => {
+  await install(edger, "shop", "1.0.0");
+  expect((await edger.call("/shop")).status).toBe(200);
+  const visits = screen.getByRole("row", "View details for dispatch");
+  const alert = screen.getByRole("alert");
+  const loading = screen.getByRole("status").filter({ hasText: "Loading logs" });
+  const EVENTS = /\/api\/admin\/observability\/events/;
+  let asked = 0;
+  const release: (() => void)[] = [];
+  const silent = () =>
+    browser.route(EVENTS, async (route) => {
+      asked += 1;
+      await new Promise<void>((done) => release.push(done));
+      await route.abort().catch(() => undefined);
+    });
+
+  await browser.clock.install();
+  await signIn(app, screen, edger, edger.rootKey);
+  await openApp(screen, "shop");
+  try {
+    await test.step("12. Without data, the loading state becomes an error", async () => {
+      await silent();
+      await chooseAction(screen, "1.0.0", "View logs");
+      await expect.poll(() => asked).toBe(1);
+      await browser.clock.runFor(25_000);
+      await expect(loading).toBeVisible();
+      await expect(alert).toHaveCount(0);
+      await browser.clock.runFor(5_500);
+      await expect(alert).toHaveText("No answer from EdgeR after 30 seconds.");
+      await expect(loading).toHaveCount(0);
+    });
+
+    await test.step("12. With data, it stays and is marked as outdated", async () => {
+      await browser.unroute(EVENTS);
+      await browser.clock.runFor(36_000);
+      await expect(visits).toHaveCount(1);
+      await expect(alert).toHaveCount(0);
+      const before = asked;
+      await silent();
+      await browser.clock.runFor(6_000);
+      await expect.poll(() => asked).toBeGreaterThan(before);
+      await browser.clock.runFor(31_000);
+      await expect(alert).toHaveText(/^Outdated data\. Last update: /);
+      await expect(visits).toHaveCount(1);
+    });
+  } finally {
+    for (const done of release) done();
+  }
+});
+
 test("read-logs-and-metrics: the search and the level filter fit a narrow screen", async ({
   app,
   browser,
