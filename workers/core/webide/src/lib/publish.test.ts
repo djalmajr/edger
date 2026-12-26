@@ -631,7 +631,7 @@ describe("duplicateSavedProject", () => {
     await projects.duplicateSavedProject(project.id);
     const copy = [...rows.values()].find(({ id }) => id !== project.id)!;
     expect(copy.files["manifest.yaml"]).toBe(
-      "name: app-copy\nversion: 1.0.0\nentrypoint: index.html\n",
+      "name: app-copy\n\nversion: 1.0.0\nentrypoint: index.html\n",
     );
   });
 
