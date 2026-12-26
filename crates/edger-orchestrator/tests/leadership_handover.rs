@@ -277,7 +277,7 @@ fn plain(head: &str, body: &str) -> String {
 }
 
 fn page(name: &str, extra: &str) -> String {
-    format!("name: {name}\nversion: 1.0.0\nkind: static-spa\nentrypoint: index.html\n{extra}")
+    format!("name: {name}\nversion: 1.0.0\nkind: static\nentrypoint: index.html\n{extra}")
 }
 
 fn zip(files: &[(&str, &str)]) -> Vec<u8> {

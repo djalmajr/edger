@@ -879,7 +879,7 @@ fn relative_existing_worker_cache_resolves_symlink_before_parent() {
     fs::create_dir(&core).unwrap();
     fs::write(
         core.join("manifest.yaml"),
-        "name: webide\nversion: \"1.0.0\"\nkind: static-spa\nentrypoint: index.html\n",
+        "name: webide\nversion: \"1.0.0\"\nkind: static\nentrypoint: index.html\n",
     )
     .unwrap();
     fs::write(core.join("index.html"), "<html></html>").unwrap();

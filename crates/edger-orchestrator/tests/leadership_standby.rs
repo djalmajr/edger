@@ -88,7 +88,7 @@ fn fixture() -> Fixture {
 }
 
 fn manifest(name: &str) -> String {
-    format!("name: {name}\nversion: 1.0.0\nkind: static-spa\nentrypoint: index.html\n")
+    format!("name: {name}\nversion: 1.0.0\nkind: static\nentrypoint: index.html\n")
 }
 
 fn package(name: &str) -> Vec<u8> {

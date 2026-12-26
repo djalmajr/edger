@@ -230,11 +230,14 @@ descompactados, reduzindo risco de ZIP bomb.
 
 A instalação também recusa, com 400 `DEPLOY_INVALID_PACKAGE` e antes de gravar,
 o pacote sem o arquivo que inicia o app (EDG-129): o `entrypoint` (ou, sem ele no
-manifesto, o `module`/`main` do `package.json` e depois `index.*`) e, no fullstack
-JS que não tem nenhum desses, o `ssrEntrypoint`. Há duas exceções: o pacote com
-`release`, que pode criar o arquivo, e o app cujos assets cobrem todos os
-caminhos, como o Lume com `clientDir`, em que nenhum processo abre o
-`ssrEntrypoint`. Só a instalação confere: envio e remoção de arquivos (`files`),
+manifesto, o `module`/`main` do `package.json` e depois `index.*`). No fullstack
+JS com `ssrEntrypoint` e sem `entrypoint` no manifesto, o arquivo é o
+`ssrEntrypoint`, mesmo com `index.*` ou `main` no pacote (EDG-140). Há duas
+exceções: o pacote com `release`, que pode criar o arquivo, e o app cujos assets
+cobrem todos os caminhos, como o Lume com `clientDir`, em que nenhum processo abre
+o `ssrEntrypoint`. Pela mesma regra, o `clientDir` do fullstack JS tem de ser uma
+pasta do pacote, e um `kind` desconhecido ou uma duração ou um tamanho inválido
+também são recusados (EDG-140). Só a instalação confere: envio e remoção de arquivos (`files`),
 início e rescan não.
 
 ## Escopo validado

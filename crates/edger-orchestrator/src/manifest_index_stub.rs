@@ -7,12 +7,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use edger_core::{
-    create_worker_ref, is_dns_name, normalize_host_alias, parse_namespaced_name,
-    principal_can_access_optional_namespace, principal_can_access_worker, principal_can_claim_host,
-    AdminWorkerHealthCheckInfo, AdminWorkerInfo, ApiKeyPrincipal, CoreError, CronJob,
-    WorkerHealthCheckMode, WorkerManifest, WorkerOrigin, WorkerRef, WorkerVisibility,
+    create_worker_ref, ignored_manifest_values, is_dns_name, normalize_host_alias,
+    parse_namespaced_name, principal_can_access_optional_namespace, principal_can_access_worker,
+    principal_can_claim_host, AdminWorkerHealthCheckInfo, AdminWorkerInfo, ApiKeyPrincipal,
+    CoreError, CronJob, WorkerHealthCheckMode, WorkerManifest, WorkerOrigin, WorkerRef,
+    WorkerVisibility,
 };
 
+use crate::deploy::shortened;
 use crate::router::{PathParser, PluginRef};
 use crate::routing_policy::{
     cohort_bucket, version_for_weight_bucket, RoutingPolicy, RoutingPolicyTable,
@@ -639,14 +641,30 @@ impl ManifestIndex {
         self.insert_with_origin(dir, manifest, WorkerOrigin::User)
     }
 
-    /// Add a version that is already on disk.
+    /// Add a version that is already on disk. One with values that an install
+    /// refuses (`ignored_manifest_values`) loads, with one `warn`.
     pub fn insert_with_origin(
         &mut self,
         dir: PathBuf,
         manifest: WorkerManifest,
         origin: WorkerOrigin,
     ) -> Result<(), CoreError> {
-        self.insert_entry(dir, manifest, origin, BaseClaim::Loaded)
+        let ignored = ignored_manifest_values(&manifest);
+        let (name, version) = (manifest.name.clone(), manifest.version.clone());
+        self.insert_entry(dir, manifest, origin, BaseClaim::Loaded)?;
+        if !ignored.is_empty() {
+            let values: Vec<_> = ignored
+                .iter()
+                .map(|ignored| (ignored.field, shortened(&ignored.value)))
+                .collect();
+            tracing::warn!(
+                worker = ?shortened(&name),
+                version = ?shortened(version.as_deref().unwrap_or("latest")),
+                ?values,
+                "manifest values that EdgeR does not understand are ignored, and the default of each field applies; an install refuses them"
+            );
+        }
+        Ok(())
     }
 
     /// Add a version being installed: a `base` of another app is a `COLLISION`.

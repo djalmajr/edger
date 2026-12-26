@@ -1031,7 +1031,7 @@ fn the_binary_serves_the_base_of_the_promoted_version_also_after_a_restart() {
             fs::create_dir_all(&app).unwrap();
             fs::write(
                 app.join("manifest.yaml"),
-                format!("name: {name}\nversion: \"{version}\"\nentrypoint: index.html\nkind: static-spa\nbase: {base}\n"),
+                format!("name: {name}\nversion: \"{version}\"\nentrypoint: index.html\nkind: static\nbase: {base}\n"),
             )
             .unwrap();
             fs::write(app.join("index.html"), format!("<p>{name}@{version}</p>")).unwrap();

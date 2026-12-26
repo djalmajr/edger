@@ -34,7 +34,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 use crate::deploy::{
     commit_install, delete_worker as delete_worker_deployment, extract_zip_entries,
     install_worker_from_zip, refuse_change_before_release, rollback_install,
-    run_worker_release_with_events, MAX_DEPLOY_PACKAGE_BYTES,
+    run_worker_release_with_events, with_bounded_message, MAX_DEPLOY_PACKAGE_BYTES,
 };
 use crate::manifest_index_stub::{is_core_app, require_core_root, ManifestOwner};
 use crate::manifest_loader::{
@@ -1523,7 +1523,10 @@ async fn install_worker(
     match result {
         Ok((installed, true)) => (StatusCode::OK, Json(installed)).into_response(),
         Ok((installed, false)) => (StatusCode::CREATED, Json(installed)).into_response(),
-        Err(err) => admin_error(map_error_status(&err), &err, &headers),
+        Err(err) => {
+            let err = with_bounded_message(err);
+            admin_error(map_error_status(&err), &err, &headers)
+        }
     }
 }
 
@@ -3191,7 +3194,10 @@ async fn upload_worker_files(
     .await;
     match result {
         Ok(payload) => Json(payload).into_response(),
-        Err(err) => admin_error(map_error_status(&err), &err, &headers),
+        Err(err) => {
+            let err = with_bounded_message(err);
+            admin_error(map_error_status(&err), &err, &headers)
+        }
     }
 }
 
