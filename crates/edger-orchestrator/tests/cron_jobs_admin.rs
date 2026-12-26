@@ -12,7 +12,6 @@ use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::Router;
-use chrono::Utc;
 use edger_core::{
     CronJob, Isolate, IsolationError, SerializedRequest, SerializedResponse, WorkerConfig,
     WorkerManifest,
@@ -258,11 +257,11 @@ async fn app_with_factory(
 /// The virtual wall clock of the paused-clock tests: the civil instant is
 /// the UTC captured here plus the elapsed (virtual) time.
 fn virtual_wall() -> WallClock {
-    let base = Utc::now();
+    let base = edger_orchestrator::cron::utc_now();
     let mono0 = tokio::time::Instant::now();
     Arc::new(move || {
         let elapsed = tokio::time::Instant::now() - mono0;
-        base + chrono::Duration::from_std(elapsed).unwrap_or_else(|_| chrono::Duration::zero())
+        base + elapsed
     })
 }
 
@@ -815,7 +814,7 @@ async fn warmed_expired_key_gets_401_at_the_endpoint() {
 
 /// (EDG-34 rodada 3, P1) A valid manifest whose `@every` interval is
 /// enormous (`9000000000000000ms` ≈ 285,000 years — a deadline that does
-/// not fit a `DateTime<Utc>`, and that may not fit the platform
+/// not fit a `DateTime`, and that may not fit the platform
 /// `Instant` at all) must not kill the shared supervisor: the scheduler
 /// stays `enabled`, the other worker's jobs keep firing, the endpoint
 /// answers 200 and the huge job shows `nextRunAt: null` (the task's sleep

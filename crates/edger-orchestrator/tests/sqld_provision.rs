@@ -2344,7 +2344,7 @@ async fn real_scenario(ctx: Ctx) {
     // 6. expiry: a REALLY expired own token is denied by the server, then
     //    renewed by the resolver; the new one works, the old stays denied
     let old = {
-        let now = chrono::Utc::now().timestamp();
+        let now = jiff::Timestamp::now().as_second();
         let signed = parts
             .registry
             .sign_scoped_token(&reg_owner(&a), now - 12 * HOUR - 120, 12 * 3600)
@@ -2484,4 +2484,18 @@ async fn real_sqld_provisions_two_apps_end_to_end() {
     }
     stop.expect("the owned sqld child is killed, reaped and gone");
     assert!(leaks.is_empty(), "child logs carry a secret: {leaks:?}");
+}
+
+/// (EDG-100) The production clock counts whole seconds since the Unix epoch.
+#[test]
+fn system_clock_counts_unix_seconds() {
+    let unix = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+    };
+    let before = unix();
+    let now = SqldSystemClock.now_unix();
+    assert!((before..=unix()).contains(&now), "{before} {now}");
 }

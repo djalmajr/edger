@@ -1,6 +1,5 @@
 [advisories]
 ignore = [
-  { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained with no safe upgrade and no known vulnerability; EdgeR uses it for UTC time, durations, RFC 3339 formatting and cron calendar arithmetic, directly and through saffron, and its replacement is tracked separately" },
   { id = "RUSTSEC-2023-0071", reason = "rsa is used only by tests to generate ephemeral local OIDC keys; EdgeR does not use it for runtime signing" },
 ]
 

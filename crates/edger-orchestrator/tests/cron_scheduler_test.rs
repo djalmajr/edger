@@ -18,7 +18,6 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::Router;
 use bytes::Bytes;
-use chrono::{DateTime, TimeZone, Timelike, Utc};
 use edger_core::{
     CronJob, Isolate, IsolationError, SerializedRequest, SerializedResponse, WorkerConfig,
     WorkerManifest, INTERNAL_REQUEST_HEADER,
@@ -29,6 +28,10 @@ use edger_orchestrator::{
     JOB_EVENTS_CAPACITY,
 };
 use edger_worker::{IsolateFactory, PoolConfig, WorkerPool};
+use jiff::{
+    civil::{date, DateTime},
+    SignedDuration,
+};
 use tower::ServiceExt;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -452,30 +455,27 @@ async fn start_harness_factory_at_wall(
 
 #[derive(Clone)]
 struct TestWall {
-    base: DateTime<Utc>,
+    base: DateTime,
     mono0: tokio::time::Instant,
-    offset: Arc<std::sync::Mutex<chrono::Duration>>,
+    offset: Arc<std::sync::Mutex<SignedDuration>>,
 }
 
 impl TestWall {
     fn new() -> Self {
         Self {
-            base: Utc::now(),
+            base: edger_orchestrator::cron::utc_now(),
             mono0: tokio::time::Instant::now(),
-            offset: Arc::new(std::sync::Mutex::new(chrono::Duration::zero())),
+            offset: Arc::new(std::sync::Mutex::new(SignedDuration::ZERO)),
         }
     }
 
-    fn now(&self) -> DateTime<Utc> {
+    fn now(&self) -> DateTime {
         let elapsed = tokio::time::Instant::now() - self.mono0;
-        let delta = chrono::Duration::from_std(elapsed).unwrap_or_else(|_| {
-            chrono::Duration::seconds(i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX))
-        });
-        self.base + delta + *self.offset.lock().expect("test wall offset")
+        self.base + elapsed + *self.offset.lock().expect("test wall offset")
     }
 
     /// Apply a civil wall jump (e.g. +120 s) on top of the virtual time.
-    fn jump(&self, by: chrono::Duration) {
+    fn jump(&self, by: SignedDuration) {
         *self.offset.lock().expect("test wall offset") = by;
     }
 }
@@ -2188,7 +2188,7 @@ async fn fetch_metrics_text(app: &Router, root_key: &str) -> String {
 }
 
 /// The next-run published for the first (only) tracked job.
-fn first_next_run(metrics: &CronMetrics) -> Option<DateTime<Utc>> {
+fn first_next_run(metrics: &CronMetrics) -> Option<DateTime> {
     metrics.jobs().jobs.first().and_then(|job| job.next_run_at)
 }
 
@@ -2365,7 +2365,7 @@ async fn next_run_is_the_task_sleep_deadline_after_a_slow_dispatch() {
     assert_eq!(requests.count(), 0, "no tick may have fired yet");
     // The first deadline is exactly (scheduler start) + interval, so the
     // start (the wall anchor) is recovered from it without drift.
-    let interval = chrono::Duration::from_std(Duration::from_secs(1)).unwrap();
+    let interval = SignedDuration::from_secs(1);
     let anchor = first - interval;
 
     // The value is the task's own: it does not drift while the task keeps
@@ -2405,7 +2405,7 @@ async fn next_run_is_the_task_sleep_deadline_after_a_slow_dispatch() {
     // slot grid (a flat +interval over the first deadline) would not sit
     // here.
     let lower = anchor + dispatch_end + interval;
-    let upper = lower + chrono::Duration::milliseconds(30);
+    let upper = lower + SignedDuration::from_millis(30);
     assert!(
         second >= lower && second <= upper,
         "next run {second} must be the dispatch end ({dispatch_end:?}) + the interval, got window [{lower}, {upper}]"
@@ -2413,7 +2413,7 @@ async fn next_run_is_the_task_sleep_deadline_after_a_slow_dispatch() {
     // And it moved forward by at least the dispatch duration plus the
     // interval (the `@every` job does not re-slot on a grid).
     assert!(
-        second - first >= chrono::Duration::from_std(Duration::from_millis(4000)).unwrap(),
+        second.duration_since(first) >= SignedDuration::from_millis(4000),
         "the next run must move by the real dispatch span plus the interval: {first} -> {second}"
     );
     // Exactly one tick fired so far (the next one is the second deadline).
@@ -2424,11 +2424,13 @@ async fn next_run_is_the_task_sleep_deadline_after_a_slow_dispatch() {
 
 /// The next minute boundary strictly after `t` (the `* * * * *` fire:
 /// the `cron` crate fires at second 0 of every matching minute).
-fn next_whole_minute(t: DateTime<Utc>) -> DateTime<Utc> {
-    t.with_second(0)
-        .and_then(|t| t.with_nanosecond(0))
+fn next_whole_minute(t: DateTime) -> DateTime {
+    t.with()
+        .second(0)
+        .subsec_nanosecond(0)
+        .build()
         .expect("a valid instant")
-        + chrono::Duration::minutes(1)
+        + SignedDuration::from_mins(1)
 }
 
 /// `next_whole_minute` zeroes the WHOLE sub-second remainder (the second
@@ -2437,14 +2439,14 @@ fn next_whole_minute(t: DateTime<Utc>) -> DateTime<Utc> {
 /// stepping to the next minute boundary.
 #[test]
 fn next_whole_minute_drops_the_subsecond_remainder() {
-    let t = Utc.with_ymd_and_hms(2026, 10, 16, 19, 48, 47).unwrap();
+    let t = date(2026, 10, 16).at(19, 48, 47, 0);
     assert_eq!(
-        next_whole_minute(t + chrono::Duration::nanoseconds(89_470_430)),
-        Utc.with_ymd_and_hms(2026, 10, 16, 19, 49, 0).unwrap()
+        next_whole_minute(t + SignedDuration::from_nanos(89_470_430)),
+        date(2026, 10, 16).at(19, 49, 0, 0)
     );
     assert_eq!(
-        next_whole_minute(Utc.with_ymd_and_hms(2026, 10, 16, 19, 48, 0).unwrap()),
-        Utc.with_ymd_and_hms(2026, 10, 16, 19, 49, 0).unwrap()
+        next_whole_minute(date(2026, 10, 16).at(19, 48, 0, 0)),
+        date(2026, 10, 16).at(19, 49, 0, 0)
     );
 }
 
@@ -2733,7 +2735,7 @@ async fn full_signal_queue_keeps_the_published_deadlines_correct() {
     // task has already replaced — exactly what a supervisor-side
     // (recomputed or signal-fed) value could show after a dropped
     // signal. (The jobs are keyed here by worker; the path is fixed.)
-    let mut last: BTreeMap<String, DateTime<Utc>> =
+    let mut last: BTreeMap<String, DateTime> =
         jobs.iter().map(|job| (job.worker.clone(), d1)).collect();
     let mut advanced = Duration::from_millis(0);
     loop {
@@ -3094,7 +3096,7 @@ async fn next_run_follows_the_current_wall_mapping_after_a_wall_step() {
 
     // Model the +120 s civil step: the monotonic clock (the task's sleep)
     // is untouched, only the civil mapping moves.
-    wall.jump(chrono::Duration::seconds(120));
+    wall.jump(SignedDuration::from_secs(120));
 
     // The next republish (a reconciliation) converts with the current
     // mapping: the published instant jumps +120 s.
@@ -3104,15 +3106,15 @@ async fn next_run_follows_the_current_wall_mapping_after_a_wall_step() {
     .await;
     let after = first_next_run(&metrics).expect("the republished deadline");
     assert_eq!(
-        after - before,
-        chrono::Duration::seconds(120),
+        after.duration_since(before),
+        SignedDuration::from_secs(120),
         "the civil step must move the published instant, not the task's deadline"
     );
     // ...and it is still 60 s in the future from the CURRENT wall.
-    let ahead = after.signed_duration_since(wall.now());
+    let ahead = after.duration_since(wall.now());
     assert!(
-        ahead >= chrono::Duration::seconds(60) - chrono::Duration::milliseconds(150)
-            && ahead <= chrono::Duration::seconds(60) + chrono::Duration::milliseconds(150),
+        ahead >= SignedDuration::from_secs(60) - SignedDuration::from_millis(150)
+            && ahead <= SignedDuration::from_secs(60) + SignedDuration::from_millis(150),
         "the published next run must still be ~60 s in the future, got {ahead}"
     );
     // The tick did not move: no dispatch fired (60 s away in virtual
@@ -3307,11 +3309,63 @@ async fn successor_generation_has_no_next_run_until_its_first_sleep() {
     scheduler.shutdown().await;
 }
 
-/// (EDG-34 round 4) A `nextRunAt` that FITS a `DateTime<Utc>` but falls
-/// after 9999-12-31T23:59:59.999Z would serialize with an RFC 3339
-/// extended year (`+10000-...`) that some clients cannot parse: the
-/// snapshot publishes `null` there — exactly as when the instant does not
-/// fit a `DateTime<Utc>` at all — while the LAST millisecond of the year
+/// (EDG-100) The text of `nextRunAt`: always three digits of milliseconds,
+/// cut and not rounded, and a `Z`.
+#[tokio::test]
+async fn next_run_text_has_milliseconds_and_z() {
+    tokio::time::pause();
+    let root = tempfile::tempdir().unwrap();
+    let mut index = ManifestIndex::new();
+    index.set_roots(vec![root.path().to_path_buf()]);
+    for (name, schedule) in [("whole", "*/5 * * * *"), ("cut", "@every 1h")] {
+        insert_version(
+            &mut index,
+            root.path(),
+            name,
+            "1.0.0",
+            Some(vec![job(schedule, "/tick", None)]),
+            false,
+        );
+    }
+    let base = date(2026, 6, 10).at(10, 2, 30, 500_999_999);
+    let mono0 = tokio::time::Instant::now();
+    let (mut scheduler, app, metrics) = start_harness_factory_at_wall(
+        index,
+        Arc::new(RecordingFactory {
+            requests: RecordedRequests::default(),
+        }),
+        RECONCILE,
+        Some("test-root"),
+        Arc::new(move || base + (tokio::time::Instant::now() - mono0)),
+    )
+    .await;
+    advance_until(Duration::from_millis(100), || {
+        let jobs = metrics.jobs().jobs;
+        jobs.len() == 2 && jobs.iter().all(|job| job.next_run_at.is_some())
+    })
+    .await;
+
+    let (status, body, text) = admin_cron_jobs(&app, "test-root").await;
+    assert_eq!(status, StatusCode::OK);
+    let next = |worker: &str| {
+        body["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|job| job["worker"] == worker)
+            .and_then(|job| job["nextRunAt"].as_str())
+            .unwrap_or_else(|| panic!("no nextRunAt for {worker}: {text}"))
+    };
+    assert_eq!(next("whole"), "2026-06-10T10:05:00.000Z");
+    assert_eq!(next("cut"), "2026-06-10T11:02:30.500Z");
+
+    scheduler.shutdown().await;
+}
+
+/// (EDG-34 round 4) A `nextRunAt` that falls after
+/// 9999-12-31T23:59:59.999Z would serialize with an RFC 3339 extended year
+/// (`+10000-...`) that some clients cannot parse: the snapshot publishes
+/// `null` there, while the LAST millisecond of the year
 /// 9999 is still published. The civil wall is parked at the last second
 /// of 9999 (paused clock, deterministic: the published instant is
 /// `base + interval`, independent of when the snapshot is read).
@@ -3340,12 +3394,11 @@ async fn next_run_is_null_after_year_9999_and_published_in_9999() {
         Some(vec![job("@every 1001ms", "/tick", None)]),
         false,
     );
-    let base = Utc.with_ymd_and_hms(9999, 12, 31, 23, 59, 58).unwrap()
-        + chrono::Duration::milliseconds(999);
+    let base = date(9999, 12, 31).at(23, 59, 58, 0) + SignedDuration::from_millis(999);
     let mono0 = tokio::time::Instant::now();
     let wall = Arc::new(move || {
         let elapsed = tokio::time::Instant::now() - mono0;
-        base + chrono::Duration::from_std(elapsed).unwrap_or_else(|_| chrono::Duration::zero())
+        base + elapsed
     });
     let requests = RecordedRequests::default();
     let (mut scheduler, app, metrics) = start_harness_factory_at_wall(
@@ -3383,7 +3436,7 @@ async fn next_run_is_null_after_year_9999_and_published_in_9999() {
         .expect("the in-year job is tracked");
     assert_eq!(
         before.next_run_at,
-        Some(base + chrono::Duration::milliseconds(1000)),
+        Some(base + SignedDuration::from_millis(1000)),
         "the last millisecond of the year 9999 is still published"
     );
     let after = jobs
@@ -3392,7 +3445,7 @@ async fn next_run_is_null_after_year_9999_and_published_in_9999() {
         .expect("the after-year job is tracked");
     assert_eq!(
         after.next_run_at, None,
-        "a deadline that fits a DateTime but falls after 9999-12-31T23:59:59.999Z publishes null"
+        "a deadline that falls after 9999-12-31T23:59:59.999Z publishes null"
     );
 
     // The endpoint renders the same values: the RFC 3339 string with a

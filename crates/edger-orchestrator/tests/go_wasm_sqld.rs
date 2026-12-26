@@ -637,7 +637,7 @@ fn assert_fixture_claims(claims: &Value, ns: &str, exp: i64) {
         "the exp is the exact finite value"
     );
     assert!(
-        exp > chrono::Utc::now().timestamp(),
+        exp > jiff::Timestamp::now().as_second(),
         "the exp is in the future"
     );
     let p = claims
@@ -1046,7 +1046,7 @@ fn fixture_tokens_use_scoped_eddsa_claims() {
         "the global file is exactly the public PEM"
     );
 
-    let exp = chrono::Utc::now().timestamp() + TOKEN_TTL; // UTC + 600 s, finite
+    let exp = jiff::Timestamp::now().as_second() + TOKEN_TTL; // UTC + 600 s, finite
     let token_a = sign_scoped_token(&keys, NS_A, exp);
     let token_b = sign_scoped_token(&keys, NS_B, exp);
     assert_ne!(token_a, token_b, "the A and B tokens differ");
@@ -1094,7 +1094,7 @@ fn fixture_tokens_use_scoped_eddsa_claims() {
 
     // Negative: an expired exp (past the 60 s leeway) is rejected, not
     // accepted — the fixture exp is finite and enforced.
-    let expired = sign_scoped_token(&keys, NS_A, chrono::Utc::now().timestamp() - 120);
+    let expired = sign_scoped_token(&keys, NS_A, jiff::Timestamp::now().as_second() - 120);
     assert!(
         matches!(
             decode_eddsa_token(&expired, &keys.pub_pem),
@@ -1494,7 +1494,7 @@ async fn real_go_vault_sqld_namespaces_and_denials() {
     // The fixture tokens (the offline contract re-verified on the very
     // tokens the real server will see).
     let keys = generate_fixture_keys();
-    let exp_a = chrono::Utc::now().timestamp() + TOKEN_TTL; // UTC + 600 s
+    let exp_a = jiff::Timestamp::now().as_second() + TOKEN_TTL; // UTC + 600 s
     let token_a = sign_scoped_token(&keys, NS_A, exp_a);
     let token_b = sign_scoped_token(&keys, NS_B, exp_a);
     assert_fixture_claims(
@@ -2062,7 +2062,7 @@ async fn real_go_vault_sqld_namespaces_and_denials() {
     // query + delete/restore proof under the real composition and the
     // cache control — NOT a byte-level auth-rotation claim (the real
     // server does not revoke; the old token may still validate there).
-    let exp_a2 = chrono::Utc::now().timestamp() + TOKEN_TTL + 1; // the DIFFERENT finite exp
+    let exp_a2 = jiff::Timestamp::now().as_second() + TOKEN_TTL + 1; // the DIFFERENT finite exp
     assert_ne!(exp_a2, exp_a, "the restored token carries a different exp");
     let token_a2 = sign_scoped_token(&keys, NS_A, exp_a2);
     assert_fixture_claims(
@@ -2405,7 +2405,7 @@ async fn real_go_through_pipeline_and_pool_with_sqld() {
     let fixture = fixture_wasm_path();
 
     let keys = generate_fixture_keys();
-    let exp = chrono::Utc::now().timestamp() + TOKEN_TTL;
+    let exp = jiff::Timestamp::now().as_second() + TOKEN_TTL;
     let token_a = sign_scoped_token(&keys, NS_A, exp);
     let token_b = sign_scoped_token(&keys, NS_B, exp);
 

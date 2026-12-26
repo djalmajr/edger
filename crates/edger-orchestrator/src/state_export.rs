@@ -37,8 +37,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{SecondsFormat, Utc};
 use edger_core::{CoreError, WorkerOrigin};
+use jiff::Timestamp;
 use serde::Serialize;
 
 use crate::api_keys::ApiKeyService;
@@ -158,7 +158,7 @@ fn build_zip(
     #[cfg(test)]
     test_build_pause();
 
-    let now = Utc::now();
+    let now = Timestamp::now();
     let default_dir = std::env::temp_dir();
     let dir = temp_dir.unwrap_or(&default_dir);
     let mut zip_file = tempfile::Builder::new()
@@ -238,7 +238,7 @@ fn build_zip(
     let manifest = StateManifest {
         format: 1,
         edger_version: env!("CARGO_PKG_VERSION").to_string(),
-        created_at: now.to_rfc3339_opts(SecondsFormat::Secs, true),
+        created_at: format!("{now:.0}"),
         user_roots: user_roots
             .iter()
             .map(|path| absolute_display(path))
@@ -283,7 +283,7 @@ fn build_zip(
     test_build_pause_end();
     Ok(StateExport {
         path,
-        filename: format!("edger-state-{}.zip", now.format("%Y%m%dT%H%M%SZ")),
+        filename: format!("edger-state-{}.zip", now.strftime("%Y%m%dT%H%M%SZ")),
         owned: Some(zip_path),
     })
 }

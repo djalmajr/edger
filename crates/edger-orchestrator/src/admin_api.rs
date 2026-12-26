@@ -2786,9 +2786,7 @@ fn cron_job_entries(
                 "method": job.method,
                 "version": version,
                 "state": job.state.as_str(),
-                "nextRunAt": job.next_run_at.map(|at| {
-                    at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-                }),
+                "nextRunAt": job.next_run_at.map(|at| format!("{at:.3}Z")),
             })
         })
         .collect()

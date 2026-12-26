@@ -203,7 +203,7 @@ pub struct SqldSystemClock;
 
 impl SqldClock for SqldSystemClock {
     fn now_unix(&self) -> i64 {
-        chrono::Utc::now().timestamp()
+        jiff::Timestamp::now().as_second()
     }
 }
 

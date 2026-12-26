@@ -641,7 +641,7 @@ async fn fill_until_full(ctx: &Ctx, ns: &str, token: &str) -> u64 {
 }
 
 async fn scenario(ctx: Ctx) {
-    let now = chrono::Utc::now().timestamp();
+    let now = jiff::Timestamp::now().as_second();
     let dir = tempfile::tempdir_in(&ctx.dir).expect("scenario scratch");
     let registry = open_registry(dir.path());
 
