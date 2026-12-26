@@ -1,6 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { removeServiceWorkers } from "./service-workers";
 import { appsUrlQuery, loadAppsUrl, previewAddress } from "./apps-url";
+
+vi.mock("./service-workers", () => ({ removeServiceWorkers: vi.fn() }));
 
 const fetchMock = vi.fn();
 const answer = (body: unknown, status = 200) =>
@@ -16,6 +19,7 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllGlobals();
   fetchMock.mockReset();
+  vi.mocked(removeServiceWorkers).mockReset();
 });
 
 describe("the address of the apps", () => {
@@ -27,6 +31,7 @@ describe("the address of the apps", () => {
       "https://console.example.com/prefix/api/admin/session",
     );
     expect(init.headers).toEqual({ "x-api-key": "key" });
+    expect(removeServiceWorkers).toHaveBeenCalledOnce();
   });
 
   it("is null without the option, and with an EdgeR that does not know it", async () => {
@@ -34,6 +39,7 @@ describe("the address of the apps", () => {
       answer(body);
       expect(await loadAppsUrl()).toBeNull();
     }
+    expect(removeServiceWorkers).not.toHaveBeenCalled();
   });
 
   it("asks again after a failure, but not after a refused credential", async () => {

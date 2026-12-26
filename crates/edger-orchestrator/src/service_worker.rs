@@ -12,6 +12,11 @@
 //! The answer to an accepted request is the script itself, never a 304
 //! (EDG-136).
 //!
+//! With an address of their own for the apps (EDG-118), no app answers on the
+//! console host any more, but a service worker registered there before still
+//! does, inside the browser. A request for any script there gets one that
+//! removes itself.
+//!
 //! On the own host of the app the whole origin is of the app, and neither rule
 //! applies. The caller decides when they do.
 
@@ -20,9 +25,14 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Response, StatusCode};
+use axum::http::{
+    header, HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode,
+};
 use edger_core::CoreError;
 use tokio::time::Instant;
+
+use crate::manifest_index_stub::is_core_app;
+use crate::router::PathParser;
 
 /// A browser sends it, as `script`, with every request for the script of a
 /// service worker.
@@ -37,6 +47,47 @@ const MAX_REFUSED_VERSIONS: usize = 1024;
 /// Any value of the header counts.
 pub(crate) fn asks_for_script(headers: &HeaderMap) -> bool {
     headers.contains_key(SERVICE_WORKER)
+}
+
+/// It takes the place of the script that a browser has and ends its
+/// registration. Only then it loads again the pages that the old one controlled,
+/// so they come from the server. It never claims a page: one that registers it
+/// at each load could then load again for ever.
+const REMOVAL_SCRIPT: &str = r#"self.addEventListener("install", () => self.skipWaiting());
+self.addEventListener("activate", (event) => {
+  event.waitUntil((async () => {
+    await self.registration.unregister();
+    for (const page of await self.clients.matchAll({ type: "window" })) {
+      page.navigate(page.url).catch(() => {});
+    }
+  })());
+});
+"#;
+
+/// (EDG-118) Whether a request to the console host asks for the script of an
+/// app. The path decides nothing else, so the answer does not tell which apps
+/// exist.
+pub(crate) fn asks_for_removal(req: &Request<Body>) -> bool {
+    matches!(*req.method(), Method::GET | Method::HEAD)
+        && asks_for_script(req.headers())
+        && !PathParser::parse(req.uri().path()).is_ok_and(|parsed| is_core_app(&parsed.name))
+}
+
+pub(crate) fn removal_script() -> Response<Body> {
+    let mut response = Response::new(Body::from(REMOVAL_SCRIPT));
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/javascript; charset=utf-8"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    // Before EDG-135 an app could have a wider scope than its script, and a
+    // browser takes the new script only when the scope still fits.
+    headers.insert(
+        HeaderName::from_static("service-worker-allowed"),
+        HeaderValue::from_static("/"),
+    );
+    response
 }
 
 /// Refuses the script of a service worker outside the path of the app. `path`

@@ -1,3 +1,5 @@
+import { removeServiceWorkers } from "./service-workers";
+
 /** The server refused the credential: asking again gives the same answer. */
 class CredentialRefused extends Error {}
 
@@ -19,10 +21,15 @@ export async function loadAppsUrl(signal?: AbortSignal): Promise<string | null> 
     throw new CredentialRefused("Sign in to the console again.");
   if (!response.ok) throw new Error(`Session failed (${response.status})`);
   const { appsUrl } = (await response.json()) as { appsUrl?: unknown };
-  return typeof appsUrl === "string" && appsUrl ? appsUrl : null;
+  if (typeof appsUrl !== "string" || !appsUrl) return null;
+  void removeServiceWorkers();
+  return appsUrl;
 }
 
-/** It does not change while EdgeR runs, so only a failed read is repeated. */
+/**
+ * It changes only when EdgeR starts again, so no timer repeats a good read:
+ * "Refresh preview" and the end of a deploy do.
+ */
 export const appsUrlQuery = {
   queryKey: ["webide", "apps-url"],
   queryFn: ({ signal }: { signal: AbortSignal }) => loadAppsUrl(signal),

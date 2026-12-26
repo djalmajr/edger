@@ -2,6 +2,7 @@ import {
   routingPolicyFromResponse,
   type RoutingPolicy,
 } from "./routing-policy";
+import { removeServiceWorkers } from "./service-workers";
 
 export type { RoutingPolicy };
 
@@ -323,9 +324,11 @@ export async function adminSession(
     tenantRoutingEnabled?: unknown;
     weightedRoutingEnabled?: unknown;
   }>(apiKey, "/api/admin/session", signal ? { signal } : {});
+  const appsUrl =
+    typeof data.appsUrl === "string" && data.appsUrl ? data.appsUrl : null;
+  if (appsUrl) void removeServiceWorkers();
   return {
-    appsUrl:
-      typeof data.appsUrl === "string" && data.appsUrl ? data.appsUrl : null,
+    appsUrl,
     mustChangePassword: data.mustChangePassword === true,
     principal: data.principal,
     tenantRoutingEnabled: data.tenantRoutingEnabled === true,

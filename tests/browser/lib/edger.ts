@@ -24,6 +24,8 @@ export type EdgerOptions = {
   binary?: string;
   /** Directory of the core apps, each one with its `dist`. Default: `workers/core`. */
   coreDir?: string;
+  /** Port of an EdgeR that stopped, to start another one at its address. Default: a free one. */
+  port?: number;
   /** File that receives the output of the process. */
   logFile: string;
   rootKey: string;
@@ -166,7 +168,7 @@ export async function startEdger(options: EdgerOptions): Promise<Edger> {
     };
     for (const path of Object.values(paths)) await mkdir(path);
 
-    const port = await freePort();
+    const port = options.port ?? (await freePort());
     // Built from nothing: a variable of the developer's shell never changes a test.
     const env: NodeJS.ProcessEnv = {
       DENO_DIR: paths.deno,

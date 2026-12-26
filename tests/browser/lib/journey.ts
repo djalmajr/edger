@@ -68,6 +68,23 @@ export function newLogFile(id: string): string {
 }
 
 /**
+ * Stops `edger` and starts another one at the same address, with empty state
+ * and the same credentials. The caller stops it.
+ */
+export async function replaceEdger(
+  edger: Runtime,
+  id: string,
+  options: Pick<EdgerOptions, "appsHost">,
+): Promise<Runtime> {
+  await edger.stop();
+  const logFile = newLogFile(id);
+  const { rootKey, rootPassword } = edger;
+  const port = Number(new URL(edger.url).port);
+  const next = await startEdger({ ...options, logFile, port, rootKey, rootPassword });
+  return withCalls(next, logFile, rootKey, rootPassword);
+}
+
+/**
  * The `test` of one journey. Each test that names `edger` gets its own EdgeR
  * with empty state, so the tests run in any order, and its own log file.
  */

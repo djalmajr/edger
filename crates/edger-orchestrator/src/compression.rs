@@ -2,7 +2,7 @@
 //!
 //! The `CompressionLayer` (tower-http, brotli + gzip at the default quality
 //! level — brotli 4) is mounted in `build_pipeline` outside
-//! `owned_host_middleware` and inside `request_metrics_middleware`, so it
+//! `host_middleware` and inside `request_metrics_middleware`, so it
 //! wraps the router fallback and the owned-host dispatch alike.
 //!
 //! Policy: only responses produced by `pipeline_handler` — marked with the
@@ -717,7 +717,7 @@ fn vary_announces_accept_encoding(headers: &HeaderMap) -> bool {
 }
 
 /// Middleware, mounted immediately INSIDE the compression layer (between it
-/// and `owned_host_middleware`), that prepares the response for the layer
+/// and `host_middleware`), that prepares the response for the layer
 /// and counts the pre-compression bytes of the response body into an
 /// `InBytes` extension.
 ///

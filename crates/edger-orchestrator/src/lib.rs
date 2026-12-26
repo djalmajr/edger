@@ -34,6 +34,7 @@ pub mod oidc;
 pub mod operational_log;
 pub mod pipeline;
 pub mod rate_limit;
+mod request_host;
 pub mod router;
 pub mod routing_policy;
 pub mod security;

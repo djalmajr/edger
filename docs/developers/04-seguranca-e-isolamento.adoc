@@ -325,10 +325,57 @@ pedido:
   `http` ou `https` com um host comum, quando esse host também está em
   `EDGER_RESERVED_HOSTS` ou quando essa lista está vazia.
 
+O navegador de quem já usava um app no endereço do console guarda coisas de antes:
+
+* *Service worker:* ele responde pela página antiga sem consultar o servidor. O
+  console e a WebIDE removem todos os registros da origem quando a sessão traz
+  `appsUrl`. Quem não passa por eles ainda pode ver a página antiga uma vez: o
+  navegador busca o script, recebe um que se remove (`REMOVAL_SCRIPT`) e a página
+  carrega de novo, já com o `404`. Por isso nenhum dos dois pode ter service worker.
+* *Cache HTTP:* uma página que o app enviou com `max-age` longo continua abrindo
+  do cache até o prazo acabar ou a pessoa recarregar. O EdgeR não alcança esse
+  cache. `Clear-Site-Data` não é usado porque apagaria os projetos da WebIDE.
+
+Com a opção, o `invoke` responde `403` `FORBIDDEN` a uma navegação
+(`Sec-Fetch-Mode: navigate` ou `Sec-Fetch-Dest` de documento ou quadro), para que
+a resposta de um app nunca seja uma página na origem do console.
+
 `ReservedHosts::surface` decide o lado, uma vez, para todas as rotas. No host dos
 apps, um caminho que o router do control plane reconhece vira `404` pelo
 `MatchedPath`, então uma rota nova já nasce coberta. O DNS, o certificado e a rota
 do endereço são do operador.
+
+[[host-ilegivel]]
+==== Host que o EdgeR não consegue ler
+
+O proxy na frente do EdgeR escolhe a rota pelo mesmo texto. Se o EdgeR não
+consegue ler esse texto, não sabe por qual rota o pedido entrou. Por isso
+responde `400` `INVALID_HOST` antes de qualquer rota, com ou sem
+`EDGER_APPS_URL`. A leitura mora em `settle_host` (`request_host.rs`); depois
+dela, o `Host` é o único lugar de onde o host é lido.
+
+[cols="1,2",options="header"]
+|===
+| `Host` | Resultado
+
+| ausente, vazio, `localhost`, nome DNS (também com `_`), IPv4, IPv6 entre colchetes
+| Lido. A porta pode ser vazia ou ir até 65535, e um ponto final é aceito.
+
+| repetido
+| `400`, mesmo com valores iguais.
+
+| porta que não é número ou passa de 65535, usuário, caminho, lista, espaço, `%`,
+rótulo vazio, byte fora do ASCII, nome maior que o DNS permite
+| `400`.
+|===
+
+A autoridade da URI (`:authority` no HTTP/2, ou a forma absoluta) substitui o
+`Host`, também no que o app recebe. Um `Host` ilegível ao lado dela ainda é
+recusado.
+
+Se um proxy mandar um valor assim, todo pedido que passa por ele recebe o `400`.
+O log traz um `warn` por minuto com `INVALID_HOST`, o começo do valor e quantos
+pedidos foram recusados. Corrija o proxy para mandar um único nome.
 
 [[hosts-de-um-app]]
 ==== Quem pode dar um host a um app

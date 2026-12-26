@@ -2348,6 +2348,7 @@ async fn invoke_worker_route(
     let request_id =
         request_id_from_headers(&headers).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let result = async {
+        refuse_navigation(&state, &headers)?;
         let principal = authenticate_invoke(&state, &headers).await?;
         require_permission(&principal, "workers:invoke")?;
         validate_admin_mutation_security(req.method().as_str(), &headers, &principal)?;
@@ -2369,6 +2370,36 @@ async fn invoke_worker_route(
         Ok(response) => response,
         Err(err) => admin_error(map_error_status(&err), &err, &headers),
     }
+}
+
+/// (EDG-118) With an address of their own for the apps, no answer of an app is
+/// a page at the address of the console, so a browser may call `invoke` but not
+/// open it. Without a credential configured nothing else would refuse it.
+fn refuse_navigation(state: &OrchestratorState, headers: &HeaderMap) -> Result<(), CoreError> {
+    const PAGES: [&str; 6] = [
+        "document",
+        "embed",
+        "fencedframe",
+        "frame",
+        "iframe",
+        "object",
+    ];
+    let is = |name: &str, wanted: &[&str]| {
+        headers
+            .get_all(name)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .any(|value| wanted.contains(&value.trim()))
+    };
+    if state.index.apps_url().is_some()
+        && (is("sec-fetch-mode", &["navigate"]) || is("sec-fetch-dest", &PAGES))
+    {
+        return Err(CoreError::new(
+            "FORBIDDEN",
+            "invoke cannot be opened as a page; open the app at its own address",
+        ));
+    }
+    Ok(())
 }
 
 fn invocation_worker_version(headers: &HeaderMap) -> Result<Option<String>, CoreError> {

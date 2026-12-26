@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   adminLogout,
+  adminSession,
   ApiError,
   can,
   canChangeApp,
@@ -65,6 +66,26 @@ describe("cPanel API helpers", () => {
           appsUrl,
         ),
       ).toBe("http://localhost/webide");
+  });
+
+  it("removes the service workers of the origin only when the apps have an address", async () => {
+    const getRegistrations = vi.fn().mockResolvedValue([]);
+    vi.stubGlobal("navigator", { serviceWorker: { getRegistrations } });
+    try {
+      for (const [appsUrl, times] of [
+        [undefined, 0],
+        [null, 0],
+        ["https://apps.example.com", 1],
+      ] as const) {
+        vi.stubGlobal("fetch", async () =>
+          Response.json({ appsUrl, principal: {} }),
+        );
+        expect((await adminSession("key")).appsUrl).toBe(appsUrl ?? null);
+        expect(getRegistrations).toHaveBeenCalledTimes(times);
+      }
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("resolves runtime paths without escaping the base", () => {

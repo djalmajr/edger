@@ -456,8 +456,20 @@ restart on, the apps no longer answer at the console address.
 - An app with its own domain keeps it. Cron jobs, `invoke`, health checks and
   the Kubernetes probes do not depend on this option.
 - No app may declare the host of `appsUrl`, as with a reserved host.
-- Links to `/<name>/` at the console address stop working, and what a browser
-  stored there for an app (cookies, `localStorage`) does not move.
+- At the console address the server answers 404 to an old link to `/<name>/`.
+  What a browser stored there for an app (cookies, `localStorage`) does not move.
+- A browser that visited an app before may still have its service worker, which
+  answers for the old page without asking the server. The console and the WebIDE
+  remove every service worker of their address when someone signed in opens them.
+  Without that visit, the first one to the old link may still show the old page:
+  the browser then looks for the script of the app, gets one that removes itself,
+  and loads the page again, now with the 404.
+- A page that the app sent with a long `Cache-Control: max-age` can still open
+  from the cache of the browser until that time ends or the person reloads it.
+  EdgeR cannot take it back. To end it at once, clear the data of the site, which
+  also erases the WebIDE projects kept in that browser.
+- With the option, `invoke` refuses to be opened as a page (`403 FORBIDDEN`);
+  calls to it do not change.
 - The apps still share the new address among themselves. An app that must be
   apart from the others needs its own `hosts:`.
 - The value is one origin: `http` or `https`, a host, maybe a port. The boot
