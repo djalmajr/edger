@@ -38,8 +38,9 @@ use crate::deploy::{
 };
 use crate::manifest_index_stub::{is_core_app, require_core_root, ManifestOwner};
 use crate::manifest_loader::{
-    clear_persisted_routing_policy, holds_identity, is_root_manifest_name, manifest_yaml_options,
-    persist_routing_policy, refuse_upload_claims, removal_error,
+    clear_persisted_routing_policy, holds_identity, is_root_manifest_name, manifest_after_removal,
+    manifest_yaml_options, persist_routing_policy, refuse_upload_claims, removal_error,
+    settle_claims,
 };
 use crate::manifest_loader::{
     persist_default_version, persist_version_retirement, persist_worker_enabled_with_changes,
@@ -1506,7 +1507,7 @@ async fn install_worker(
             &transaction.installed.version,
         )
         .into();
-        let mut installed = commit_install(transaction)?;
+        let mut installed = commit_install(&state.index, transaction)?;
         // The commit released the slot of the installed version.
         let retirement = retire_superseded_versions(
             &state,
@@ -3452,7 +3453,8 @@ fn write_worker_files(
     let entries = extract_zip_entries(zip_bytes, staging.path(), at_version_root)?;
     // EDG-24/EDG-103/EDG-109: before any write to the version, whoever sends the
     // upload.
-    if let Some(manifests) = manifests {
+    let manifests = manifests.unwrap_or_default();
+    if at_version_root {
         refuse_upload_claims(
             &state.index,
             &files_owner(principal, &worker),
@@ -3463,14 +3465,25 @@ fn write_worker_files(
     }
     // Fase 2: as entradas vão para a versão na ordem do zip, com rollback.
     let backup = upload_temp_dir(mutation_root)?;
-    apply_staged_upload(
+    // EDG-116: the hosts of the new manifest are owned before it is written,
+    // and what the disk holds afterwards decides, undone upload included.
+    if !manifests.is_empty() {
+        state
+            .index
+            .reserve_disk_claims(&worker.name, &worker.version, &manifests)?;
+    }
+    let applied = apply_staged_upload(
         &existing_dir,
         &existing,
         &missing,
         staging.path(),
         &entries,
         backup,
-    )?;
+    );
+    if !manifests.is_empty() {
+        settle_claims(&state.index, &worker.name, &worker.version, &base);
+    }
+    applied?;
     // Arquivos mudaram: a revisão CAS avança, senão um autosave force com a
     // revisão antiga passaria por cima da edição sem conflito.
     let revision = crate::deploy::bump_worker_revision(&base)?;
@@ -4316,13 +4329,25 @@ fn delete_worker_file_paths(
                 .filter(|target| *target != base)
         })
         .collect();
-    let claims_error = removal_error(
+    let removed: Vec<_> = targets.iter().flatten().cloned().collect();
+    let mut claims_error = removal_error(
         &state.index,
         &files_owner(principal, &worker),
         &base,
         std::path::Path::new(&worker.source),
-        &targets.iter().flatten().cloned().collect::<Vec<_>>(),
+        &removed,
     );
+    // EDG-116: as in the upload, owned before the first removal.
+    let mut reserved = false;
+    if claims_error.is_none() {
+        if let Some(manifest) = manifest_after_removal(&base, &removed) {
+            claims_error = state
+                .index
+                .reserve_disk_claims(&worker.name, &worker.version, &[manifest])
+                .err();
+            reserved = claims_error.is_none();
+        }
+    }
     let refused: Vec<bool> = targets
         .iter()
         .map(|target| {
@@ -4345,6 +4370,9 @@ fn delete_worker_file_paths(
                 "message": err.message,
             })),
         }
+    }
+    if reserved {
+        settle_claims(&state.index, &worker.name, &worker.version, &base);
     }
     let deleted_any = !deleted.is_empty();
     let revision = if deleted_any {

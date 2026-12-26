@@ -33,7 +33,7 @@
 //! * `plugin-base` / `plugin-deep` (P = 1, 10, 100 by default): ONE plugin
 //!   app with the SAME base and P versions (its own index, separate from the
 //!   V app and the path-worker scenarios). `plugin_for_path` matches the base
-//!   and `resolve_plugin_worker` scans the P-version entry bucket.
+//!   and, as `resolve_plugin_worker`, resolves the default of the P versions.
 //!
 //! Contract details verified in code (this tree):
 //! * `plugin_for_path` (manifest_index_stub.rs) returns the remainder WITHOUT
@@ -337,13 +337,12 @@ fn verify_plugin_common(index: &ManifestIndex, expected_version: &str) {
 }
 
 /// Verification for the plugin P scenarios. Returns the version the plugin
-/// route resolved to (dir-bound: the first inserted version, not the highest)
+/// route resolved to (the default version: the highest, without a pointer)
 /// so the report can state the real behavior.
 fn verify_plugin(index: &ManifestIndex, versions: &[String]) -> String {
-    // plugin_for_path returns the first matching plugin ref; entries are
-    // inserted in ascending version order and the sort is stable for equal
-    // base lengths, so the route binds to the first inserted version.
-    let bound = versions.first().expect("at least one plugin version");
+    // The default version of the app answers its base. There is no pointer here
+    // and the versions are in ascending order, so it is the last one.
+    let bound = versions.last().expect("at least one plugin version");
     verify_plugin_common(index, bound);
     assert!(
         resolve(index, "/no-such-app").is_err(),
@@ -654,7 +653,7 @@ fn main() {
                 "unpinned-latest = NO pointer: default_versions lookup miss + highest-semver fallback",
                 "default-explicit = persisted pointer via public load_manifests_from_roots; pointer is 1.0.0 (non-highest when V > 1)",
                 "plugin remainders have no leading slash: base -> \"\", deep -> \"deep\"",
-                "plugin routes bind to the first inserted version (dir-bound), not the highest",
+                "plugin routes answer with the default version of the app: the highest, as there is no pointer",
                 "fixtures under the OS temp dir, removed on exit; disk I/O outside the timed region",
             ],
         },

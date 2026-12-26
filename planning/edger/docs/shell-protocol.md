@@ -44,7 +44,9 @@ dinâmicos persistidos em storage ficam para evolução de gateway/providers.
 ## Decisão de roteamento
 
 O shell é candidato quando existe um worker com `base: "/"` e o path não é
-reservado (`/api`, `/health`, `/ready`, `/.well-known`). A decisão v1 segue as
+reservado (`/api`, `/health`, `/ready`, `/.well-known`). Quem responde é a
+versão padrão do app (a mesma de `/<nome>/`), e só se ela declarar `base: "/"`;
+versões `staged` e internas nunca respondem (EDG-101). A decisão v1 segue as
 mesmas intenções operacionais do Buntime:
 
 | Requisição | Resultado |

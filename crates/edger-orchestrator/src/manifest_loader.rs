@@ -1899,6 +1899,34 @@ pub(crate) fn removal_error(
     owner.refuse_other_identity(&identity).err()
 }
 
+/// (EDG-116) The manifest that takes effect when `targets` are removed from the
+/// version directory `files`, or `None` when the one in effect stays or the next
+/// one does not parse (`removal_error` refuses that).
+pub(crate) fn manifest_after_removal(files: &Path, targets: &[PathBuf]) -> Option<WorkerManifest> {
+    let removed = |path: &Path| targets.iter().any(|target| removes(target, path));
+    let after = manifest_in_effect(files, removed);
+    if after == manifest_in_effect(files, |_| false) {
+        return None;
+    }
+    match after {
+        Some(path) => parse_manifest(&path).ok(),
+        None => Some(WorkerManifest::default()),
+    }
+}
+
+/// (EDG-116) Register what the manifest now in effect in `dir` declares, after a
+/// files upload or delete. One that cannot be read changes nothing: what was
+/// declared before and what the operation reserved stay owned.
+pub(crate) fn settle_claims(index: &ManifestIndex, name: &str, version: &str, dir: &Path) {
+    let manifest = match manifest_in_effect(dir, |_| false) {
+        Some(path) => parse_manifest(&path),
+        None => Ok(WorkerManifest::default()),
+    };
+    if let Ok(manifest) = manifest {
+        index.settle_disk_claims(name, version, &manifest);
+    }
+}
+
 /// Whether removing `target` removes a file the identity comes from.
 pub(crate) fn holds_identity(files: &Path, target: &Path) -> bool {
     MANIFEST_CANDIDATES
