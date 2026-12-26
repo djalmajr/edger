@@ -13,6 +13,18 @@ pub const CONTAINER_MEMORY_CODE: &str = "WORKER_MEMORY_LIMIT_CONTAINER";
 /// checked for one.
 pub const OUTSIDE_SYMLINK_CODE: &str = "WORKER_SYMLINK_OUTSIDE";
 
+/// How the message of a paused bundle starts. No other bundle error starts so:
+/// the one of the limit itself starts with "bundling".
+pub(crate) const BUNDLE_PAUSE_PREFIX: &str = "bundle paused for ";
+
+/// Whether an error is the answer of a bundle paused for a limit it reached
+/// before (EDG-110). It has the code of that limit, but nothing was tried, so
+/// the pool does not count it in the circuit breaker.
+pub fn is_bundle_pause(err: &CoreIsolationError) -> bool {
+    ["DENO_BUNDLE_TIMEOUT", "DENO_BUNDLE_MEMORY"].contains(&err.code.as_str())
+        && err.message.starts_with(BUNDLE_PAUSE_PREFIX)
+}
+
 /// Backend-specific isolation errors for mock and future embedders.
 #[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
 pub enum IsolationBackendError {

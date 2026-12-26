@@ -162,6 +162,14 @@ port, the connected IP, the bytes received and the redirect count ride the
 event `message` as `key=value` tokens. It never records a header (neither a
 name nor a value, not even `Authorization`), a body or a query string.
 
+An app may close its connection before the end of a response without a declared
+length. The call gives its slot back at once, and the event waits up to 1 s for
+the destination: `ok` when it ends the response without another byte, `error`
+with `reason=worker_disconnected` when it sends more, dies or stays silent. As
+with `Content-Length`, `ok` says that the guard handed the whole response out,
+not that the app read its last bytes. An app that ends only its writing side
+has not left: it gets the whole response, and the connection ends with it.
+
 Per-worker counters: `edger_egress_requests_total{worker,outcome}` and
 `edger_egress_response_bytes_total{worker}`. The boot registers them with
 `ServerState::set_egress_metrics` and both `/metrics` renderers

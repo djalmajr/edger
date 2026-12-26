@@ -668,9 +668,11 @@ The bundler runs in the same Pod as every app, so it is limited:
 
 At a limit, the bundler and the processes it started are killed. Only that app
 fails, and nothing retries on its own. A bundle that reached the time or memory
-limit answers the same error at once for 60 s, without waiting for its turn, so
-that it does not hold the others back; a request after that tries again, and so
-does one after a file of the app changes. The `warn` in the log names the app
+limit is paused for 60 s: it answers an error with the same code at once, without
+waiting for its turn, so that it does not hold the others back. Each further
+limit doubles the pause, up to 480 s; it is 60 s again after a bundle that
+works. A request after the pause tries again, and so does one after a file of
+the app changes. The `warn` in the log names the app
 and the limit. An invalid value or zero logs a `warn`
 and keeps the default.
 

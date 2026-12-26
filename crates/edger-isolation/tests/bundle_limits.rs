@@ -428,7 +428,21 @@ async fn a_paused_bundle_answers_without_waiting_for_the_turn() {
     let started = Instant::now();
     let again = lab.resolve(roomy(), "fat", LONG).await.unwrap_err();
     assert!(started.elapsed() < Duration::from_secs(1));
-    assert_eq!((&again.code, &again.message), (&first.code, &first.message));
+    assert_eq!(again.code, first.code);
+    let message = &again.message;
+    let seconds = message.strip_prefix("bundle paused for ").expect(message);
+    let (seconds, rest) = seconds.split_once(" s: ").expect(message);
+    let left: u64 = seconds.parse().expect(message);
+    assert!((50..=60).contains(&left), "{message}");
+    for part in [
+        "fat used more than 150 MB",
+        &format!("tries again in {left} s"),
+        "single file",
+    ] {
+        assert!(rest.contains(part), "{part}: {message}");
+    }
+    let root = lab.root.path().display().to_string();
+    assert!(!message.contains(&root), "{message}");
     assert!(!busy.is_finished());
     let _ = busy.await;
 }

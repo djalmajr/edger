@@ -157,6 +157,17 @@ impl DenoCliBundler {
         output_dir: &Path,
         run: &BundleRun,
     ) -> Result<(ModuleBundle, bool), IsolationError> {
+        self.run_bundler(worker_dir, entrypoint, output_dir, run)
+            .inspect(|_| run.succeeded())
+    }
+
+    fn run_bundler(
+        &self,
+        worker_dir: &Path,
+        entrypoint: &Path,
+        output_dir: &Path,
+        run: &BundleRun,
+    ) -> Result<(ModuleBundle, bool), IsolationError> {
         let worker_dir = worker_dir.canonicalize().map_err(|err| {
             IsolationError::new(
                 "DENO_BUNDLE_WORKER_DIR",
