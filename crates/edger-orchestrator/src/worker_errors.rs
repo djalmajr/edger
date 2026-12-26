@@ -16,6 +16,9 @@ const MAX_MESSAGE_LEN: usize = 500;
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkerErrorEntry {
+    /// Which version failed; not part of the answer.
+    #[serde(skip)]
+    pub version: String,
     pub request_id: String,
     pub status: u16,
     pub code: String,
@@ -30,13 +33,22 @@ pub struct WorkerErrorLog {
 }
 
 impl WorkerErrorLog {
-    pub fn record(&self, worker: &str, request_id: &str, status: u16, code: &str, message: &str) {
+    pub fn record(
+        &self,
+        worker: &str,
+        version: &str,
+        request_id: &str,
+        status: u16,
+        code: &str,
+        message: &str,
+    ) {
         let mut trimmed = strip_ansi(message.trim());
         if trimmed.len() > MAX_MESSAGE_LEN {
             trimmed.truncate(MAX_MESSAGE_LEN);
             trimmed.push('…');
         }
         let entry = WorkerErrorEntry {
+            version: version.to_string(),
             request_id: request_id.to_string(),
             status,
             code: code.to_string(),
@@ -49,6 +61,20 @@ impl WorkerErrorLog {
         let bucket = map.entry(worker.to_string()).or_default();
         bucket.push_front(entry);
         bucket.truncate(MAX_PER_WORKER);
+    }
+
+    /// Drop the errors of a deleted version, or of the whole app (`None`).
+    pub fn forget(&self, worker: &str, version: Option<&str>) {
+        let Ok(mut map) = self.inner.lock() else {
+            return;
+        };
+        let emptied = map.get_mut(worker).is_some_and(|bucket| {
+            bucket.retain(|entry| version.is_some_and(|version| entry.version != version));
+            bucket.is_empty()
+        });
+        if emptied {
+            map.remove(worker);
+        }
     }
 
     /// Most recent errors for a worker, newest first, capped at `limit`.

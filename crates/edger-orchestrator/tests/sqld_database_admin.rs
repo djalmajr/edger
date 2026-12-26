@@ -87,6 +87,8 @@ struct FakeState {
     log: Vec<Req>,
     /// `Some(code)`: CREATE answers `code` WITHOUT registering the namespace.
     create_status: Option<u16>,
+    /// `Some`: `/dump` waits for a permit before it answers.
+    dump_gate: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 struct Fake {
@@ -307,7 +309,13 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<Mutex<FakeState>>) -> Opt
             .await
         }
         Act::Empty(status) => respond(&mut stream, status, None, b"").await,
-        Act::Dump => respond(&mut stream, 200, None, b"BEGIN TRANSACTION;\nCOMMIT;\n").await,
+        Act::Dump => {
+            let gate = state.lock().unwrap().dump_gate.clone();
+            if let Some(gate) = gate {
+                gate.acquire().await.ok()?.forget();
+            }
+            respond(&mut stream, 200, None, b"BEGIN TRANSACTION;\nCOMMIT;\n").await
+        }
     }
     Some(())
 }
@@ -1890,4 +1898,51 @@ fn pure_apply_allow_net_rules_per_runtime_mode() {
         let worker = worker_ref(kind, |m| m.allow_net = Some(vec![]));
         assert!(apply_managed_database_config(&worker, HOST).is_ok());
     }
+}
+
+/// EDG-142 [E1]: the `PUT` writes in several steps. Once its turn came it goes to
+/// `ready` without the client; one that still waits for its turn leaves the
+/// queue with its client.
+#[tokio::test]
+async fn an_abandoned_put_ends_its_steps_and_an_abandoned_wait_ends() {
+    let control = Fixture::new(vec![Install::user(deno("app", "1.0.0"))]).await;
+    let put = control.root("PUT", &put_uri("app"), quota_body()).await;
+    assert_eq!(put.status, StatusCode::OK, "{}", put.text);
+    let calls_of_one = control.fake.total();
+    control.finish().await;
+
+    let fx = Arc::new(Fixture::new(vec![Install::user(deno("app", "1.0.0"))]).await);
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    fx.fake
+        .with(|state| state.dump_gate = Some(Arc::clone(&gate)));
+    let put = || {
+        let fx = Arc::clone(&fx);
+        tokio::spawn(async move { fx.root("PUT", &put_uri("app"), quota_body()).await.status })
+    };
+    let first = put();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    while fx.fake.count("GET", "/dump") == 0 {
+        assert!(tokio::time::Instant::now() < deadline, "no dump");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let second = put();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(!second.is_finished(), "it waits for its turn");
+    for client in [first, second] {
+        client.abort();
+        assert!(client.await.unwrap_err().is_cancelled());
+    }
+    assert_eq!(
+        fx.owner_record("app", None),
+        Some(SqldRegistryState::Proven)
+    );
+    let leadership = fx.state.server.leadership();
+    let soon = tokio::time::Instant::now() + std::time::Duration::from_millis(100);
+    assert!(!leadership.changes_ended(Some(soon)).await);
+    gate.add_permits(10);
+    assert!(leadership.changes_ended(Some(deadline)).await);
+    assert_eq!(fx.owner_record("app", None), Some(SqldRegistryState::Ready));
+    assert_eq!(fx.backup_files().len(), 1);
+    assert_eq!(fx.fake.total(), calls_of_one, "the second one went on");
+    Arc::into_inner(fx).unwrap().finish().await;
 }

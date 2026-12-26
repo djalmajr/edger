@@ -200,12 +200,26 @@ const SESSION_ROUTES: [&str; 2] = ["/api/admin/login", "/api/admin/logout"];
 /// back the changes, and an instance holds back only its own.
 const LEADER_READ_ROUTES: [&str; 1] = ["/api/admin/state/export"];
 
+/// (EDG-142) Changes that end with their request instead of going on without the
+/// client. Each one waits in a queue (the password hash, one dump at a time, the
+/// database of an app) that a client which left must not hold, and then writes
+/// in a single step, or not at all. The database `PUT` goes on by itself once
+/// its turn comes (`SqldProvisionService::ensure_to_the_end`).
+const REQUEST_BOUND_ROUTES: [&str; 5] = [
+    "/api/admin/me/password",
+    "/api/admin/users",
+    "/api/admin/users/{id}/reset-password",
+    "/api/admin/workers/{name}/database",
+    "/api/admin/workers/{name}/database/backup",
+];
+
 /// (EDG-115) Only the leader changes the shared state. Every route of this
 /// router with a write method is refused by the others, before anything else
 /// runs, so a new route is covered without doing anything. MCP comes through
 /// here too. On the leader, the request counts as a change in progress until
 /// its handler ends, and what the handler leaves running keeps it
-/// (`leadership::current_change`).
+/// (`leadership::current_change`). The handler of a change runs to its end even
+/// when the client goes away (EDG-142), except on [`REQUEST_BOUND_ROUTES`].
 async fn guard_leadership(
     State(state): State<OrchestratorState>,
     route: MatchedPath,
@@ -226,7 +240,13 @@ async fn guard_leadership(
         return next.run(request).await;
     }
     match state.server.leadership().begin_change() {
-        Ok(change) => change.cover(next.run(request)).await,
+        Ok(change) if reads || REQUEST_BOUND_ROUTES.contains(&route) => {
+            change.cover(next.run(request)).await
+        }
+        Ok(change) => {
+            let work = async move { next.run(request).await };
+            change.cover(crate::leadership::to_the_end(work)).await
+        }
         Err(err) => {
             let mut response =
                 admin_error(StatusCode::SERVICE_UNAVAILABLE, &err, request.headers());
@@ -1602,6 +1622,11 @@ async fn delete_worker_route(
             .pool
             .recycle_worker(&name, query.version.as_deref())
             .await;
+        // After the recycle, whose cut visits may have recorded another one.
+        state
+            .server
+            .worker_errors()
+            .forget(&name, query.version.as_deref());
         Ok(json!({
             "name": deleted.name,
             "versions": deleted.versions,
@@ -2278,7 +2303,7 @@ async fn put_worker_database(
         }
         let outcome = target
             .service
-            .ensure(&target.owner, payload.quota_bytes)
+            .ensure_to_the_end(&target.owner, payload.quota_bytes)
             .await
             .map_err(sqld_service_error)?;
         Ok(json!({

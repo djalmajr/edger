@@ -990,7 +990,7 @@ impl Edger {
             .env("ROOT_API_KEY", ROOT_KEY)
             .current_dir(dir)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(fs::File::create(dir.join("edger.log")).unwrap())
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
@@ -1056,4 +1056,99 @@ fn the_binary_serves_the_base_of_the_promoted_version_also_after_a_restart() {
     assert_served(&edger, "5.0.0");
     drop(edger);
     assert_served(&Edger::start(dir.path()), "5.0.0");
+}
+
+// --- EDG-142: a draft that cannot be compared ------------------------------
+
+const DRAFTS: [&str; 3] = ["draft", "1.0", "v2.0.0"];
+
+/// [E2] An enabled internal draft whose version is not a semantic version does
+/// not take the host, the name route, the base nor the cron of the app down.
+#[tokio::test]
+async fn a_draft_that_cannot_be_compared_does_not_take_the_app_down() {
+    const HOST: &str = "loja.example";
+    for draft in DRAFTS {
+        let fixture = boot(|root| {
+            let public = format!("hosts: [{HOST}]\nnameRoute: true\nbase: /shop\n");
+            write_app(root, "loja", "5.0.0", &public);
+            write_app(root, "loja", "6.0.0", &public);
+            let internal = format!("visibility: internal\n{public}");
+            write_app(root, "loja", draft, &internal);
+        });
+        for app in [&fixture.app, &serve(fixture.root.path()).0] {
+            for (host, path) in [
+                (HOST, "/"),
+                (HOST, "/a"),
+                (OPEN, "/loja/"),
+                (OPEN, "/shop/"),
+            ] {
+                assert_eq!(
+                    answer(app, host, path).await,
+                    "loja@6.0.0",
+                    "{draft}: {host}{path}"
+                );
+            }
+        }
+        let default = |name| fixture.index.resolve_default_version(name);
+        assert_eq!(default("loja").as_deref(), Some("6.0.0"), "{draft}");
+        let resolve = |version| {
+            let found = fixture.index.resolve_worker("loja", version);
+            found
+                .map(|worker| worker.version)
+                .map_err(|error| error.code)
+        };
+        assert_eq!(resolve(Some("^5")).unwrap(), "5.0.0", "{draft}");
+        assert_eq!(resolve(Some("latest")).unwrap(), "6.0.0", "{draft}");
+        // Whoever asks for the draft itself still gets it.
+        assert_eq!(resolve(Some(draft)).unwrap(), draft);
+        fixture.promote("loja", "5.0.0").await;
+        assert_eq!(
+            answer(&fixture.app, HOST, "/").await,
+            "loja@5.0.0",
+            "{draft}"
+        );
+    }
+}
+
+/// The two sides of the rule: a public version that cannot be compared still
+/// fails the app, and so does a draft when there is nothing else.
+#[tokio::test]
+async fn only_an_internal_draft_next_to_another_version_is_left_out() {
+    const HOST: &str = "loja.example";
+    let hosts = format!("hosts: [{HOST}]\n");
+    let fixture = boot(|root| {
+        write_app(root, "loja", "5.0.0", &hosts);
+        write_app(root, "loja", "draft", &hosts);
+        write_app(root, "sozinho", "draft", "visibility: internal\n");
+    });
+    assert_eq!(fixture.index.resolve_default_version("loja"), None);
+    assert!(fixture.index.worker_for_host(HOST).is_none());
+    let alone = fixture.index.resolve_worker("sozinho", None).unwrap_err();
+    assert_eq!(alone.code, "PARSE_ERROR");
+}
+
+/// [E2] The log says it at the load, for an internal version too, and only for
+/// the versions that cannot be compared.
+#[test]
+fn the_log_names_a_draft_that_cannot_be_compared() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("workers");
+    write_app(&root, "loja", "5.0.0", "");
+    write_app(&root, "loja", "5.0.0-draft.1", "visibility: internal\n");
+    write_app(&root, "loja", "rascunho", "visibility: internal\n");
+    write_app(&root, "outra", "aberta", "");
+    drop(Edger::start(dir.path()));
+    let log = fs::read_to_string(dir.path().join("edger.log")).unwrap();
+    let warned: Vec<_> = log
+        .lines()
+        .filter(|line| line.contains("is not a full semantic version"))
+        .collect();
+    assert_eq!(warned.len(), 2, "{log}");
+    let of = |version: &str| *warned.iter().find(|line| line.contains(version)).unwrap();
+    assert!(of("rascunho").contains("this internal version"), "{log}");
+    assert!(
+        of("rascunho").contains("the other versions of the app answer"),
+        "{log}"
+    );
+    assert!(of("aberta").contains("the app answers neither"), "{log}");
 }

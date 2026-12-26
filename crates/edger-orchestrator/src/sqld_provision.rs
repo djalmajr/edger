@@ -704,6 +704,31 @@ impl SqldProvisionService {
         owner: &SqldOwner,
         quota_bytes: u64,
     ) -> Result<SqldEnsureOutcome, SqldProvisionError> {
+        let turn = self.ensure_turn(owner, quota_bytes).await?;
+        self.ensure_in_turn(owner, quota_bytes, turn).await
+    }
+
+    /// (EDG-142) O `ensure` da rota: quem desiste na fila do dono sai dela; daí
+    /// em diante são vários passos, que vão até o fim sem o cliente.
+    pub(crate) async fn ensure_to_the_end(
+        &self,
+        owner: &SqldOwner,
+        quota_bytes: u64,
+    ) -> Result<SqldEnsureOutcome, SqldProvisionError> {
+        let turn = self.ensure_turn(owner, quota_bytes).await?;
+        let (service, owner) = (self.clone(), owner.clone());
+        crate::leadership::to_the_end(async move {
+            service.ensure_in_turn(&owner, quota_bytes, turn).await
+        })
+        .await
+    }
+
+    /// Recusa o que não depende do estado e espera a vez do dono.
+    async fn ensure_turn(
+        &self,
+        owner: &SqldOwner,
+        quota_bytes: u64,
+    ) -> Result<OwnerGuard, SqldProvisionError> {
         if quota_bytes < MIN_QUOTA_BYTES
             || !quota_bytes.is_multiple_of(QUOTA_ALIGN_BYTES)
             || i64::try_from(quota_bytes).is_err()
@@ -713,8 +738,15 @@ impl SqldProvisionService {
         if !self.inner.vault.is_available() {
             return Err(SqldProvisionError::Unavailable);
         }
-        let _provision = self.inner.provision_locks.acquire(owner).await;
+        Ok(self.inner.provision_locks.acquire(owner).await)
+    }
 
+    async fn ensure_in_turn(
+        &self,
+        owner: &SqldOwner,
+        quota_bytes: u64,
+        _turn: OwnerGuard,
+    ) -> Result<SqldEnsureOutcome, SqldProvisionError> {
         // Estado atual: nada remoto ainda.
         let existing = self.registry_get(owner).await?;
         match &existing {

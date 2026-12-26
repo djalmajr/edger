@@ -801,10 +801,8 @@ impl ManifestIndex {
         }
 
         let version = worker.version.clone();
-        let unroutable = worker.config.enabled
-            && !staged
-            && worker.config.visibility == WorkerVisibility::Public
-            && !is_routable_version(&version);
+        let unroutable = (worker.config.enabled && !staged && !is_routable_version(&version))
+            .then_some(worker.config.visibility);
         let entry = ManifestEntry {
             plugin_base,
             origin,
@@ -819,12 +817,18 @@ impl ManifestIndex {
         drop(state);
         warn_reserved_claims(&key, &version, reserved_base.as_deref(), &reserved_hosts);
         warn_shared_base(&key, &version, shared_base.as_deref());
-        if unroutable {
-            tracing::warn!(
+        match unroutable {
+            None => {}
+            Some(WorkerVisibility::Public) => tracing::warn!(
                 worker = ?key,
                 version = ?version,
                 "this version is not a full semantic version nor `latest`: while it is enabled, the app answers neither `/<name>/` nor its base; install the app again with a full version, such as 1.0.0, and disable or delete this one"
-            );
+            ),
+            Some(WorkerVisibility::Internal) => tracing::warn!(
+                worker = ?key,
+                version = ?version,
+                "this internal version is not a full semantic version nor `latest`: only a request for exactly this version gets it, and the other versions of the app answer without it; install it again with a full version, such as 1.0.0, and disable or delete this one"
+            ),
         }
         Ok(())
     }
@@ -1101,6 +1105,7 @@ impl ManifestIndex {
 
     pub fn plugin_for_path(&self, path: &str) -> Option<(PluginRef, String)> {
         self.plugin_for_path_excluding(path, &HashSet::new(), HostSurface::Shared)
+            .map(|(plugin, _, remainder)| (plugin, remainder))
     }
 
     /// EDG-31 (emenda 3): o mesmo lookup de `plugin_for_path` — mesma ordem
@@ -1110,13 +1115,17 @@ impl ManifestIndex {
     /// a requisição na origem: o caminho original é resolvido de novo como
     /// se a base recusada não estivesse configurada.
     /// (EDG-118) Pula também a base de um app que não responde em `surface`.
+    /// (EDG-122) `plugins` has one entry per version, and finding the default
+    /// version reads them all, so each app is looked up once per call. The
+    /// version that answers comes along, for the caller not to look again.
     pub(crate) fn plugin_for_path_excluding(
         &self,
         path: &str,
         excluded_bases: &HashSet<String>,
         surface: HostSurface,
-    ) -> Option<(PluginRef, String)> {
+    ) -> Option<(PluginRef, WorkerRef, String)> {
         let state = self.inner.read().ok()?;
+        let mut defaults: HashMap<&str, Option<&ManifestEntry>> = HashMap::new();
         for plugin in &state.plugins {
             if excluded_bases.contains(&plugin.base) || !surface.serves_app(&plugin.name) {
                 continue;
@@ -1124,7 +1133,17 @@ impl ManifestIndex {
             let covered = path
                 .strip_prefix(plugin.base.as_str())
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
-            if covered && state.serves_plugin(plugin) {
+            if !covered {
+                continue;
+            }
+            let default = *defaults
+                .entry(plugin.name.as_str())
+                .or_insert_with(|| state.public_default_entry(&plugin.name));
+            let served = default.filter(|entry| {
+                entry.plugin_base.as_deref() == Some(plugin.base.as_str())
+                    && entry.worker.dir == plugin.dir
+            });
+            if let Some(served) = served {
                 // EDG-103: a base of slashes only (`//`) names no core app but
                 // still prefixes `///cpanel/`, which the parser gives to one.
                 if !CORE_APP_NAMES.contains(&plugin.name.as_str())
@@ -1138,7 +1157,7 @@ impl ManifestIndex {
                     .unwrap_or("")
                     .trim_start_matches('/')
                     .to_string();
-                return Some((plugin.clone(), remainder));
+                return Some((plugin.clone(), served.worker.clone(), remainder));
             }
         }
         None
@@ -1227,6 +1246,16 @@ impl ManifestIndex {
 
     /// Current flag for one exact version, without cloning its configuration.
     /// Missing versions and an unavailable index have no process floor.
+    /// Whether the version is indexed, enabled or not.
+    pub(crate) fn has_version(&self, name: &str, version: &str) -> bool {
+        self.inner.read().is_ok_and(|state| {
+            state
+                .entries
+                .get(name)
+                .is_some_and(|bucket| bucket.iter().any(|e| e.worker.version == version))
+        })
+    }
+
     pub fn is_worker_enabled(&self, name: &str, version: &str) -> bool {
         self.inner.read().ok().is_some_and(|state| {
             state.entries.get(name).is_some_and(|entries| {
@@ -1999,10 +2028,12 @@ fn rebuild_host_routes(state: &mut ManifestIndexState, name: &str) {
 /// Sem versão servida (ou semver sem match) não há host route.
 fn served_entry<'a>(state: &'a ManifestIndexState, name: &str) -> Option<&'a ManifestEntry> {
     let bucket = state.entries.get(name)?;
-    let enabled: Vec<&ManifestEntry> = bucket
-        .iter()
-        .filter(|entry| entry.worker.config.enabled && !entry.staged)
-        .collect();
+    let enabled = without_unroutable_drafts(
+        bucket
+            .iter()
+            .filter(|entry| entry.worker.config.enabled && !entry.staged)
+            .collect(),
+    );
     if enabled.is_empty() {
         return None;
     }
@@ -2060,17 +2091,16 @@ impl ManifestIndexState {
     /// public unversioned route of the app serves answers it, and only when
     /// that version declares it.
     fn served_base(&self, name: &str, base: &str) -> Option<&ManifestEntry> {
+        self.public_default_entry(name)
+            .filter(|entry| entry.plugin_base.as_deref() == Some(base))
+    }
+
+    fn public_default_entry(&self, name: &str) -> Option<&ManifestEntry> {
         let served = public_default_locked(self, name).ok()?;
         self.entries
             .get(name)?
             .iter()
             .find(|entry| entry.worker.version == served)
-            .filter(|entry| entry.plugin_base.as_deref() == Some(base))
-    }
-
-    fn serves_plugin(&self, plugin: &PluginRef) -> bool {
-        self.served_base(&plugin.name, &plugin.base)
-            .is_some_and(|entry| entry.worker.dir == plugin.dir)
     }
 
     /// The worker of `/`. When two apps on disk declare it, the last directory
@@ -2491,6 +2521,8 @@ fn check_routing_policy_eligibility(
 /// otherwise the highest semver. An internal draft never counts, whatever
 /// its semver. `resolve_public_worker` and the retention (EDG-98) share it.
 fn public_default_locked(state: &ManifestIndexState, name: &str) -> Result<String, CoreError> {
+    #[cfg(test)]
+    tests::DEFAULT_LOOKUPS.set(tests::DEFAULT_LOOKUPS.get() + 1);
     let versions: Vec<&str> = state
         .entries
         .get(name)
@@ -2542,6 +2574,14 @@ fn resolve_version_locked(
         ));
     }
 
+    // The exact version is the only way to a draft that cannot be compared.
+    if let Some(version) = version.filter(|version| *version != "latest") {
+        if enabled.iter().any(|entry| entry.worker.version == version) {
+            return Ok(version.to_string());
+        }
+    }
+    let enabled = without_unroutable_drafts(enabled);
+
     let resolved = match version {
         Some(version) => resolve_semver(
             enabled
@@ -2568,6 +2608,25 @@ fn resolve_version_locked(
             )?),
     };
     Ok(resolved)
+}
+
+/// (EDG-142) The candidates of a route that has to compare versions, without the
+/// internal drafts that cannot be compared: a draft never takes the others out
+/// of service. A public one still does, and drafts alone fail as they did.
+fn without_unroutable_drafts(entries: Vec<&ManifestEntry>) -> Vec<&ManifestEntry> {
+    let kept: Vec<&ManifestEntry> = entries
+        .iter()
+        .copied()
+        .filter(|entry| {
+            entry.worker.config.visibility != WorkerVisibility::Internal
+                || is_routable_version(&entry.worker.version)
+        })
+        .collect();
+    if kept.is_empty() {
+        entries
+    } else {
+        kept
+    }
 }
 
 /// Whether a route without a version can resolve an app that has `version`: one
@@ -2694,6 +2753,86 @@ mod tests {
             version: Some(version.into()),
             ..Default::default()
         }
+    }
+
+    thread_local! {
+        /// How many times this thread looked for the default version of an app.
+        pub(super) static DEFAULT_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// EDG-122 [E3]: a visit under a `base` looks for the default version of
+    /// each app once, whatever the number of versions, and from the route to the
+    /// answer.
+    #[tokio::test]
+    async fn a_visit_looks_for_the_default_version_once_per_app() {
+        use tower::ServiceExt;
+
+        struct Mock;
+        impl edger_worker::IsolateFactory for Mock {
+            fn create_isolate(&self, _worker: &WorkerRef) -> Box<dyn edger_core::Isolate> {
+                Box::new(edger_isolation::MockIsolate::new())
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        // `near` declares the longer base in versions it does not serve.
+        for (name, base, versions) in [("near", "/shop/item", 12), ("shop", "/shop", 30)] {
+            for minor in 0..versions {
+                let dir = root.path().join(format!("{name}@1.{minor}.0"));
+                std::fs::create_dir(&dir).unwrap();
+                let manifest = format!(
+                    "name: {name}\nversion: 1.{minor}.0\nkind: static\nentrypoint: index.html\nbase: {base}\n"
+                );
+                std::fs::write(dir.join("manifest.yaml"), manifest).unwrap();
+                std::fs::write(dir.join("index.html"), format!("{name} {minor}")).unwrap();
+            }
+        }
+        let last = root.path().join("near@2.0.0");
+        std::fs::create_dir(&last).unwrap();
+        std::fs::write(
+            last.join("manifest.yaml"),
+            "name: near\nversion: 2.0.0\nkind: static\nentrypoint: index.html\n",
+        )
+        .unwrap();
+        std::fs::write(last.join("index.html"), "near").unwrap();
+        let index =
+            crate::manifest_loader::load_manifests_from_dirs(&[root.path().to_path_buf()]).unwrap();
+
+        let looked = |work: &dyn Fn()| {
+            let before = DEFAULT_LOOKUPS.get();
+            work();
+            DEFAULT_LOOKUPS.get() - before
+        };
+        let route = |path: &str| {
+            let found = index.plugin_for_path(path);
+            found.map(|(plugin, _)| (plugin.name, plugin.manifest.version.unwrap()))
+        };
+        let shop = Some(("shop".to_string(), "1.29.0".to_string()));
+        assert_eq!(route("/shop/item/1"), shop);
+        assert_eq!(looked(&|| drop(route("/shop/item/1"))), 2, "two apps");
+        assert_eq!(looked(&|| drop(route("/shop/a"))), 1, "one app");
+        assert_eq!(looked(&|| drop(route("/other"))), 0, "no app");
+
+        let server = crate::server::ServerState::new_unready();
+        let pool = edger_worker::WorkerPool::with_factory(
+            edger_worker::PoolConfig::default(),
+            std::sync::Arc::new(Mock),
+        );
+        server.mark_ready(pool.clone());
+        let app = crate::build_pipeline(crate::pipeline::OrchestratorState {
+            server,
+            pool,
+            index: index.clone(),
+            auth: crate::auth::ControlAuth::with_static_key("root"),
+        });
+        let visit = axum::http::Request::get("/shop/item/1")
+            .header("host", "edger.local")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let before = DEFAULT_LOOKUPS.get();
+        let status = app.oneshot(visit).await.unwrap().status();
+        assert_ne!(status, axum::http::StatusCode::NOT_FOUND);
+        assert_eq!(DEFAULT_LOOKUPS.get() - before, 2, "the whole visit");
     }
 
     #[test]

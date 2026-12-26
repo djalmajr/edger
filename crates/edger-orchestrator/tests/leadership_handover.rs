@@ -1616,3 +1616,120 @@ fn the_vault_and_the_ledger_take_writes_of_two_processes() {
         .unwrap() as usize;
     assert_eq!(rows, 3 * ROUNDS, "own, own of the child, and shared once");
 }
+
+// --- EDG-141 and EDG-142 -----------------------------------------------------------------
+
+impl Edger {
+    /// Send the head of an install and `sent` bytes of `package`, and close the
+    /// connection after `stay`.
+    fn install_and_leave(&self, package: &[u8], sent: usize, stay: Duration) {
+        let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port)).unwrap();
+        write!(
+            client,
+            "POST /api/admin/workers/install HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer {ROOT_KEY}\r\ncontent-length: {}\r\n\r\n",
+            package.len()
+        )
+        .unwrap();
+        client.write_all(&package[..sent]).unwrap();
+        std::thread::sleep(stay);
+    }
+}
+
+/// EDG-142 [E1]: the client leaves 100 ms after it sent the package, during a
+/// `release` of two seconds. The version goes on air, and a restart finds it.
+#[test]
+fn an_install_goes_on_when_its_connection_closes() {
+    let volume = Volume::new();
+    let mut edger = Edger::start(&volume);
+    let package = page_zip("slow", "slow page", "release: sleep 2\n");
+    edger.install_and_leave(&package, package.len(), Duration::from_millis(100));
+    let served = |edger: &Edger| edger.get("/slow/").body == "slow page";
+    assert!(!served(&edger), "before its release");
+    wait_until("version on air", || served(&edger), || edger.log());
+    let swaps = volume.apps().join(".edger-swaps");
+    assert_eq!(fs::read_dir(swaps).map_or(0, |left| left.count()), 0);
+    edger.signal("-TERM");
+    assert_eq!(edger.wait_exit(), Some(0));
+    let again = Edger::start(&volume);
+    assert!(served(&again), "{}", again.log());
+}
+
+/// [lifetime] A client that leaves with half of its package sent does not hold
+/// the change: the exit has nothing to wait for.
+#[test]
+fn half_a_package_holds_nothing() {
+    let volume = Volume::new();
+    let mut edger = Edger::start(&volume);
+    let package = page_zip("half", "half", "");
+    edger.install_and_leave(&package, package.len() / 2, Duration::from_millis(200));
+    std::thread::sleep(Duration::from_millis(300));
+    edger.signal("-TERM");
+    assert_eq!(edger.wait_exit(), Some(0));
+    let log = edger.log();
+    assert!(log.contains("leader lock released"), "{log}");
+    assert!(!log.contains("changes still in progress"), "{log}");
+    assert!(!volume.apps().join("half@1.0.0").exists());
+}
+
+/// [persist] EdgeR dies during an unattended install: the next start runs the
+/// `release` again and serves the version, as with a client.
+#[test]
+fn a_death_during_an_unattended_install_is_resolved_by_the_next_start() {
+    let volume = Volume::new();
+    let (release, started, go) = held_release(&volume);
+    let first = Edger::start(&volume);
+    let package = page_zip("cut", "cut page", &release);
+    first.install_and_leave(&package, package.len(), Duration::from_millis(100));
+    wait_until("release", || started.exists(), || first.log());
+    first.signal("-KILL");
+    fs::write(&go, "").unwrap();
+    let second = Edger::start(&volume);
+    assert_eq!(second.get("/cut/").body, "cut page", "{}", second.log());
+    assert_eq!(lines(&started), 2, "the release of the next start");
+}
+
+/// EDG-141 [E4]: the vault breaks during the standby and stays broken. The
+/// instance leads a minute after the leader left, and no old process goes on.
+#[test]
+#[ignore = "requires deno (EDGER_DENO_BIN), and takes over a minute"]
+fn a_vault_that_stays_unreadable_holds_the_takeover_for_a_minute() {
+    let volume = Volume::new();
+    let manifest = secret_manifest("app", "").replace("secrets: [TOKEN]\n", "");
+    let files = [
+        ("manifest.yaml", manifest.as_str()),
+        ("index.ts", SECRET_APP),
+    ];
+    volume.write_app("app", &files);
+    let first = Edger::start(&volume);
+    let second = Edger::start(&volume);
+    let old = second.process("app").0;
+    fs::write(
+        volume.apps().join(".edger/app-secrets.db"),
+        "not a database",
+    )
+    .unwrap();
+    for sidecar in ["app-secrets.db-wal", "app-secrets.db-shm"] {
+        let _ = fs::remove_file(volume.apps().join(".edger").join(sidecar));
+    }
+    let left = Instant::now();
+    first.signal("-KILL");
+    std::thread::sleep(Duration::from_secs(50));
+    assert!(!second.is_leader(), "{}", second.log());
+    assert_eq!(second.process("app").0, old, "it serves meanwhile");
+    second.install(&page_zip("new", "new", "")).is_standby();
+    second.wait_leader();
+    let took = left.elapsed().as_secs();
+    assert!((60..75).contains(&took), "{took}");
+    assert!(
+        second.log().contains("leading without them"),
+        "{}",
+        second.log()
+    );
+    assert_ne!(second.process("app").0, old);
+    wait_until(
+        "end of the old process",
+        || !Path::new(&format!("/proc/{old}")).exists(),
+        || second.log(),
+    );
+    assert_eq!(second.install(&page_zip("new", "new", "")).status, 201);
+}

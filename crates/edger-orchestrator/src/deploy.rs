@@ -2092,8 +2092,7 @@ async fn run_release(
         .stderr(Stdio::piped());
 
     // Outside the boot the command goes on when nobody waits for it any more
-    // (a dropped request, `RELEASE_TIMEOUT`), and so does the change it is part
-    // of (EDG-115).
+    // (`RELEASE_TIMEOUT`), and so does the change it is part of (EDG-115).
     let change = crate::leadership::current_change();
     let output = async move {
         if boot_deadline.is_some() {

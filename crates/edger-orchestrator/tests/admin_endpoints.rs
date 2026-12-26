@@ -560,7 +560,7 @@ async fn worker_error_endpoints_return_basic_shapes() {
     state
         .server
         .worker_errors()
-        .record("hello", "request-1", 502, "WORKER_ERROR", "boom");
+        .record("hello", "1.0.0", "request-1", 502, "WORKER_ERROR", "boom");
     let app = build_pipeline(state);
 
     let (status, errors, text) = send(

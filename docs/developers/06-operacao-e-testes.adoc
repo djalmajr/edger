@@ -1426,12 +1426,18 @@ um destes pontos:
 * a ligação do banco gerenciado. A renovação do `SQLD_TOKEN` pelo próprio EdgeR
   não conta: quem usa o token novo é a guarda do host.
 
-Um app WASM lê os segredos a cada execução e não precisa disso. Se o cofre ou o
-registro do banco não puder ser lido na hora de comparar, a instância continua em
-espera e tenta de novo, sem prazo: enquanto isso, ela atende visitas, mas recusa
-alterações e não roda o cron. Se o `warn` persistir, repare o arquivo ou reinicie
-a instância. Se o estado não pôde ser lido na partida, ela recicla todos os
-processos ao assumir. Um `recycle` pedido na líder vale só para os processos dela:
+Um app WASM lê os segredos a cada execução e não precisa disso. Se só o cofre ou
+o registro do banco não puder ser lido na hora de comparar, a instância continua
+em espera e tenta de novo por até 60 s, contados desde que a líder saiu: enquanto
+isso, ela atende visitas, mas recusa alterações e não roda o cron. Se a leitura
+voltar antes, ela assume normalmente. Depois de 60 s seguidos dessa falha, ela
+assume sem comparar e recicla todos os processos, com um `warn` que diz
+`leading without them` (EDG-141). Nesse caso, repare o arquivo do cofre
+(`EDGER_APP_SECRETS_DB`) ou do registro do banco (`EDGER_SQLD_REGISTRY_DB`) e
+peça o `recycle` dos apps que o usam: até lá, eles podem subir sem os segredos ou
+falhar. O prazo não vale para outra falha, como um app ou uma política de rota que
+impede a releitura: aí a espera continua sem prazo. Se o estado não pôde ser lido
+na partida, ela também recicla todos os processos ao assumir. Um `recycle` pedido na líder vale só para os processos dela:
 sem mudança em um dos pontos acima, a troca não o repete. Se o motivo dele for
 outro (um arquivo editado à mão no volume, um valor que o app busca fora do EdgeR
 ao iniciar), peça o `recycle` de novo na nova líder.
@@ -1443,9 +1449,20 @@ encerramento de sempre. O limite de `EDGER_HTTP_DRAIN_MS` é contado do sinal, e
 total continua em até 37 s com os valores padrão. Se uma alteração ou uma tarefa
 do cron não terminar no prazo, a trava fica com o processo até ele sair. Com
 `EDGER_HTTP_DRAIN_MS=0`, uma alteração cujo cliente ainda espera tem o tempo que
-precisar; quando só restam alterações sem cliente (por exemplo, a `release` de um
-install abandonado), elas têm até 300 s, e depois a trava também fica com o
-processo até ele sair.
+precisar; quando só restam alterações sem cliente (por exemplo, um install
+abandonado), elas têm até 300 s, e depois a trava também fica com o processo até
+ele sair.
+
+Uma alteração vai até o fim mesmo que o cliente desconecte (EDG-142): um install
+abandonado durante a `release` termina com sucesso ou com a volta completa, como se
+o cliente tivesse ficado, e até lá outro install da mesma versão recebe `409
+DEPLOY_IN_PROGRESS`. Para saber o resultado, consulte a lista de apps ou os eventos
+operacionais. O cliente precisa ter enviado o pacote inteiro: um envio cortado no
+meio não altera nada. Continuam terminando com o cliente os pedidos que esperam
+uma fila e gravam uma vez só: criar usuário, trocar ou redefinir senha e o backup
+do banco gerenciado. O `PUT` do banco sai da fila com o cliente e, depois que
+chega a vez dele, vai até o fim. Se o próprio EdgeR cair no meio de um install, a
+partida seguinte resolve, como antes.
 
 Uma chave de API revogada na líder deixa de valer na instância em espera em até
 60 s, o tempo do cache de chaves, e imediatamente quando ela assume.
