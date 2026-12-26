@@ -381,6 +381,7 @@ async fn metrics(State(state): State<ServerState>) -> impl IntoResponse {
     let metrics = state.pool_metrics().unwrap_or_default();
     let mut body = pool_metrics_prometheus(&metrics);
     body.push_str(&leadership_metrics_prometheus(&state.leadership()));
+    body.push_str(&crate::metrics::log_metrics_prometheus());
     body.push_str(&cron_metrics_prometheus(&state.cron_metrics()));
     body.push_str(&http_metrics_prometheus(&state.http_metrics()));
     body.push_str(&crate::metrics::compression_metrics_prometheus(

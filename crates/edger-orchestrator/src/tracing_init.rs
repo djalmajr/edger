@@ -2,6 +2,8 @@
 
 use tracing_subscriber::EnvFilter;
 
+use crate::log_writer::{self, stderr_line};
+
 /// `edger` is the target of the binary itself, and a directive also takes every
 /// target that starts with it: all the crates and `edger.dispatch`. The two that
 /// are off write one line per failed request, or repeat an operational event.
@@ -73,13 +75,17 @@ impl Drop for TracingGuard {
         #[cfg(feature = "otel")]
         if let Some(provider) = self.provider.take() {
             if let Err(error) = provider.shutdown() {
-                eprintln!("OTEL tracer shutdown did not complete cleanly: {error}");
+                stderr_line(&format!(
+                    "OTEL tracer shutdown did not complete cleanly: {error}"
+                ));
             }
         }
         #[cfg(feature = "otel")]
         if let Some(provider) = self.logger_provider.take() {
             if let Err(error) = provider.shutdown() {
-                eprintln!("OTEL logger shutdown did not complete cleanly: {error}");
+                stderr_line(&format!(
+                    "OTEL logger shutdown did not complete cleanly: {error}"
+                ));
             }
         }
     }
@@ -100,7 +106,9 @@ pub fn init_tracing_from_env() -> anyhow::Result<TracingGuard> {
             }
             Err(error) if config.otel_required => return Err(error),
             Err(error) => {
-                eprintln!("OTEL initialization failed; continuing with local tracing: {error}");
+                stderr_line(&format!(
+                    "OTEL initialization failed; continuing with local tracing: {error}"
+                ));
             }
         }
     }
@@ -112,11 +120,12 @@ pub fn init_tracing_from_env() -> anyhow::Result<TracingGuard> {
                 "OTEL is required but this EdgeR build does not include the `otel` feature"
             );
         }
-        eprintln!("OTEL configuration detected; continuing locally because this build excludes the `otel` feature");
+        stderr_line("OTEL configuration detected; continuing locally because this build excludes the `otel` feature");
     }
 
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_new(&config.env_filter)?)
+        .with_writer(log_writer::stdout_writer()?)
         .try_init()
         .map_err(|err| anyhow::anyhow!("failed to initialize tracing subscriber: {err}"))?;
 
@@ -225,7 +234,7 @@ fn init_otel_subscriber(
     let tracer = provider.tracer("edger-orchestrator");
     tracing_subscriber::registry()
         .with(EnvFilter::try_new(&config.env_filter)?)
-        .with(tracing_subscriber::fmt::layer())
+        .with(tracing_subscriber::fmt::layer().with_writer(log_writer::stdout_writer()?))
         .with(
             opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge::new(
                 &logger_provider,
