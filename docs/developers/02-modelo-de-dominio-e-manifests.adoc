@@ -45,6 +45,8 @@ entrypoints convencionais na ordem `index.html`, `index.ts`, `index.js`,
 | `kind`
 | Hint explícito: `serverless`, `fetch`, `routes`, `backend`, `spa`, `static`,
   `wasm`, `ssr` ou `fullstack`. Sem ele, o kind vem da extensão do `entrypoint`.
+  `static-spa` não está na lista, mas é aceito quando o `entrypoint` é `.html`;
+  prefira `static`.
 
 | `timeout`, `idleTimeout`, `warmup.timeout`, `ttl`, `streamTimeout`, `shutdownGrace`, `cooldown`, `queueTimeout`
 | Durações normalizadas para milissegundos: número inteiro de segundos (`30`) ou

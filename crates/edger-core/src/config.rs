@@ -382,7 +382,15 @@ pub struct IgnoredValue {
 pub fn ignored_manifest_values(manifest: &WorkerManifest) -> Vec<IgnoredValue> {
     let mut ignored = Vec::new();
     if let Some(kind) = manifest.kind.as_deref() {
-        if ExecutionKind::from_manifest_kind(kind).is_none() {
+        // Never a known value, but its app is static when the entrypoint is a
+        // page, so ignoring it changes nothing. With another entrypoint it is
+        // ignored: the app runs that file, and must never serve it as a page.
+        let static_spa = kind.trim().eq_ignore_ascii_case("static-spa")
+            && matches!(
+                infer_execution_kind(manifest),
+                ExecutionKind::StaticSpa { .. }
+            );
+        if ExecutionKind::from_manifest_kind(kind).is_none() && !static_spa {
             ignored.push(IgnoredValue {
                 field: "kind",
                 value: kind.to_owned(),
@@ -938,6 +946,34 @@ mod tests {
             assert_eq!(ignored_manifest_values(&manifest), [], "{kind}");
         }
         assert_eq!(ignored_manifest_values(&WorkerManifest::default()), []);
+    }
+
+    // It was never a known value: the entrypoint decides, as before.
+    #[test]
+    fn static_spa_is_static_only_when_the_entrypoint_is_a_page() {
+        for (kind, entrypoint, is_static) in [
+            ("static-spa", "index.html", true),
+            (" Static-SPA ", "app/main.html", true),
+            ("static-spa", "index.ts", false),
+            ("static-spa", "index.wasm", false),
+            ("static_spa", "index.html", false),
+        ] {
+            let manifest = WorkerManifest {
+                kind: Some(kind.into()),
+                entrypoint: Some(entrypoint.into()),
+                ..Default::default()
+            };
+            let ignored = ignored_manifest_values(&manifest);
+            assert_eq!(ignored.is_empty(), is_static, "{kind} {entrypoint}");
+            assert_eq!(
+                matches!(
+                    infer_execution_kind(&manifest),
+                    ExecutionKind::StaticSpa { .. }
+                ),
+                entrypoint.ends_with(".html"),
+                "{kind} {entrypoint}"
+            );
+        }
     }
 
     #[test]

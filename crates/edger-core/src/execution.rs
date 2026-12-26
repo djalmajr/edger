@@ -33,14 +33,13 @@ pub const SUPPORTED_FULLSTACK_ADAPTERS: [&str; 10] = [
 ];
 
 /// Every value of `kind` that `ExecutionKind::from_manifest_kind` takes.
-pub const ACCEPTED_KINDS: [&str; 10] = [
+pub const ACCEPTED_KINDS: [&str; 9] = [
     "serverless",
     "fetch",
     "routes",
     "backend",
     "spa",
     "static",
-    "static-spa",
     "wasm",
     "ssr",
     "fullstack",
@@ -89,7 +88,7 @@ impl ExecutionKind {
         match kind.trim().to_ascii_lowercase().as_str() {
             "serverless" | "fetch" => Some(Self::FetchHandler),
             "routes" | "backend" => Some(Self::RoutesTable),
-            "spa" | "static" | "static-spa" => Some(Self::StaticSpa { inject_base: true }),
+            "spa" | "static" => Some(Self::StaticSpa { inject_base: true }),
             "wasm" => Some(Self::WasmModule { entry: None }),
             "ssr" | "fullstack" => {
                 let adapter = adapter.and_then(normalize_fullstack_adapter).unwrap_or("");
