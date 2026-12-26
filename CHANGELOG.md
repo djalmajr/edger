@@ -23,6 +23,7 @@ All notable changes to EdgeR will be documented here.
 - WebIDE: below 640 px of width, the screen says that the editor needs a wider window instead of showing an empty area (EDG-145).
 
 - WebIDE: Problems shows a manifest version that EdgeR would refuse, with the message of the deploy (EDG-145).
+- Deleting, listing and downloading the files of an app, and the markers EdgeR keeps in each version (`.edger-revision`, `.edger-enabled` and `.edger-release`), no longer go through a symbolic link out of the version directory. A delete whose path crosses a link answers `FORBIDDEN` for that path, a link that ends inside the version can still be listed and downloaded, and a marker that is a link counts as one that cannot be read (EDG-41).
 
 - With a managed database, the boot check that keeps the key files out of the directories that apps can read also resolves the path of the Deno cache by its text (EDG-143, EDG-146).
 

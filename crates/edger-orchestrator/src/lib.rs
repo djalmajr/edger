@@ -53,6 +53,9 @@ pub mod sse_directive;
 pub mod state_export;
 pub mod tenant_identity;
 pub mod tracing_init;
+mod version_dir;
+#[cfg(test)]
+mod version_dir_tests;
 pub mod wire;
 pub mod worker_errors;
 
