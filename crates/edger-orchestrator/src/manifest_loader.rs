@@ -11,6 +11,7 @@ use edger_core::{AdminWorkerInfo, CoreError, WorkerManifest, WorkerOrigin, Worke
 use serde::{Deserialize, Serialize};
 
 use crate::deploy::{claim_worker_mutation_slot, clear_worker_staged, WorkerMutationSlot};
+use crate::js_engine::JsEngine;
 use crate::manifest_index_stub::{ManifestIndex, ManifestOwner, ReservedHosts};
 use crate::routing_policy::{parse_routing_policy, RoutingPolicy, RoutingPolicyTable};
 
@@ -57,6 +58,7 @@ pub fn load_manifests_from_roots(
         core_overlay_root,
         user_roots,
         ReservedHosts::default(),
+        JsEngine::default(),
         OnWorkerError::Fail,
     )
 }
@@ -80,11 +82,30 @@ pub fn load_manifests_at_boot(
     user_roots: &[PathBuf],
     reserved_hosts: ReservedHosts,
 ) -> Result<ManifestIndex, CoreError> {
+    load_manifests_at_boot_with_engine(
+        core_bundled_roots,
+        core_overlay_root,
+        user_roots,
+        reserved_hosts,
+        JsEngine::default(),
+    )
+}
+
+/// [`load_manifests_at_boot`] for an installation that runs its JS apps on
+/// `engine`: a version that it cannot run is left out too (EDG-152).
+pub fn load_manifests_at_boot_with_engine(
+    core_bundled_roots: &[PathBuf],
+    core_overlay_root: Option<&PathBuf>,
+    user_roots: &[PathBuf],
+    reserved_hosts: ReservedHosts,
+    engine: JsEngine,
+) -> Result<ManifestIndex, CoreError> {
     load_index(
         core_bundled_roots,
         core_overlay_root,
         user_roots,
         reserved_hosts,
+        engine,
         OnWorkerError::LeaveOut { serving: None },
     )
 }
@@ -112,6 +133,7 @@ pub(crate) fn load_manifests_at_takeover(
         roots_of(WorkerOrigin::CoreOverlay).first(),
         &roots_of(WorkerOrigin::User),
         serving.reserved_hosts(),
+        serving.js_engine(),
         OnWorkerError::LeaveOut {
             serving: Some(serving),
         },
@@ -133,9 +155,10 @@ fn load_index(
     core_overlay_root: Option<&PathBuf>,
     user_roots: &[PathBuf],
     reserved_hosts: ReservedHosts,
+    engine: JsEngine,
     on_worker_error: OnWorkerError<'_>,
 ) -> Result<ManifestIndex, CoreError> {
-    let mut index = ManifestIndex::with_reserved_hosts(reserved_hosts);
+    let mut index = ManifestIndex::with_reserved_hosts(reserved_hosts).with_js_engine(engine);
 
     for (roots, origin) in [
         (core_bundled_roots, WorkerOrigin::CoreBundled),
@@ -151,7 +174,7 @@ fn load_index(
         let scanned: Vec<_> = discover_worker_dirs(roots)?
             .into_iter()
             .map(|worker_dir| {
-                let manifest = scan_checked_worker_dir(&worker_dir, origin);
+                let manifest = scan_checked_worker_dir(&worker_dir, origin, engine);
                 (worker_dir, manifest)
             })
             .collect();
@@ -1462,14 +1485,16 @@ pub fn scan_worker_manifests(
 }
 
 /// [`scan_worker_dir`], refusing a version with a symbolic link that leaves its
-/// directory (EDG-106).
+/// directory (EDG-106) or that the engine cannot run (EDG-152).
 fn scan_checked_worker_dir(
     worker_dir: &Path,
     origin: WorkerOrigin,
+    engine: JsEngine,
 ) -> Result<Option<WorkerManifest>, CoreError> {
     let manifest = scan_worker_dir(worker_dir)?;
     if let Some(manifest) = &manifest {
         refuse_outside_links(worker_dir, manifest, origin)?;
+        refuse_unsupported(engine, worker_dir, manifest)?;
     }
     Ok(manifest)
 }
@@ -1492,6 +1517,24 @@ pub(crate) fn refuse_outside_links(
                 |worker| format!("{}@{}", worker.name, worker.version),
             );
         CoreError::new(&error.code, format!("{app}: {}", error.message))
+    })
+}
+
+/// (EDG-152) Refuse a version that `engine` cannot run.
+pub(crate) fn refuse_unsupported(
+    engine: JsEngine,
+    worker_dir: &Path,
+    manifest: &WorkerManifest,
+) -> Result<(), CoreError> {
+    if engine != JsEngine::Workerd {
+        return Ok(());
+    }
+    let worker = edger_core::create_worker_ref(worker_dir.to_path_buf(), manifest.clone())?;
+    engine.refuse_unsupported(&worker).map_err(|error| {
+        CoreError::new(
+            &error.code,
+            format!("{}@{}: {}", worker.name, worker.version, error.message),
+        )
     })
 }
 

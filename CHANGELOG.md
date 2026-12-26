@@ -4,6 +4,8 @@ All notable changes to EdgeR will be documented here.
 
 ## [Unreleased]
 
+- Experimental: `EDGER_JS_RUNTIME=workerd` runs the JS apps of the whole installation on workerd (`EDGER_WORKERD_BIN`, default `workerd` on `PATH`), for apps built for Cloudflare Workers with a `wrangler.json` in the version root and `no_bundle: true`. One process per version serves all of its requests, so `maxProcesses` is the number of requests at once and `memoryMb` is of the whole version. EdgeR writes the configuration that workerd reads, and an install refuses, with 400 `DEPLOY_INVALID_PACKAGE`, what it does not apply: data bindings, `allowNet`, `egress`, `sse` and any kind but `fetch`. `request.url` always starts with `http://`, the network access of an app is not controlled beyond the refusal of private addresses, and there is no data yet. Nothing changes with `deno` (the default) or `bridge`; another value now logs a `warn` (EDG-152).
+
 - A backup of the app secrets vault or of the managed database registry put in place with `mv` is used from the next operation on, without a restart; recycle the apps that need it. A file that cannot be used, or no file, makes the operations fail, and nothing is created at the path. A file in WAL mode, or with a `-wal` or a `-journal` of the previous one next to it, is refused with the reason in the log, and nothing is removed: use a backup made with `VACUUM INTO` or by the state export (EDG-147).
 
 - Two instances on standby that cannot read the app secrets vault no longer take each other for a new leader, so one of them leads after the 60 seconds (EDG-148).

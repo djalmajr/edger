@@ -30,7 +30,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo fmt -- --check
 
-  # Os testes `#[ignore]`: sobem o `edger` com Deno, sqld e módulos Go de verdade.
+  # Os testes `#[ignore]`: sobem o `edger` com Deno, sqld, workerd e módulos Go de verdade.
   # Os grupos e o que fica de fora estão em scripts/real-tests.sh.
   real-binary:
     name: Tests with the real binary
@@ -63,6 +63,19 @@ jobs:
           echo "${SQLD_SHA256}  ${archive}.tar.xz" | sha256sum --check
           tar --extract --file "${archive}.tar.xz" --strip-components=1
           echo "EDGER_SQLD_BIN=$PWD/sqld" >>"$GITHUB_ENV"
+      - name: Install workerd
+        env:
+          WORKERD_VERSION: 1.20261223.1
+          WORKERD_SHA256: b0504de2040bb5abfd552f88cfb60b7965bf5aef67dd013202c39aa7054e9285
+        run: |
+          archive="workerd-linux-64-${WORKERD_VERSION}.tgz"
+          mkdir -p "$RUNNER_TEMP/workerd"
+          cd "$RUNNER_TEMP/workerd"
+          curl --fail --silent --show-error --location --retry 3 --remote-name \
+            "https://registry.npmjs.org/@cloudflare/workerd-linux-64/-/${archive}"
+          echo "${WORKERD_SHA256}  ${archive}" | sha256sum --check
+          tar --extract --file "$archive" --strip-components=2 package/bin/workerd
+          echo "EDGER_WORKERD_BIN=$PWD/workerd" >>"$GITHUB_ENV"
       - name: Build the Go modules and the fullstack package
         run: |
           scripts/build-wasm-fixtures.sh "$RUNNER_TEMP/wasm-fixtures" >"$RUNNER_TEMP/wasm-fixtures.env"

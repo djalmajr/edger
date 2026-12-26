@@ -1,6 +1,5 @@
 //! Worker deploy: zip install + disk/index rescan (Epic 14, stories 14.01/14.02).
 
-use std::borrow::Cow;
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io::{Cursor, Read};
@@ -15,19 +14,21 @@ use edger_core::{
     ApiKeyPrincipal, CoreError, ExecutionKind, WorkerConfig, WorkerManifest, WorkerOrigin,
     WorkerRef, WorkerVisibility,
 };
+pub(crate) use edger_isolation::shortened;
 use edger_worker::{WorkerError, WorkerPool};
 use serde::Serialize;
 use tokio::sync::watch;
 
+use crate::js_engine::JsEngine;
 use crate::manifest_index_stub::{
     is_core_app, is_routable_version, require_core_root, ManifestEntry, ManifestIndex,
     ManifestOwner,
 };
 use crate::manifest_loader::{
     clear_persisted_default_version, load_worker_manifest_with_name_fallback,
-    read_persisted_routing_policies, refuse_outside_links, refuse_package_claims, release_on_disk,
-    reload_persisted_default_versions_except, reload_routing_policies_for_rescan,
-    scan_worker_manifests, settle_claims,
+    read_persisted_routing_policies, refuse_outside_links, refuse_package_claims,
+    refuse_unsupported, release_on_disk, reload_persisted_default_versions_except,
+    reload_routing_policies_for_rescan, scan_worker_manifests, settle_claims,
 };
 use crate::observability::{
     OperationalEventInput, OperationalEventLevel, OperationalEventSource, OperationalStore,
@@ -619,6 +620,7 @@ pub fn install_worker_from_zip(
         inspected_package_dir != inspection.path()
             || package_name_hint.is_some()
             || package_declares_name(&inspected_package_dir)?,
+        index.js_engine(),
     )?;
     let root = install_root(index, core)?;
     let staging = tempfile::Builder::new()
@@ -1135,6 +1137,7 @@ pub fn rescan_workers(index: &ManifestIndex, dry_run: bool) -> Result<RescanRepo
     for (root, origin) in roots {
         for (dir, manifest) in scan_worker_manifests(std::slice::from_ref(&root))? {
             refuse_outside_links(&dir, &manifest, origin)?;
+            refuse_unsupported(index.js_engine(), &dir, &manifest)?;
             let worker = create_worker_ref(dir.clone(), manifest.clone())?;
             let key = format!("{}@{}", worker.name, worker.version);
             disk_keys.insert(key.clone());
@@ -1833,7 +1836,7 @@ async fn run_releases(
 }
 
 /// The version declares a release command that never succeeded here.
-fn has_pending_release(worker: &WorkerRef) -> bool {
+pub(crate) fn has_pending_release(worker: &WorkerRef) -> bool {
     worker
         .config
         .release_command
@@ -2357,6 +2360,7 @@ fn validate_package_manifest(
     manifest: &WorkerManifest,
     worker: &WorkerRef,
     has_stable_name: bool,
+    engine: JsEngine,
 ) -> Result<(), CoreError> {
     let package_dir = worker.dir.as_path();
     if !has_stable_name || manifest.name.trim().is_empty() {
@@ -2388,6 +2392,13 @@ fn validate_package_manifest(
                 ignored.expected
             ),
         ));
+    }
+    // (EDG-152) The app is the one of the wrangler configuration, so the main
+    // file of the manifest does not count.
+    if engine.uses_wrangler_config(worker) {
+        return engine
+            .refuse_unsupported(worker)
+            .map_err(|err| CoreError::new("DEPLOY_INVALID_PACKAGE", err.message));
     }
     // EDG-53: `fullstack` + `adapter: wasm` is judged ONLY by its nested
     // contract (`wasmBackend.entrypoint` + `clientDir/index.html`, both
@@ -2517,20 +2528,6 @@ fn host_answers_every_path(worker: &WorkerRef) -> bool {
                 .is_some_and(|dir| is_folder_inside(&worker.dir, dir))
             && fullstack.asset_prefixes.iter().any(|prefix| prefix == "/")
     })
-}
-
-/// Longest value of a package that a refusal repeats, in characters. Escaped,
-/// each one may take ten bytes, and the message still stays below 2 KB.
-const MAX_QUOTED_CHARS: usize = 160;
-
-/// `value`, or its start and an ellipsis when it is longer than
-/// `MAX_QUOTED_CHARS`. Call it before the escape of `{:?}`.
-pub(crate) fn shortened(value: &str) -> Cow<'_, str> {
-    if value.chars().nth(MAX_QUOTED_CHARS).is_none() {
-        return Cow::Borrowed(value);
-    }
-    let start = value.chars().take(MAX_QUOTED_CHARS - 1);
-    Cow::Owned(start.chain(['\u{2026}']).collect())
 }
 
 /// Longest message, in characters, of a refused install or files upload.

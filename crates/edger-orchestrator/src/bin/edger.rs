@@ -41,6 +41,13 @@
 //! - `EDGER_BUNDLE_MEMORY_MB` — memory limit of the bundler process group
 //!   (default `2048`, or half of the container memory limit when that is
 //!   less; zero is invalid; Linux only) (EDG-108)
+//! - `EDGER_JS_RUNTIME` — engine of the JS apps of the whole installation:
+//!   `deno` (default), `bridge` (emergency fallback, one Deno process per
+//!   request) or `workerd` (experimental: apps built for Cloudflare Workers,
+//!   without data) (EDG-152)
+//! - `EDGER_WORKERD_BIN` — the workerd binary, used only with
+//!   `EDGER_JS_RUNTIME=workerd` (default: `workerd` on `PATH`); one that does
+//!   not run aborts the boot (EDG-152)
 //! - `EDGER_APP_SECRETS_DB` — SQLite do cofre de segredos de app (EDG-38;
 //!   default `<primeiro diretório de workers>/.edger/app-secrets.db`) — o
 //!   valor dos segredos fica cifrado (ChaCha20-Poly1305) com a chave mestra
@@ -69,6 +76,9 @@ mod managed_database_boot;
 use edger_core::ExecutionKind;
 use edger_isolation::cgroup::ContainerMemory;
 use edger_isolation::deno::{stop_bundling, BundleLimits};
+use edger_isolation::workerd::{
+    check_workerd_binary, workerd_slot_survives, WorkerdRuntime, WorkerdStreams,
+};
 use edger_isolation::{
     ConsoleLogContext, ConsoleLogSender, ConsoleStream, DenoFacade, DenoIsolate,
     DenoProcessIsolate, MemoryGuard, StreamDetachBudget,
@@ -86,19 +96,23 @@ use edger_orchestrator::observability::{
 use edger_orchestrator::tenant_identity::TenantIdentityClient;
 use edger_orchestrator::{
     assemble_wasm_isolate, bind_ip_from_env, build_pipeline, init_tracing_from_env,
-    load_manifests_at_boot, parse_runtime_worker_dirs, port_from_env, serve, ControlAuth,
-    CronSchedulerConfig, OrchestratorState, ReservedHosts, ServerConfig, ServerState,
+    load_manifests_at_boot_with_engine, parse_runtime_worker_dirs, port_from_env, serve,
+    ControlAuth, CronSchedulerConfig, JsEngine, OrchestratorState, ReservedHosts, ServerConfig,
+    ServerState,
 };
 use edger_worker::{
     IsolateFactory, LifecycleEventSender, PoolConfig, WorkerLifecycleEvent,
     WorkerLifecycleEventKind, WorkerPool,
 };
 
-/// Selects the JS/TS backend. Default is the durable persistent-process runtime
-/// (Epic 15); `EDGER_JS_RUNTIME=bridge` forces the legacy per-request CLI bridge.
+/// Builds the backend of each app. The JS/TS one is the engine of the
+/// installation ([`JsEngine`]).
 struct RuntimeIsolateFactory {
     console_sender: Option<ConsoleLogSender>,
-    js_uses_process: bool,
+    js_engine: JsEngine,
+    /// (EDG-152) ONE for the whole `edger` process: the slots of a version share
+    /// its process. `None` with another engine.
+    workerd: Option<Arc<WorkerdRuntime>>,
     stream_detach_max_bytes: u64,
     stream_detach_budget: Arc<StreamDetachBudget>,
     /// EDG-9 abandon-drain limits (per isolate process, mirrored by the
@@ -184,15 +198,13 @@ fn stream_detach_env(name: &str, default: u64) -> u64 {
 
 impl RuntimeIsolateFactory {
     fn from_env(
+        js_engine: JsEngine,
         console_sender: Option<ConsoleLogSender>,
         app_secrets: Option<Arc<edger_orchestrator::app_secrets::AppSecretVault>>,
         egress_guard: Arc<edger_orchestrator::EgressGuard>,
         managed: Option<edger_orchestrator::sqld_managed_config::SqldManagedEnabled>,
         memory_guard: Arc<MemoryGuard>,
     ) -> Self {
-        let js_uses_process = std::env::var("EDGER_JS_RUNTIME")
-            .map(|value| !value.trim().eq_ignore_ascii_case("bridge"))
-            .unwrap_or(true);
         let stream_detach_max_bytes = stream_detach_env(
             "EDGER_STREAM_DETACH_MAX_BYTES",
             DEFAULT_STREAM_DETACH_MAX_BYTES,
@@ -216,16 +228,32 @@ impl RuntimeIsolateFactory {
             "EDGER_STREAM_MAX_DURATION_MS",
             DEFAULT_STREAM_MAX_DURATION_MS,
         );
+        let stream_detach_budget = Arc::new(StreamDetachBudget::new(stream_detach_total_bytes));
+        let app_secret_resolver =
+            app_secrets.map(|vault| -> Arc<dyn edger_core::AppSecretResolver> { vault });
+        let workerd = (js_engine == JsEngine::Workerd).then(|| {
+            let streams = WorkerdStreams {
+                detach_max_bytes: stream_detach_max_bytes,
+                budget: Arc::clone(&stream_detach_budget),
+                max_duration_default_ms: stream_max_duration_ms,
+            };
+            Arc::new(
+                WorkerdRuntime::new(workerd_binary_from_env(), streams)
+                    .with_console(console_sender.clone())
+                    .with_app_secrets(app_secret_resolver.clone())
+                    .with_memory_guard(Arc::clone(&memory_guard)),
+            )
+        });
         Self {
             console_sender,
-            js_uses_process,
+            js_engine,
+            workerd,
             stream_detach_max_bytes,
-            stream_detach_budget: Arc::new(StreamDetachBudget::new(stream_detach_total_bytes)),
+            stream_detach_budget,
             abandon_drain_max_bytes,
             abandon_drain_max_ms,
             stream_max_duration_ms,
-            app_secret_resolver: app_secrets
-                .map(|vault| -> Arc<dyn edger_core::AppSecretResolver> { vault }),
+            app_secret_resolver,
             egress_guard,
             managed,
             memory_guard,
@@ -278,7 +306,19 @@ impl IsolateFactory for RuntimeIsolateFactory {
                     Some(Arc::clone(&self.egress_guard)),
                 ))
             }
-            _ if self.js_uses_process => {
+            // (EDG-152) A managed database of the app refuses the start, as in
+            // the bridge: nothing would reach it from workerd.
+            _ if self.workerd.is_some() => {
+                let workerd = self.workerd.as_ref().expect("just checked");
+                let inner = Box::new(workerd.isolate(worker_ref));
+                match &self.managed {
+                    Some(managed) => Box::new(edger_orchestrator::managed_database_isolate::ManagedDatabaseIsolate::bridge(
+                        inner, worker_ref, Arc::clone(managed.service()),
+                    )),
+                    None => inner,
+                }
+            }
+            _ if self.js_engine == JsEngine::Deno => {
                 let isolate = match self.console_sender.as_ref() {
                     Some(sender) => DenoProcessIsolate::with_console(
                         sender.clone(),
@@ -374,6 +414,27 @@ impl IsolateFactory for RuntimeIsolateFactory {
             }
         }
     }
+
+    fn retire(&self, name: &str, version: Option<&str>) {
+        if let Some(workerd) = &self.workerd {
+            workerd.retire(name, version);
+        }
+    }
+
+    fn survives(
+        &self,
+        worker_ref: &edger_core::WorkerRef,
+        err: &edger_core::IsolationError,
+    ) -> bool {
+        self.workerd.is_some()
+            && !uses_wasm_assembly(&worker_ref.kind)
+            && workerd_slot_survives(err)
+    }
+}
+
+/// `EDGER_WORKERD_BIN`, or `workerd` on `PATH`.
+fn workerd_binary_from_env() -> PathBuf {
+    non_empty_env("EDGER_WORKERD_BIN").map_or_else(|| PathBuf::from("workerd"), PathBuf::from)
 }
 
 /// How long the exit waits for a killed bundler to disappear (EDG-108).
@@ -439,6 +500,15 @@ async fn run() -> anyhow::Result<()> {
     let shutdown = listen_for_shutdown();
     // Read now so an invalid value is reported at boot, not at the first bundle.
     BundleLimits::from_env();
+    // (EDG-152) Before anything is written to the volume: without its engine
+    // this installation would serve no app.
+    let js_engine = JsEngine::from_env();
+    if js_engine == JsEngine::Workerd {
+        let version = check_workerd_binary(&workerd_binary_from_env())
+            .await
+            .map_err(|err| anyhow::anyhow!("EDGER_JS_RUNTIME=workerd: {}", err.message))?;
+        tracing::info!(version = %version, "JS apps run on workerd (experimental)");
+    }
     let auth = ControlAuth::from_env()?;
     let reserved_hosts = reserved_hosts_from_env()?;
     let managed_settings =
@@ -559,11 +629,12 @@ async fn run() -> anyhow::Result<()> {
         server.set_app_secrets(std::sync::Arc::clone(vault));
     }
     let core_overlay_dir = core_overlay_dir_from_env();
-    let index = load_manifests_at_boot(
+    let index = load_manifests_at_boot_with_engine(
         std::slice::from_ref(&core_worker_dir),
         Some(&core_overlay_dir),
         &worker_dirs,
         reserved_hosts,
+        js_engine,
     )?;
     let managed = if configured {
         let vault = app_secrets
@@ -630,17 +701,18 @@ async fn run() -> anyhow::Result<()> {
     );
     server.set_sse_broker(Arc::clone(&sse_broker));
     let isolate_factory = RuntimeIsolateFactory::from_env(
+        js_engine,
         console_sender,
         app_secrets,
         Arc::new(egress_guard),
         managed,
         start_memory_guard(&server, ContainerMemory::default()),
     );
-    // Only the multiproc backend wires the detach pipeline into the isolates
-    // (and therefore feeds the shared budget's counters). With the legacy
+    // Only the process backends (Deno and workerd) use the detach pipeline
+    // (and therefore feed the counters of the shared budget). With the legacy
     // bridge backend there is no budget snapshot to expose, so the
     // stream-detach /metrics block must stay absent.
-    if isolate_factory.js_uses_process {
+    if isolate_factory.js_engine != JsEngine::Bridge {
         server.set_stream_detach_budget(Arc::clone(&isolate_factory.stream_detach_budget));
     }
     let abandon_drain = edger_worker::AbandonDrainLimits {

@@ -1,8 +1,22 @@
 //! Isolate factory injection — production code depends only on `edger-core` trait.
 
-use edger_core::{Isolate, WorkerRef};
+use edger_core::{Isolate, IsolationError, WorkerRef};
 
 /// Creates isolate instances for new worker entries (injected by orchestrator or tests).
 pub trait IsolateFactory: Send + Sync {
     fn create_isolate(&self, worker_ref: &WorkerRef) -> Box<dyn Isolate>;
+
+    /// (EDG-152) The pool closed the admission of a version (`None`: of every
+    /// version of `name`), because of a recycle or because it left the cache. A
+    /// backend whose isolates share something, such as a process, must not give
+    /// it to an isolate created after this call. The ones created before finish
+    /// with what they have. Called with the admission lock of the pool held: it
+    /// must not block.
+    fn retire(&self, _name: &str, _version: Option<&str>) {}
+
+    /// (EDG-152) Whether an isolate of `worker_ref` can take another request
+    /// after it failed one with `err`. Without it the pool replaces the isolate.
+    fn survives(&self, _worker_ref: &WorkerRef, _err: &IsolationError) -> bool {
+        false
+    }
 }

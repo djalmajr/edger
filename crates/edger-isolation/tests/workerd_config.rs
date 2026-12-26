@@ -1,0 +1,469 @@
+//! EDG-152: what a version may declare to run on workerd. No binary is needed:
+//! the check comes before any process.
+#![cfg(all(unix, feature = "multiproc"))]
+
+use std::fs;
+use std::os::unix::fs::symlink;
+use std::path::Path;
+
+use edger_core::{create_worker_ref, WorkerManifest};
+use edger_isolation::workerd::{
+    check_workerd_app, WorkerdApp, WorkerdFiles, WORKERD_CONFIG_INVALID,
+};
+use serde_json::{json, Value};
+
+struct Version(tempfile::TempDir);
+
+impl Version {
+    /// `volume/version`, with a neighbor next to it.
+    fn new() -> Self {
+        let volume = tempfile::tempdir().unwrap();
+        for dir in ["version/dist", "version/public", "neighbor"] {
+            fs::create_dir_all(volume.path().join(dir)).unwrap();
+        }
+        fs::write(volume.path().join("neighbor/worker.js"), "").unwrap();
+        fs::write(volume.path().join("version/dist/worker.js"), "").unwrap();
+        Self(volume)
+    }
+
+    fn dir(&self) -> std::path::PathBuf {
+        self.0.path().join("version")
+    }
+
+    fn check(&self, manifest: Value, files: WorkerdFiles) -> Result<Option<WorkerdApp>, String> {
+        let mut manifest: WorkerManifest = serde_json::from_value(manifest).unwrap();
+        manifest.name = "app".into();
+        let worker = create_worker_ref(self.dir(), manifest).unwrap();
+        check_workerd_app(&worker.dir, &worker.kind, &worker.config, files).map_err(|err| {
+            assert_eq!(err.code, WORKERD_CONFIG_INVALID);
+            err.message
+        })
+    }
+
+    fn check_text(&self, config: &str) -> Result<WorkerdApp, String> {
+        fs::write(self.dir().join("wrangler.json"), config).unwrap();
+        self.check(manifest(), WorkerdFiles::Present)
+            .map(|app| app.expect("a present version is complete"))
+    }
+
+    fn check_config(&self, config: &Value) -> Result<WorkerdApp, String> {
+        self.check_text(&config.to_string())
+    }
+}
+
+fn manifest() -> Value {
+    json!({ "name": "app", "version": "1.0.0" })
+}
+
+fn config() -> Value {
+    json!({
+        "name": "app",
+        "main": "dist/worker.js",
+        "compatibility_date": "2026-12-01",
+        "no_bundle": true,
+    })
+}
+
+fn with(field: &str, value: Value) -> Value {
+    let mut config = config();
+    config[field] = value;
+    config
+}
+
+#[track_caller]
+fn refused(version: &Version, config: &Value, reason: &str) {
+    let message = version.check_config(config).expect_err(&config.to_string());
+    assert!(message.contains(reason), "{config}: {message}");
+}
+
+#[test]
+fn a_complete_configuration_is_accepted() {
+    let version = Version::new();
+    let mut full = config();
+    for (field, value) in [
+        ("$schema", json!("any")),
+        ("compatibility_flags", json!(["nodejs_compat"])),
+        ("vars", json!({ "TEXT": "a", "OBJECT": { "a": [1, null] } })),
+        ("secrets", json!({ "required": ["TOKEN"] })),
+        (
+            "assets",
+            json!({
+                "directory": "./public",
+                "binding": "ASSETS",
+                "html_handling": "auto-trailing-slash",
+                "not_found_handling": "404-page",
+                "run_worker_first": ["/api/*"],
+            }),
+        ),
+    ] {
+        full[field] = value;
+    }
+    let app = version.check_config(&full).unwrap();
+    assert_eq!(app.secrets, ["TOKEN"]);
+    assert_eq!(app.ignored, [""; 0]);
+    full["assets"]["run_worker_first"] = json!(true);
+    version.check_config(&full).unwrap();
+}
+
+#[test]
+fn what_only_publishes_on_cloudflare_is_ignored_by_name() {
+    let version = Version::new();
+    let fields = [
+        "observability",
+        "routes",
+        "route",
+        "workers_dev",
+        "preview_urls",
+        "account_id",
+        "limits",
+        "placement",
+    ];
+    for field in fields {
+        let app = version.check_config(&with(field, json!({}))).unwrap();
+        assert_eq!(app.ignored, [field]);
+    }
+}
+
+#[test]
+fn a_field_that_edger_does_not_apply_is_refused_by_name() {
+    let version = Version::new();
+    for field in [
+        "d1_databases",
+        "kv_namespaces",
+        "r2_buckets",
+        "durable_objects",
+        "migrations",
+        "queues",
+        "workflows",
+        "triggers",
+    ] {
+        let reason = format!("{field} is not accepted yet");
+        refused(&version, &with(field, json!([])), &reason);
+    }
+    for field in ["env", "build", "services", "unsafe", "Main", "minify"] {
+        let reason = format!("{field:?} is not accepted");
+        refused(&version, &with(field, json!({})), &reason);
+    }
+    // A name of the package is never repeated whole.
+    let long = "x".repeat(5000);
+    let message = version
+        .check_config(&with(&long, json!(1)))
+        .expect_err("unknown");
+    assert!(message.len() < 400, "{}", message.len());
+}
+
+#[test]
+fn only_a_built_package_is_accepted() {
+    let version = Version::new();
+    let mut missing = config();
+    missing.as_object_mut().unwrap().remove("no_bundle");
+    refused(&version, &missing, "wrangler deploy --dry-run --outdir");
+    for value in [json!(false), json!("true"), json!(1), json!(null)] {
+        refused(
+            &version,
+            &with("no_bundle", value),
+            "no_bundle has to be true",
+        );
+    }
+}
+
+#[test]
+fn main_and_assets_stay_in_the_version() {
+    let version = Version::new();
+    let volume = version.0.path().to_path_buf();
+    symlink(
+        volume.join("neighbor/worker.js"),
+        version.dir().join("dist/linked.js"),
+    )
+    .unwrap();
+    symlink(volume.join("neighbor"), version.dir().join("linked")).unwrap();
+    symlink("dist/worker.js", version.dir().join("inside.js")).unwrap();
+    let absolute = |path: &str| volume.join(path).display().to_string();
+
+    for path in [
+        "../neighbor/worker.js".to_owned(),
+        "dist/../../neighbor/worker.js".to_owned(),
+        // Even one that ends inside: the rule is about the text.
+        "dist/../dist/worker.js".to_owned(),
+        absolute("neighbor/worker.js"),
+        absolute("version/dist/worker.js"),
+        String::new(),
+    ] {
+        refused(
+            &version,
+            &with("main", json!(path)),
+            "main has to be a relative path",
+        );
+    }
+    for path in ["dist/linked.js", "linked/worker.js", "dist/none.js", "dist"] {
+        refused(&version, &with("main", json!(path)), "main is not a file");
+    }
+    for path in ["dist/worker.js", "./dist//worker.js", "inside.js"] {
+        version.check_config(&with("main", json!(path))).unwrap();
+    }
+
+    let assets = |path: &str| with("assets", json!({ "directory": path }));
+    for path in [
+        "../neighbor",
+        "public/../../neighbor",
+        &absolute("neighbor"),
+    ] {
+        refused(
+            &version,
+            &assets(path),
+            "assets.directory has to be a relative path",
+        );
+    }
+    for path in ["linked", "none", "dist/worker.js"] {
+        refused(&version, &assets(path), "assets.directory is not a folder");
+    }
+    version.check_config(&assets("public")).unwrap();
+}
+
+#[test]
+fn a_value_of_the_wrong_type_is_refused() {
+    let version = Version::new();
+    for (field, value) in [
+        ("name", json!(1)),
+        ("main", json!(["dist/worker.js"])),
+        ("main", json!(null)),
+        ("compatibility_date", json!(20261201)),
+        ("compatibility_date", json!("today")),
+        ("compatibility_flags", json!("nodejs_compat")),
+        ("compatibility_flags", json!([1])),
+        ("vars", json!(["A"])),
+        ("assets", json!("public")),
+        ("assets", json!({ "binding": "ASSETS" })),
+        ("assets", json!({ "directory": "public", "binding": 1 })),
+        (
+            "assets",
+            json!({ "directory": "public", "run_worker_first": 1 }),
+        ),
+        ("assets", json!({ "directory": "public", "other": 1 })),
+        ("secrets", json!(["TOKEN"])),
+        ("secrets", json!({ "required": "TOKEN" })),
+        ("secrets", json!({ "optional": [] })),
+    ] {
+        refused(&version, &with(field, value), field);
+    }
+    for field in ["main", "compatibility_date"] {
+        let mut missing = config();
+        missing.as_object_mut().unwrap().remove(field);
+        refused(&version, &missing, &format!("{field} is missing"));
+    }
+}
+
+#[test]
+fn a_repeated_key_is_refused_wherever_it_is() {
+    let version = Version::new();
+    let good = config().to_string();
+    let good = good.trim_end_matches('}');
+    for repeated in [
+        r#""main":"dist/worker.js"}"#,
+        r#""no\u005fbundle":true}"#,
+        r#""vars":{"A":"1","A":"2"}}"#,
+        r#""vars":{"A":[{"b":1,"b":2}]}}"#,
+        r#""assets":{"directory":"public","directory":"public"}}"#,
+    ] {
+        let message = version
+            .check_text(&format!("{good},{repeated}"))
+            .expect_err(repeated);
+        assert!(message.contains("is repeated"), "{repeated}: {message}");
+    }
+    version.check_text(&format!("{good}}}")).unwrap();
+}
+
+#[test]
+fn comments_are_read_and_nothing_hides_in_them() {
+    let version = Version::new();
+    let config = r#"{
+        // a comment with "quotes" and a comma,
+        "main": "dist/worker.js", /* and
+        "main": "another", */
+        "compatibility_date": "2026-12-01",
+        "vars": { "URL": "https://example.com/*not a comment*/", "ESCAPED": "\"// text", },
+        "no_bundle": true, // the last one
+    }"#;
+    version.check_text(config).unwrap();
+    for broken in ["", "[]", "{", "{} {}", r#"{ "main": }"#, "/* never closed"] {
+        version.check_text(broken).expect_err(broken);
+    }
+}
+
+#[test]
+fn one_file_in_the_root_holds_the_configuration() {
+    let version = Version::new();
+    let missing = version
+        .check(manifest(), WorkerdFiles::Present)
+        .unwrap_err();
+    assert!(missing.contains("no wrangler.json"), "{missing}");
+
+    let jsonc = version.dir().join("wrangler.jsonc");
+    fs::write(&jsonc, config().to_string()).unwrap();
+    version.check(manifest(), WorkerdFiles::Present).unwrap();
+    refused(&version, &config(), "both wrangler.json and wrangler.jsonc");
+    fs::remove_file(&jsonc).unwrap();
+    version.check_config(&config()).unwrap();
+
+    let outside = version.0.path().join("neighbor/wrangler.json");
+    fs::write(&outside, config().to_string()).unwrap();
+    fs::remove_file(version.dir().join("wrangler.json")).unwrap();
+    symlink(&outside, version.dir().join("wrangler.json")).unwrap();
+    let linked = version
+        .check(manifest(), WorkerdFiles::Present)
+        .unwrap_err();
+    assert!(linked.contains("inside the version"), "{linked}");
+}
+
+#[test]
+fn a_rule_of_the_manifest_that_does_not_apply_is_refused() {
+    let version = Version::new();
+    version.check_config(&config()).unwrap();
+    let check = |field: &str, value: Value| {
+        let mut manifest = manifest();
+        manifest[field] = value;
+        version.check(manifest, WorkerdFiles::Present)
+    };
+    for (field, value, name) in [
+        ("allowNet", json!([]), "allowNet"),
+        ("allowNet", json!(["example.com"]), "allowNet"),
+        (
+            "sse",
+            json!({ "subscribe": ["/events"], "publish": ["/publish"] }),
+            "sse",
+        ),
+        ("kind", json!("routes"), "kind"),
+    ] {
+        let message = check(field, value).unwrap_err();
+        assert!(message.contains(name), "{field}: {message}");
+    }
+    let guarded = json!({
+        "name": "app", "version": "1.0.0", "allowNet": [], "egress": { "enabled": true },
+    });
+    version.check(guarded, WorkerdFiles::Present).unwrap_err();
+    let fullstack = json!({
+        "name": "app", "version": "1.0.0", "kind": "fullstack", "adapter": "hono",
+        "ssrEntrypoint": "dist/worker.js",
+    });
+    let message = version.check(fullstack, WorkerdFiles::Present).unwrap_err();
+    assert!(message.contains("kind"), "{message}");
+    check("egress", json!({ "enabled": false })).unwrap();
+    check("kind", json!("fetch")).unwrap();
+}
+
+/// `egress` without `allowNet` cannot come from a manifest, which refuses it;
+/// the rule does not depend on that.
+#[test]
+fn the_egress_guard_alone_is_refused_too() {
+    let version = Version::new();
+    version.check_config(&config()).unwrap();
+    let manifest: WorkerManifest = serde_json::from_value(json!({
+        "name": "app", "version": "1.0.0", "allowNet": [], "egress": { "enabled": true },
+    }))
+    .unwrap();
+    let mut worker = create_worker_ref(version.dir(), manifest).unwrap();
+    worker.config.allow_net = None;
+    let error = check_workerd_app(
+        &worker.dir,
+        &worker.kind,
+        &worker.config,
+        WorkerdFiles::Present,
+    )
+    .unwrap_err();
+    assert!(error.message.contains("egress"), "{}", error.message);
+}
+
+#[test]
+fn the_two_lists_of_secrets_have_to_agree() {
+    let version = Version::new();
+    let check = |declared: Option<Value>, required: Option<Value>| {
+        let mut config = config();
+        if let Some(required) = required {
+            config["secrets"] = json!({ "required": required });
+        }
+        fs::write(version.dir().join("wrangler.json"), config.to_string()).unwrap();
+        let mut manifest = manifest();
+        if let Some(declared) = declared {
+            manifest["secrets"] = declared;
+        }
+        version
+            .check(manifest, WorkerdFiles::Present)
+            .map(|app| app.unwrap().secrets)
+    };
+    let ab = || Some(json!(["A", "B"]));
+    assert_eq!(check(None, None).unwrap(), [""; 0]);
+    assert_eq!(check(ab(), None).unwrap(), ["A", "B"]);
+    assert_eq!(check(None, ab()).unwrap(), ["A", "B"]);
+    assert_eq!(check(Some(json!(["B", "A"])), ab()).unwrap(), ["A", "B"]);
+    for required in [json!(["A"]), json!(["A", "B", "C"]), json!([])] {
+        let message = check(ab(), Some(required)).unwrap_err();
+        assert!(message.contains("different secrets"), "{message}");
+    }
+    for name in [
+        "lower",
+        "EDGER_X",
+        "",
+        "LD_PRELOAD",
+        "HTTPS_PROXY",
+        "WORKERD_CLUSTER_KEY",
+        "PATH",
+    ] {
+        let message = check(None, Some(json!([name]))).unwrap_err();
+        assert!(message.contains("secret"), "{name}: {message}");
+    }
+    let many: Vec<_> = (0..33).map(|at| format!("S{at}")).collect();
+    check(None, Some(json!(many))).unwrap_err();
+}
+
+#[test]
+fn a_name_is_bound_once() {
+    let version = Version::new();
+    let mut twice = with("vars", json!({ "TOKEN": "text" }));
+    twice["secrets"] = json!({ "required": ["TOKEN"] });
+    refused(&version, &twice, "TOKEN is declared both");
+
+    for other in ["TOKEN", "TEXT"] {
+        let mut twice = with("vars", json!({ "TEXT": "text" }));
+        twice["secrets"] = json!({ "required": ["TOKEN"] });
+        twice["assets"] = json!({ "directory": "public", "binding": other });
+        refused(&version, &twice, "assets.binding");
+    }
+
+    let mut manifest = manifest();
+    manifest["env"] = json!({ "TOKEN": "text" });
+    let config = with("secrets", json!({ "required": ["TOKEN"] }));
+    fs::write(version.dir().join("wrangler.json"), config.to_string()).unwrap();
+    version.check(manifest, WorkerdFiles::Present).unwrap_err();
+}
+
+#[test]
+fn before_the_release_only_what_is_missing_is_forgiven() {
+    let version = Version::new();
+    let before = |config: Option<Value>| {
+        let path = version.dir().join("wrangler.json");
+        let _ = fs::remove_file(&path);
+        if let Some(config) = config {
+            fs::write(&path, config.to_string()).unwrap();
+        }
+        version.check(manifest(), WorkerdFiles::BeforeRelease)
+    };
+    assert_eq!(before(None), Ok(None));
+    assert_eq!(before(Some(with("main", json!("dist/later.js")))), Ok(None));
+    let assets = with("assets", json!({ "directory": "later" }));
+    assert_eq!(before(Some(assets)), Ok(None));
+    assert!(before(Some(config())).unwrap().is_some());
+
+    before(Some(with("main", json!("../neighbor/worker.js")))).unwrap_err();
+    before(Some(with("main", json!("dist")))).unwrap_err();
+    before(Some(with("no_bundle", json!(false)))).unwrap_err();
+    before(Some(with("kv_namespaces", json!([])))).unwrap_err();
+}
+
+#[test]
+fn a_version_directory_that_is_not_there_is_an_error() {
+    let manifest = serde_json::from_value(manifest()).unwrap();
+    let worker = create_worker_ref(Path::new("/nonexistent/version").into(), manifest).unwrap();
+    for files in [WorkerdFiles::Present, WorkerdFiles::BeforeRelease] {
+        check_workerd_app(&worker.dir, &worker.kind, &worker.config, files).unwrap_err();
+    }
+}

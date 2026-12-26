@@ -13,6 +13,7 @@ use edger_core::{
     SerializedRequest, SerializedResponse, WorkerRef, WorkerResponse, INTERNAL_REQUEST_HEADER,
 };
 use edger_isolation::is_fullstack_host_route;
+use edger_isolation::workerd::WORKERD_IO;
 use edger_worker::{CompletedResponse, Visit, WorkerError, WorkerPool};
 use serde_json::json;
 use tower_http::compression::predicate::Predicate;
@@ -1942,7 +1943,7 @@ fn should_retry_worker_transport(method: &str, err: &WorkerError) -> bool {
         && matches!(
             err,
             WorkerError::Isolation(isolation)
-                if matches!(isolation.code.as_str(), "UDS_IO" | "UDS_POISONED")
+                if matches!(isolation.code.as_str(), "UDS_IO" | "UDS_POISONED" | WORKERD_IO)
         )
 }
 
