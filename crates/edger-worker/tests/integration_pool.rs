@@ -77,6 +77,8 @@ struct FailingPrepareFactory {
     prepare_attempts: Arc<AtomicUsize>,
     /// Error code of the failure; `UDS_WORKER_FAILED` when unset.
     code: Option<&'static str>,
+    /// Message of each failure in turn, the last one repeated.
+    messages: &'static [&'static str],
 }
 
 impl FailingPrepareFactory {
@@ -95,6 +97,7 @@ impl IsolateFactory for FailingPrepareFactory {
         Box::new(FailingPrepareIsolate {
             prepare_attempts: Arc::clone(&self.prepare_attempts),
             code: self.code.unwrap_or("UDS_WORKER_FAILED"),
+            messages: self.messages,
         })
     }
 }
@@ -102,13 +105,16 @@ impl IsolateFactory for FailingPrepareFactory {
 struct FailingPrepareIsolate {
     prepare_attempts: Arc<AtomicUsize>,
     code: &'static str,
+    messages: &'static [&'static str],
 }
 
 #[async_trait]
 impl Isolate for FailingPrepareIsolate {
     async fn prepare(&mut self, _config: &WorkerConfig) -> Result<(), IsolationError> {
-        self.prepare_attempts.fetch_add(1, Ordering::SeqCst);
-        Err(IsolationError::new(self.code, "ready handshake failed"))
+        let attempt = self.prepare_attempts.fetch_add(1, Ordering::SeqCst);
+        let message = (self.messages.get(attempt).or(self.messages.last()))
+            .unwrap_or(&"ready handshake failed");
+        Err(IsolationError::new(self.code, *message))
     }
 
     async fn execute_fetch(
@@ -670,8 +676,16 @@ async fn story20_circuit_breaker_opens_after_configured_spawn_failures() {
 }
 
 async fn spawn_failures_before_the_breaker_opens(code: &'static str) -> usize {
+    spawn_failures_with_messages(code, &[]).await
+}
+
+async fn spawn_failures_with_messages(
+    code: &'static str,
+    messages: &'static [&'static str],
+) -> usize {
     let factory = Arc::new(FailingPrepareFactory {
         code: Some(code),
+        messages,
         ..Default::default()
     });
     let pool = WorkerPool::with_factory(default_pool_config(), factory.clone());
@@ -698,6 +712,23 @@ async fn spawn_failures_before_the_breaker_opens(code: &'static str) -> usize {
 async fn waiting_for_the_bundler_does_not_open_the_circuit_breaker() {
     let spawns = spawn_failures_before_the_breaker_opens("DENO_BUNDLE_BUSY").await;
     assert_eq!(spawns, 5, "every request spawns");
+}
+
+/// (EDG-110) The limit of a bundle counts; the answers of its pause, with the
+/// same code, do not. The messages are the ones of `edger-isolation`.
+#[tokio::test]
+async fn a_paused_bundle_does_not_open_the_circuit_breaker_and_its_limit_does() {
+    const LIMIT: &str = "bundling shop/1.0.0 took longer than 120000 ms (EDGER_BUNDLE_TIMEOUT_MS); deploy the server already bundled in a single file to avoid this step";
+    const PAUSE: &str = "bundle paused for 60 s: shop/1.0.0 took longer than 120000 ms (EDGER_BUNDLE_TIMEOUT_MS). EdgeR tries again in 60 s, or once a file of the app changes; deploy the server already bundled in a single file to avoid this step";
+    for code in ["DENO_BUNDLE_TIMEOUT", "DENO_BUNDLE_MEMORY"] {
+        let spawns = spawn_failures_with_messages(code, &[LIMIT]).await;
+        assert_eq!(spawns, 2, "{code}: every limit counts");
+        let spawns = spawn_failures_with_messages(code, &[PAUSE]).await;
+        assert_eq!(spawns, 5, "{code}: no pause counts");
+        // The threshold is 2: the second limit opens it, not a pause before.
+        let spawns = spawn_failures_with_messages(code, &[LIMIT, PAUSE, PAUSE, LIMIT]).await;
+        assert_eq!(spawns, 4, "{code}: only the limits count");
+    }
 }
 
 /// (EDG-111) The memory of the container says nothing about the app; its own

@@ -171,6 +171,8 @@ enum Step {
     Close,
     /// The connection dies (no TLS close_notify).
     Die,
+    /// Say nothing, and tell when the guard closes the connection.
+    AwaitClose(tokio::sync::oneshot::Sender<()>),
 }
 
 impl Upstream {
@@ -576,6 +578,11 @@ async fn respond_upstream(
                         }
                     }
                     Some(Step::Close) => return true,
+                    Some(Step::AwaitClose(closed)) => {
+                        while matches!(tls.read(&mut [0u8; 64]).await, Ok(read) if read > 0) {}
+                        let _ = closed.send(());
+                        return false;
+                    }
                     Some(Step::Die) | None => return false,
                 }
             }
@@ -2572,76 +2579,239 @@ async fn a_response_the_destination_did_not_end_is_cut_when_the_worker_leaves() 
     call.assert_cut("the end after the total deadline").await;
 }
 
+/// (EDG-137) As with `Content-Length`: the guard handed everything out, and
+/// what the worker left in the socket is its own choice.
 #[tokio::test]
-async fn a_worker_that_leaves_with_unread_bytes_is_cut_even_if_the_destination_ends() {
-    // Closed after the first byte of the chunk: the rest is in the socket.
-    let call = Leaving::start(300_000).await;
-    call.send(format!("{CHUNKED_HEAD}5\r\nhello\r\n"));
-    drop(call.worker("GET", "\r\n\r\n5\r\nh").await);
-    call.slot_is_back().await;
-    call.send("0\r\n\r\n");
-    call.assert_cut("unread bytes in the socket").await;
+async fn a_worker_that_leaves_with_the_last_bytes_unread_is_ok_when_the_destination_ends() {
+    for (case, until) in [
+        ("only the end of the chunk unread", "\r\n\r\n5\r\nhello"),
+        ("part of the last chunk unread", "\r\n\r\n5\r\nh"),
+    ] {
+        let call = Leaving::start(300_000).await;
+        call.send(format!("{CHUNKED_HEAD}5\r\nhello\r\n"));
+        drop(call.worker("GET", until).await);
+        call.slot_is_back().await;
+        assert!(steps_events(&call.harness.store).is_empty(), "{case}");
+        call.send("0\r\n\r\n");
+        call.assert_complete(5, case).await;
 
-    // The same, but the worker ends its writing side first, as `hyper` does.
-    let call = Leaving::start(300_000).await;
-    call.send(format!("{CHUNKED_HEAD}5\r\nhello\r\n"));
-    let mut worker = call.worker("GET", "\r\n\r\n5\r\nh").await;
-    worker.shutdown().await.unwrap();
-    call.slot_is_back().await;
-    call.send("0\r\n\r\n");
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    drop(worker);
-    call.assert_cut("unread bytes after a half close").await;
+        // Control: the same worker, and a destination that had more to say.
+        let call = Leaving::start(300_000).await;
+        call.send(format!("{CHUNKED_HEAD}5\r\nhello\r\n"));
+        drop(call.worker("GET", until).await);
+        call.slot_is_back().await;
+        call.send("5\r\nworld\r\n0\r\n\r\n");
+        call.assert_cut(case).await;
+    }
+}
 
-    // Control: the half close of a worker that read everything.
+/// (EDG-137) Both sides shut down and the socket still open: the worker left,
+/// whatever it did not read.
+#[tokio::test]
+async fn a_worker_that_shuts_both_sides_down_is_ok_only_when_the_destination_ends() {
+    for (case, until) in [
+        ("everything read", "hello\r\n"),
+        ("unread bytes", "\r\n\r\n5\r\nh"),
+    ] {
+        for (after, step, complete) in [
+            ("the end", Some(Step::Send(b"0\r\n\r\n".to_vec())), true),
+            (
+                "more bytes",
+                Some(Step::Send(b"5\r\nworld\r\n0\r\n\r\n".to_vec())),
+                false,
+            ),
+            ("the destination dies", Some(Step::Die), false),
+            ("silence", None, false),
+        ] {
+            let case = format!("{case}, then {after}");
+            let call = Leaving::start(300_000).await;
+            call.send(format!("{CHUNKED_HEAD}5\r\nhello\r\n"));
+            let worker = call.worker("GET", until).await.into_std().unwrap();
+            worker.shutdown(std::net::Shutdown::Both).unwrap();
+            call.slot_is_back().await;
+            if let Some(step) = step {
+                call.step(step);
+            }
+            if complete {
+                call.assert_complete(5, &case).await;
+            } else {
+                call.assert_cut(&case).await;
+            }
+            drop(worker);
+        }
+    }
+}
+
+/// (EDG-137) A worker that ends its writing side still reads: the call goes on
+/// as if it had not, and the connection ends with the response.
+#[tokio::test]
+async fn a_worker_that_ends_only_its_writing_side_gets_everything_and_the_end_at_once() {
     let call = Leaving::start(300_000).await;
     call.send(format!("{CHUNKED_HEAD}5\r\nhello\r\n"));
     let mut worker = call.worker("GET", "hello\r\n").await;
     worker.shutdown().await.unwrap();
-    call.slot_is_back().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(steps_events(&call.harness.store).is_empty());
+    call.send("6\r\n world\r\n");
+    tokio::time::sleep(Duration::from_millis(100)).await;
     call.send("0\r\n\r\n");
+    let ended = std::time::Instant::now();
+    let mut rest = Vec::new();
+    within("the end", worker.read_to_end(&mut rest))
+        .await
+        .unwrap();
+    assert!(ended.elapsed() < Duration::from_millis(500), "{ended:?}");
+    assert_eq!(String::from_utf8_lossy(&rest), "6\r\n world\r\n0\r\n\r\n");
+    call.assert_complete(11, "half close").await;
+
+    // Before the head of the response too.
+    let call = Leaving::start(300_000).await;
+    let mut worker = UnixStream::connect(&call.harness.sock_path).await.unwrap();
+    let request = format!(
+        "GET / HTTP/1.1\r\nhost: {EGRESS_GUARD_HOST}\r\nx-edger-egress-url: {}/steps\r\n\r\n",
+        url_of(&call.upstream)
+    );
+    worker.write_all(request.as_bytes()).await.unwrap();
+    worker.shutdown().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    call.send(format!("{CHUNKED_HEAD}5\r\nhello\r\n0\r\n\r\n"));
+    let mut answer = String::new();
+    within("the answer", worker.read_to_string(&mut answer))
+        .await
+        .unwrap();
+    assert!(answer.ends_with("5\r\nhello\r\n0\r\n\r\n"), "{answer}");
+    call.assert_complete(5, "half close before the head").await;
+
+    // Closed later, before the end: now it left, and the slot is back.
+    let call = Leaving::start(300_000).await;
+    call.send(format!("{CHUNKED_HEAD}5\r\nhello\r\n"));
+    let mut worker = call.worker("GET", "hello\r\n").await;
+    worker.shutdown().await.unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
     drop(worker);
-    call.assert_complete(5, "half close with nothing unread")
-        .await;
+    call.slot_is_back().await;
+    call.send("5\r\nworld\r\n0\r\n\r\n");
+    call.assert_cut("closed after the half close").await;
+
+    // A cut by this side at once, with the end of the connection: a recycle
+    // under a worker that only ended its writing side.
+    let call = Leaving::start(300_000).await;
+    call.send(format!("{CHUNKED_HEAD}5\r\nhello\r\n"));
+    let mut worker = call.worker("GET", "hello\r\n").await;
+    worker.shutdown().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    call.harness.serve_task.abort();
+    let cut = std::time::Instant::now();
+    let mut rest = Vec::new();
+    within("the cut", worker.read_to_end(&mut rest))
+        .await
+        .unwrap();
+    assert!(rest.is_empty(), "the worker never got the end");
+    assert!(cut.elapsed() < Duration::from_millis(500), "{cut:?}");
+    call.send("0\r\n\r\n");
+    let event = call.event().await;
+    assert_eq!(event.outcome.as_deref(), Some("error"), "{event:?}");
+}
+
+/// (EDG-137) The wait for the end is short, holds no slot, and closes the
+/// connection to the destination, with the process recycled meanwhile or not.
+#[tokio::test]
+async fn a_destination_that_goes_silent_after_the_worker_left_is_dropped_in_time() {
+    for recycled in [false, true] {
+        let call = Leaving::start(300_000).await;
+        call.send(format!("{CHUNKED_HEAD}5\r\nhello\r\n"));
+        let worker = call.worker("GET", "hello\r\n").await;
+        let (closed, mut is_closed) = tokio::sync::oneshot::channel();
+        call.step(Step::AwaitClose(closed));
+        let left = std::time::Instant::now();
+        drop(worker);
+        call.slot_is_back().await;
+        assert!(
+            steps_events(&call.harness.store).is_empty(),
+            "the slot comes back before the wait ends"
+        );
+        assert!(
+            is_closed.try_recv().is_err(),
+            "the destination has its time"
+        );
+        if recycled {
+            call.harness.serve_task.abort();
+        }
+        let event = call.event().await;
+        assert!(left.elapsed() < Duration::from_secs(2), "{left:?}");
+        let message = event.message.unwrap();
+        assert!(message.contains("reason=worker_disconnected"), "{message}");
+        within("the end of the destination connection", is_closed)
+            .await
+            .expect("closed by the guard");
+        assert!(left.elapsed() < Duration::from_secs(2), "{left:?}");
+    }
+}
+
+/// A worker that connects and leaves without reading: one event, slot back.
+#[tokio::test]
+async fn a_worker_that_asks_and_leaves_without_reading_is_reported_once() {
+    let call = Leaving::start(300_000).await;
+    let mut worker = UnixStream::connect(&call.harness.sock_path).await.unwrap();
+    let request = format!(
+        "GET / HTTP/1.1\r\nhost: {EGRESS_GUARD_HOST}\r\nx-edger-egress-url: {}/steps\r\n\r\n",
+        url_of(&call.upstream)
+    );
+    worker.write_all(request.as_bytes()).await.unwrap();
+    drop(worker);
+    call.assert_cut("left without reading").await;
+
+    // Without a request there is no call, and the listener goes on.
+    drop(UnixStream::connect(&call.harness.sock_path).await.unwrap());
+    call.slot_is_back().await;
+    assert_eq!(steps_events(&call.harness.store).len(), 1);
 }
 
 /// The worker empties the socket and leaves while the last bytes are still in
 /// the buffer of `hyper`. One thread and no `await` between the two: the guard
 /// cannot write them in between.
 #[tokio::test(flavor = "current_thread")]
-async fn a_worker_that_leaves_with_unsent_bytes_is_cut_even_if_the_destination_ends() {
-    let call = Leaving::start(300_000).await;
-    call.send(CHUNKED_HEAD);
-    let worker = call.worker("GET", "\r\n\r\n").await;
-    let chunk = format!("1000\r\n{}\r\n", "x".repeat(0x1000));
-    let mut sent = 0;
-    // Fill the socket until a chunk does not fit.
-    loop {
-        call.send(&chunk);
-        sent += chunk.len() as u64;
-        let fits = tokio::time::timeout(Duration::from_millis(200), async {
-            while rustix::io::ioctl_fionread(&worker).unwrap() < sent {
-                tokio::time::sleep(Duration::from_millis(1)).await;
+async fn a_worker_that_leaves_with_unsent_bytes_follows_what_the_destination_does() {
+    for ends in [true, false] {
+        let call = Leaving::start(300_000).await;
+        call.send(CHUNKED_HEAD);
+        let worker = call.worker("GET", "\r\n\r\n").await;
+        let chunk = format!("1000\r\n{}\r\n", "x".repeat(0x1000));
+        let mut sent = 0;
+        // Fill the socket until a chunk does not fit.
+        loop {
+            call.send(&chunk);
+            sent += chunk.len() as u64;
+            let fits = tokio::time::timeout(Duration::from_millis(200), async {
+                while rustix::io::ioctl_fionread(&worker).unwrap() < sent {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await;
+            if fits.is_err() {
+                break;
             }
-        })
-        .await;
-        if fits.is_err() {
-            break;
+            assert!(sent < 8 * 1024 * 1024, "the socket never fills");
         }
-        assert!(sent < 8 * 1024 * 1024, "the socket never fills");
+        let mut worker = worker.into_std().unwrap();
+        let mut read = 0;
+        let mut buf = [0u8; 65536];
+        while let Ok(n) = io::Read::read(&mut worker, &mut buf) {
+            read += n as u64;
+        }
+        drop(worker);
+        assert!(read < sent, "some bytes stayed in the guard");
+        call.slot_is_back().await;
+        if ends {
+            call.send("0\r\n\r\n");
+            let handed_out = sent as usize / chunk.len() * 0x1000;
+            call.assert_complete(handed_out, "unsent bytes, then the end")
+                .await;
+        } else {
+            call.send(format!("{chunk}0\r\n\r\n"));
+            call.assert_cut("unsent bytes, then more").await;
+        }
     }
-    let mut worker = worker.into_std().unwrap();
-    let mut read = 0;
-    let mut buf = [0u8; 65536];
-    while let Ok(n) = io::Read::read(&mut worker, &mut buf) {
-        read += n as u64;
-    }
-    drop(worker);
-    assert!(read < sent, "some bytes stayed in the guard");
-    call.slot_is_back().await;
-    call.send("0\r\n\r\n");
-    call.assert_cut("unsent bytes").await;
 }
 
 #[tokio::test(flavor = "current_thread")]

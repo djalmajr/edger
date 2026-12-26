@@ -51,7 +51,8 @@ pub use backend::{create_isolate, IsolationBackend};
 #[cfg(feature = "multiproc")]
 pub use deno_sandbox_policy::deno_cache_protection_roots;
 pub use error::{
-    IsolationBackendError, CONTAINER_MEMORY_CODE, MEMORY_LIMIT_CODE, OUTSIDE_SYMLINK_CODE,
+    is_bundle_pause, IsolationBackendError, CONTAINER_MEMORY_CODE, MEMORY_LIMIT_CODE,
+    OUTSIDE_SYMLINK_CODE,
 };
 pub use fullstack::{
     dispatch_fullstack_buffered, dispatch_fullstack_stream, is_fullstack_host_route,

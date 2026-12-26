@@ -107,9 +107,13 @@ falham com `DENO_BUNDLE_BUSY`; um `hit` não espera. Cada empacotamento tem limi
 de tempo (`EDGER_BUNDLE_TIMEOUT_MS`, padrão `120000`) e de memória
 (`EDGER_BUNDLE_MEMORY_MB`, padrão `2048` ou metade do limite do contêiner, o que
 for menor). Uma falha de bundle nunca é cacheada: o próximo spawn tenta de novo,
-mas uma versão que bateu num desses limites responde o mesmo erro por 60 s, ou
-até um arquivo dela mudar,
-e editar um arquivo no lugar invalida a chave (o próximo spawn é `miss`). O
+mas uma versão que bateu num desses limites fica em pausa: por 60 s, ou até um
+arquivo dela mudar, responde na hora com o código do limite e o tempo que falta,
+sem empacotar. Cada limite seguido dobra a pausa (120, 240 e no máximo 480 s), e
+um empacotamento que dá certo a traz de volta a 60 s (EDG-110). A parada por falta de memória do contêiner
+espera sempre 60 s e não conta para a dobra, porque a causa pode ser outro app. As respostas da
+pausa não contam no circuit breaker; o limite conta. Além disso,
+editar um arquivo no lugar invalida a chave (o próximo spawn é `miss`). O
 fingerprint e o bundler rodam em `tokio::task::spawn_blocking` — nenhum
 `std::process` bloqueia a thread do runtime async no caminho de spawn. Se o
 diretório do worker não for gravável, o comportamento legacy de bundle por

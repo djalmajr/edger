@@ -89,7 +89,7 @@ use std::convert::Infallible;
 use std::error::Error as StdError;
 use std::fmt;
 use std::future::Future;
-use std::io::{self, Read};
+use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::os::fd::AsFd;
 use std::pin::Pin;
@@ -117,10 +117,9 @@ use hyper::client::conn::http1::SendRequest;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
-use rustix::io::Errno;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, Interest};
 use tokio::net::{TcpStream, UnixStream};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
@@ -165,10 +164,13 @@ const MAX_HEAD_BYTES: usize = 64 * 1024;
 /// `EMFILE`), so the accept loop never spins.
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
 
-/// How long the destination has to end a response after the worker left with
-/// every byte of it. The connection to the destination may outlive the slot
-/// of the call by this much.
+/// How long the destination has to end a response after the worker left. The
+/// connection to the destination may outlive the slot of the call by this much.
 const END_AFTER_WORKER_LEFT: Duration = Duration::from_secs(1);
+
+/// How often a worker that ended only its writing side is checked for the
+/// close of the other one: `tokio` cannot wait for that event alone.
+const HALF_CLOSED_CHECK: Duration = Duration::from_millis(10);
 
 /// Error codes of the guard (contract section 4). Present in the
 /// `x-edger-egress-error` response header and the event `code`.
@@ -773,14 +775,22 @@ impl EgressGuard {
         // destination connection.
         let link = WorkerLink {
             kill: Arc::new(Notify::new()),
-            socket: WorkerSocket::watch(&socket),
+            socket: WorkerSocket::of(&socket),
             unended: Arc::default(),
         };
         let connection_kill = link.kill.clone();
         let unended = link.unended.clone();
-        let socket = WatchedStream {
-            stream: socket,
-            watch: link.socket.clone(),
+        let worker = link.socket.clone();
+        // A worker that ended only its writing side still reads, so `hyper`
+        // must not take that end of file for a disconnection. It then sees no
+        // disconnection at all, and `worker_left` looks for it.
+        let mut builder = server_builder();
+        builder.half_close(worker.is_some());
+        let worker_left = async {
+            match &worker {
+                Some(worker) => worker.closed().await,
+                None => std::future::pending().await,
+            }
         };
         let service = service_fn(move |request: Request<Incoming>| {
             let guard = guard.clone();
@@ -789,10 +799,14 @@ impl EgressGuard {
             let link = link.clone();
             async move { Ok::<_, Infallible>(guard.handle_route(request, ctx, route, link).await) }
         });
-        let connection = server_builder().serve_connection(TokioIo::new(socket), service);
+        let connection = builder.serve_connection(TokioIo::new(socket), service);
         tokio::select! {
+            // The connection first: it takes what the worker sent before it
+            // left, so that an admitted call is always reported.
+            biased;
             _ = connection => {}
             _ = connection_kill.notified() => {}
+            _ = worker_left => {}
         }
         // The connection is gone, and its response body with it: a call the
         // worker left before the end is reported here, in the same task, so
@@ -2444,7 +2458,7 @@ impl Drop for CallGuard {
 struct UpstreamBody {
     /// `Some` until the drop, which may move it to an [`UnendedCall`].
     upstream: Option<UpstreamParts>,
-    /// The worker's side of the connection (`None` on the WASM path).
+    /// Tells whether the worker left (`None` on the WASM path).
     worker: Option<Arc<WorkerSocket>>,
     /// Where the drop leaves the call for the task of the connection.
     unended: Arc<Mutex<Option<UnendedCall>>>,
@@ -2489,19 +2503,18 @@ impl UpstreamBody {
         // deadline, if the call is still running, the supervisor reports the
         // timeout (releasing the slot) and has the worker connection torn
         // down, which drops this body and the destination connection.
-        let worker = link.socket.clone();
-        let unended = link.unended.clone();
-        if let Some(worker) = &worker {
-            // The head is about to be written.
-            worker.unsent.store(true, AtomicOrdering::Relaxed);
-        }
+        let WorkerLink {
+            kill,
+            socket: worker,
+            unended,
+        } = link;
         let supervisor = total_deadline.map(|deadline| {
             let shared = call.shared.clone();
             AbortOnDrop(tokio::spawn(async move {
                 sleep_until(deadline).await;
                 let bytes = shared.bytes.load(AtomicOrdering::Relaxed);
                 if shared.finish_forwarded(Some(CutKind::Total), bytes) {
-                    link.kill.notify_one();
+                    kill.notify_one();
                 }
             }))
         });
@@ -2590,9 +2603,6 @@ impl Body for UpstreamBody {
                         }
                         this.bytes += data.len() as u64;
                         this.shared.bytes.store(this.bytes, AtomicOrdering::Relaxed);
-                        if let Some(worker) = &this.worker {
-                            worker.unsent.store(true, AtomicOrdering::Relaxed);
-                        }
                         this.idle_armed = false;
                         if this.fully_delivered() {
                             // The last byte of a fixed-length body: the call
@@ -2658,25 +2668,21 @@ impl Drop for UpstreamBody {
         // Without a declared length only the destination knows whether the
         // response was over: a worker that finds the end inside the content
         // (a gzip trailer) leaves without waiting for the end of the framing.
-        // When it left having read everything that was handed out, ask the
-        // destination. Otherwise the worker went away in the middle, or the
-        // head could not be written.
-        let left_with_everything = self.pending_cut.is_none()
+        // So ask the destination. When the worker is still there, it was this
+        // side that stopped in the middle.
+        let worker_left = self.pending_cut.is_none()
             && self
                 .worker
                 .as_ref()
-                .is_some_and(|worker| worker.sent_and_left());
-        if left_with_everything {
-            if let (Some(upstream), Some(worker), Some(call)) =
-                (self.upstream.take(), self.worker.take(), self.call.take())
-            {
+                .is_some_and(|worker| worker.is_closed());
+        if worker_left {
+            if let (Some(upstream), Some(call)) = (self.upstream.take(), self.call.take()) {
                 self.shared.worker_left();
                 let limit = Instant::now() + END_AFTER_WORKER_LEFT;
                 let total = self.total.as_ref().map(|total| total.deadline());
                 *self.unended.lock().unwrap_or_else(PoisonError::into_inner) =
                     Some(UnendedCall(Some(UnendedParts {
                         upstream,
-                        worker,
                         call,
                         bytes: self.bytes,
                         deadline: total.map_or(limit, |total| total.min(limit)),
@@ -2689,16 +2695,17 @@ impl Drop for UpstreamBody {
     }
 }
 
-/// A call whose worker left with every byte it was given, but before the end
-/// of the response. It is reported complete when the destination ends the
-/// response by `deadline` without another byte, a disconnection otherwise.
+/// A call whose worker left before the end of the response. It is reported
+/// complete when the destination ends the response by `deadline` without
+/// another byte, a disconnection otherwise. As with a declared length,
+/// complete says that the guard handed everything out, not that the worker
+/// read its last bytes.
 /// Dropped before the report, it goes on in a task of its own; if the runtime
 /// stops first, dropping `call` reports the disconnection.
 struct UnendedCall(Option<UnendedParts>);
 
 struct UnendedParts {
     upstream: UpstreamParts,
-    worker: Arc<WorkerSocket>,
     call: CallGuard,
     bytes: u64,
     deadline: Instant,
@@ -2730,22 +2737,21 @@ impl Drop for UnendedCall {
 }
 
 impl UnendedParts {
-    /// The destination ends the response without another byte, and the worker
-    /// had read all the others.
+    /// The destination ends the response without another byte.
     async fn ends_here(&mut self) -> bool {
         loop {
             match self.upstream.incoming.frame().await {
                 // Trailers, or no bytes at all.
                 Some(Ok(frame)) if frame.data_ref().is_none_or(Bytes::is_empty) => {}
                 Some(_) => return false,
-                None => return self.worker.closed_with_nothing_unread().await,
+                None => return true,
             }
         }
     }
 }
 
-/// The worker side of a call: how to tear its connection down and what its
-/// socket says about the bytes written to it.
+/// The worker side of a call: how to tear its connection down, whether the
+/// worker is still there, and where a call it left goes.
 #[derive(Clone)]
 struct WorkerLink {
     kill: Arc<Notify>,
@@ -2764,125 +2770,40 @@ impl WorkerLink {
     }
 }
 
-/// Tells whether the worker read everything that was handed to `hyper`.
-///
-/// Linux reports a Unix socket closed with unread bytes as `ECONNRESET` on
-/// the other side, and one closed after reading everything as a plain end of
-/// file. Other systems do not, so there the answer is always no. It says what
-/// the worker's process read from the socket, not what the app did with it.
-struct WorkerSocket {
-    /// A second descriptor of the worker's socket: `hyper` owns the first.
-    socket: std::os::unix::net::UnixStream,
-    /// Something handed to `hyper` may not be in the socket yet.
-    unsent: AtomicBool,
-    /// `hyper` got an error from the socket (reading it here again would no
-    /// longer show it).
-    failed: AtomicBool,
-}
+/// A second descriptor of the worker's socket (`hyper` owns the first), to
+/// tell a worker that left from one that only ended its writing side.
+struct WorkerSocket(UnixStream);
 
 impl WorkerSocket {
-    /// `None` when the descriptor cannot be duplicated: a worker that leaves
-    /// early is then always a disconnection.
-    fn watch(stream: &UnixStream) -> Option<Arc<Self>> {
-        if !cfg!(target_os = "linux") {
-            return None;
-        }
+    /// `None` when the descriptor cannot be duplicated: a worker that ends its
+    /// writing side is then a disconnection, and so is one that leaves early.
+    fn of(stream: &UnixStream) -> Option<Arc<Self>> {
         let socket = stream.as_fd().try_clone_to_owned().ok()?;
-        Some(Arc::new(Self {
-            socket: socket.into(),
-            unsent: AtomicBool::new(false),
-            failed: AtomicBool::new(false),
-        }))
+        Some(Arc::new(Self(UnixStream::from_std(socket.into()).ok()?)))
     }
 
-    /// Everything handed out is in the socket and the worker ended its side.
-    /// Called when the connection is over: the byte it may take is nobody's.
-    fn sent_and_left(&self) -> bool {
-        !self.unsent.load(AtomicOrdering::Relaxed)
-            && !self.failed.load(AtomicOrdering::Relaxed)
-            && matches!((&self.socket).read(&mut [0u8; 1]), Ok(0))
+    /// The worker closed the socket, or shut both sides of it down.
+    fn is_closed(&self) -> bool {
+        let mut fds = [PollFd::new(&self.0, PollFlags::empty())];
+        poll(&mut fds, Some(&Timespec::default())).is_ok()
+            && fds[0].revents().contains(PollFlags::HUP)
     }
 
-    /// Wait for the worker to close the socket (it may shut its writing side
-    /// down first, and the unread bytes only show at the close); `true` when
-    /// it had read everything.
-    async fn closed_with_nothing_unread(&self) -> bool {
-        loop {
-            let mut fds = [PollFd::new(&self.socket, PollFlags::empty())];
-            match poll(&mut fds, Some(&Timespec::default())) {
-                Ok(_) if fds[0].revents().contains(PollFlags::HUP) => {
-                    return self.sent_and_left();
-                }
-                Ok(_) | Err(Errno::INTR) => {}
-                Err(_) => return false,
+    /// Wait until [`Self::is_closed`].
+    async fn closed(&self) {
+        // Nothing to look at before the end of the worker's writing side: the
+        // bytes that arrive are for `hyper`, so only their event is taken.
+        while let Ok(ready) = self.0.ready(Interest::READABLE).await {
+            if ready.is_read_closed() {
+                break;
             }
-            tokio::time::sleep(Duration::from_millis(2)).await;
+            let _ = self.0.try_io(Interest::READABLE, || {
+                Err::<(), _>(io::ErrorKind::WouldBlock.into())
+            });
         }
-    }
-}
-
-/// The worker's socket as `hyper` uses it, noting in the [`WorkerSocket`]
-/// what became of the bytes.
-struct WatchedStream {
-    stream: UnixStream,
-    watch: Option<Arc<WorkerSocket>>,
-}
-
-impl WatchedStream {
-    fn note<T>(&self, result: Poll<io::Result<T>>) -> Poll<io::Result<T>> {
-        if let (Poll::Ready(Err(_)), Some(watch)) = (&result, &self.watch) {
-            watch.failed.store(true, AtomicOrdering::Relaxed);
+        while !self.is_closed() {
+            tokio::time::sleep(HALF_CLOSED_CHECK).await;
         }
-        result
-    }
-}
-
-impl AsyncRead for WatchedStream {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let result = Pin::new(&mut self.stream).poll_read(cx, buf);
-        self.note(result)
-    }
-}
-
-impl AsyncWrite for WatchedStream {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        let result = Pin::new(&mut self.stream).poll_write(cx, buf);
-        self.note(result)
-    }
-
-    fn poll_write_vectored(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        bufs: &[io::IoSlice<'_>],
-    ) -> Poll<io::Result<usize>> {
-        let result = Pin::new(&mut self.stream).poll_write_vectored(cx, bufs);
-        self.note(result)
-    }
-
-    fn is_write_vectored(&self) -> bool {
-        self.stream.is_write_vectored()
-    }
-
-    /// `hyper` flushes the stream only once its own buffer is empty.
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let result = Pin::new(&mut self.stream).poll_flush(cx);
-        if let (Poll::Ready(Ok(())), Some(watch)) = (&result, &self.watch) {
-            watch.unsent.store(false, AtomicOrdering::Relaxed);
-        }
-        self.note(result)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let result = Pin::new(&mut self.stream).poll_shutdown(cx);
-        self.note(result)
     }
 }
 

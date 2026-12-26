@@ -25,6 +25,7 @@ use edger_core::IsolationError;
 use tokio::sync::{Semaphore, SemaphorePermit};
 
 use crate::cgroup::ContainerMemory;
+use crate::error::BUNDLE_PAUSE_PREFIX;
 
 /// Time limit of ONE bundle, all of its subprocesses included.
 pub const BUNDLE_TIMEOUT_VAR: &str = "EDGER_BUNDLE_TIMEOUT_MS";
@@ -44,7 +45,12 @@ const TICK: Duration = Duration::from_millis(20);
 /// How long a bundle that reached its time or memory limit is refused without
 /// taking the turn. It would reach the limit again, and an app that keeps being
 /// requested would hold the turn most of the time, with the others failing.
+/// Each further limit of the same bundle doubles it, up to `MAX_RETRY_PAUSE`.
 const RETRY_PAUSE: Duration = Duration::from_secs(60);
+const MAX_RETRY_PAUSE: Duration = Duration::from_secs(480);
+/// Bundles whose last pause is remembered. Above it the one that is free the
+/// longest (or the soonest) is forgotten, and starts again at `RETRY_PAUSE`.
+const MAX_PAUSED_BUNDLES: usize = 1024;
 /// How long a killed group may take to disappear before the turn is released.
 const KILL_WAIT: Duration = Duration::from_secs(2);
 /// The dependency graph is parsed in THIS process, so its size is bounded too.
@@ -190,7 +196,7 @@ impl BundleRun {
         self
     }
 
-    /// The error of the limit this same bundle reached a moment ago.
+    /// The error of a bundle that is paused for a limit it reached.
     fn paused(&self) -> Option<IsolationError> {
         let paused = PAUSED.lock().expect("paused bundles lock");
         paused.as_ref()?.error(self.key.as_ref()?, Instant::now())
@@ -198,15 +204,29 @@ impl BundleRun {
 
     /// The error of a limit the bundle itself reached; pauses the bundle.
     fn own_limit_error(&self, code: &str, limit: String) -> IsolationError {
-        let err = self.limit_error(code, limit);
-        if let Some(key) = &self.key {
-            PAUSED
-                .lock()
-                .expect("paused bundles lock")
-                .get_or_insert_default()
-                .insert(key.clone(), err.clone(), Instant::now());
+        self.pausing_error(code, limit, PausedBundles::limit_reached)
+    }
+
+    fn pausing_error(
+        &self,
+        code: &str,
+        limit: String,
+        pause: impl FnOnce(&mut PausedBundles, &str, IsolationError, Instant) -> Duration,
+    ) -> IsolationError {
+        let pause = self.key.as_ref().map(|key| {
+            let mut paused = PAUSED.lock().expect("paused bundles lock");
+            let error = IsolationError::new(code, format!("{} {limit}", self.app));
+            pause(paused.get_or_insert_default(), key, error, Instant::now())
+        });
+        self.limit_error(code, limit, pause)
+    }
+
+    /// The bundle was made: its next limit is a first one again.
+    pub(super) fn succeeded(&self) {
+        let mut paused = PAUSED.lock().expect("paused bundles lock");
+        if let (Some(paused), Some(key)) = (paused.as_mut(), &self.key) {
+            paused.0.remove(key);
         }
-        err
     }
 
     /// The same bundle with its clock at zero: the wait for the turn does not
@@ -269,9 +289,10 @@ impl BundleRun {
     }
 
     fn container_error(&self) -> IsolationError {
-        self.own_limit_error(
+        self.pausing_error(
             CODE_MEMORY,
             "was stopped because the container was running out of memory".into(),
+            PausedBundles::stopped_for_the_container,
         )
     }
 
@@ -292,16 +313,19 @@ impl BundleRun {
                 "waited {} ms (the worker timeout) for another bundle to finish",
                 wait.as_millis()
             ),
+            None,
         )
     }
 
-    /// The error of a limit, logged with the app, the limit and the way out.
-    fn limit_error(&self, code: &str, limit: String) -> IsolationError {
+    /// The error of a limit, logged with the app, the limit, the pause and the
+    /// way out.
+    fn limit_error(&self, code: &str, limit: String, pause: Option<Duration>) -> IsolationError {
         tracing::warn!(
             app = %self.app,
             code,
             limit = %limit,
-            "edger: the worker could not be bundled. A later request tries again: after 60 s, or once a file of the app changes, when the bundle itself reached the limit. To avoid bundling, deploy the server already bundled in a single file"
+            pause_s = pause.map_or(0, |pause| pause.as_secs()),
+            "edger: the worker could not be bundled. A later request tries again: after the pause, or once a file of the app changes. To avoid bundling, deploy the server already bundled in a single file"
         );
         IsolationError::new(
             code,
@@ -329,21 +353,92 @@ fn app_label(worker_dir: &Path) -> String {
     }
 }
 
-/// Bundles that reached a limit less than `RETRY_PAUSE` ago. Every insert drops
-/// the old ones, and a bundle needs the turn to get here, so it stays small.
+/// A bundle whose last try reached a limit.
+struct Pause {
+    since: Instant,
+    pause: Duration,
+    /// The length after the next limit of its own: longer with each one.
+    next: Duration,
+    /// The code of the limit, and what the app did.
+    limit: IsolationError,
+}
+
+impl Pause {
+    /// `None` once it is over. The entry stays, so that the next limit of the
+    /// same bundle doubles the pause.
+    fn left(&self, now: Instant) -> Option<Duration> {
+        self.pause
+            .checked_sub(now.saturating_duration_since(self.since))
+            .filter(|left| !left.is_zero())
+    }
+}
+
+/// The last pause of each bundle, by key (the files of one version): changed
+/// files are another key. At most `MAX_PAUSED_BUNDLES`.
 #[derive(Default)]
-struct PausedBundles(HashMap<String, (Instant, IsolationError)>);
+struct PausedBundles(HashMap<String, Pause>);
 
 impl PausedBundles {
-    fn insert(&mut self, key: String, err: IsolationError, now: Instant) {
-        self.0
-            .retain(|_, (since, _)| now.duration_since(*since) < RETRY_PAUSE);
-        self.0.insert(key, (now, err));
+    /// Pause a bundle that reached a limit; returns for how long.
+    fn limit_reached(&mut self, key: &str, limit: IsolationError, now: Instant) -> Duration {
+        let pause = self.next(key);
+        self.pause(key, limit, now, pause, (pause * 2).min(MAX_RETRY_PAUSE))
+    }
+
+    /// Pause a bundle that was stopped for the memory of the container, which
+    /// another app may be using: the pause does not grow.
+    fn stopped_for_the_container(
+        &mut self,
+        key: &str,
+        limit: IsolationError,
+        now: Instant,
+    ) -> Duration {
+        self.pause(key, limit, now, RETRY_PAUSE, self.next(key))
+    }
+
+    fn next(&self, key: &str) -> Duration {
+        self.0.get(key).map_or(RETRY_PAUSE, |last| last.next)
+    }
+
+    fn pause(
+        &mut self,
+        key: &str,
+        limit: IsolationError,
+        now: Instant,
+        pause: Duration,
+        next: Duration,
+    ) -> Duration {
+        if !self.0.contains_key(key) && self.0.len() >= MAX_PAUSED_BUNDLES {
+            let first_free = self
+                .0
+                .iter()
+                .min_by_key(|(_, last)| last.since + last.pause)
+                .map(|(key, _)| key.clone());
+            if let Some(first_free) = first_free {
+                self.0.remove(&first_free);
+            }
+        }
+        let last = Pause {
+            since: now,
+            pause,
+            next,
+            limit,
+        };
+        self.0.insert(key.to_string(), last);
+        pause
     }
 
     fn error(&self, key: &str, now: Instant) -> Option<IsolationError> {
-        let (since, err) = self.0.get(key)?;
-        (now.duration_since(*since) < RETRY_PAUSE).then(|| err.clone())
+        let paused = self.0.get(key)?;
+        // Rounded up: a request after that many seconds is never refused.
+        let seconds = paused.left(now)?.as_nanos().div_ceil(1_000_000_000);
+        Some(IsolationError::new(
+            &paused.limit.code,
+            format!(
+                "{BUNDLE_PAUSE_PREFIX}{seconds} s: {}. EdgeR tries again in {seconds} s, or once a file of the app changes; deploy the server already bundled in a single file to avoid this step",
+                paused.limit.message
+            ),
+        ))
     }
 }
 
@@ -848,24 +943,280 @@ mod tests {
         assert!(invalid.is_empty());
     }
 
-    #[test]
-    fn a_paused_bundle_is_free_after_a_minute_and_forgotten() {
-        let error = |code: &str| IsolationError::new(code, "limit");
-        let start = Instant::now();
-        let at = |secs| start + Duration::from_secs(secs);
-        let mut paused = PausedBundles::default();
-        paused.insert("shop/1.0.0".into(), error(CODE_TIMEOUT), start);
-        assert_eq!(
-            paused.error("shop/1.0.0", at(59)).unwrap().code,
-            CODE_TIMEOUT
-        );
-        assert!(paused.error("shop/2.0.0", at(1)).is_none());
-        assert!(paused.error("shop/1.0.0", at(60)).is_none());
+    /// The N of `tries again in N s`; `None` when the bundle is not paused.
+    fn seconds_left(paused: &PausedBundles, key: &str, now: Instant) -> Option<u64> {
+        let message = paused.error(key, now)?.message;
+        let (_, rest) = message.split_once("tries again in ").unwrap();
+        Some(rest.split_once(" s").unwrap().0.parse().unwrap())
+    }
 
-        for second in 0..1000 {
-            paused.insert(format!("app-{second}"), error(CODE_MEMORY), at(second));
+    #[test]
+    fn each_limit_in_a_row_doubles_the_pause_up_to_eight_minutes() {
+        let mut paused = PausedBundles::default();
+        let mut now = Instant::now();
+        for expected in [60, 120, 240, 480, 480, 480] {
+            let limit = IsolationError::new(CODE_TIMEOUT, "shop/1.0.0 took long");
+            let pause = paused.limit_reached("shop", limit, now);
+            assert_eq!(pause, Duration::from_secs(expected));
+            let left = |after: Duration| seconds_left(&paused, "shop", now + after);
+            assert_eq!(left(Duration::ZERO), Some(expected));
+            assert_eq!(left(Duration::from_millis(1)), Some(expected));
+            assert_eq!(left(Duration::from_secs(1)), Some(expected - 1));
+            // To the last moment, and not one more.
+            assert_eq!(left(pause - Duration::from_nanos(1)), Some(1));
+            assert_eq!(left(pause), None);
+            assert_eq!(seconds_left(&paused, "other", now), None);
+            // However long nobody asks for it, the next limit is one more.
+            now += pause + Duration::from_secs(3600);
         }
-        assert!(paused.0.len() <= 60, "{}", paused.0.len());
+    }
+
+    #[test]
+    fn a_stop_for_the_container_pauses_a_minute_and_neither_grows_nor_forgets() {
+        let limit = || IsolationError::new(CODE_MEMORY, "limit");
+        let seconds = |pause: Duration| pause.as_secs();
+        let now = Instant::now();
+        let mut paused = PausedBundles::default();
+        for _ in 0..3 {
+            let pause = paused.stopped_for_the_container("shop", limit(), now);
+            assert_eq!(seconds(pause), 60);
+            assert!(paused.error("shop", now).is_some());
+        }
+        assert_eq!(seconds(paused.limit_reached("shop", limit(), now)), 60);
+        assert_eq!(seconds(paused.limit_reached("shop", limit(), now)), 120);
+        let pause = paused.stopped_for_the_container("shop", limit(), now);
+        assert_eq!(seconds(pause), 60);
+        assert_eq!(seconds(paused.limit_reached("shop", limit(), now)), 240);
+    }
+
+    #[test]
+    fn the_paused_bundles_are_bounded_and_the_first_one_free_is_forgotten() {
+        let limit = || IsolationError::new(CODE_MEMORY, "limit");
+        let start = Instant::now();
+        let at = |millis| start + Duration::from_millis(millis);
+        let mut paused = PausedBundles::default();
+        // The oldest of all, but with the longest pause.
+        paused.limit_reached("long", limit(), at(0));
+        paused.limit_reached("long", limit(), at(0));
+        for app in 1..1024 {
+            paused.limit_reached(&format!("app-{app}"), limit(), at(app));
+        }
+        assert_eq!(paused.0.len(), 1024);
+        // One that is there already takes no place.
+        paused.limit_reached("app-2", limit(), at(1024));
+        assert_eq!(paused.0.len(), 1024);
+        assert!(paused.error("app-1", at(1024)).is_some());
+
+        for app in 1024..3000 {
+            paused.limit_reached(&format!("app-{app}"), limit(), at(app));
+            assert_eq!(paused.0.len(), 1024);
+            assert!(paused.error("long", at(app)).is_some());
+        }
+        assert!(paused.error("app-1", at(1024)).is_none());
+        assert!(paused.error("app-2999", at(3000)).is_some());
+    }
+
+    /// A worker directory and a fake `deno` whose `bundle` hangs while the file
+    /// `hang` exists, and counts itself in `calls`.
+    #[cfg(all(target_os = "linux", feature = "multiproc"))]
+    struct Lab {
+        root: tempfile::TempDir,
+        app: &'static str,
+    }
+
+    #[cfg(all(target_os = "linux", feature = "multiproc"))]
+    impl Lab {
+        fn new(app: &'static str) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let root = tempfile::tempdir().unwrap();
+            let lab = Self { root, app };
+            std::fs::create_dir_all(lab.worker()).unwrap();
+            std::fs::write(lab.worker().join("lib.ts"), "export const a = 1;\n").unwrap();
+            std::fs::write(lab.worker().join("index.ts"), "import './lib.ts';\n").unwrap();
+            let script = r#"#!/bin/sh
+case "$1" in
+  --version) echo "deno 9.9.9 (fake)"; exit 0 ;;
+  info) printf '{"roots":[],"modules":[]}'; exit 0 ;;
+esac
+echo call >> ROOT/calls
+[ -f ROOT/hang ] && exec sleep 300
+while [ "$#" -gt 1 ]; do [ "$1" = "--output" ] && out="$2"; shift; done
+echo 'const bundled = true;' > "$out"
+"#
+            .replace("ROOT", &lab.root.path().display().to_string());
+            std::fs::write(lab.deno(), script).unwrap();
+            let mode = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(lab.deno(), mode).unwrap();
+            lab
+        }
+
+        fn worker(&self) -> std::path::PathBuf {
+            self.root.path().join(self.app)
+        }
+
+        fn deno(&self) -> std::path::PathBuf {
+            self.root.path().join("deno")
+        }
+
+        fn hang(&self, hangs: bool) {
+            let marker = self.root.path().join("hang");
+            if hangs {
+                std::fs::write(marker, "").unwrap();
+            } else {
+                std::fs::remove_file(marker).unwrap();
+            }
+        }
+
+        fn edit(&self) {
+            let lib = self.worker().join("lib.ts");
+            let source = std::fs::read_to_string(&lib).unwrap();
+            std::fs::write(lib, format!("{source}// edited\n")).unwrap();
+        }
+
+        fn bundles(&self) -> usize {
+            std::fs::read_to_string(self.root.path().join("calls"))
+                .unwrap_or_default()
+                .lines()
+                .count()
+        }
+
+        /// What a new process of the app does.
+        async fn resolve(&self) -> Result<(), IsolationError> {
+            let limits = BundleLimits {
+                timeout: Duration::from_millis(if self.root.path().join("hang").exists() {
+                    400
+                } else {
+                    30_000
+                }),
+                ..BundleLimits::default()
+            };
+            crate::DenoCliBundler::new(self.deno().to_string_lossy())
+                .with_limits(limits)
+                .resolve_bundle_entry(
+                    &self.worker(),
+                    &self.worker().join("index.ts"),
+                    self.root.path(),
+                    Duration::from_secs(60),
+                )
+                .await
+                .map(|_| ())
+        }
+
+        async fn error(&self) -> IsolationError {
+            self.resolve().await.expect_err("a limit or its pause")
+        }
+
+        /// Move the end of the app's last pause to `left` from now. Returns
+        /// the length it had, in seconds.
+        fn move_end_of_pause(&self, left: Duration) -> u64 {
+            let mut paused = PAUSED.lock().unwrap();
+            let app = format!("{} ", self.app);
+            let pause = (paused.as_mut().unwrap().0.values_mut())
+                .filter(|pause| pause.limit.message.starts_with(&app))
+                .max_by_key(|pause| pause.since)
+                .expect("a pause of the app");
+            pause.since = (Instant::now() + left).checked_sub(pause.pause).unwrap();
+            pause.pause.as_secs()
+        }
+    }
+
+    /// The whole way of a new process, with the clock of the pause moved.
+    #[cfg(all(target_os = "linux", feature = "multiproc"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_pause_of_an_app_doubles_and_starts_again_after_a_success_or_an_edit() {
+        let lab = Lab::new("doubling-app");
+        lab.hang(true);
+        let mut bundles = 0;
+        for expected in [60, 120, 240, 480, 480] {
+            let err = lab.error().await;
+            assert_eq!(err.code, CODE_TIMEOUT);
+            assert!(!crate::is_bundle_pause(&err), "the limit itself: {err}");
+            bundles += 1;
+            assert_eq!(lab.bundles(), bundles);
+            let paused = lab.error().await;
+            assert!(crate::is_bundle_pause(&paused), "{paused}");
+            assert_eq!(lab.bundles(), bundles, "a pause starts nothing");
+            assert_eq!(lab.move_end_of_pause(Duration::ZERO), expected);
+        }
+
+        // Edited: another bundle, with the first pause, whatever came before.
+        lab.edit();
+        assert!(!crate::is_bundle_pause(&lab.error().await));
+        assert_eq!(lab.move_end_of_pause(Duration::ZERO), 60);
+        assert!(!crate::is_bundle_pause(&lab.error().await));
+        assert_eq!(lab.move_end_of_pause(Duration::from_secs(30)), 120);
+        // Edited in the middle of a pause: free at once.
+        lab.edit();
+        assert!(!crate::is_bundle_pause(&lab.error().await));
+        assert_eq!(lab.move_end_of_pause(Duration::ZERO), 60);
+
+        // Bundled: the same files start again at the first pause.
+        lab.hang(false);
+        lab.resolve().await.expect("it fits now");
+        std::fs::remove_dir_all(lab.worker().join(".edger-bundle-cache")).unwrap();
+        lab.hang(true);
+        assert!(!crate::is_bundle_pause(&lab.error().await));
+        assert_eq!(lab.move_end_of_pause(Duration::ZERO), 60);
+    }
+
+    /// Together at the end of a pause, with and without the shared cache.
+    #[cfg(all(target_os = "linux", feature = "multiproc"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_one_of_the_requests_at_the_end_of_a_pause_bundles() {
+        for (app, cached) in [("cached-app", true), ("uncached-app", false)] {
+            let lab = Lab::new(app);
+            if !cached {
+                // A file where the cache directory goes.
+                std::fs::write(lab.worker().join(".edger-bundle-cache"), "").unwrap();
+            }
+            lab.hang(true);
+            lab.error().await;
+            lab.move_end_of_pause(Duration::ZERO);
+            let (a, b, c) = tokio::join!(lab.error(), lab.error(), lab.error());
+            assert_eq!(lab.bundles(), 2, "{app}: {a} / {b} / {c}");
+            assert_eq!(lab.move_end_of_pause(Duration::ZERO), 120, "{app}: once");
+        }
+    }
+
+    #[test]
+    fn a_paused_answer_says_what_happened_when_it_tries_again_and_the_way_out() {
+        let run = BundleRun::new(
+            Path::new("/data/private/shop/1.2.0"),
+            BundleLimits::default(),
+            BundleCancel::default(),
+        )
+        .with_key("a-paused-answer".into());
+        type Limit = fn(&BundleRun) -> IsolationError;
+        let limits: [(Limit, &str); 4] = [
+            (BundleRun::time_error, "took longer than 120000 ms"),
+            (BundleRun::memory_error, "used more than 2048 MB of memory"),
+            (
+                BundleRun::container_error,
+                "container was running out of memory",
+            ),
+            (
+                BundleRun::output_error,
+                "dependency graph of more than 64 MB",
+            ),
+        ];
+        for (limit, part) in limits {
+            let limit = limit(&run);
+            assert!(limit.message.contains(part), "{limit}");
+            assert!(!crate::is_bundle_pause(&limit), "{limit}");
+            let answer = take_turn_blocking(&run, Duration::ZERO).err().unwrap();
+            assert!(crate::is_bundle_pause(&answer), "{answer}");
+            assert_eq!(answer.code, limit.code);
+            for part in [
+                part,
+                "shop/1.2.0",
+                "paused",
+                "tries again in ",
+                "single file",
+            ] {
+                assert!(answer.message.contains(part), "{part}: {answer}");
+            }
+            assert!(!answer.message.contains("private"), "{answer}");
+        }
     }
 
     #[cfg(target_os = "linux")]

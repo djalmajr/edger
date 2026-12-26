@@ -14,8 +14,8 @@ use edger_core::{
     WorkerManifest, WorkerRef, WorkerResponse,
 };
 use edger_isolation::{
-    dispatch_fullstack_stream, execute_with_limits, try_serve_fullstack_asset, validate_request,
-    ResourceLimits, CONTAINER_MEMORY_CODE, OUTSIDE_SYMLINK_CODE,
+    dispatch_fullstack_stream, execute_with_limits, is_bundle_pause, try_serve_fullstack_asset,
+    validate_request, ResourceLimits, CONTAINER_MEMORY_CODE, OUTSIDE_SYMLINK_CODE,
 };
 use tracing::Instrument;
 use uuid::Uuid;
@@ -337,13 +337,16 @@ pub struct WorkerPool {
     inner: Arc<WorkerPoolInner>,
 }
 
-/// The spawn failed because ANOTHER app was being bundled (EDG-108) or because
-/// the container was running out of memory (EDG-111): it says nothing about this
-/// app, so it must not open its circuit breaker. The first code is private to
-/// the Deno backend of `edger-isolation`, which this crate does not enable.
+/// The spawn failed because ANOTHER app was being bundled (EDG-108), because
+/// the container was running out of memory (EDG-111) or because the bundle is
+/// paused, with nothing tried (EDG-110; the limit that paused it did count): it
+/// says nothing new about this app, so it must not open its circuit breaker.
+/// The first code is private to the Deno backend of `edger-isolation`, which
+/// this crate does not enable.
 fn is_not_about_the_app(err: &WorkerError) -> bool {
     matches!(err, WorkerError::Isolation(err)
-        if ["DENO_BUNDLE_BUSY", CONTAINER_MEMORY_CODE].contains(&err.code.as_str()))
+        if ["DENO_BUNDLE_BUSY", CONTAINER_MEMORY_CODE].contains(&err.code.as_str())
+            || is_bundle_pause(err))
 }
 
 /// The isolate that refuses a version for a symbolic link that leaves its
