@@ -803,6 +803,42 @@ fn a_symlink_target_left_out_of_the_boot_is_protected() {
 }
 
 #[test]
+fn the_relative_cache_of_an_app_left_out_is_protected_and_never_created() {
+    let _tcp_fixture_guard = tcp_fixture_test_guard();
+    use std::os::unix::fs::symlink;
+    let fx = Fixture::new();
+    let external = fx.root.path().join("external");
+    fs::create_dir_all(external.join("target")).unwrap();
+    for (name, cache) in [("absent", None), ("file", Some("a file"))] {
+        let app = fx.root.path().join("workers").join(name);
+        fs::create_dir(&app).unwrap();
+        fs::write(app.join("manifest.yaml"), "name: [").unwrap();
+        symlink(external.join("target"), app.join("link")).unwrap();
+        if let Some(text) = cache {
+            fs::write(app.join("cache"), text).unwrap();
+        }
+    }
+    for cache in ["cache", "link/../cache"] {
+        let mut cmd = fx.command(true);
+        cmd.env("EDGER_DENO_CACHE_ROOT", cache);
+        with_child(&mut cmd, |child| fx.ready(child));
+        assert!(!fx.root.path().join("workers/absent/cache").exists());
+        assert!(!external.join("cache").exists());
+    }
+
+    let key = external.join("cache/admin-key");
+    private_admin_key(&key);
+    let mut cmd = fx.command(true);
+    cmd.env("EDGER_DENO_CACHE_ROOT", "link/../cache")
+        .env("EDGER_SQLD_ADMIN_KEY_FILE", key);
+    expect_boot_rejection(
+        &fx,
+        &mut cmd,
+        "a key file lies inside a guest-readable root",
+    );
+}
+
+#[test]
 fn shared_default_protects_only_the_three_home_subpaths() {
     let _tcp_fixture_guard = tcp_fixture_test_guard();
     for relative in ["Library/Caches/deno", ".cache/deno", ".deno"] {
