@@ -99,8 +99,8 @@
 //! Cada transação confere antes, com o gate e a conexão tomados, se o arquivo do
 //! caminho ainda é o da conexão. Se é outro (um backup posto com `mv`), ele só
 //! entra em uso depois das checagens de um `open` que não cria nada: arquivo,
-//! schema, orçamento e master, mais nenhum `-journal` pendente ao lado, que o
-//! SQLite desfaria no arquivo errado. Senão, e com o caminho ausente, a operação
+//! schema, orçamento e master, e se está inteiro nele mesmo, sem `-wal` nem
+//! `-journal` ao lado (`check_alone`). Senão, e com o caminho ausente, a operação
 //! falha com `Storage` e a próxima confere de novo. Depois do commit o caminho é
 //! conferido outra vez: uma gravação só é sucesso no arquivo que está nele.
 //! Uma sequência que depende de leituras anteriores diz em qual ledger começou
@@ -128,7 +128,7 @@ use crate::sqld_signer::{
     SealedSqldSigningKey, SqldScopedToken, SqldSignerError, SqldSignerOwner, SqldSigningKey,
     MASTER_KEY_LEN, MAX_NAME_LEN, PUBLIC_KEY_LEN,
 };
-use crate::state_file::{settles_without_journal, FileId, ReplaceLog};
+use crate::state_file::{check_alone, FileId, ReplaceLog};
 
 /// Reserva mínima por app e orçamento mínimo (16 MiB).
 pub const MIN_QUOTA_BYTES: u64 = 16 * 1024 * 1024;
@@ -589,13 +589,13 @@ impl SqldProvisionRegistry {
         let Some(path) = &self.path else {
             return Ok(());
         };
-        let opened = if settles_without_journal(path) {
-            secure_file::open_connection(path, false).and_then(|(conn, _, id)| {
-                check_open(conn, false, true, &self.master, self.budget).map(|conn| (conn, id))
-            })
-        } else {
-            Err(SqldRegistryError::UnsafePath)
-        };
+        if let Err(reason) = check_alone(path) {
+            open.log.refused(FileId::at(path), &reason);
+            return Err(SqldRegistryError::Storage);
+        }
+        let opened = secure_file::open_connection(path, false).and_then(|(conn, _, id)| {
+            check_open(conn, false, true, &self.master, self.budget).map(|conn| (conn, id))
+        });
         match opened {
             Ok((conn, id)) => {
                 open.conn = conn;

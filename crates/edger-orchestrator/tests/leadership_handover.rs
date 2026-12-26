@@ -1788,6 +1788,40 @@ fn a_vault_put_in_place_is_used_without_another_start() {
     assert_eq!(count, 2);
 }
 
+/// F1: a `-wal` left by the previous file stops the vault, and is still there. The
+/// log says once what to do.
+#[test]
+fn a_wal_next_to_a_replaced_vault_is_reported_once_and_kept() {
+    let volume = Volume::new();
+    let edger = Edger::start(&volume);
+    edger.put_token("app", "backup");
+    let backup = copy_vault(&volume, "backup.db");
+    let writer = rusqlite::Connection::open(vault_file(&volume)).unwrap();
+    writer
+        .query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))
+        .unwrap();
+    edger.put_token("pending", "x");
+    let wal = volume.apps().join(".edger/app-secrets.db-wal");
+    let before = fs::read(&wal).unwrap();
+    assert!(!before.is_empty());
+
+    fs::rename(backup, vault_file(&volume)).unwrap();
+    let body = json!({ "value": "lost" }).to_string();
+    for _ in 0..20 {
+        let path = "/api/admin/workers/app/secrets/TOKEN";
+        assert_eq!(edger.call("PUT", path, body.as_bytes()).status, 503);
+    }
+    assert!(fs::read(&wal).unwrap() == before);
+    let log = edger.log();
+    let said = "every operation fails until it can";
+    assert_eq!(log.matches(said).count(), 1, "{log}");
+    assert!(log.contains("VACUUM INTO"), "{log}");
+
+    fs::remove_file(&wal).unwrap();
+    assert_eq!(secret_names(&edger, "app"), ["TOKEN"]);
+    drop(writer);
+}
+
 /// The whole way: the process of the app has the secret of the backup.
 #[test]
 #[ignore = "requires deno (EDGER_DENO_BIN)"]

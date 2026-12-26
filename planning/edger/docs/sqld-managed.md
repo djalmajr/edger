@@ -147,8 +147,12 @@ os apps gravam, mais os backups. Não houve teste com um PVC de 5 GiB em cluster
 ledger selado exige backup consistente separado e a mesma master para ser lido.
 Um ledger restaurado com `mv` no caminho entra em uso na operação seguinte, sem
 reiniciar (EDG-147), se passar nas checagens da partida: `0600`, dono, schema,
-orçamento e master. Um `PUT` em curso durante a troca falha sem gravar no ledger
-novo; a repetição continua do que ele tem.
+orçamento e master, sem estar em modo WAL e sem `-journal` com conteúdo, `-wal` ou
+`-shm` ao lado (o EdgeR não os apaga). Um `PUT` em curso durante a troca falha sem
+gravar no ledger novo; a repetição só funciona se ele já conhece o app. Um ledger
+anterior à criação do banco de um app não tem a chave dele, e o `PUT` desse app
+termina em `conflict`. Guarde o ledger que sai antes do `mv`; devolvê-lo recupera a
+chave.
 
 ## Backup
 

@@ -203,7 +203,7 @@ impl AppSecretsStore {
         let mut slot = self.slot.lock().map_err(|_| lock_err())?;
         slot.follow()?;
         let done = work(&mut slot.conn);
-        let in_place = slot.file.as_mut().is_none_or(VaultFile::end_operation);
+        let in_place = slot.file.as_ref().is_none_or(VaultFile::in_place);
         done.map(|done| (done, in_place))
     }
 

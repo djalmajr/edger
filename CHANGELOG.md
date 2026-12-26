@@ -4,7 +4,7 @@ All notable changes to EdgeR will be documented here.
 
 ## [Unreleased]
 
-- A backup of the app secrets vault or of the managed database registry put in place with `mv` is used from the next operation on, without a restart; recycle the apps that need it. A file that cannot be used, or no file, makes the operations fail, and nothing is created at the path (EDG-147).
+- A backup of the app secrets vault or of the managed database registry put in place with `mv` is used from the next operation on, without a restart; recycle the apps that need it. A file that cannot be used, or no file, makes the operations fail, and nothing is created at the path. A file in WAL mode, or with a `-wal` or a `-journal` of the previous one next to it, is refused with the reason in the log, and nothing is removed: use a backup made with `VACUUM INTO` or by the state export (EDG-147).
 
 - Two instances on standby that cannot read the app secrets vault no longer take each other for a new leader, so one of them leads after the 60 seconds (EDG-148).
 

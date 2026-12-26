@@ -415,6 +415,8 @@ impl LeaderLock {
         let Some(mark) = mark else {
             return Ok(StandbyAttempt::Leader);
         };
+        #[cfg(test)]
+        tests::run_between_looks_hook();
         match flock(&mark.file, FlockOperation::NonBlockingLockExclusive) {
             Ok(()) => {}
             Err(Errno::WOULDBLOCK) => return Ok(StandbyAttempt::Trying),
@@ -466,6 +468,18 @@ fn open_lock(path: &Path) -> rustix::io::Result<std::os::fd::OwnedFd> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// Runs once, between the two looks of `try_from_standby` at a taken lock.
+        static BETWEEN_LOOKS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn run_between_looks_hook() {
+        if let Some(hook) = BETWEEN_LOOKS.with(|slot| slot.borrow_mut().take()) {
+            hook();
+        }
+    }
 
     #[test]
     fn a_change_is_refused_out_of_leadership_and_waited_for_on_the_way_out() {
@@ -589,6 +603,32 @@ mod tests {
             };
             drop(trying);
             assert!(matches!(attempt(), StandbyAttempt::Held(_)));
+        }
+
+        /// The other instance ends its attempt between the two looks at the lock:
+        /// it was there for the first one, and still it is no leader.
+        #[test]
+        fn an_attempt_that_ends_meanwhile_is_not_a_leader() {
+            let root = tempfile::tempdir().unwrap();
+            let lock = lock_in(root.path());
+            let during = |held: Box<dyn std::any::Any>| {
+                BETWEEN_LOOKS.with(|slot| {
+                    *slot.borrow_mut() = Some(Box::new(move || drop(held)));
+                });
+                let seen = lock.try_from_standby().unwrap();
+                let ran = BETWEEN_LOOKS.with(|slot| slot.borrow().is_none());
+                assert!(ran, "the lock was not taken at the first look");
+                seen
+            };
+            let StandbyAttempt::Held(trying) = lock.try_from_standby().unwrap() else {
+                panic!("nobody holds it");
+            };
+            assert!(matches!(during(Box::new(trying)), StandbyAttempt::Trying));
+            // The control: a leader that stays is seen by the same way.
+            let LockAttempt::Held(_leader) = lock.try_acquire().unwrap() else {
+                panic!("the look gave the lock back");
+            };
+            assert!(matches!(during(Box::new(())), StandbyAttempt::Leader));
         }
 
         /// Without the mark every holder counts as a leader, as before EDG-148.
