@@ -1617,7 +1617,7 @@ fn the_vault_and_the_ledger_take_writes_of_two_processes() {
     assert_eq!(rows, 3 * ROUNDS, "own, own of the child, and shared once");
 }
 
-// --- EDG-141 and EDG-142 -----------------------------------------------------------------
+// --- EDG-122 and EDG-142 -----------------------------------------------------------------
 
 impl Edger {
     /// Send the head of an install and `sent` bytes of `package`, and close the
@@ -1688,7 +1688,7 @@ fn a_death_during_an_unattended_install_is_resolved_by_the_next_start() {
     assert_eq!(lines(&started), 2, "the release of the next start");
 }
 
-/// EDG-141 [E4]: the vault breaks during the standby and stays broken. The
+/// EDG-122 [E4]: the vault breaks during the standby and stays broken. The
 /// instance leads a minute after the leader left, and no old process goes on.
 #[test]
 #[ignore = "requires deno (EDGER_DENO_BIN), and takes over a minute"]

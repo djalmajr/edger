@@ -1031,6 +1031,17 @@ pub fn delete_worker(
     name: &str,
     version: Option<&str>,
 ) -> Result<DeletedWorker, CoreError> {
+    delete_worker_and(index, name, version, || {})
+}
+
+/// [`delete_worker`], with `removed` called once the versions left the index and
+/// before their mutation slots are given back: nobody installed them again yet.
+pub(crate) fn delete_worker_and(
+    index: &ManifestIndex,
+    name: &str,
+    version: Option<&str>,
+    removed: impl FnOnce(),
+) -> Result<DeletedWorker, CoreError> {
     let mut candidates = index
         .admin_workers()
         .into_iter()
@@ -1125,6 +1136,7 @@ pub fn delete_worker(
             return Err(error);
         }
     }
+    removed();
 
     for candidate in &prepared {
         fs::remove_dir_all(&candidate.tombstone).map_err(|error| {

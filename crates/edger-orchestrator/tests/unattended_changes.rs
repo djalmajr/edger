@@ -11,6 +11,7 @@ use std::future::Future;
 use std::io::Write;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -499,6 +500,38 @@ async fn a_hundred_abandoned_installs_are_one_install() {
     assert_eq!(fixture.started(), 1, "the release ran again");
     assert_eq!(fixture.default().as_deref(), Some("1.0.0"));
     fixture.nothing_left_behind("a hundred installs");
+}
+
+/// [hostile] The package is let go once it is on disk, so abandoned installs do
+/// not hold theirs during the `release`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_package_is_not_held_during_the_release() {
+    struct Package(Vec<u8>, Arc<AtomicBool>);
+    impl AsRef<[u8]> for Package {
+        fn as_ref(&self) -> &[u8] {
+            &self.0
+        }
+    }
+    impl Drop for Package {
+        fn drop(&mut self) {
+            self.1.store(true, Ordering::SeqCst);
+        }
+    }
+    let fixture = Fixture::new();
+    let gone = Arc::new(AtomicBool::new(false));
+    let zip = package("1.0.0", "big", &fixture.held_release(0));
+    let body = bytes::Bytes::from_owner(Package(zip, Arc::clone(&gone)));
+    let client = tokio::spawn(fixture.send("POST", INSTALL, &[], Body::from(body)));
+    wait_until("release", || fixture.started() == 1).await;
+    client.abort();
+    let _ = client.await;
+    assert!(
+        gone.load(Ordering::SeqCst),
+        "the package is still in memory"
+    );
+    fixture.go();
+    fixture.settled().await;
+    assert_eq!(fixture.default().as_deref(), Some("1.0.0"));
 }
 
 /// [lifetime] A client that leaves before its whole package arrived changes

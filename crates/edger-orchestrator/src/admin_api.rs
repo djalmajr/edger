@@ -32,9 +32,9 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 
 use crate::deploy::{
-    commit_install, delete_worker as delete_worker_deployment, extract_zip_entries,
-    install_worker_from_zip, refuse_change_before_release, rollback_install,
-    run_worker_release_with_events, with_bounded_message, MAX_DEPLOY_PACKAGE_BYTES,
+    commit_install, delete_worker_and, extract_zip_entries, install_worker_from_zip,
+    refuse_change_before_release, rollback_install, run_worker_release_with_events,
+    with_bounded_message, MAX_DEPLOY_PACKAGE_BYTES,
 };
 use crate::manifest_index_stub::{is_core_app, require_core_root, ManifestOwner};
 use crate::manifest_loader::{
@@ -1422,6 +1422,8 @@ async fn install_worker(
             query.staged,
             expected_revision,
         )?;
+        // It is on disk: the release and the health check do not need it.
+        drop(body);
         let replaced_existing = transaction.replaced_existing();
         let candidate = state
             .index
@@ -1617,16 +1619,15 @@ async fn delete_worker_route(
         require_permission(&principal, "workers:delete")?;
         validate_admin_mutation_security("DELETE", &headers, &principal)?;
         require_visible_worker(&state, &principal, &name, query.version.as_deref())?;
-        let deleted = delete_worker_deployment(&state.index, &name, query.version.as_deref())?;
+        let version = query.version.as_deref();
+        let errors = state.server.worker_errors();
+        let deleted = delete_worker_and(&state.index, &name, version, || {
+            errors.forget(&name, version);
+        })?;
         let recycled = state
             .pool
             .recycle_worker(&name, query.version.as_deref())
             .await;
-        // After the recycle, whose cut visits may have recorded another one.
-        state
-            .server
-            .worker_errors()
-            .forget(&name, query.version.as_deref());
         Ok(json!({
             "name": deleted.name,
             "versions": deleted.versions,
@@ -3252,6 +3253,7 @@ async fn upload_worker_files(
             query.path.as_deref(),
             &body,
         )?;
+        drop(body);
         let version = payload
             .get("version")
             .and_then(serde_json::Value::as_str)

@@ -49,11 +49,17 @@ const LOCK_DENIED: &str = "the leader lock is there and cannot be opened: anothe
 const RETRY_MIN: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(30);
 
-/// (EDG-141) How long the app secrets or the database records may be the only
+/// (EDG-122) How long the app secrets or the database records may be the only
 /// thing that holds a takeover, counted from when the leader left. Without them
 /// every process starts again; without a leader nothing can be changed, not even
 /// to repair them.
 const OUTSIDE_STATE_WAIT: Duration = Duration::from_secs(60);
+
+/// How long a boot waits before it looks again at a taken lock, and how many
+/// times. An instance on standby takes the lock for a moment only to look at it
+/// (`Successor::wait_for_next_try`), and must not pass for a leader.
+const LOOK_AGAIN: Duration = Duration::from_millis(20);
+const LOOKS_AGAIN: usize = 3;
 
 /// What this instance is when it starts.
 #[derive(Debug)]
@@ -64,7 +70,7 @@ pub enum BootRole {
 }
 
 impl BootRole {
-    /// Try the lock once, without waiting. A lock file that is there and cannot
+    /// Try the lock, without waiting for a leader to leave. A lock file that is there and cannot
     /// be opened may be held, so the instance stands by. When the lock does not
     /// work (no `flock` in the file system, nowhere to create it), it leads
     /// without it, with a `warn`: that is how every instance ran before the lock,
@@ -74,7 +80,15 @@ impl BootRole {
             tracing::warn!("no worker root to keep the leader lock in; leading without it");
             return Self::Leader(None);
         };
-        match lock.try_acquire() {
+        let mut attempt = lock.try_acquire();
+        for _ in 0..LOOKS_AGAIN {
+            if !matches!(attempt, Ok(LockAttempt::Busy)) {
+                break;
+            }
+            std::thread::sleep(LOOK_AGAIN);
+            attempt = lock.try_acquire();
+        }
+        match attempt {
             Ok(LockAttempt::Held(held)) => {
                 tracing::info!(lock = ?lock.path(), "this instance is the leader");
                 Self::Leader(Some(held))
@@ -446,7 +460,7 @@ impl Successor {
                 taken = self.take_over(&mut unread_since) => taken,
             };
             match taken {
-                Ok(()) => {
+                Ok(unread) => {
                     if !self
                         .state
                         .server
@@ -454,6 +468,14 @@ impl Successor {
                         .set_role(LeadershipRole::Leader)
                     {
                         return Duty::default();
+                    }
+                    if let Some(error) = unread {
+                        tracing::warn!(
+                            code = %error.code,
+                            error = ?error.message,
+                            waited_s = OUTSIDE_STATE_WAIT.as_secs(),
+                            "the app secrets or the database records still cannot be read; leading without them, and every app process starts again: restore the file of the vault (EDGER_APP_SECRETS_DB) or of the database registry (EDGER_SQLD_REGISTRY_DB) and restart this instance, which may not see a file put in the place of the one it opened"
+                        );
                     }
                     let duty = Duty {
                         cron: self.start_cron().await,
@@ -482,7 +504,7 @@ impl Successor {
                     );
                     tokio::select! {
                         _ = stop.changed() => return Duty::default(),
-                        () = tokio::time::sleep(wait) => {}
+                        () = wait_for_next_try(&lock, wait, &mut unread_since) => {}
                     }
                     retry = (retry * 2).min(RETRY_MAX);
                 }
@@ -493,25 +515,23 @@ impl Successor {
     /// Put in service what the last leader left on the volume. Nothing changes
     /// in this instance when it cannot be read, except for the outside state
     /// once it could not be read for [`OUTSIDE_STATE_WAIT`], counted in
-    /// `unread_since`: then every process starts again.
-    async fn take_over(&self, unread_since: &mut Option<Instant>) -> Result<(), CoreError> {
+    /// `unread_since`: then every process starts again, and the answer has why it
+    /// could not be read.
+    async fn take_over(
+        &self,
+        unread_since: &mut Option<Instant>,
+    ) -> Result<Option<CoreError>, CoreError> {
         let started = Instant::now();
         let live = &self.state.index;
         let serving = live.clone();
         // Nobody else changes them any more: this instance has the lock.
-        let now = match OutsideState::read(live, &self.state.server).await {
+        let (now, unread) = match OutsideState::read(live, &self.state.server).await {
             Ok(now) => {
                 *unread_since = None;
-                Some(now)
+                (Some(now), None)
             }
             Err(error) if unread_since.get_or_insert(started).elapsed() >= OUTSIDE_STATE_WAIT => {
-                tracing::warn!(
-                    code = %error.code,
-                    error = ?error.message,
-                    waited_s = OUTSIDE_STATE_WAIT.as_secs(),
-                    "the app secrets or the database records still cannot be read; leading without them, and every app process starts again: restore the file of the vault (EDGER_APP_SECRETS_DB) or of the database registry (EDGER_SQLD_REGISTRY_DB), then recycle the apps that use it"
-                );
-                None
+                (None, Some(error))
             }
             Err(error) => return Err(error),
         };
@@ -542,7 +562,7 @@ impl Successor {
         if let Some(keys) = self.state.auth.key_service() {
             keys.clear_cache();
         }
-        Ok(())
+        Ok(unread)
     }
 
     /// Take the processes of `versions` out of service now, and let them end
@@ -558,6 +578,20 @@ impl Successor {
             if drained.is_pending() {
                 tokio::spawn(recycle);
             }
+        }
+    }
+}
+
+/// Wait for the next try of a takeover. While the minute of the outside state is
+/// counted, look at the lock every [`LOCK_POLL`]: a leader in between ends the
+/// wait and starts the count again. A look gives the lock back at once.
+async fn wait_for_next_try(lock: &LeaderLock, wait: Duration, unread_since: &mut Option<Instant>) {
+    let until = Instant::now() + wait;
+    while Instant::now() < until {
+        tokio::time::sleep_until(until.min(Instant::now() + LOCK_POLL)).await;
+        if unread_since.is_some() && matches!(lock.try_acquire(), Ok(LockAttempt::Busy)) {
+            *unread_since = None;
+            return;
         }
     }
 }
@@ -862,7 +896,7 @@ mod tests {
         assert!(matches!(lock.try_acquire().unwrap(), LockAttempt::Busy));
     }
 
-    /// EDG-141 [E4]: what holds a takeover, and for how long.
+    /// EDG-122 [E4]: what holds a takeover, and for how long.
     #[cfg(unix)]
     mod unread_outside_state {
         use super::*;
@@ -1035,6 +1069,44 @@ mod tests {
             standby.at(110).await;
             assert!(!standby.leads(), "the first failure was counted");
             assert!((110..=150).contains(&standby.led_after().await));
+        }
+
+        /// The same leader between two tries: it is seen all the same.
+        #[tokio::test(start_paused = true)]
+        async fn a_leader_between_two_tries_starts_the_minute_again() {
+            let standby = Standby::start(Standby::break_vault).await;
+            standby.at(34).await;
+            let LockAttempt::Held(leader) = standby.lock.try_acquire().unwrap() else {
+                panic!("the wait between two tries holds the lock");
+            };
+            standby.at(58).await;
+            assert!(!standby.leads());
+            drop(leader);
+            standby.at(117).await;
+            assert!(!standby.leads(), "the time before that leader was counted");
+            assert!((118..=120).contains(&standby.led_after().await));
+        }
+
+        /// The other side: a leader that boots during the wait gets the lock,
+        /// even when it meets a look at it.
+        #[test]
+        fn a_look_at_the_lock_does_not_make_a_boot_stand_by() {
+            let root = tempfile::tempdir().unwrap();
+            let roots = [root.path().to_path_buf()];
+            let lock = LeaderLock::for_worker_roots(&roots).unwrap();
+            let LockAttempt::Held(look) = lock.try_acquire().unwrap() else {
+                panic!("nobody holds it");
+            };
+            let looking = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(2));
+                drop(look);
+            });
+            let role = BootRole::take(&roots, &Leadership::default());
+            looking.join().unwrap();
+            assert!(matches!(role, BootRole::Leader(Some(_))), "{role:?}");
+            // A real leader is still one.
+            let second = BootRole::take(&roots, &Leadership::default());
+            assert!(second.is_standby());
         }
 
         /// It is counted from when the leader left, and a new leader is one.

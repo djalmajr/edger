@@ -129,6 +129,9 @@ pub struct ManifestEntry {
     /// (EDG-116) What the manifest now on disk declares. It counts for the
     /// ownership only; the version is served as it was loaded.
     pub(crate) on_disk: DiskClaims,
+    /// (EDG-141) When this version entered the index. A new load of the index
+    /// (`replace_with`) keeps it.
+    pub(crate) indexed_at: std::time::Instant,
 }
 
 /// (EDG-116) The hosts and the `base` declared by the root manifest of a
@@ -492,8 +495,17 @@ impl ManifestIndex {
     /// (EDG-115) Put the content of `fresh` in this index at once, for every
     /// handle to it.
     pub(crate) fn replace_with(&self, fresh: &Self) -> Result<(), CoreError> {
-        let state = fresh.inner.read().map_err(|_| lock_err())?.clone();
-        *self.inner.write().map_err(|_| lock_err())? = state;
+        let mut state = fresh.inner.read().map_err(|_| lock_err())?.clone();
+        let mut current = self.inner.write().map_err(|_| lock_err())?;
+        for (name, bucket) in &mut state.entries {
+            for entry in bucket {
+                let version = &entry.worker.version;
+                if let Some(served) = indexed_entry(&current, name, version) {
+                    entry.indexed_at = served.indexed_at;
+                }
+            }
+        }
+        *current = state;
         Ok(())
     }
 
@@ -810,6 +822,7 @@ impl ManifestIndex {
             staged,
             hosts: host_aliases,
             on_disk,
+            indexed_at: std::time::Instant::now(),
         };
         register_plugin(&mut state, &entry, &manifest);
         state.entries.entry(key.clone()).or_default().push(entry);
@@ -919,6 +932,7 @@ impl ManifestIndex {
             staged,
             hosts: host_aliases,
             on_disk,
+            indexed_at: previous.indexed_at,
         };
         state
             .entries
@@ -1115,7 +1129,7 @@ impl ManifestIndex {
     /// a requisição na origem: o caminho original é resolvido de novo como
     /// se a base recusada não estivesse configurada.
     /// (EDG-118) Pula também a base de um app que não responde em `surface`.
-    /// (EDG-122) `plugins` has one entry per version, and finding the default
+    /// (EDG-142) `plugins` has one entry per version, and finding the default
     /// version reads them all, so each app is looked up once per call. The
     /// version that answers comes along, for the caller not to look again.
     pub(crate) fn plugin_for_path_excluding(
@@ -1244,18 +1258,21 @@ impl ManifestIndex {
             && principal_can_access_worker(principal, name)
     }
 
-    /// Current flag for one exact version, without cloning its configuration.
-    /// Missing versions and an unavailable index have no process floor.
-    /// Whether the version is indexed, enabled or not.
-    pub(crate) fn has_version(&self, name: &str, version: &str) -> bool {
+    /// (EDG-141) Whether the version, enabled or not, is indexed since `moment`
+    /// or before: not deleted after it, nor deleted and installed again.
+    pub(crate) fn has_version_since(
+        &self,
+        name: &str,
+        version: &str,
+        moment: std::time::Instant,
+    ) -> bool {
         self.inner.read().is_ok_and(|state| {
-            state
-                .entries
-                .get(name)
-                .is_some_and(|bucket| bucket.iter().any(|e| e.worker.version == version))
+            indexed_entry(&state, name, version).is_some_and(|entry| entry.indexed_at <= moment)
         })
     }
 
+    /// Current flag for one exact version, without cloning its configuration.
+    /// Missing versions and an unavailable index have no process floor.
     pub fn is_worker_enabled(&self, name: &str, version: &str) -> bool {
         self.inner.read().ok().is_some_and(|state| {
             state.entries.get(name).is_some_and(|entries| {
@@ -1533,7 +1550,10 @@ impl ManifestIndex {
         let target_version = match version {
             Some(version) => version.to_string(),
             None => resolve_semver(
-                bucket.iter().map(|e| e.worker.version.as_str()).collect(),
+                without_unroutable_drafts(bucket.iter().collect())
+                    .iter()
+                    .map(|entry| entry.worker.version.as_str())
+                    .collect(),
                 None,
             )?,
         };
@@ -1985,6 +2005,15 @@ fn version_entry<'a>(
         .get_mut(name)?
         .iter_mut()
         .find(|entry| entry.worker.version == version)
+}
+
+fn indexed_entry<'a>(
+    state: &'a ManifestIndexState,
+    name: &str,
+    version: &str,
+) -> Option<&'a ManifestEntry> {
+    let bucket = state.entries.get(name)?;
+    bucket.iter().find(|entry| entry.worker.version == version)
 }
 
 fn unregister_plugins(state: &mut ManifestIndexState, name: &str, dir: &Path) {
@@ -2610,7 +2639,7 @@ fn resolve_version_locked(
     Ok(resolved)
 }
 
-/// (EDG-142) The candidates of a route that has to compare versions, without the
+/// (EDG-142) The candidates of a choice that has to compare versions, without the
 /// internal drafts that cannot be compared: a draft never takes the others out
 /// of service. A public one still does, and drafts alone fail as they did.
 fn without_unroutable_drafts(entries: Vec<&ManifestEntry>) -> Vec<&ManifestEntry> {
@@ -2760,7 +2789,7 @@ mod tests {
         pub(super) static DEFAULT_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
-    /// EDG-122 [E3]: a visit under a `base` looks for the default version of
+    /// EDG-142 [E3]: a visit under a `base` looks for the default version of
     /// each app once, whatever the number of versions, and from the route to the
     /// answer.
     #[tokio::test]

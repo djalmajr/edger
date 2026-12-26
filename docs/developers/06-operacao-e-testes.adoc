@@ -1432,15 +1432,19 @@ em espera e tenta de novo por até 60 s, contados desde que a líder saiu: enqua
 isso, ela atende visitas, mas recusa alterações e não roda o cron. Se a leitura
 voltar antes, ela assume normalmente. Depois de 60 s seguidos dessa falha, ela
 assume sem comparar e recicla todos os processos, com um `warn` que diz
-`leading without them` (EDG-141). Nesse caso, repare o arquivo do cofre
-(`EDGER_APP_SECRETS_DB`) ou do registro do banco (`EDGER_SQLD_REGISTRY_DB`) e
-peça o `recycle` dos apps que o usam: até lá, eles podem subir sem os segredos ou
-falhar. O prazo não vale para outra falha, como um app ou uma política de rota que
-impede a releitura: aí a espera continua sem prazo. Se o estado não pôde ser lido
-na partida, ela também recicla todos os processos ao assumir. Um `recycle` pedido na líder vale só para os processos dela:
-sem mudança em um dos pontos acima, a troca não o repete. Se o motivo dele for
-outro (um arquivo editado à mão no volume, um valor que o app busca fora do EdgeR
-ao iniciar), peça o `recycle` de novo na nova líder.
+`leading without them` (EDG-122). Nesse caso, restaure o arquivo do cofre
+(`EDGER_APP_SECRETS_DB`) ou do registro do banco (`EDGER_SQLD_REGISTRY_DB`) *e
+reinicie a instância*. Só o `recycle` dos apps não basta: a instância guarda a
+conexão que abriu na partida e não enxerga um arquivo posto no lugar do antigo. Até
+lá, os apps que usam o arquivo podem subir sem os segredos ou falhar. Restaurar
+antes dos 60 s também pede o reinício quando o arquivo é trocado por outro. O
+prazo não vale para outra falha, como um app ou uma política de rota que impede a
+releitura: aí a espera continua sem prazo. Se o estado não pôde ser lido na
+partida, ela também recicla todos os processos ao assumir. Um `recycle` pedido na
+líder vale só para os processos dela: sem mudança em um dos pontos acima, a troca
+não o repete. Se o motivo dele for outro (um arquivo editado à mão no volume, um
+valor que o app busca fora do EdgeR ao iniciar), peça o `recycle` de novo na nova
+líder.
 
 No `SIGTERM` ou `SIGINT` a líder, nesta ordem: recusa alterações novas (o mesmo
 `503`), espera as que estão em curso por até `EDGER_HTTP_DRAIN_MS`, para o cron
