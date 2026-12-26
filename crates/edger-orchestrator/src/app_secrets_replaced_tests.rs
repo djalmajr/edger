@@ -59,6 +59,12 @@ impl Fixture {
         token(&self.vault)
     }
 
+    /// Why the last operation did not use the file at the path.
+    fn refusal(&self) -> String {
+        let slot = self.vault.store().slot.lock().unwrap();
+        slot.file.as_ref().unwrap().refusal().to_owned()
+    }
+
     /// What is in the file at the path, for somebody who opens it now.
     fn on_disk(&self) -> Option<String> {
         token(&AppSecretVault::open(self.path(), key(KEY)).unwrap())
@@ -157,106 +163,238 @@ fn every_operation_is_on_the_file_put_in_place() {
     }
 }
 
-/// [persist]: a pending `-wal` of the old file stays next to the new one.
-#[test]
-fn the_wal_of_the_old_file_is_never_applied_to_the_new_one() {
-    for (backup_mode, seen) in [("DELETE", true), ("DELETE", false), ("WAL", true)] {
-        let case = format!("{backup_mode} {seen}");
-        let fixture = Fixture::new();
-        let backup = fixture.backup("backup");
-        set_journal_mode(&backup, backup_mode);
-        // Another process put the vault in WAL mode, and died with this pending.
-        let writer = Connection::open(fixture.path()).unwrap();
-        writer
-            .query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))
-            .unwrap();
-        writer.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
-        writer
-            .execute("UPDATE app_secrets SET name = 'STOLEN'", [])
-            .unwrap();
-        writer
-            .execute_batch("CREATE TABLE of_the_old_file (a)")
-            .unwrap();
-        if seen {
-            assert_eq!(fixture.token(), None, "renamed in the old file");
-        }
-
-        // The premise: SQLite does apply it, when nothing prevents it.
-        let mixed = fixture.dir.path().join("mixed.db");
-        fs::copy(&backup, &mixed).unwrap();
-        fs::copy(
-            companion(&fixture.path(), "-wal"),
-            companion(&mixed, "-wal"),
-        )
-        .unwrap();
-        let control = AppSecretVault::open(&mixed, key(KEY)).ok();
-        assert_ne!(
-            control.and_then(|vault| token(&vault)).as_deref(),
-            Some("backup"),
-            "{case}: the -wal proves nothing"
-        );
-
-        fixture.put(&backup);
-        assert_eq!(fixture.token().as_deref(), Some("backup"), "{case}");
-        fixture.vault.set("app", "TOKEN", "after").unwrap();
-        let fresh = Connection::open(fixture.path()).unwrap();
-        let (check, tables): (String, i64) = fresh
-            .query_row(
-                "SELECT (SELECT integrity_check FROM pragma_integrity_check), \
-                 (SELECT count(*) FROM sqlite_master WHERE type = 'table')",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!((check.as_str(), tables), ("ok", 1), "{case}");
-        drop(fresh);
-        assert_eq!(fixture.on_disk().as_deref(), Some("after"), "{case}");
-        drop(writer);
-        assert_eq!(fixture.on_disk().as_deref(), Some("after"), "{case}");
-    }
+/// The names, the inodes and the contents of the directory of the vault.
+fn directory(fixture: &Fixture) -> Vec<(std::ffi::OsString, u64, Vec<u8>)> {
+    let mut files: Vec<_> = fs::read_dir(fixture.dir.path().join("data"))
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            let ino = entry.metadata().unwrap().ino();
+            (entry.file_name(), ino, fs::read(entry.path()).unwrap())
+        })
+        .collect();
+    files.sort();
+    files
 }
 
-/// Whose `-wal` it is cannot be known: neither file is touched.
-#[test]
-fn a_wal_that_may_be_of_either_file_is_refused_and_left_there() {
-    let fixture = Fixture::new();
-    let backup = fixture.backup("backup");
-    set_journal_mode(&backup, "WAL");
+/// A vault in WAL mode, as only somebody else makes it, with "pending" in the
+/// `-wal` alone. The answer keeps it there.
+fn pending_in_the_wal(fixture: &Fixture) -> Connection {
     let writer = Connection::open(fixture.path()).unwrap();
     writer
         .query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))
         .unwrap();
+    fixture.vault.set("app", "TOKEN", "pending").unwrap();
+    assert_eq!(fixture.token().as_deref(), Some("pending"));
     writer
-        .execute("UPDATE app_secrets SET name = 'STOLEN'", [])
-        .unwrap();
-    fixture.put(&backup);
-    let wal = companion(&fixture.path(), "-wal");
-    let before = (fs::read(fixture.path()).unwrap(), fs::read(&wal).unwrap());
-    fixture.all_operations_fail();
-    let after = (fs::read(fixture.path()).unwrap(), fs::read(&wal).unwrap());
-    assert!(before == after);
-    fs::remove_file(wal).unwrap();
-    assert_eq!(fixture.token().as_deref(), Some("backup"));
 }
 
-/// A backup in WAL mode with its own `-wal`, over a vault that had another one.
+/// [persist], [boundary]: refused as it is, by every operation and by the end of
+/// the last connection. The reason says what to do.
 #[test]
-fn a_backup_with_its_own_wal_is_read_with_it() {
+fn a_file_that_may_need_another_one_is_refused_and_nothing_is_touched() {
+    type Case = (&'static str, fn(&Fixture, &Path), &'static str);
+    let cases: [Case; 5] = [
+        (
+            "wal mode",
+            |_, new| set_journal_mode(new, "WAL"),
+            "WAL mode",
+        ),
+        (
+            "wal, one byte",
+            |f, _| fs::write(companion(&f.path(), "-wal"), "x").unwrap(),
+            "a -wal next",
+        ),
+        (
+            "empty wal in use",
+            |f, _| {
+                fs::write(companion(&f.path(), "-wal"), "").unwrap();
+                fs::write(companion(&f.path(), "-shm"), "x").unwrap();
+            },
+            "a -wal next",
+        ),
+        (
+            "journal, one byte",
+            |f, _| fs::write(companion(&f.path(), "-journal"), "x").unwrap(),
+            "a -journal next",
+        ),
+        (
+            "ended journal",
+            |f, _| fs::write(companion(&f.path(), "-journal"), [0; 512]).unwrap(),
+            "a -journal next",
+        ),
+    ];
+    for (name, prepare, reason) in cases {
+        let fixture = Fixture::new();
+        let backup = fixture.backup("backup");
+        // Before the companions: the vault is still in its old file, unused.
+        let away = fixture.dir.path().join("away.db");
+        fs::rename(fixture.path(), &away).unwrap();
+        prepare(&fixture, &backup);
+        fixture.put(&backup);
+        let before = directory(&fixture);
+        fixture.all_operations_fail();
+        let refusal = fixture.refusal();
+        assert!(refusal.contains(reason), "{name}: {refusal}");
+        assert!(refusal.contains("VACUUM INTO"), "{name}: {refusal}");
+        assert!(directory(&fixture) == before, "{name}");
+
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let _ = fs::remove_file(companion(&fixture.path(), suffix));
+        }
+        if name != "wal mode" {
+            assert_eq!(fixture.token().as_deref(), Some("backup"), "{name}");
+        }
+        fixture.put(&fixture.backup("good"));
+        assert_eq!(fixture.token().as_deref(), Some("good"), "{name}");
+    }
+}
+
+/// F1: the same vault in another file, with its own `-wal` pending. Nobody can
+/// tell that it is its own, and it is still there for who can.
+#[test]
+fn a_vault_copied_over_itself_keeps_its_pending_wal() {
+    for mode in ["WAL", "DELETE"] {
+        let fixture = Fixture::new();
+        let writer = pending_in_the_wal(&fixture);
+        let (away, copy) = (
+            fixture.dir.path().join("away.db"),
+            fixture.dir.path().join("copy.db"),
+        );
+        if mode == "WAL" {
+            fs::copy(fixture.path(), &copy).unwrap();
+        } else {
+            fs::rename(fixture.backup("backup"), &copy).unwrap();
+        }
+        fs::rename(fixture.path(), &away).unwrap();
+        fixture.put(&copy);
+        let before = directory(&fixture);
+        assert!(before.iter().any(|(name, _, bytes)| {
+            name.to_str() == Some("vault.db-wal") && !bytes.is_empty()
+        }));
+        fixture.all_operations_fail();
+        assert!(directory(&fixture) == before, "{mode}");
+
+        // The file that left comes back, and is whole.
+        fixture.put(&away);
+        assert_eq!(fixture.token().as_deref(), Some("pending"), "{mode}");
+
+        // The end of every connection, with the other file in place again.
+        fs::rename(fixture.path(), &away).unwrap();
+        fs::copy(&away, &copy).unwrap();
+        fixture.put(&copy);
+        fixture.all_operations_fail();
+        let before = directory(&fixture);
+        let Fixture { dir, vault } = fixture;
+        drop(vault);
+        drop(writer);
+        let fixture = Fixture {
+            dir,
+            vault: Arc::new(AppSecretVault::unavailable()),
+        };
+        assert!(directory(&fixture) == before, "{mode}: at the close");
+    }
+}
+
+/// F1: the file first and its `-wal` later. No change is accepted in between.
+#[test]
+fn a_backup_in_wal_mode_moved_in_two_steps_is_refused_at_both() {
     let fixture = Fixture::new();
-    set_journal_mode(&fixture.path(), "WAL");
-    assert_eq!(fixture.token().as_deref(), Some("old"));
     let source = fixture.backup("before");
     let writer = AppSecretVault::open(&source, key(KEY)).unwrap();
     set_journal_mode(&source, "WAL");
     writer.set("app", "TOKEN", "in the wal").unwrap();
-    fs::rename(&source, fixture.path()).unwrap();
-    fs::rename(
-        companion(&source, "-wal"),
-        companion(&fixture.path(), "-wal"),
-    )
-    .unwrap();
-    assert_eq!(fixture.token().as_deref(), Some("in the wal"));
+    fixture.put(&source);
+    fixture.all_operations_fail();
+    let wal = companion(&fixture.path(), "-wal");
+    fs::rename(companion(&source, "-wal"), &wal).unwrap();
+    let before = directory(&fixture);
+    fixture.all_operations_fail();
+    assert!(directory(&fixture) == before);
     assert_eq!(fixture.on_disk().as_deref(), Some("in the wal"));
+}
+
+/// [boundary]
+#[test]
+fn an_empty_companion_does_not_refuse_a_file() {
+    for suffix in ["-wal", "-journal"] {
+        let fixture = Fixture::new();
+        fixture.put(&fixture.backup("backup"));
+        fs::write(companion(&fixture.path(), suffix), "").unwrap();
+        assert_eq!(fixture.token().as_deref(), Some("backup"), "{suffix}");
+        fixture.vault.set("app", "TOKEN", "after").unwrap();
+        assert_eq!(fixture.on_disk().as_deref(), Some("after"), "{suffix}");
+        assert_eq!(fixture.token().as_deref(), Some("after"), "{suffix}");
+    }
+}
+
+/// A vault that somebody put in WAL mode and nobody replaced: as before EDG-147.
+#[test]
+fn a_vault_in_wal_mode_that_stays_in_place_goes_on_in_it() {
+    let fixture = Fixture::new();
+    let writer = pending_in_the_wal(&fixture);
+    let inodes = || -> Vec<_> {
+        let files = directory(&fixture).into_iter();
+        files.map(|(name, ino, _)| (name, ino)).collect()
+    };
+    let before = inodes();
+    assert_eq!(before.len(), 3);
+    for turn in 0..20 {
+        let value = turn.to_string();
+        fixture.vault.set("app", "TOKEN", &value).unwrap();
+        assert_eq!(fixture.token(), Some(value));
+    }
+    fixture.vault.delete("app", "NONE").unwrap();
+    assert_eq!(inodes(), before);
+    let mode: String = writer
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(mode, "wal");
+    assert_eq!(fixture.on_disk().as_deref(), Some("19"));
+}
+
+/// [concurrency]: a refusal closes no descriptor of a file in use, which would
+/// release the POSIX locks of its connection.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_refusal_keeps_the_locks_of_the_connection_in_use() {
+    let fixture = Fixture::new();
+    set_journal_mode(&fixture.path(), "WAL");
+    assert_eq!(fixture.token().as_deref(), Some("old"));
+    // By descriptor: `/proc/locks` is of the whole machine and changes while it
+    // is read.
+    let locks = || -> std::collections::BTreeSet<String> {
+        fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .flatten()
+            .filter(|fd| {
+                fs::read_link(fd.path()).is_ok_and(|file| file.starts_with(fixture.dir.path()))
+            })
+            .filter_map(|fd| {
+                fs::read_to_string(Path::new("/proc/self/fdinfo").join(fd.file_name())).ok()
+            })
+            .flat_map(|info| {
+                let locks = info.lines().filter(|line| line.contains("POSIX"));
+                locks.map(str::to_owned).collect::<Vec<_>>()
+            })
+            .collect()
+    };
+    let before = locks();
+    for suffix in ["", "-shm"] {
+        let ino = fs::metadata(companion(&fixture.path(), suffix))
+            .unwrap()
+            .ino();
+        let of_file = format!(":{ino} ");
+        assert!(
+            before.iter().any(|lock| lock.contains(&of_file)),
+            "{suffix}: {before:?}"
+        );
+    }
+    fs::rename(fixture.path(), fixture.dir.path().join("away.db")).unwrap();
+    fixture.put(&fixture.backup("backup"));
+    fixture.all_operations_fail();
+    assert!(fixture.refusal().contains("-wal"));
+    assert_eq!(locks(), before);
 }
 
 #[test]
@@ -353,21 +491,6 @@ fn a_link_out_of_the_directory_is_refused() {
     assert_eq!(fixture.token().as_deref(), Some("inside"));
 }
 
-/// An unfinished transaction next to the new file would be undone in it.
-#[test]
-fn a_journal_left_next_to_the_new_file_is_refused() {
-    let fixture = Fixture::new();
-    let backup = fixture.backup("backup");
-    let journal = companion(&fixture.path(), "-journal");
-    fixture.put(&backup);
-    fs::write(&journal, "left by a dead process").unwrap();
-    assert_eq!(fixture.token(), None);
-    assert!(journal.exists());
-    // One that ended has a header of zeros.
-    fs::write(&journal, [0; 512]).unwrap();
-    assert_eq!(fixture.token().as_deref(), Some("backup"));
-}
-
 #[test]
 fn a_backup_written_into_the_same_file_goes_on_working() {
     let fixture = Fixture::new();
@@ -409,6 +532,13 @@ fn a_file_put_in_place_between_the_comparison_and_the_write_is_not_written() {
             .vault
             .compare_and_set("app", "TOKEN", Some("old"), "renewed");
         assert_eq!(swapped.unwrap_err().code, "STORE_ERROR", "{mode}");
+        if mode == "WAL" {
+            // Left by the previous file.
+            assert_eq!(fixture.token(), None);
+            for suffix in ["-wal", "-shm"] {
+                fs::remove_file(companion(&fixture.path(), suffix)).unwrap();
+            }
+        }
         assert_eq!(fixture.token().as_deref(), Some("backup"), "{mode}");
         assert_eq!(fixture.on_disk().as_deref(), Some("backup"), "{mode}");
         let again = fixture
@@ -419,10 +549,10 @@ fn a_file_put_in_place_between_the_comparison_and_the_write_is_not_written() {
     }
 }
 
-/// [lifetime]: the old connection is closed.
+/// [lifetime]: the old connection is closed, and so is what was refused.
 #[cfg(target_os = "linux")]
 #[test]
-fn a_hundred_replacements_leave_no_descriptor() {
+fn a_hundred_replacements_or_refusals_leave_no_descriptor() {
     let fixture = Fixture::new();
     let root = fixture.dir.path().to_owned();
     let open = || {
@@ -437,12 +567,22 @@ fn a_hundred_replacements_leave_no_descriptor() {
     assert!(before > 0);
     for turn in 0..100 {
         let value = turn.to_string();
-        let backup = fixture.backup(&value);
-        set_journal_mode(&backup, if turn % 2 == 0 { "WAL" } else { "DELETE" });
-        fixture.put(&backup);
+        fixture.put(&fixture.backup(&value));
         assert_eq!(fixture.token(), Some(value));
     }
     assert_eq!(open(), before);
+    let journal = companion(&fixture.path(), "-journal");
+    for mode in ["DELETE", "WAL"] {
+        let backup = fixture.backup("refused");
+        set_journal_mode(&backup, mode);
+        fixture.put(&backup);
+        fs::write(&journal, "x").unwrap();
+        for _ in 0..100 {
+            assert_eq!(fixture.token(), None);
+        }
+        assert_eq!(open(), before);
+        fs::remove_file(&journal).unwrap();
+    }
 }
 
 /// [concurrency]: visits and changes during the replacements.

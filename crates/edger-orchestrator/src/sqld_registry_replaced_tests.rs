@@ -157,21 +157,51 @@ fn a_file_that_a_boot_would_refuse_is_refused_as_it_is() {
     fs::remove_file(fixture.path()).unwrap();
     symlink(&elsewhere, fixture.path()).unwrap();
     fixture.all_operations_fail();
+}
 
-    // What a transaction that did not end left behind, and the -wal of another
-    // process.
+/// The rule of the vault, and the reason tells it from the checks of a boot.
+#[test]
+fn a_file_that_may_need_another_one_is_refused_and_nothing_is_touched() {
+    let fixture = Fixture::new();
+    let directory = || {
+        let mut files: Vec<_> = fs::read_dir(fixture.dir.path().join("ledger"))
+            .unwrap()
+            .map(|entry| {
+                let path = entry.unwrap().path();
+                (path.clone(), FileId::at(&path), fs::read(path).unwrap())
+            })
+            .collect();
+        files.sort_by(|one, other| one.0.cmp(&other.0));
+        files
+    };
+    let refused = |reason: &str| {
+        let before = directory();
+        fixture.all_operations_fail();
+        let open = fixture.registry.open.lock().unwrap();
+        let refusal = open.as_ref().unwrap().log.reason();
+        assert!(refusal.contains(reason), "{reason}: {refusal}");
+        assert!(refusal.contains("VACUUM INTO"), "{refusal}");
+        drop(open);
+        assert!(directory() == before, "{reason}");
+    };
+    let backup = fixture.backup();
+    rusqlite::Connection::open(&backup)
+        .unwrap()
+        .query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))
+        .unwrap();
+    fixture.put(&backup);
+    refused("WAL mode");
     fixture.put(&fixture.backup());
-    for suffix in ["-journal", "-wal"] {
+    for suffix in ["-wal", "-journal"] {
         let left = crate::state_file::companion(&fixture.path(), suffix);
-        fs::write(&left, "left").unwrap();
-        private_file(&left);
-        assert_eq!(
-            fixture.registry.get(&OTHER).unwrap_err(),
-            SqldRegistryError::Storage,
-            "{suffix}"
-        );
-        assert_eq!(fs::read(&left).unwrap(), b"left");
-        fs::remove_file(left).unwrap();
+        fs::write(&left, "x").unwrap();
+        fs::set_permissions(&left, fs::Permissions::from_mode(0o600)).unwrap();
+        refused(&format!("a {suffix} next"));
+        fs::write(&left, "").unwrap();
+        // An empty `-wal` is refused too, by the rule of the boot.
+        let empty = fixture.registry.get(&OTHER);
+        assert_eq!(empty.is_ok(), suffix == "-journal", "{suffix}");
+        let _ = fs::remove_file(left);
     }
     assert!(fixture.registry.get(&OTHER).unwrap().is_some());
 }
@@ -245,7 +275,7 @@ fn a_sequence_of_another_ledger_stops_before_it_writes() {
 /// [lifetime]
 #[cfg(target_os = "linux")]
 #[test]
-fn a_hundred_replacements_leave_no_descriptor() {
+fn a_hundred_replacements_or_refusals_leave_no_descriptor() {
     let fixture = Fixture::new();
     let copy = fixture.dir.path().join("made/copy.db");
     let open = || {
@@ -262,6 +292,11 @@ fn a_hundred_replacements_leave_no_descriptor() {
         fs::copy(fixture.path(), &copy).unwrap();
         fixture.put(&copy);
         assert!(fixture.registry.get(&APP).unwrap().is_some());
+    }
+    assert_eq!(open(), before);
+    fixture.put(&fixture.backup_with(9, BUDGET));
+    for _ in 0..100 {
+        assert!(fixture.registry.get(&APP).is_err());
     }
     assert_eq!(open(), before);
 }

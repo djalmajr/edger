@@ -4,12 +4,8 @@
 //! took its path, so each operation compares the two before it starts.
 
 use std::ffi::OsString;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
-
-/// How long a new file waits for the transaction of another process on it.
-const JOURNAL_WAIT: Duration = Duration::from_secs(1);
-const JOURNAL_POLL: Duration = Duration::from_millis(10);
 
 /// Which file it is, whatever its name. The number is not used again while a
 /// connection has the file open, even a deleted one.
@@ -49,34 +45,50 @@ pub(crate) fn companion(path: &Path, suffix: &str) -> PathBuf {
     name.into()
 }
 
-/// Whether the database at `path` has no transaction left to undo. SQLite undoes
-/// it with the `-journal` that it finds by name, and nothing in it tells whose it
-/// is: next to a file that was just put there, it can be of the previous one. One
-/// that another process is writing now goes away by itself.
-pub(crate) fn settles_without_journal(path: &Path) -> bool {
-    let journal = companion(path, "-journal");
-    let deadline = Instant::now() + JOURNAL_WAIT;
-    while has_content(&journal) {
-        if Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(JOURNAL_POLL);
-    }
-    true
-}
+/// What SQLite writes at the start of a file. Bytes 18 and 19 are 2 in WAL mode.
+const MAGIC: &[u8] = b"SQLite format 3\0";
 
-/// The rule of SQLite: a journal that is empty, or that starts with a zero, is
-/// one that already ended. What cannot be read counts as content.
-fn has_content(journal: &Path) -> bool {
-    use std::io::{ErrorKind, Read};
-    if std::fs::symlink_metadata(journal).is_err_and(|error| error.kind() == ErrorKind::NotFound) {
-        return false;
+/// Whether a database that was just put at `path` is all in its own file.
+///
+/// SQLite finds the `-wal` and the `-journal` by name, and nothing in them tells
+/// whose they are: next to a new file they can be of the previous one, and would
+/// be applied to it. A file in WAL mode may still wait for its `-wal`. So all of
+/// these are refused, and nothing is removed, moved or changed here.
+///
+/// Only the file itself is opened: to close a companion that a connection of this
+/// process has open would release its POSIX locks.
+pub(crate) fn check_alone(path: &Path) -> Result<(), String> {
+    let metadata = std::fs::symlink_metadata(path).map_err(|error| error.to_string())?;
+    if !metadata.is_file() {
+        return Err("it is not a regular file".into());
     }
-    let mut first = [0_u8];
-    match std::fs::File::open(journal).and_then(|mut file| file.read(&mut first)) {
-        Ok(read) => read > 0 && first[0] != 0,
-        Err(error) => error.kind() != ErrorKind::NotFound,
+    let mut header = [0_u8; 20];
+    std::fs::File::open(path)
+        .and_then(|mut file| file.read_exact(&mut header))
+        .map_err(|error| error.to_string())?;
+    if !header.starts_with(MAGIC) {
+        return Err("it is not a SQLite database".into());
     }
+    if header[18..].contains(&2) {
+        return Err(
+            "it is in WAL mode; put a backup made with VACUUM INTO or by the state export".into(),
+        );
+    }
+    let size = |suffix| match std::fs::symlink_metadata(companion(path, suffix)) {
+        Ok(metadata) => Some(metadata.len()),
+        Err(error) if error.kind() == ErrorKind::NotFound => None,
+        Err(_) => Some(u64::MAX),
+    };
+    // An empty `-wal` has nothing to apply, but the `-shm` of a process that uses
+    // it still has the size of the previous database.
+    let left = match (size("-wal"), size("-shm"), size("-journal")) {
+        (Some(1..), _, _) | (Some(0), Some(_), _) => "-wal",
+        (_, _, Some(1..)) => "-journal",
+        _ => return Ok(()),
+    };
+    Err(format!(
+        "there is a {left} next to it, which may be of the previous file; move the -wal, the -shm and the -journal away, and put a backup made with VACUUM INTO or by the state export"
+    ))
 }
 
 /// Says once why a file cannot be used, and once that another one is in use.
@@ -112,6 +124,11 @@ impl ReplaceLog {
             "the file was replaced; using the new one"
         );
         self.refused = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reason(&self) -> &str {
+        self.refused.as_ref().map_or("", |(_, reason)| reason)
     }
 
     /// The file in use is the one at the path (again).

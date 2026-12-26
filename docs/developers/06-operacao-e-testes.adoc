@@ -1398,6 +1398,8 @@ se é outro, passa a usar o novo.
 
 . Ponha o backup no mesmo volume, com dono do EdgeR. No registro, o modo precisa ser
   `0600`; no cofre, o próprio EdgeR ajusta.
+. Guarde os arquivos que saem: mova o atual e, se existirem, o `-wal`, o `-shm` e o
+  `-journal` dele para outra pasta. Até o backup chegar, as operações falham.
 . Ponha o backup no lugar com `mv`.
 . Peça o `recycle` dos apps que usam os segredos ou o banco: um processo só recebe
   o ambiente na partida.
@@ -1410,15 +1412,21 @@ nenhum arquivo é criado e um `warn` diz o motivo; a operação seguinte confere
 novo. Uma chave mestra diferente no cofre não impede a troca: os segredos dele
 não decifram, e o app sobe sem eles.
 
-O `-wal` e o `-shm` que o cofre antigo deixou são apagados na troca, para o SQLite não
-os aplicar ao arquivo novo. Um `-journal` com conteúdo ao lado do arquivo novo impede
-a troca até sair dali, e também um `-wal` que não se sabe de qual dos dois é (só quando
-o backup está em modo WAL).
+Um arquivo novo em modo WAL, ou com um `-wal` ou um `-journal` com conteúdo ao lado,
+é recusado: o SQLite aplicaria o arquivo auxiliar ao banco novo, e não há como saber
+de qual dos dois ele é. O EdgeR não apaga nem move esses arquivos. O `warn` diz o que
+fazer: tirar os auxiliares dali e usar um backup de `VACUUM INTO` ou da exportação.
+No registro, um `-wal` ou um `-shm` é recusado mesmo vazio, como na partida. Não
+reinicie com os auxiliares do arquivo antigo ao lado: a partida não faz essa
+conferência no cofre.
 
 Uma gravação só responde sucesso se, logo depois do commit, o arquivo dela ainda é o do
 caminho. Uma troca depois dessa conferência descarta a gravação, como qualquer
-restauração. Um `PUT` do banco gerenciado interrompido pela troca do registro falha e
-pode ser repetido. Um cofre que não abriu na partida continua pedindo o reinício.
+restauração. Um `PUT` do banco gerenciado interrompido pela troca do registro falha, e
+pode ser repetido se o registro restaurado já conhece o app. Um registro anterior à
+criação do banco de um app não tem a chave dele, e o `PUT` desse app termina em
+`conflict`, que é definitivo. Devolver o registro que saiu, guardado antes do `mv`,
+recupera a chave. Um cofre que não abriu na partida continua pedindo o reinício.
 
 ==== Troca de instância no mesmo volume
 
