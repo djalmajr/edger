@@ -722,6 +722,17 @@ describe("apiJson read limit", () => {
     expect(inits[0].signal?.aborted).not.toBe(true);
   });
 
+  it("gives up on login-options at 30 s, so the password form can appear", async () => {
+    const inits = silentServer();
+    const options = loginOptions();
+    const read = follow(options);
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect(read.settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await options).toBeNull();
+    expect(inits[0].signal?.aborted).toBe(true);
+  });
+
   it("leaves a download without a limit", async () => {
     const inits = silentServer();
     const download = follow(apiDownload("key", "/api/admin/state/export"));

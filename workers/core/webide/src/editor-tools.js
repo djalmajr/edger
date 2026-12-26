@@ -1,3 +1,5 @@
+import { parseManifest } from "./lib/projects";
+
 const LANGUAGE_BY_EXTENSION = {
   css: "CSS",
   html: "HTML",
@@ -77,7 +79,7 @@ export function lintDocument(path, source, files) {
     });
   }
   if (path === "manifest.yaml") {
-    const fields = Object.fromEntries([...source.matchAll(/^([A-Za-z_][\w-]*):\s*["']?([^"'\n]*)/gm)].map((match) => [match[1], match[2].trim()]));
+    const fields = parseManifest(source);
     for (const field of ["name", "version", "entrypoint"]) {
       if (!fields[field]) diagnostics.push({ line: 1, message: `Manifest ${field} is required.`, severity: "error" });
     }

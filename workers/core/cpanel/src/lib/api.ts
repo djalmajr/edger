@@ -260,6 +260,14 @@ export class ReadTimeoutError extends Error {
   }
 }
 
+/** A good status with something else in the place of the answer, as a proxy gives. */
+export class UnreadableAnswerError extends Error {
+  constructor() {
+    super("The answer did not come from EdgeR.");
+    this.name = "UnreadableAnswerError";
+  }
+}
+
 /** Whether React Query asks again: once, and not after a whole timeout. */
 export function retryRead(failures: number, reason: unknown): boolean {
   return failures < 1 && !(reason instanceof ReadTimeoutError);
@@ -319,9 +327,9 @@ async function requestJson<T>(
   let data: unknown;
   try {
     data = text ? (JSON.parse(text) as unknown) : {};
-  } catch (reason) {
+  } catch {
     // A proxy answers an error with HTML: the status still counts.
-    if (response.ok) throw reason;
+    if (response.ok) throw new UnreadableAnswerError();
   }
   if (!response.ok) {
     const message =
@@ -382,6 +390,8 @@ export async function adminSession(
     tenantRoutingEnabled?: unknown;
     weightedRoutingEnabled?: unknown;
   }>(apiKey, "/api/admin/session", signal ? { signal } : {});
+  if (typeof data?.principal !== "object" || data.principal === null)
+    throw new UnreadableAnswerError();
   const appsUrl =
     typeof data.appsUrl === "string" && data.appsUrl ? data.appsUrl : null;
   if (appsUrl) void removeServiceWorkers();
@@ -463,7 +473,11 @@ export async function loadAll(
       apiKey,
       "/api/admin/workers",
       signal ? { signal } : {},
-    ).then((data) => data.workers ?? []),
+    ).then((data) => {
+      // An empty list is a fact about the runtime, so it has to come from it.
+      if (!Array.isArray(data?.workers)) throw new UnreadableAnswerError();
+      return data.workers;
+    }),
     readPart(
       apiJson<{ summary: RuntimeData["workerErrors"] }>(
         apiKey,
@@ -579,15 +593,13 @@ export async function deleteRoutingPolicy(
 // UI cannot confirm what is enabled" and falls back to the honest token copy
 // instead of claiming a seeded root.
 export async function loginOptions(): Promise<LoginOptions | null> {
-  let response: Response;
   try {
-    response = await fetch(runtimeUrl("/api/admin/login-options"));
-  } catch {
-    return null;
-  }
-  if (!response.ok) return null;
-  try {
-    const data = (await response.json()) as unknown;
+    const data = await withinReadTimeout(async (signal) => {
+      const response = await fetch(runtimeUrl("/api/admin/login-options"), {
+        signal,
+      });
+      return response.ok ? ((await response.json()) as unknown) : null;
+    }, undefined);
     // The whole response must be well-formed; anything partial or odd-shaped
     // is rejected as unknown rather than partially trusted.
     if (
@@ -599,7 +611,7 @@ export async function loginOptions(): Promise<LoginOptions | null> {
       return data as LoginOptions;
     }
   } catch {
-    // non-JSON body: unknown
+    // No answer, or a body that is not JSON: unknown.
   }
   return null;
 }

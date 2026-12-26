@@ -10,7 +10,7 @@ Mudou a jornada, mude o teste. Como rodar: `tests/browser/README.md`.
 
 | ID | Meta principal | Passos |
 | --- | --- | ---: |
-| `sign-in-and-out` | Entrar com a credencial certa e encerrar a sessão | 8 |
+| `sign-in-and-out` | Entrar com a credencial certa e encerrar a sessão | 10 |
 | `publish-an-app` | Publicar um pacote e abrir o app | 6 |
 | `switch-the-default-version` | Trocar a versão padrão e voltar | 4 |
 | `disable-and-enable-a-version` | Tirar uma versão do ar e colocá-la de volta | 3 |

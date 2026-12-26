@@ -289,7 +289,7 @@ describe("the project of a publication", () => {
     const before = structuredClone(rows.get(two.id));
     // Read before the result is recorded, shown after it.
     const early = (await projects.loadProject(one.id)) as LoadedProject;
-    sent[0].answer({});
+    sent[0].answer({ body: { ...INSTALLED, name: "one" } });
     await running;
 
     expect(second.project.deployments).toEqual([]);
@@ -460,7 +460,7 @@ describe("a success over a project that changed meanwhile", () => {
       },
       { preserveLogs: true },
     );
-    sent[0].answer({});
+    sent[0].answer({ body: { name: "other", version: "2.0.0" } });
     await running;
     expect(rows.get(project.id)).toMatchObject({
       name: "other",
@@ -539,6 +539,9 @@ describe("a good status without the answer of an installation", () => {
     ["no version", 200, json({ name: "app" })],
     ["no name", 200, json({ version: "1.0.0" })],
     ["a version that is not a text", 200, json({ name: "app", version: 1 })],
+    ["another app", 200, json({ name: "other", version: "1.0.1" })],
+    ["another version", 200, json(INSTALLED)],
+    ["the name without its case", 200, json({ name: "App", version: "1.0.1" })],
     ["no content", 204, () => new Response(null, { status: 204 })],
   ] as Array<[string, number, () => Response]>)
     it(`is a failure: ${what}`, async () => {
@@ -558,7 +561,7 @@ describe("a good status without the answer of an installation", () => {
       sent[1].respond(response());
       await second;
 
-      const message = `The answer (${status}) did not come from an EdgeR installation. The version may have been installed: check Workers in the console before deploying again.`;
+      const message = `The answer (${status}) is not the one of the installation of app@1.0.1. The version may have been installed: check Workers in the console before deploying again.`;
       expect(publish.getPublication()?.outcome).toEqual({ message, ok: false });
       expect(statuses()?.[2]).toBe("failed");
       for (const project of [screen.project, rows.get(id)!]) {
@@ -571,6 +574,15 @@ describe("a good status without the answer of an installation", () => {
         expect(project.logs.at(-1)).toMatchObject({ level: "error", message, source: "DEPLOY" });
       }
     });
+
+  it("is a success for the version latest", async () => {
+    const project = await newProject();
+    project.files["manifest.yaml"] = "name: app\nversion: latest\nentrypoint: index.html\n";
+    const running = publish.publishProject(project, { preserveLogs: true });
+    sent[0].answer({ body: { ...INSTALLED, version: "latest" } });
+    await running;
+    expect(publish.getPublication()?.outcome).toEqual({ message: "Deployed app@latest", ok: true });
+  });
 
   it("is a success with 200 and the JSON of an installation", async () => {
     const project = await newProject();
@@ -609,6 +621,18 @@ describe("duplicateSavedProject", () => {
     expect(copy.files["index.html"]).toBe("last edit");
     expect(copy.files["manifest.yaml"]).toContain("name: app-copy");
     expect(rows.get(id)!.name).toBe("app");
+  });
+
+  it("renames a copy whose name is on the line after the key", async () => {
+    const project = await newProject();
+    project.files["manifest.yaml"] =
+      "name:\n\n  app\nversion: 1.0.0\nentrypoint: index.html\n";
+    await projects.saveProject(project);
+    await projects.duplicateSavedProject(project.id);
+    const copy = [...rows.values()].find(({ id }) => id !== project.id)!;
+    expect(copy.files["manifest.yaml"]).toBe(
+      "name: app-copy\nversion: 1.0.0\nentrypoint: index.html\n",
+    );
   });
 
   it("says that the project was deleted meanwhile, and creates nothing", async () => {

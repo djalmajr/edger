@@ -662,6 +662,185 @@ describe("screens that read the API every 5 s", () => {
     expect(text()).toContain("This folder is empty.");
   });
 
+  const SESSION = "/api/admin/session";
+  const html = answer("<h1>Sign in</h1>", 200);
+  /** The sign-in form reads `path` well, and the console that opens then does not. */
+  function failAfterSignIn(path: string, failure: Answer) {
+    let reads = 0;
+    // The form reads the identity once; the lists only fail once they are read.
+    api[path] = () => (path === SESSION && (reads += 1) === 1 ? good[path]() : failure());
+  }
+  const heading = () => screen.queryByRole("heading", { name: "Overview" });
+  const FAILURES = [
+    ["never answers", never, 31_000, NO_ANSWER],
+    ["is out of reach", down, 1500, "Failed to fetch"],
+    ["answers 500", broken, 1500, "store unavailable"],
+    ["answers 503 with HTML", answer("<h1>503</h1>", 503), 1500, "503 "],
+    ["answers 200 with HTML", html, 1500, "The answer did not come from EdgeR."],
+    ["answers 200 with another JSON", json({ status: "ok" }), 1500, "The answer did not come from EdgeR."],
+    ["answers 200 with null", json(null), 1500, "The answer did not come from EdgeR."],
+  ] as const;
+  const FIRST_LOADS = [SESSION, WORKERS].flatMap((path) =>
+    FAILURES.map(([what, failure, wait, said]) => [path, what, failure, wait, said] as const),
+  );
+
+  it.each(FIRST_LOADS)(
+    "first load: %s %s, and the session stays until the console opens",
+    async (path, _what, failure, wait, said) => {
+      failAfterSignIn(path, failure);
+      await signIn();
+      // A form that waits for the same read says nothing more before its limit.
+      await pass(wait * 2);
+      for (let step = 0; step < 20; step += 1) {
+        expect(sessionStorage.getItem(SESSION_KEY)).toBe("root-key");
+        expect(alerts().map((text) => text?.trim())).toEqual([said.trim()]);
+        expect(text()).toContain("The console did not open");
+        expect(text()).not.toMatch(/Admin access|Restoring session|No workers|0 routable/);
+        await pass(500);
+      }
+      api[path] = good[path];
+      await click(screen.getByRole("button", { name: "Try again" }));
+      await pass(1000);
+      expect(heading()).toBeTruthy();
+      expect(alerts()).toEqual([]);
+      expect(sessionStorage.getItem(SESSION_KEY)).toBe("root-key");
+    },
+  );
+
+  it.each([SESSION, WORKERS])(
+    "first load: the console opens by itself when %s answers again",
+    async (path) => {
+      failAfterSignIn(path, broken);
+      await signIn();
+      await pass(3000);
+      expect(alerts()).toEqual(["store unavailable"]);
+      api[path] = good[path];
+      await pass(8000);
+      expect(heading()).toBeTruthy();
+      expect(alerts()).toEqual([]);
+    },
+  );
+
+  it.each([SESSION, WORKERS])(
+    "first load: Try again does not wait for an attempt on %s that has no answer",
+    async (path) => {
+      failAfterSignIn(path, broken);
+      await signIn();
+      await pass(3000);
+      api[path] = never;
+      await pass(6000);
+      await click(screen.getByRole("button", { name: "Try again" }));
+      expect(screen.getByRole("status").textContent).toBe("Trying again…");
+      expect(alerts()).toEqual(["store unavailable"]);
+      api[path] = good[path];
+      await click(screen.getByRole("button", { name: "Try again" }));
+      await pass(500);
+      expect(heading()).toBeTruthy();
+    },
+  );
+
+  it("first load: Log out leaves for the sign-in page and forgets the session", async () => {
+    failAfterSignIn(SESSION, broken);
+    await signIn();
+    await pass(3000);
+    await click(screen.getByRole("button", { name: "Log out" }));
+    expect(sessionStorage.getItem(SESSION_KEY)).toBeNull();
+    expect(text()).toContain("Admin access");
+    expect(alerts()).toEqual([]);
+    api = { ...good };
+    await signIn();
+    expect(heading()).toBeTruthy();
+  });
+
+  it.each([
+    [SESSION, 401],
+    [SESSION, 403],
+    [WORKERS, 401],
+    [WORKERS, 403],
+  ])("first load: %s refuses the credential with %i, and the sign-in page says why", async (path, status) => {
+    failAfterSignIn(path, broken);
+    await signIn();
+    await pass(3000);
+    expect(alerts()).toEqual(["store unavailable"]);
+    api[path] = json({ message: "refused" }, status);
+    await pass(8000);
+    expect(sessionStorage.getItem(SESSION_KEY)).toBeNull();
+    expect(text()).toContain("Admin access");
+    expect(alerts()).toEqual(["Sign in again. EdgeR refused your credential."]);
+    api = { ...good };
+    await signIn();
+    expect(heading()).toBeTruthy();
+  });
+
+  it.each([401, 403])(
+    "first load: the form does not take a credential whose list is refused with %i",
+    async (status) => {
+      api[WORKERS] = json({ message: "refused" }, status);
+      await signIn();
+      await pass(8000);
+      expect(sessionStorage.getItem(SESSION_KEY)).toBeNull();
+      expect(text()).toContain("Admin access");
+      expect(alerts()).toEqual([status === 401 ? "Invalid token." : "refused"]);
+      expect(screen.getByLabelText("Token")).toHaveProperty("value", "root-key");
+      await click(screen.getByRole("button", { name: "Sign in with token" }));
+    },
+  );
+
+  it("first load: a password that became temporary is asked for, without a storm of reads", async () => {
+    api[WORKERS] = broken;
+    await signIn();
+    await pass(2000);
+    // The list says it, also when asked once more, and the identity cannot be read then.
+    let refusals = 0;
+    let told = false;
+    let reads = 0;
+    api[WORKERS] = () => {
+      told = (refusals += 1) === 2;
+      return json({ message: "password change required" }, 403)();
+    };
+    api[SESSION] = () => {
+      if (told) reads += 1;
+      return (told ? broken : good[SESSION])();
+    };
+    for (let step = 0; step < 100 && !told; step += 1) await pass(100);
+    expect(told).toBe(true);
+    await pass(4000);
+    // One read and its retry, not one after another.
+    expect(reads).toBe(2);
+    expect(sessionStorage.getItem(SESSION_KEY)).toBe("root-key");
+    expect(alerts()).toEqual(["store unavailable"]);
+
+    api[SESSION] = json({
+      mustChangePassword: true,
+      principal: { isRoot: true, name: "root", role: "admin" },
+    });
+    await pass(8000);
+    expect(text()).toContain("Set a new password");
+    expect(sessionStorage.getItem(SESSION_KEY)).toBe("root-key");
+
+    // The screen of the change stays when the server stops answering.
+    api[SESSION] = down;
+    await pass(40_000);
+    expect(text()).toContain("Set a new password");
+    expect(sessionStorage.getItem(SESSION_KEY)).toBe("root-key");
+    await click(screen.getByRole("button", { name: "Log out" }));
+    expect(sessionStorage.getItem(SESSION_KEY)).toBeNull();
+  });
+
+  it("Files has a button that reads again after an error", async () => {
+    await signIn();
+    api[FILES] = broken;
+    await open("/cpanel/workers/shop/1.0.0/files");
+    await pass(1500);
+    expect(alerts()).toEqual(["store unavailable"]);
+    api[FILES] = json({ entries: [{ kind: "file", name: "index.ts", size: 3 }] });
+    await click(screen.getByRole("button", { name: "Try again" }));
+    await pass(500);
+    expect(alerts()).toEqual([]);
+    expect(text()).toContain("index.ts");
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+  });
+
   const NOWHERE = "Ask the operator for access.";
   const missing = (permission: string) =>
     `This account does not have the ${permission} permission. ${NOWHERE}`;

@@ -27,7 +27,7 @@ do preview.
 8. **restaure o entrypoint original no manifesto e pressione Ctrl/Cmd+S** → o projeto volta a ser válido sem deploy automático.
 9. **clique em Validate project** → Logs registra sucesso, enquanto o preview ainda é o baseline anterior.
 10. **abra Deployments** → o histórico conserva tanto o sucesso anterior quanto a tentativa Failed para auditoria local.
-11. **clique em Deploy project enquanto um proxy responde 200 com uma página no lugar do EdgeR** → a tentativa é Failed na etapa Upload, e a mensagem, na tela e em Logs, diz que a resposta não veio de uma instalação do EdgeR e manda conferir Workers no console; o Preview não muda.
+11. **clique em Deploy project enquanto um proxy responde 200 com uma página no lugar do EdgeR** → a tentativa é Failed na etapa Upload, e a mensagem, na tela e em Logs, diz que a resposta não é a da instalação daquele nome e versão e manda conferir Workers no console; o Preview não muda.
 
 ## Expected result
 

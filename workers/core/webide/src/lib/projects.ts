@@ -302,12 +302,25 @@ export function slugify(value: string) {
   );
 }
 
+/** A plain or quoted value, without its comment. */
+function scalar(text: string) {
+  const quoted = text.match(/^(["'])([^"']*)/);
+  return (quoted ? quoted[2] : text.replace(/(^|\s)#.*/, "")).trim();
+}
+
 export function parseManifest(text: string) {
-  // A value ends at its line, and without quotes also at a comment.
+  const lines = text.split(/\r?\n/);
   const value = (key: string) => {
-    const [, quote, content] =
-      text.match(new RegExp(`^${key}:[ \\t]*(["']?)([^"'\\n]+)`, "m")) ?? [];
-    return (quote ? content : content?.replace(/(^|\s)#.*/, ""))?.trim();
+    const at = lines.findIndex((line) => line.startsWith(`${key}:`));
+    if (at < 0) return undefined;
+    const rest = lines[at].slice(key.length + 1).trim();
+    if (rest && !rest.startsWith("#")) return scalar(rest) || undefined;
+    // YAML also takes the value from the next line, when it is indented. A
+    // key there is not a value.
+    const next = lines.slice(at + 1).find((line) => !/^\s*(#.*)?$/.test(line));
+    if (!next || !/^\s/.test(next) || /^\s*[^"'\s][^"']*:(\s|$)/.test(next))
+      return undefined;
+    return scalar(next.trim()) || undefined;
   };
   return {
     entrypoint: value("entrypoint"),
@@ -315,6 +328,14 @@ export function parseManifest(text: string) {
     name: value("name"),
     version: value("version"),
   };
+}
+
+/** The manifest with another name, whose value may be on the line after the key. */
+export function renameInManifest(text: string, name: string) {
+  return text.replace(
+    /^name:.*(?:\r?\n(?:[ \t]*\r?\n)*[ \t]+\S.*)*/m,
+    () => `name: ${name}`,
+  );
 }
 
 export function validateFilePath(path: string) {
@@ -383,9 +404,9 @@ export function createProject(
     throw new Error(`${template.name} is not deployable by EdgeR yet`);
   const name = slugify(requestedName);
   const files = structuredClone(template.files);
-  files["manifest.yaml"] = files["manifest.yaml"].replace(
-    /^name:.*$/m,
-    `name: ${name}`,
+  files["manifest.yaml"] = renameInManifest(
+    files["manifest.yaml"],
+    name,
   );
   const selected =
     Object.keys(files).find((file) => file !== "manifest.yaml") ??
@@ -421,9 +442,9 @@ function duplicateProject(source: Project): Project {
   const now = new Date().toISOString();
   copy.id = makeId();
   copy.name = `${source.name}-copy`;
-  copy.files["manifest.yaml"] = copy.files["manifest.yaml"].replace(
-    /^name:.*$/m,
-    `name: ${copy.name}`,
+  copy.files["manifest.yaml"] = renameInManifest(
+    copy.files["manifest.yaml"],
+    copy.name,
   );
   copy.previewUrl = "";
   copy.deployments = [];

@@ -83,8 +83,10 @@ function addDeployment(project: Project, deployment: Deployment): Project {
   };
 }
 
+type Sent = { name: string; version: string };
+
 /** Sends the package, with one deadline for the answer and its body. */
-async function install(archive: Blob): Promise<Record<string, unknown>> {
+async function install(archive: Blob, app: Sent): Promise<Record<string, unknown>> {
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<never>((_resolve, reject) => {
@@ -95,7 +97,7 @@ async function install(archive: Blob): Promise<Record<string, unknown>> {
     }, INSTALL_TIMEOUT_MS);
   });
   try {
-    return await Promise.race([request(archive, controller.signal), deadline]);
+    return await Promise.race([request(archive, app, controller.signal), deadline]);
   } finally {
     clearTimeout(timer);
   }
@@ -103,6 +105,7 @@ async function install(archive: Blob): Promise<Record<string, unknown>> {
 
 async function request(
   archive: Blob,
+  { name, version }: Sent,
   signal: AbortSignal,
 ): Promise<Record<string, unknown>> {
   // Resolve from the base href's parent: behind a stripping proxy the
@@ -129,10 +132,11 @@ async function request(
         : `Deploy failed (${response.status})`,
     );
   // A proxy or a sign-in page can answer 200 in the place of EdgeR, and a
-  // connection can end in the middle of the answer.
-  if (typeof payload.name !== "string" || typeof payload.version !== "string")
+  // connection can end in the middle of the answer. EdgeR gives back the whole
+  // name, namespace included, and the version as declared, `latest` included.
+  if (payload.name !== name || payload.version !== version)
     throw new Error(
-      `The answer (${response.status}) did not come from an EdgeR installation. ${MAY_BE_INSTALLED}`,
+      `The answer (${response.status}) is not the one of the installation of ${name}@${version}. ${MAY_BE_INSTALLED}`,
     );
   return payload;
 }
@@ -189,7 +193,7 @@ async function run(project: Project, preserveLogs: boolean) {
       `Deterministic archive created (${archive.size} bytes).`,
     );
     advance();
-    const payload = await install(archive);
+    const payload = await install(archive, { name, version });
     const previewUrl = `/${name}@${version}`;
     const deployment: Deployment = {
       at: new Date().toISOString(),

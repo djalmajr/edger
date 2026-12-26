@@ -159,6 +159,7 @@ import { PageTitleHelp } from "./components/page-title-help";
 import { PasswordChangeScreen } from "./components/password-change";
 import { Overview } from "./components/overview";
 import { RoutingPolicyPanel } from "./components/routing-policy";
+import { FirstLoadError } from "./components/first-load-error";
 import { AdminLogin } from "./components/login";
 import { ChangePasswordDialog, ConsoleUsers } from "./components/console-users";
 import { LanguageMenu, ThemeMenu } from "./components/preference-menus";
@@ -551,7 +552,7 @@ function Workers({
         </div>
       </div>
       {actionError && (
-        <p className="rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-sm text-destructive">
+        <p className="rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-sm text-red-700 dark:text-destructive">
           {actionError}
         </p>
       )}
@@ -1620,7 +1621,7 @@ function Files({
             <p className="mb-3 text-sm text-destructive">{downloadError}</p>
           )}
           {fileErrors.length > 0 && (
-            <div className="mb-3 space-y-1 rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-sm text-destructive">
+            <div className="mb-3 space-y-1 rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-sm text-red-700 dark:text-destructive">
               {fileErrors.map((line, index) => (
                 <p key={`${line}-${index}`}>{line}</p>
               ))}
@@ -1649,12 +1650,21 @@ function Files({
               </Button>
             </div>
           )}
-          <div className="mb-3 empty:hidden">
+          <div className="mb-3 flex items-center justify-between gap-3 empty:hidden">
             <StaleNotice
               since={dataStaleSince(queryClient, filesKey, filesQuery)}
             />
             {!filesQuery.data && (
               <LoadError messages={[filesQuery.error?.message]} />
+            )}
+            {filesQuery.isError && (
+              <Button
+                onClick={() => void filesQuery.refetch()}
+                size="sm"
+                variant="outline"
+              >
+                {t("live.retry")}
+              </Button>
             )}
             {filesQuery.isLoading && (
               <p className="text-sm text-foreground" role="status">
@@ -2018,7 +2028,7 @@ function DeployDialog({
           />
         </button>
         {stage.error && (
-          <p className="rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-sm text-destructive">
+          <p className="rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-sm text-red-700 dark:text-destructive">
             {stage.error}
           </p>
         )}
@@ -2477,6 +2487,8 @@ function CpanelApp() {
     queryKey: ["cpanel", "identity", apiKey],
     queryFn: ({ signal }) => adminSession(apiKey, signal),
     enabled: Boolean(apiKey),
+    // Until the first answer; the runtime load reads it again from then on.
+    refetchInterval: ({ state }) => (state.data === undefined ? 5000 : false),
   });
   const runtimeKey = ["cpanel", "runtime", apiKey];
   const runtime$ = useQuery({
@@ -2496,43 +2508,75 @@ function CpanelApp() {
     refetchInterval: 5000,
     refetchOnWindowFocus: true,
   });
+  // The console has what it needs to open, or the password screen does.
+  const ready =
+    identity$.data !== undefined &&
+    (identity$.data.mustChangePassword || runtime$.data !== undefined);
+  // Why the first load failed. React Query drops the error at the start of the
+  // next attempt; this one stays until there is data.
+  const [firstError, setFirstError] = React.useState<Error | null>(null);
+  const [refused, setRefused] = React.useState(false);
+  const checkedAgain = React.useRef<Error | null>(null);
   React.useEffect(() => {
-    // Once the console shows data, a server that does not answer is no reason
-    // to sign out: the data stays, marked as outdated. A refused credential is.
-    const error = [identity$, runtime$].find(
-      (query) =>
-        query.error &&
-        (query.data === undefined || isCredentialRefused(query.error)),
-    )?.error;
-    if (!error || !apiKey) return;
-    if (isPasswordChangeRequired(error)) {
-      // The credential is still valid: the operator marked the password as
-      // temporary. The stored session must survive this error — never clear
-      // it here. Re-check the identity so the change screen comes back (or
-      // the runtime reloads if the flag is already gone).
-      void queryClient.invalidateQueries({ queryKey: ["cpanel"] });
+    if (!apiKey) return;
+    const errors = [identity$.error, runtime$.error].filter(
+      (error) => error !== null,
+    );
+    // Only a refused credential ends the session. A server that fails or does
+    // not answer says nothing about it.
+    if (
+      errors.some(
+        (error) => isCredentialRefused(error) && !isPasswordChangeRequired(error),
+      )
+    ) {
+      sessionStorage.removeItem(SESSION_KEY);
+      setFirstError(null);
+      setRefused(true);
+      setApiKey("");
       return;
     }
-    sessionStorage.removeItem(SESSION_KEY);
-    setApiKey("");
-  }, [
-    apiKey,
-    identity$.data,
-    identity$.error,
-    runtime$.data,
-    runtime$.error,
-    queryClient,
-  ]);
+    const pending = errors.find(isPasswordChangeRequired);
+    if (pending && checkedAgain.current !== pending) {
+      // The credential is still valid: the operator marked the password as
+      // temporary. Read the identity again, once for each such answer, so the
+      // change screen comes back.
+      checkedAgain.current = pending;
+      void queryClient.invalidateQueries({
+        queryKey: ["cpanel", "identity", apiKey],
+      });
+    }
+    if (ready) setFirstError(null);
+    else {
+      const failure = errors.find((error) => error !== pending);
+      if (failure) setFirstError(failure);
+    }
+  }, [apiKey, identity$.error, queryClient, ready, runtime$.error]);
+  async function retryFirstLoad() {
+    // An attempt that waits for its answer would swallow this one.
+    await queryClient.cancelQueries({ queryKey: ["cpanel"] });
+    await (identity$.data === undefined ? identity$ : runtime$).refetch();
+  }
+  function logout() {
+    // `ses-` sessions are revoked best-effort; every credential kind is
+    // cleared locally before network I/O (see clearSession). The UI also
+    // returns to login immediately if the revocation request stalls.
+    void clearSession(apiKey);
+    endSession();
+  }
   function applyCredential(token: string) {
     // A credential switch must never render the previous one's cached data:
     // drop every ["cpanel", …] query before the new credential's queries
     // start — including component keys that still lack the token.
     queryClient.removeQueries({ queryKey: ["cpanel"] });
+    setFirstError(null);
+    setRefused(false);
     sessionStorage.setItem(SESSION_KEY, token);
     setApiKey(token);
   }
   function endSession() {
     queryClient.removeQueries({ queryKey: ["cpanel"] });
+    setFirstError(null);
+    setRefused(false);
     sessionStorage.removeItem(SESSION_KEY);
     setApiKey("");
   }
@@ -2547,32 +2591,33 @@ function CpanelApp() {
   if (!apiKey)
     return (
       <AdminLogin
+        refused={refused}
         onAuthenticated={(token) => applyCredential(token)}
       />
     );
-  if (identity$.data === undefined)
+  if (!ready && firstError)
     return (
-      <div className="grid min-h-screen place-items-center text-muted-foreground">
-        Restoring session…
-      </div>
+      <FirstLoadError
+        message={firstError.message}
+        onLogout={logout}
+        onRetry={retryFirstLoad}
+      />
     );
-  if (identity$.data.mustChangePassword)
+  if (identity$.data?.mustChangePassword)
     return (
       <PasswordChangeScreen
         apiKey={apiKey}
-        onLogout={() => {
-          // `ses-` sessions are revoked best-effort; the local session is
-          // gone before any network I/O (see clearSession).
-          void clearSession(apiKey);
-          endSession();
-        }}
+        onLogout={logout}
         onNewSession={onNewSession}
         onRequireLogin={endSession}
       />
     );
-  if (runtime$.isLoading || !runtime$.data)
+  if (!identity$.data || !runtime$.data)
     return (
-      <div className="grid min-h-screen place-items-center text-muted-foreground">
+      <div
+        className="grid min-h-screen place-items-center text-muted-foreground"
+        role="status"
+      >
         Restoring session…
       </div>
     );
@@ -2580,13 +2625,7 @@ function CpanelApp() {
     <Shell
       apiKey={apiKey}
       data={runtime$.data}
-      logout={() => {
-        // `ses-` sessions are revoked best-effort; every credential kind is
-        // cleared locally before network I/O (see clearSession). The UI also
-        // returns to login immediately if the revocation request stalls.
-        void clearSession(apiKey);
-        endSession();
-      }}
+      logout={logout}
       onNewSession={(token) => onNewSession(token, apiKey)}
       onRequireLogin={endSession}
       staleSince={dataStaleSince(

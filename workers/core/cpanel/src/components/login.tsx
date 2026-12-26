@@ -19,7 +19,9 @@ import * as React from "react";
 
 import {
   adminSession,
+  type AdminSession,
   ApiError,
+  isCredentialRefused,
   loadAll,
   loginAs,
   loginOptions,
@@ -36,8 +38,11 @@ import { LanguageMenu, ThemeMenu } from "./preference-menus";
 
 export function AdminLogin({
   onAuthenticated,
+  refused = false,
 }: {
   onAuthenticated(token: string): void;
+  /** The server refused the credential that the console had. */
+  refused?: boolean;
 }) {
   const { t } = useI18n();
   const [options, setOptions] = React.useState<LoginOptions | null>();
@@ -50,7 +55,7 @@ export function AdminLogin({
   const [submittingForm, setSubmittingForm] = React.useState<
     "password" | "token" | null
   >(null);
-  const [error, setError] = React.useState("");
+  const [error, setError] = React.useState(refused ? t("auth.refused") : "");
   const usernameInputRef = React.useRef<HTMLInputElement>(null);
   const usernameFocusAttempted = React.useRef(false);
 
@@ -102,6 +107,19 @@ export function AdminLogin({
     input.focus();
   }, [passwordEnabled, tokenOpen]);
 
+  /**
+   * Whether the server accepted the credential and only the data did not come.
+   * The console then opens with that error and tries again; staying here would
+   * throw a good session away.
+   */
+  async function loads(token: string, identity?: AdminSession) {
+    try {
+      await loadAll(token, identity);
+    } catch (reason) {
+      if (isCredentialRefused(reason)) throw reason;
+    }
+  }
+
   function describeLoginError(reason: unknown): string {
     if (reason instanceof ApiError) {
       if (reason.status === 401) return t("auth.invalidCredentials");
@@ -127,7 +145,7 @@ export function AdminLogin({
       // screen from /api/admin/session. Only a non-pending token validates
       // the data routes here — a token that cannot load the runtime is not a
       // session.
-      if (!result.mustChangePassword) await loadAll(result.token);
+      if (!result.mustChangePassword) await loads(result.token);
       onAuthenticated(result.token);
     } catch (reason) {
       // Fixed copy per status: the password never reaches the error surface.
@@ -153,7 +171,7 @@ export function AdminLogin({
       // A pending token is a valid session: the root app shows the change
       // screen. Only a non-pending credential validates the data routes
       // here, exactly like before.
-      if (!identity.mustChangePassword) await loadAll(value, identity);
+      if (!identity.mustChangePassword) await loads(value, identity);
       onAuthenticated(value);
     } catch (reason) {
       setError(
@@ -253,7 +271,7 @@ export function AdminLogin({
               </form>
             )}
             {error && (
-              <p className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive">
+              <p role="alert" className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-red-700 dark:text-destructive">
                 {error}
               </p>
             )}
