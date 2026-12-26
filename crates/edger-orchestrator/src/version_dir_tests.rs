@@ -257,6 +257,22 @@ async fn a_recursive_delete_goes_on_when_the_directory_it_is_in_is_gone() {
     assert!(!lab.version.join("dir").exists());
 }
 
+// Only a directory that is gone is accepted there: one that is not empty any
+// more stays, and the answer says so.
+#[tokio::test]
+async fn a_recursive_delete_reports_a_directory_that_it_cannot_remove() {
+    let _plane = crate::deploy::TEST_MUTATION_PLANE_LOCK.lock().await;
+    let lab = Lab::new();
+    let new = lab.version.join("dir/new.txt");
+    let late = new.clone();
+    at_directory(2, move || fs::write(late, "new").unwrap());
+    let body = lab.delete("dir").await;
+    assert!(!still_waiting());
+    assert_eq!(body["deleted"], json!([]), "{body}");
+    assert_eq!(body["errors"][0]["code"], "DEPLOY_INTERNAL", "{body}");
+    assert_eq!(fs::read_to_string(new).unwrap(), "new");
+}
+
 // What a delete that stops leaves behind is what comes later in the directory.
 #[tokio::test]
 async fn a_recursive_delete_follows_the_order_of_the_directory() {
