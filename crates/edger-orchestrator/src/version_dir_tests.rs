@@ -243,6 +243,48 @@ async fn a_recursive_delete_goes_on_when_an_entry_is_already_gone() {
     assert!(!lab.version.join("dir").exists());
 }
 
+// The same one step later: the delete is already below that directory.
+#[tokio::test]
+async fn a_recursive_delete_goes_on_when_the_directory_it_is_in_is_gone() {
+    let _plane = crate::deploy::TEST_MUTATION_PLANE_LOCK.lock().await;
+    let lab = Lab::new();
+    let inner = lab.version.join("dir/inner");
+    fs::create_dir_all(inner.join("leaf")).unwrap();
+    at_directory(3, move || fs::remove_dir_all(inner).unwrap());
+    let body = lab.delete("dir").await;
+    assert!(!still_waiting());
+    assert_eq!(body["deleted"], json!(["dir"]), "{body}");
+    assert!(!lab.version.join("dir").exists());
+}
+
+// What a delete that stops leaves behind is what comes later in the directory.
+#[tokio::test]
+async fn a_recursive_delete_follows_the_order_of_the_directory() {
+    let _plane = crate::deploy::TEST_MUTATION_PLANE_LOCK.lock().await;
+    let lab = Lab::new();
+    let many = lab.version.join("many");
+    fs::create_dir(&many).unwrap();
+    for n in 0..5 {
+        fs::write(many.join(format!("a{n}")), "").unwrap();
+    }
+    fs::create_dir(many.join("middle")).unwrap();
+    for n in 0..5 {
+        fs::write(many.join(format!("b{n}")), "").unwrap();
+    }
+    let list = move || -> Vec<_> {
+        let entries = fs::read_dir(&many).unwrap();
+        entries.map(|entry| entry.unwrap().file_name()).collect()
+    };
+    let before = list();
+    at_directory(2, move || {
+        let middle = before.iter().position(|name| name == "middle").unwrap();
+        assert_eq!(list(), before[middle..]);
+    });
+    let body = lab.delete("many").await;
+    assert!(!still_waiting());
+    assert_eq!(body["deleted"], json!(["many"]), "{body}");
+}
+
 // [lifetime] The descriptors of a delete do not grow with the depth.
 #[cfg(target_os = "linux")]
 #[tokio::test]

@@ -32,8 +32,8 @@ behind a prefix-stripping proxy it ends with that prefix, for example
    [references/manifest.md](references/manifest.md).
 3. **Package the zip.** `manifest.yaml` and `index.html` at the zip root,
    plus the assets. A single top-level folder is unwrapped. Limits: 64 MiB
-   compressed, 256 MiB expanded, 50,000 entries; absolute or `..` paths are
-   rejected. For a Vite app: `base: './'` in the Vite config, `<base href="/" />`
+   compressed, 256 MiB expanded, 50,000 entries, 256 folders one inside the
+   other; absolute or `..` paths are rejected. For a Vite app: `base: './'` in the Vite config, `<base href="/" />`
    in `index.html`, and the manifest in `public/manifest.yaml`. The full
    static-SPA contract: [references/spa-contract.md](references/spa-contract.md).
 4. **Pick a channel and install.** All four land in the same admin API:

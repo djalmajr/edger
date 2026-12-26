@@ -8,8 +8,8 @@ app must follow to work at `/<name>/` — including behind a URL prefix.
 - Pure Rust file server (`StaticSpa`); no Deno process is started.
 - The package is a zip with `manifest.yaml` and `index.html` at the root, plus
   the assets. A zip with a single top-level directory is unwrapped. Limits:
-  64 MiB compressed, 256 MiB expanded, 50,000 entries; absolute or `..` paths
-  are rejected.
+  64 MiB compressed, 256 MiB expanded, 50,000 entries, 256 folders one inside
+  the other; absolute or `..` paths are rejected.
 - Addressed at `/<name>/...`. The version-pinned address
   `/<name>@<version>/...` also serves the SPA, and the `<base href>` there
   keeps the version segment (for example `<base href="/my-spa@1.2.3/" />`);
