@@ -42,6 +42,18 @@ Deno.serve(async (req) => {
   return new Response("leaked");
 });
 "#;
+/// Always answers its pid; after `/leak` it leaks with no request, up to 600 MB.
+const LEAKS_LATER: &str = r#"const held = [];
+Deno.serve((request) => {
+  if (new URL(request.url).pathname.endsWith("/leak")) {
+    const timer = setInterval(() => {
+      held.push(new Uint8Array(1 << 22).fill(1));
+      if (held.length === 150) clearInterval(timer);
+    }, 5);
+  }
+  return new Response(String(Deno.pid));
+});
+"#;
 /// Answers first and leaks while the body streams, up to 600 MB too.
 const STREAMING: &str = r#"const held = [];
 Deno.serve(() => new Response(new ReadableStream({
@@ -241,23 +253,28 @@ async fn an_app_that_leaks_falls_and_the_neighbor_never_notices() {
     }
 }
 
-// (EDG-140) Both files are declared: `entrypoint` is the one that runs.
+// (EDG-140) `entrypoint` and `ssrEntrypoint` are declared, and the first one is
+// the file that runs, also when the process died between two requests. The
+// other file does not exist: with it, the app would need to be bundled, and the
+// full containers of the other tests stop the bundle that runs.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_fullstack_app_opens_the_same_file_after_the_kill() {
+async fn a_fullstack_app_opens_the_same_file_after_a_kill_between_requests() {
     let lab = Lab::new(|root| {
-        app(root, "ssr", 256, LEAKY);
-        let dir = root.join("ssr");
-        let manifest = fs::read_to_string(dir.join("manifest.yaml")).unwrap();
-        let manifest = manifest.replace(
+        app(root, "ssr", 256, LEAKS_LATER);
+        let manifest = root.join("ssr/manifest.yaml");
+        let text = fs::read_to_string(&manifest).unwrap().replace(
             "kind: fetch",
             "kind: fullstack\nadapter: hono\nssrEntrypoint: ssr.ts",
         );
-        fs::write(dir.join("manifest.yaml"), manifest).unwrap();
-        let ssr = "Deno.serve(() => new Response('the other file'));\n";
-        fs::write(dir.join("ssr.ts"), ssr).unwrap();
+        fs::write(manifest, text).unwrap();
     });
-    let (_, before) = lab.get("/ssr/pid").await;
-    assert_memory_error(&lab.get("/ssr/leak").await, 256);
+    let (status, before) = lab.get("/ssr/leak").await;
+    assert_eq!(status, 200, "{before}");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while lab.events().await.is_empty() {
+        assert!(Instant::now() < deadline, "the app was not stopped");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     let (status, after) = lab.get("/ssr/pid").await;
     assert_eq!(status, 200, "{after}");
     let pid = |text: &str| text.parse::<u32>().expect(text);
