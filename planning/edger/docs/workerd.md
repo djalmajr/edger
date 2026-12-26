@@ -41,12 +41,17 @@ outro arquivo, com caminhos absolutos, numa pasta só daquele processo.
 | `no_bundle` | Obrigatório, `true`. |
 | `compatibility_date` | Obrigatório, `AAAA-MM-DD`. |
 | `compatibility_flags`, `vars` | Aceitos. |
-| `assets` | `directory` (obrigatório, dentro da versão), `binding`, `html_handling`, `not_found_handling`, `run_worker_first`. |
+| `assets` | `directory` (obrigatório: uma pasta dentro da versão, só com arquivos públicos), `binding`, `html_handling`, `not_found_handling`, `run_worker_first`. |
 | `secrets.required` | Nomes de segredos do cofre do EdgeR. |
 | `$schema`, `name` | Aceitos, sem efeito. |
 | `observability`, `routes`, `route`, `workers_dev`, `preview_urls`, `account_id`, `limits`, `placement` | Ignorados, com um `warn` por versão. |
 | `d1_databases`, `kv_namespaces`, `r2_buckets`, `durable_objects`, `migrations`, `queues`, `workflows`, `triggers` | Recusados: ainda não aceitos. |
 | Qualquer outro, ou uma chave repetida | Recusado pelo nome. |
+
+Tudo o que está em `assets.directory` é público, arquivos com nome iniciado por
+ponto incluídos. Por isso, a raiz da versão é recusada, e também uma pasta que
+contém o arquivo `main`, o `wrangler.json` (ou `.jsonc`) ou o manifesto, direto ou
+por um link. Separe os arquivos públicos numa pasta, como `public` ou `dist/client`.
 
 O manifesto também é conferido: `allowNet`, `egress.enabled`, `sse` e um `kind` JS
 diferente de `fetch` são recusados, porque este motor ainda não os aplica. Um app
@@ -76,7 +81,9 @@ recusado. Nada do ambiente do EdgeR chega ao app.
 ## Processos, prazo e memória
 
 - Há um processo por versão. `maxProcesses` é o número de visitas ao mesmo tempo,
-  e não de processos; `minProcesses` é o de vagas prontas.
+  e não de processos; `minProcesses` é o de vagas prontas. Sem `maxProcesses` (nem
+  `concurrency`) no manifesto valem 32, e não 1 como no Deno. O valor em vigor
+  aparece em `/metrics/stats` e no console.
 - O processo começa na primeira visita, ou no prewarm, e termina quando a última
   vaga sai (`ttl`).
 - Depois de um recycle, disable ou troca de arquivos, nenhuma visita nova entra no
@@ -85,9 +92,11 @@ recusado. Nada do ambiente do EdgeR chega ao app.
   `streamTimeout`, para a resposta inteira. No fim do prazo a conexão da visita é
   fechada, e o app recebe o `abort`.
 - Depois disso, ou quando o cliente sai, o EdgeR pergunta se o processo ainda
-  responde. Sem resposta em 1 s, ele é morto, e as outras visitas dele falham com
-  `WORKERD_IO`; um `GET` é tentado de novo. Uma visita que ocupa a CPU sem pausa
-  por mais de 1 s nesse momento tem o mesmo fim.
+  responde, uma pergunta por vez para o processo inteiro. Uma resposta em até 5 s
+  encerra a dúvida: um cálculo de alguns segundos não derruba as outras visitas.
+  Sem resposta em 5 s, ele é morto, e as outras visitas dele falham com
+  `WORKERD_IO`; um `GET` é tentado de novo. Uma visita que chega durante a pergunta
+  espera o fim dela, além do próprio `timeout`.
 - `memoryMb` vale para o processo inteiro, com todas as visitas da versão. O
   workerd parado já ocupa dezenas de MB.
 - O processo termina com o EdgeR, também quando o EdgeR é morto (só no Linux). Um
@@ -102,8 +111,6 @@ recusado. Nada do ambiente do EdgeR chega ao app.
   próprio workerd recusa endereços privados e de loopback.
 - Não há dados: D1, KV, R2, Durable Objects, filas e banco gerenciado.
 - O trabalho de `waitUntil` que ainda não terminou se perde quando o processo sai.
-- Tudo o que está em `assets.directory` é público, arquivos com nome iniciado por
-  ponto incluídos. Não aponte para a raiz da versão.
 - A Cache API grava na pasta do processo, sem limite próprio, e se perde com ele.
 
 ## Testes

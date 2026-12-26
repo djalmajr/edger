@@ -1,9 +1,14 @@
 //! Which engine runs the JS apps of this installation (EDG-152).
 
-use edger_core::{IsolationError, WorkerRef};
+use edger_core::{parse_worker_config, IsolationError, WorkerManifest, WorkerRef};
 use edger_isolation::workerd::{check_workerd_app, runs_on_workerd, WorkerdFiles};
 
 use crate::deploy::has_pending_release;
+
+/// Requests that a version serves at once on workerd when its manifest does not
+/// say. There they share one process, so a slot costs little; with Deno each one
+/// is a process, and the default is 1.
+const WORKERD_MAX_PROCESSES: usize = 32;
 
 /// One for the whole installation, read once at boot, and never a choice of an
 /// app. A static SPA and a WASM app run the same way with any of them.
@@ -56,10 +61,23 @@ impl JsEngine {
         self.read_app(worker).map(|_| ())
     }
 
-    /// The index knows the secrets of a version, wherever it declares them: an
-    /// instance that takes over compares them, and the console lists them. A
-    /// version that cannot be read stays as declared, and does not start.
-    pub(crate) fn complete(self, worker: &mut WorkerRef) {
+    /// What the index has to know of a version and its manifest does not say:
+    /// the limits in effect, which the pool and the console read there, and the
+    /// secrets, wherever they are declared, which an instance that takes over
+    /// compares. A version that cannot be read keeps the declared ones, and
+    /// does not start.
+    pub(crate) fn complete(self, worker: &mut WorkerRef, manifest: &WorkerManifest) {
+        let declared = manifest.max_processes.or(manifest.concurrency);
+        if self.uses_wrangler_config(worker) && declared.is_none() {
+            // The other two are cut to this one.
+            let config = parse_worker_config(&WorkerManifest {
+                max_processes: Some(WORKERD_MAX_PROCESSES),
+                ..manifest.clone()
+            });
+            worker.config.max_processes = config.max_processes;
+            worker.config.concurrency = config.concurrency;
+            worker.config.min_processes = config.min_processes;
+        }
         if let Ok(Some(app)) = self.read_app(worker) {
             worker.config.secrets = app.secrets;
         }

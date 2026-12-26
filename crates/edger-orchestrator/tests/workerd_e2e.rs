@@ -67,10 +67,15 @@ export default {
       }));
       case "/together": {
         waiting++;
-        while (waiting < 10) await wait(5);
+        while (waiting < Number(url.searchParams.get("n"))) await wait(5);
         return new Response(id);
       }
       case "/slow": await wait(Number(url.searchParams.get("ms"))); return new Response(id);
+      case "/burn": {
+        let x = 1;
+        for (let left = Number(url.searchParams.get("n")); left > 0; left--) x = (x * 1103515245 + 12345) % 2147483648;
+        return new Response(id, { headers: { "x-result": String(x) } });
+      }
       case "/loop": for (;;) {}
       case "/leak":
         for (let i = 0; i < 700; i++) { held.push(new Uint8Array(1 << 20).fill(1)); await wait(1); }
@@ -282,6 +287,24 @@ impl Edger {
         children_named(self.child.id(), "workerd")
     }
 
+    /// Unix sockets that this EdgeR holds: with one version running, its
+    /// connections with workerd and what the runtime always has.
+    fn unix_sockets(&self) -> usize {
+        let table = fs::read_to_string("/proc/net/unix").unwrap();
+        let unix: std::collections::HashSet<_> = table
+            .lines()
+            .skip(1)
+            .filter_map(|line| line.split_whitespace().nth(6))
+            .map(|inode| format!("socket:[{inode}]"))
+            .collect();
+        fs::read_dir(format!("/proc/{}/fd", self.child.id()))
+            .unwrap()
+            .flatten()
+            .filter_map(|fd| fs::read_link(fd.path()).ok())
+            .filter(|link| link.to_str().is_some_and(|link| unix.contains(link)))
+            .count()
+    }
+
     async fn metric(&self, line: &str) -> Option<String> {
         let metrics = self.request(Method::GET, "/metrics").bearer_auth(ROOT_KEY);
         let metrics = metrics.send().await.unwrap().text().await.unwrap();
@@ -489,7 +512,7 @@ async fn ten_first_requests_at_once_share_one_process() {
     let volume = Volume::with_app("maxProcesses: 10\n");
     let edger = Edger::start(&volume).await;
     // The app answers none before it has the ten.
-    let calls: Vec<_> = (0..10).map(|_| edger.later("/w/together")).collect();
+    let calls: Vec<_> = (0..10).map(|_| edger.later("/w/together?n=10")).collect();
     let mut ids = Vec::new();
     for call in calls {
         let (status, id) = call.await.unwrap();
@@ -570,7 +593,7 @@ async fn a_body_that_stops_or_lasts_too_long_is_cut_and_the_process_stays() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs workerd"]
 async fn an_endless_loop_costs_one_process_and_no_neighbor() {
-    let volume = Volume::with_app("maxProcesses: 4\ntimeout: 2s\n");
+    let volume = Volume::with_app("maxProcesses: 4\ntimeout: 6s\n");
     volume.app("neighbor", "", &wrangler());
     let edger = Edger::start(&volume).await;
     let id = edger.text("/w/id").await;
@@ -580,16 +603,16 @@ async fn an_endless_loop_costs_one_process_and_no_neighbor() {
     let looping = edger.later("/w/loop");
     // Another request of the same process, whose own time ends after the
     // process does. A `POST` is never tried again.
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    tokio::time::sleep(Duration::from_millis(5500)).await;
     let other = edger.request(Method::POST, "/w/id").send();
     let other = tokio::spawn(other);
     let (status, body) = looping.await.unwrap();
     assert_eq!(status, 500, "{body}");
-    assert!(started.elapsed() < Duration::from_secs(4), "{started:?}");
+    assert!(started.elapsed() < Duration::from_secs(8), "{started:?}");
     // It waits for the end of the hung process, not for its own time to end.
     let next = edger.text("/w/id").await;
     assert_ne!(next, id);
-    assert!(started.elapsed() < Duration::from_secs(8), "{started:?}");
+    assert!(started.elapsed() < Duration::from_secs(15), "{started:?}");
     assert!(!is_running(pid), "the hung process is still there");
     let other = other.await.unwrap().unwrap();
     assert_eq!(other.status(), 500);
@@ -618,7 +641,83 @@ async fn a_loop_whose_client_left_does_not_wait_for_the_time_limit() {
     assert!(gone.unwrap_err().is_timeout());
     let started = Instant::now();
     assert_ne!(edger.text("/w/id").await, id);
-    assert!(started.elapsed() < Duration::from_secs(10), "{started:?}");
+    let waited = started.elapsed();
+    assert!(waited > Duration::from_secs(4), "{waited:?}");
+    assert!(waited < Duration::from_secs(10), "{waited:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs workerd"]
+async fn a_long_computation_survives_the_clients_that_leave() {
+    let volume = Volume::with_app("timeout: 30s\n");
+    let edger = Edger::start(&volume).await;
+    let id = edger.text("/w/id").await;
+    // The clock of the app stops while it computes: measure from outside.
+    let mut rounds = 20_000_000u64;
+    let per_second = loop {
+        let started = Instant::now();
+        edger.text(&format!("/w/burn?n={rounds}")).await;
+        let took = started.elapsed();
+        if took > Duration::from_millis(400) {
+            break rounds as f64 / took.as_secs_f64();
+        }
+        rounds *= 2;
+    };
+    let idle = edger.unix_sockets();
+
+    let leaving: Vec<_> = (0..8)
+        .map(|_| {
+            let request = edger.request(Method::GET, "/w/slow?ms=60000");
+            tokio::spawn(request.timeout(Duration::from_millis(600)).send())
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let started = Instant::now();
+    let burning = edger.later(&format!("/w/burn?n={}", (per_second * 3.0) as u64));
+    for gone in leaving {
+        assert!(gone.await.unwrap().unwrap_err().is_timeout());
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // The connection that computes, and one question for the eight that left.
+    assert!(!burning.is_finished());
+    assert_eq!(edger.unix_sockets() - idle, 2);
+
+    assert_eq!(burning.await.unwrap(), (200, id.clone()));
+    let took = started.elapsed();
+    assert!(
+        (Duration::from_millis(1800)..Duration::from_millis(4500)).contains(&took),
+        "it has to outlast one second of silence and not the limit: {took:?}"
+    );
+    assert_eq!(edger.text("/w/id").await, id);
+    assert_eq!(edger.unix_sockets(), idle);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs workerd"]
+async fn an_idle_process_outlives_the_threads_of_the_runtime() {
+    let volume = Volume::with_app("");
+    let edger = Edger::start(&volume).await;
+    let id = edger.text("/w/id").await;
+    // An idle thread of the blocking pool ends after 10 s, and with it what
+    // would be tied to it.
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    assert_eq!(edger.text("/w/id").await, id);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs workerd"]
+async fn without_a_limit_in_the_manifest_32_requests_run_at_once() {
+    let volume = Volume::with_app("");
+    let edger = Edger::start(&volume).await;
+    let visits: Vec<_> = (0..32).map(|_| edger.later("/w/together?n=32")).collect();
+    for visit in visits {
+        assert_eq!(visit.await.unwrap().0, 200);
+    }
+    assert_eq!(edger.workerds().len(), 1);
+    let stats = edger.request(Method::GET, "/metrics/stats");
+    let stats = edger.admin_ok(stats.bearer_auth(ROOT_KEY)).await;
+    let text = stats.to_string();
+    assert!(text.contains("\"maxProcesses\":32"), "{text}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

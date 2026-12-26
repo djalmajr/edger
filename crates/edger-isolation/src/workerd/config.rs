@@ -26,6 +26,7 @@ use crate::quoted::shortened;
 pub const WORKERD_CONFIG_INVALID: &str = "WORKERD_CONFIG_INVALID";
 
 const CONFIG_FILES: [&str; 2] = ["wrangler.json", "wrangler.jsonc"];
+const MANIFEST_FILES: [&str; 2] = ["manifest.yaml", "manifest.yml"];
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 /// As many as a manifest may declare.
 const MAX_SECRETS: usize = 32;
@@ -378,11 +379,11 @@ fn resolve(
             "no_bundle has to be true: EdgeR runs a package that is already built. Build it with `wrangler deploy --dry-run --outdir dist`, point main to the file in dist and set no_bundle to true",
         ));
     }
-    let main = string(
+    let declared_main = string(
         "main",
         main.ok_or_else(|| invalid("main is missing: the file of the app, already built"))?,
     )?;
-    let main = path_inside(root, "main", &main, files, Path::is_file, "a file")?;
+    let main = path_inside(root, "main", &declared_main, files, Path::is_file, "a file")?;
     let compatibility_date = compatibility_date
         .ok_or_else(|| invalid("compatibility_date is missing, such as \"2026-12-01\""))
         .and_then(|date| string("compatibility_date", date))?;
@@ -428,6 +429,11 @@ fn resolve(
                 shortened(binding)
             )));
         }
+    }
+    if let Some((Some(directory), _)) = &assets {
+        // One that the release still has to write is judged by its name.
+        let main = main.clone().unwrap_or_else(|| root.join(&declared_main));
+        refuse_public_sources(root, directory, main)?;
     }
     let assets = match assets {
         Some((Some(directory), options)) => Some(Assets { directory, options }),
@@ -490,6 +496,52 @@ fn resolve_assets(
         "a folder",
     )?;
     Ok((directory, assets))
+}
+
+/// Everything below the folder of the assets is served to anyone, links
+/// followed: refuse one that has the code or the configuration of the app.
+fn refuse_public_sources(
+    root: &Path,
+    directory: &Path,
+    main: PathBuf,
+) -> Result<(), IsolationError> {
+    let mut private = vec![("the main file", main)];
+    for name in CONFIG_FILES.into_iter().chain(MANIFEST_FILES) {
+        if let Ok(path) = root.join(name).canonicalize() {
+            private.push((name, path));
+        }
+    }
+    let mut seen = BTreeSet::new();
+    let mut pending = vec![directory.to_path_buf()];
+    while let Some(place) = pending.pop() {
+        if let Some((what, _)) = private.iter().find(|(_, path)| path.starts_with(&place)) {
+            return Err(invalid(format!(
+                "assets.directory contains {what}, and everything in it is public; keep the public files in a folder of their own"
+            )));
+        }
+        if !place.is_dir() || !seen.insert(place.clone()) {
+            continue;
+        }
+        let unreadable =
+            |err: std::io::Error| invalid(format!("assets.directory cannot be read: {err}"));
+        for entry in std::fs::read_dir(&place).map_err(unreadable)? {
+            let entry = entry.map_err(unreadable)?;
+            let kind = entry.file_type().map_err(unreadable)?;
+            if kind.is_dir() {
+                pending.push(entry.path());
+            } else if kind.is_symlink() {
+                // One that leaves the version is refused by `outside_links`.
+                pending.extend(
+                    entry
+                        .path()
+                        .canonicalize()
+                        .ok()
+                        .filter(|path| path.starts_with(root)),
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The absolute path of `declared`, links followed. `None` when it is not there

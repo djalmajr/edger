@@ -787,7 +787,7 @@ impl ManifestIndex {
         if let Some(enabled) = crate::deploy::read_enabled_override(&worker.dir)? {
             worker.config.enabled = enabled;
         }
-        self.js_engine().complete(&mut worker);
+        self.js_engine().complete(&mut worker, &manifest);
         validate_origin_identity(&worker.name, origin)?;
         let key = worker.name.clone();
         let mut state = self.inner.write().map_err(|_| lock_err())?;
@@ -897,7 +897,7 @@ impl ManifestIndex {
         if let Some(enabled) = crate::deploy::read_enabled_override(&worker.dir)? {
             worker.config.enabled = enabled;
         }
-        self.js_engine().complete(&mut worker);
+        self.js_engine().complete(&mut worker, &manifest);
         validate_origin_identity(&worker.name, origin)?;
         let key = worker.name.clone();
         let (plugin_base, reserved_base) = claimable_base(&manifest, origin);

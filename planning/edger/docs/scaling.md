@@ -12,6 +12,8 @@ L1 é configurado no manifesto de cada worker, não no chart global:
 
 - `maxProcesses`: teto de processos persistentes para o mesmo worker dentro de
   uma réplica do EdgeR.
+  Com o motor workerd é o número de visitas ao mesmo tempo num só processo, e o
+  padrão é 32 (`workerd.md`).
 - `minProcesses`: piso mantido do grupo de processos do worker, não um prewarm
   de uma vez: o pool pré-cria as instâncias quando o worker entra e mantém ao
   menos `minProcesses` vivas. Expirações de `ttl` que derrubariam o grupo
