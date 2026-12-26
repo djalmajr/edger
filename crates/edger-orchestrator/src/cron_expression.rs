@@ -6,7 +6,8 @@
 //! Grammar, with the values in the ranges of the [`Field`] constants:
 //!
 //! - every field: `*`, or a list of `a`, `a-b`, `a/step`, `a-b/step` and
-//!   `*/step`; after the first item, `*` alone is the lowest value;
+//!   `*/step`; after the first item, a `*` that is not followed by `/` is the
+//!   lowest value, also in `*-b`;
 //! - months and days of the week also take the English names of three
 //!   letters, in any case;
 //! - day of the month: `L`, `L-n`, `LW`, `L-nW` and `nW`, alone;
@@ -124,8 +125,7 @@ impl Field {
     /// With another step, and in a field that starts at 1, the count takes
     /// one value more after the last one and skips the first one: `10-3/2`
     /// is October, December and then February, but `11-3/2` is November and
-    /// March, with a "month 13" between them that matches nothing (and that
-    /// made `saffron` panic).
+    /// March, with a "month 13" between them that matches nothing.
     fn mask(&self, start: u8, end: u8, step: u8) -> u64 {
         let last = self.max - self.min;
         let bits = |values: &mut dyn Iterator<Item = u8>| {
