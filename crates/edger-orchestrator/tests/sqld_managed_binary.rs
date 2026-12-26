@@ -845,9 +845,13 @@ fn the_relative_cache_of_an_app_left_out_is_protected_and_never_created() {
     symlink(&app, fx.root.path().join("workers/linked")).unwrap();
     let key = external.join("shared/admin-key");
     private_admin_key(&key);
+    // The path also counts from here, and must not leave the fixture.
+    let cwd = fx.root.path().join("cwd/below");
+    fs::create_dir_all(&cwd).unwrap();
     let mut cmd = fx.command(true);
     cmd.env("EDGER_DENO_CACHE_ROOT", "none/../../shared")
-        .env("EDGER_SQLD_ADMIN_KEY_FILE", key);
+        .env("EDGER_SQLD_ADMIN_KEY_FILE", key)
+        .current_dir(&cwd);
     expect_boot_rejection(
         &fx,
         &mut cmd,
@@ -918,6 +922,47 @@ fn relative_existing_worker_cache_resolves_symlink_before_parent() {
         &mut cmd,
         "a key file lies inside a guest-readable root",
     );
+}
+
+#[test]
+fn the_cache_of_a_served_app_is_protected_by_its_text_too() {
+    let _tcp_fixture_guard = tcp_fixture_test_guard();
+    use std::os::unix::fs::symlink;
+    let fx = Fixture::new();
+    let external = fx.root.path().canonicalize().unwrap().join("external");
+    let app = external.join("app");
+    fs::create_dir_all(app.join("a/b")).unwrap();
+    fs::write(
+        app.join("manifest.yaml"),
+        "name: linked\nversion: \"1.0.0\"\nkind: static\nentrypoint: index.html\n",
+    )
+    .unwrap();
+    fs::write(app.join("index.html"), "<html></html>").unwrap();
+    symlink("a/b", app.join("link")).unwrap();
+    symlink(&app, fx.root.path().join("workers/linked")).unwrap();
+    let key = external.join("shared/admin-key");
+    private_admin_key(&key);
+    let relative = "link/../../shared".to_owned();
+    let absolute = format!("{}/{relative}", app.display());
+    // The path also counts from here, and must not leave the fixture.
+    let cwd = fx.root.path().join("cwd/below");
+    fs::create_dir_all(&cwd).unwrap();
+    for cache in [relative, absolute] {
+        let mut control = fx.command(true);
+        control
+            .env("EDGER_DENO_CACHE_ROOT", &cache)
+            .current_dir(&cwd);
+        with_child(&mut control, |child| fx.ready(child));
+        let mut cmd = fx.command(true);
+        cmd.env("EDGER_DENO_CACHE_ROOT", &cache)
+            .env("EDGER_SQLD_ADMIN_KEY_FILE", &key)
+            .current_dir(&cwd);
+        expect_boot_rejection(
+            &fx,
+            &mut cmd,
+            "a key file lies inside a guest-readable root",
+        );
+    }
 }
 
 #[test]
