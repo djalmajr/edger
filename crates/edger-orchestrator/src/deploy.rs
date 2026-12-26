@@ -3,7 +3,8 @@
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
-use std::io::{Cursor, Read, Write};
+use std::io::{Cursor, Read};
+use std::os::fd::OwnedFd;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{LazyLock, Mutex};
@@ -31,6 +32,7 @@ use crate::manifest_loader::{
 use crate::observability::{
     OperationalEventInput, OperationalEventLevel, OperationalEventSource, OperationalStore,
 };
+use crate::version_dir::{self, DirError};
 
 /// Compressed package cap for admin deploy and project upload/download.
 /// Framework artifacts such as Next.js standalone routinely exceed the
@@ -51,18 +53,41 @@ struct RevisionMarker {
     staged: bool,
 }
 
+/// The text of a marker of the version in `dir`, or `None` when there is none.
+/// A link is not followed: it is a marker that cannot be read (EDG-41).
+fn read_marker(dir: &Path, name: &str) -> std::io::Result<Option<String>> {
+    match version_dir::open_version_dir(dir).and_then(|dir| read_marker_in(&dir, name)) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        raw => raw.map(Some),
+    }
+}
+
+fn read_marker_in(dir: &OwnedFd, name: &str) -> std::io::Result<String> {
+    let mut raw = String::new();
+    version_dir::open_file(dir, name.as_ref())
+        .map_err(DirError::into_io)?
+        .read_to_string(&mut raw)?;
+    Ok(raw)
+}
+
+fn marker_unreadable(marker: &str, path: &Path, error: std::io::Error) -> CoreError {
+    deploy_io(format!(
+        "failed to read {marker} marker {}: {error}",
+        path.display()
+    ))
+}
+
 fn read_revision_marker(dir: &Path) -> Result<Option<RevisionMarker>, CoreError> {
     let path = dir.join(REVISION_FILE);
-    let raw = match fs::read_to_string(&path) {
-        Ok(raw) => raw,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(deploy_io(format!(
-                "failed to read revision marker {}: {error}",
-                path.display()
-            )));
-        }
+    let Some(raw) = read_marker(dir, REVISION_FILE)
+        .map_err(|error| marker_unreadable("revision", &path, error))?
+    else {
+        return Ok(None);
     };
+    parse_revision_marker(&raw, &path)
+}
+
+fn parse_revision_marker(raw: &str, path: &Path) -> Result<Option<RevisionMarker>, CoreError> {
     let mut lines = raw.lines().map(str::trim).filter(|line| !line.is_empty());
     let Some(revision) = lines.next() else {
         return Ok(None);
@@ -87,14 +112,15 @@ fn revision_marker_contents(revision: &str, staged: bool) -> String {
     }
 }
 
-fn publish_revision_marker(dir: &Path, revision: &str, staged: bool) -> Result<(), CoreError> {
-    let temporary = dir.join(format!(".edger-revision-{}.tmp", uuid::Uuid::new_v4()));
-    fs::write(&temporary, revision_marker_contents(revision, staged))
-        .map_err(|err| deploy_io(format!("failed to stage revision marker: {err}")))?;
-    fs::rename(&temporary, dir.join(REVISION_FILE)).map_err(|err| {
-        let _ = fs::remove_file(&temporary);
-        deploy_io(format!("failed to publish revision marker: {err}"))
-    })
+fn publish_revision_marker(dir: &OwnedFd, revision: &str, staged: bool) -> Result<(), CoreError> {
+    let contents = revision_marker_contents(revision, staged);
+    version_dir::publish_file(dir, REVISION_FILE, &contents)
+        .map_err(|err| deploy_io(format!("failed to publish revision marker: {err}")))
+}
+
+fn open_marker_dir(dir: &Path) -> Result<OwnedFd, CoreError> {
+    version_dir::open_version_dir(dir)
+        .map_err(|error| deploy_io(format!("failed to open {}: {error}", dir.display())))
 }
 
 /// Current revision of an installed worker version, if it was installed by a
@@ -117,7 +143,7 @@ pub(crate) fn clear_worker_staged(dir: &Path) -> Result<(), CoreError> {
     if !marker.staged {
         return Ok(());
     }
-    publish_revision_marker(dir, &marker.revision, false)
+    publish_revision_marker(&open_marker_dir(dir)?, &marker.revision, false)
 }
 
 /// EDG-21: the persisted enable/disable toggle for a worker version. It lives
@@ -142,15 +168,10 @@ pub(crate) const RELEASE_FILE: &str = ".edger-release";
 /// cannot take the version down.
 pub(crate) fn read_enabled_override(dir: &Path) -> Result<Option<bool>, CoreError> {
     let path = dir.join(ENABLED_FILE);
-    let raw = match fs::read_to_string(&path) {
-        Ok(raw) => raw,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(deploy_io(format!(
-                "failed to read enabled marker {}: {error}",
-                path.display()
-            )));
-        }
+    let Some(raw) = read_marker(dir, ENABLED_FILE)
+        .map_err(|error| marker_unreadable("enabled", &path, error))?
+    else {
+        return Ok(None);
     };
     Ok(match raw.trim() {
         ENABLED_TRUE_LINE => Some(true),
@@ -170,56 +191,35 @@ pub(crate) fn read_enabled_override(dir: &Path) -> Result<Option<bool>, CoreErro
 /// slot; the write uses the same durable pattern as the default-version
 /// pointer: temp file, fsync, atomic rename, directory sync.
 pub(crate) fn write_enabled_marker(dir: &Path, enabled: bool) -> Result<(), CoreError> {
-    let path = dir.join(ENABLED_FILE);
-    let temporary = dir.join(format!(".edger-enabled-{}.tmp", uuid::Uuid::new_v4()));
-    let mut file = fs::File::create(&temporary).map_err(|error| {
-        deploy_io(format!(
-            "failed to create enabled marker temp file {}: {error}",
-            temporary.display()
-        ))
-    })?;
     let line = if enabled {
         ENABLED_TRUE_LINE
     } else {
         ENABLED_FALSE_LINE
     };
-    file.write_all(format!("{line}\n").as_bytes())
-        .and_then(|_| file.sync_all())
-        .map_err(|error| {
+    version_dir::publish_file(&open_marker_dir(dir)?, ENABLED_FILE, &format!("{line}\n")).map_err(
+        |error| {
             deploy_io(format!(
-                "failed to persist enabled marker temp file {}: {error}",
-                temporary.display()
+                "failed to publish enabled marker {}: {error}",
+                dir.join(ENABLED_FILE).display()
             ))
-        })?;
-    fs::rename(&temporary, &path).map_err(|error| {
-        let _ = fs::remove_file(&temporary);
-        deploy_io(format!(
-            "failed to publish enabled marker {}: {error}",
-            path.display()
-        ))
-    })?;
-    if let Ok(directory) = fs::File::open(dir) {
-        let _ = directory.sync_all();
-    }
-    Ok(())
+        },
+    )
 }
 
 /// Removes a persisted toggle (the rollback of a write the operation had to
 /// undo). A missing marker is already the desired state.
 pub(crate) fn remove_enabled_marker(dir: &Path) -> Result<(), CoreError> {
-    let path = dir.join(ENABLED_FILE);
-    match fs::remove_file(&path) {
-        Ok(()) => {
-            if let Ok(directory) = fs::File::open(dir) {
-                let _ = directory.sync_all();
-            }
-            Ok(())
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(deploy_io(format!(
+    let removed = version_dir::open_version_dir(dir).and_then(|dir| {
+        rustix::fs::unlinkat(&dir, ENABLED_FILE, rustix::fs::AtFlags::empty())?;
+        version_dir::sync_dir(&dir);
+        Ok(())
+    });
+    match removed {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(deploy_io(format!(
             "failed to remove enabled marker {}: {error}",
-            path.display()
+            dir.join(ENABLED_FILE).display()
         ))),
+        _ => Ok(()),
     }
 }
 
@@ -265,60 +265,41 @@ pub(crate) fn is_release_marker_name(file_name: &str) -> bool {
 /// The marker, any marker temp file and a marker directory are removed; a
 /// dir without them is a no-op.
 pub(crate) fn purge_enabled_marker(dir: &Path) -> Result<(), CoreError> {
-    // EDG-24 (G2): the name rule is case-insensitive, so the purge sweeps the
-    // dir for ANY case variant — on APFS/Windows a shipped `.EDGER-ENABLED`
-    // IS the marker, and on a case-sensitive filesystem it is a distinct
-    // file that would otherwise survive and act as the marker there.
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.filter_map(Result::ok) {
-            let file_name = entry.file_name();
-            let Some(file_name) = file_name.to_str() else {
-                continue;
-            };
-            if !is_enabled_marker_name(file_name) {
-                continue;
-            }
-            let path = entry.path();
-            if fold_reserved_name(file_name) == ENABLED_FILE {
-                match fs::symlink_metadata(&path) {
-                    Ok(metadata) if metadata.is_dir() => {
-                        fs::remove_dir_all(&path).map_err(|err| {
-                            deploy_io(format!(
-                                "failed to remove shipped enabled marker dir {}: {err}",
-                                path.display()
-                            ))
-                        })?;
-                    }
-                    Ok(_) => fs::remove_file(&path).map_err(|err| {
-                        deploy_io(format!(
-                            "failed to remove shipped enabled marker {}: {err}",
-                            path.display()
-                        ))
-                    })?,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => {
-                        return Err(deploy_io(format!(
-                            "failed to stat enabled marker {}: {error}",
-                            path.display()
-                        )));
-                    }
-                }
-            } else {
-                // A temp name (`.edger-enabled-*.tmp`) must be a file: a
-                // directory under the reserved name is an error and the
-                // install rolls back.
-                fs::remove_file(&path).map_err(|err| {
-                    deploy_io(format!(
-                        "failed to remove shipped enabled marker temp file {}: {err}",
-                        path.display()
-                    ))
-                })?;
-            }
-        }
+    purge_marker(dir, ENABLED_FILE, is_enabled_marker_name)
+}
+
+/// EDG-24 (G2): the name rule is case-insensitive, so the purge sweeps the dir
+/// for ANY case variant: on APFS/Windows a shipped `.EDGER-ENABLED` IS the
+/// marker, and on a case-sensitive filesystem it is a distinct file that would
+/// otherwise survive and act as the marker there. A temp name must be a file: a
+/// directory under it is an error and the install rolls back.
+fn purge_marker(
+    dir: &Path,
+    marker: &str,
+    is_marker_name: fn(&str) -> bool,
+) -> Result<(), CoreError> {
+    let version = open_marker_dir(dir)?;
+    let shipped = version_dir::open_beneath(&version, Path::new(""), version_dir::READ_DIR)
+        .map_err(DirError::into_io)
+        .and_then(|dir| version_dir::names(&dir))
+        .unwrap_or_default();
+    for name in shipped {
+        let Some(text) = name.to_str().filter(|text| is_marker_name(text)) else {
+            continue;
+        };
+        let removed = if fold_reserved_name(text) == marker {
+            version_dir::remove_entry(&version, &name)
+        } else {
+            rustix::fs::unlinkat(&version, &name, rustix::fs::AtFlags::empty()).map_err(Into::into)
+        };
+        removed.map_err(|err| {
+            deploy_io(format!(
+                "failed to remove shipped marker {}: {err}",
+                dir.join(&name).display()
+            ))
+        })?;
     }
-    if let Ok(directory) = fs::File::open(dir) {
-        let _ = directory.sync_all();
-    }
+    version_dir::sync_dir(&version);
     Ok(())
 }
 
@@ -331,59 +312,18 @@ pub(crate) fn purge_enabled_marker(dir: &Path) -> Result<(), CoreError> {
 /// The marker, any marker temp file and a marker directory are removed; a
 /// dir without them is a no-op.
 pub(crate) fn purge_release_marker(dir: &Path) -> Result<(), CoreError> {
-    // EDG-24 (G2): same case-insensitive sweep as the enabled marker — a
-    // shipped `.EDGER-RELEASE` must not survive on any filesystem.
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.filter_map(Result::ok) {
-            let file_name = entry.file_name();
-            let Some(file_name) = file_name.to_str() else {
-                continue;
-            };
-            if !is_release_marker_name(file_name) {
-                continue;
-            }
-            let path = entry.path();
-            if fold_reserved_name(file_name) == RELEASE_FILE {
-                match fs::symlink_metadata(&path) {
-                    Ok(metadata) if metadata.is_dir() => {
-                        fs::remove_dir_all(&path).map_err(|err| {
-                            deploy_io(format!(
-                                "failed to remove shipped release marker dir {}: {err}",
-                                path.display()
-                            ))
-                        })?;
-                    }
-                    Ok(_) => fs::remove_file(&path).map_err(|err| {
-                        deploy_io(format!(
-                            "failed to remove shipped release marker {}: {err}",
-                            path.display()
-                        ))
-                    })?,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => {
-                        return Err(deploy_io(format!(
-                            "failed to stat release marker {}: {error}",
-                            path.display()
-                        )));
-                    }
-                }
-            } else {
-                // A temp name (`.edger-release-*.tmp`) must be a file: a
-                // directory under the reserved name is an error and the
-                // install rolls back.
-                fs::remove_file(&path).map_err(|err| {
-                    deploy_io(format!(
-                        "failed to remove shipped release marker temp file {}: {err}",
-                        path.display()
-                    ))
-                })?;
-            }
-        }
-    }
-    if let Ok(directory) = fs::File::open(dir) {
-        let _ = directory.sync_all();
-    }
-    Ok(())
+    purge_marker(dir, RELEASE_FILE, is_release_marker_name)
+}
+
+/// The release command of the version in `dir` already succeeded. A link says
+/// nothing (EDG-41), as a marker that cannot be reached.
+fn has_release_marker(dir: &Path) -> bool {
+    version_dir::open_version_dir(dir).is_ok_and(|dir| {
+        matches!(
+            version_dir::entry_kind(&dir, RELEASE_FILE.as_ref()),
+            Ok(Some(_))
+        )
+    })
 }
 
 /// Marca `name@version` como "mutação em andamento" durante a TRANSAÇÃO
@@ -518,10 +458,15 @@ pub(crate) async fn begin_state_export(timeout: Duration) -> Result<StateExportG
 /// Avança a revisão CAS de um diretório de worker já instalado (upload de
 /// files): sem o bump, um force com a revisão antiga passaria por cima da
 /// edição sem conflito. Escrita temp+rename, como o resto da persistência.
-pub(crate) fn bump_worker_revision(dir: &Path) -> Result<String, CoreError> {
+pub(crate) fn bump_worker_revision(dir: &OwnedFd) -> Result<String, CoreError> {
     let revision = uuid::Uuid::new_v4().to_string();
-    let staged = worker_is_staged(dir)?;
-    publish_revision_marker(dir, &revision, staged)?;
+    let path = Path::new(REVISION_FILE);
+    let current = match read_marker_in(dir, REVISION_FILE) {
+        Ok(raw) => parse_revision_marker(&raw, path)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(marker_unreadable("revision", path, error)),
+    };
+    publish_revision_marker(dir, &revision, current.is_some_and(|marker| marker.staged))?;
     Ok(revision)
 }
 
@@ -738,11 +683,7 @@ pub fn install_worker_from_zip(
     // Grava a revisão nova DENTRO do pacote antes do swap: ela viaja junto na
     // troca atômica e passa a ser a verdade da versão instalada.
     let revision = uuid::Uuid::new_v4().to_string();
-    fs::write(
-        package_dir.join(REVISION_FILE),
-        revision_marker_contents(&revision, staged),
-    )
-    .map_err(|err| deploy_io(format!("failed to stamp package revision: {err}")))?;
+    publish_revision_marker(&open_marker_dir(&package_dir)?, &revision, staged)?;
 
     // Daqui até o swap/index é seção crítica por name@version: a comparação de
     // revisão só vale se nenhum outro install do mesmo alvo entrelaçar — e a
@@ -1898,7 +1839,7 @@ fn has_pending_release(worker: &WorkerRef) -> bool {
         .release_command
         .as_deref()
         .is_some_and(|command| !command.trim().is_empty())
-        && !worker.dir.join(RELEASE_FILE).exists()
+        && !has_release_marker(&worker.dir)
 }
 
 /// (EDG-109) While the release of a version is pending, its files are what the
@@ -2064,8 +2005,7 @@ async fn run_release(
     if command.trim().is_empty() {
         return Ok(false);
     }
-    let marker = dir.join(RELEASE_FILE);
-    if marker.exists() {
+    if has_release_marker(dir) {
         return Ok(false); // already released for this version
     }
     // Kept until the marker is written.
@@ -2155,7 +2095,7 @@ async fn run_release(
             ),
         ));
     }
-    fs::write(&marker, "released\n")
+    version_dir::publish_file(&open_marker_dir(dir)?, RELEASE_FILE, "released\n")
         .map_err(|err| deploy_io(format!("failed to write release marker: {err}")))?;
     Ok(true)
 }
@@ -3014,6 +2954,7 @@ mod main_file_tests {
 #[cfg(test)]
 mod extract_zip_tests {
     use super::*;
+    use std::io::Write;
 
     /// A zip with one entry per `(raw name, contents)`; directories are the
     /// names ending in `/`. `None` when the writer itself refuses the name.
@@ -3236,6 +3177,7 @@ mod extract_zip_tests {
 mod host_race_tests {
     use super::*;
     use edger_core::root_principal;
+    use std::io::Write;
 
     fn package(name: &str, claim: &str) -> Vec<u8> {
         let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));

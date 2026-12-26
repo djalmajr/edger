@@ -849,7 +849,10 @@ mod tests {
         }
         let serving = load_manifests_from_dirs(&[root.path().to_path_buf()]).unwrap();
         let before = revisions(&serving);
-        deploy::bump_worker_revision(&root.path().join("files")).unwrap();
+        deploy::bump_worker_revision(
+            &crate::version_dir::open_version_dir(&root.path().join("files")).unwrap(),
+        )
+        .unwrap();
         write_app(
             root.path(),
             "config",

@@ -20,6 +20,7 @@ use edger_core::{
     ApiKeyPrincipal, CoreError, CreateApiKeyRequest, SerializedRequest, WorkerManifest,
     WorkerOrigin, WorkerVisibility,
 };
+use rustix::fs::FileType;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::VecDeque;
@@ -50,6 +51,7 @@ use crate::pipeline::{OrchestratorState, ADMIN_CONTROL_AUTH_HEADER, ADMIN_WORKER
 use crate::routing_policy::parse_routing_policy;
 use crate::security::validate_admin_mutation_security;
 use crate::server::request_id_from_headers;
+use crate::version_dir::{self, entry_kind, open_subdir, segments, DirError, Point, READ_DIR};
 use crate::{
     auth::extract_api_key,
     console_auth::{
@@ -3287,7 +3289,9 @@ fn resolve_worker_dir(
     Ok((base, worker.clone()))
 }
 
-// Canonicalize base + sub_path and confirm the result stays within base.
+// Canonicalize base + sub_path and confirm the result stays within base. The
+// links end here (one that ends inside the version is accepted, EDG-106): the
+// reader opens the result, relative to base, without following any (EDG-41).
 fn resolve_within(base: &std::path::Path, sub_path: &str) -> Result<std::path::PathBuf, CoreError> {
     let requested = if sub_path.is_empty() {
         base.to_path_buf()
@@ -3302,7 +3306,16 @@ fn resolve_within(base: &std::path::Path, sub_path: &str) -> Result<std::path::P
             "path escapes the worker directory",
         ));
     }
+    version_dir::reached(Point::ReadResolved);
     Ok(target)
+}
+
+// A link met after `resolve_within` was swapped in since.
+fn read_error(err: DirError, code: &str, context: &str) -> CoreError {
+    match err {
+        DirError::Link => CoreError::new("FORBIDDEN", "path escapes the worker directory"),
+        DirError::Io(err) => CoreError::new(code, format!("{context}: {err}")),
+    }
 }
 
 // EDG-24: `release` runs outside the Deno sandbox as a subprocess with the
@@ -3560,7 +3573,7 @@ fn write_worker_files(
     applied?;
     // Arquivos mudaram: a revisão CAS avança, senão um autosave force com a
     // revisão antiga passaria por cima da edição sem conflito.
-    let revision = crate::deploy::bump_worker_revision(&base)?;
+    let revision = crate::deploy::bump_worker_revision(&open_upload_base(&base)?)?;
     let mut payload = list_worker_files(state, principal, name, version, sub_path)?;
     if let Some(object) = payload.as_object_mut() {
         object.insert("revision".into(), serde_json::Value::String(revision));
@@ -3586,38 +3599,15 @@ fn upload_io(message: String) -> CoreError {
 }
 
 // EDG-40: below the version dir (`base`), no operation of the upload goes
-// through a symbolic link, in an intermediate or in the final component. On
-// the version side every operation is relative to a directory descriptor
-// opened one component at a time from `base` with `O_NOFOLLOW`, and uses the
-// `*at` calls (`statat` without following, `mkdirat`, `openat`, `linkat`,
-// `renameat`, `unlinkat`): a link swapped in after a check is never followed
-// either, the open of that component fails with `ELOOP`. The staging and
-// backup dirs (private and new) stay path-based. The code is Unix only, as
-// the rest of the workspace (the process runtime needs Unix sockets).
-enum UploadFsError {
-    // A symbolic link: refused, never followed.
-    Link,
-    Io(std::io::Error),
-}
-
-impl From<std::io::Error> for UploadFsError {
-    fn from(err: std::io::Error) -> Self {
-        UploadFsError::Io(err)
-    }
-}
-
-impl From<rustix::io::Errno> for UploadFsError {
-    fn from(errno: rustix::io::Errno) -> Self {
-        UploadFsError::Io(errno.into())
-    }
-}
-
-impl UploadFsError {
+// through a symbolic link, in an intermediate or in the final component: on
+// the version side everything goes through the descriptors of `version_dir`.
+// The staging and backup dirs (private and new) stay path-based.
+impl DirError {
     // A link met by a segment of `?path=` (403) or by a zip entry (400).
     fn path_error(self) -> CoreError {
         match self {
-            UploadFsError::Link => CoreError::new("FORBIDDEN", "path crosses a symbolic link"),
-            UploadFsError::Io(err) => {
+            DirError::Link => CoreError::new("FORBIDDEN", "path crosses a symbolic link"),
+            DirError::Io(err) => {
                 CoreError::new("BAD_REQUEST", format!("cannot create path: {err}"))
             }
         }
@@ -3625,92 +3615,20 @@ impl UploadFsError {
 
     fn entry_error(self, entry: &std::path::Path, context: &str) -> CoreError {
         match self {
-            UploadFsError::Link => CoreError::new(
+            DirError::Link => CoreError::new(
                 "DEPLOY_PATH_DENIED",
                 format!("zip entry crosses a symbolic link: {}", entry.display()),
             ),
-            UploadFsError::Io(err) => upload_io(format!("{context}: {err}")),
-        }
-    }
-
-    // For the rollback log, which records only the error kind.
-    fn into_io(self) -> std::io::Error {
-        match self {
-            UploadFsError::Link => rustix::io::Errno::LOOP.into(),
-            UploadFsError::Io(err) => err,
+            DirError::Io(err) => upload_io(format!("{context}: {err}")),
         }
     }
 }
 
-const UPLOAD_DIR_FLAGS: rustix::fs::OFlags = rustix::fs::OFlags::RDONLY
-    .union(rustix::fs::OFlags::DIRECTORY)
-    .union(rustix::fs::OFlags::NOFOLLOW)
-    .union(rustix::fs::OFlags::CLOEXEC);
-
-// The version dir itself, canonical (`resolve_worker_dir`); `O_NOFOLLOW`
-// refuses it if it was swapped for a link since.
+// The version dir itself, canonical (`resolve_worker_dir`): refused if it was
+// swapped for a link since.
 fn open_upload_base(base: &std::path::Path) -> Result<std::os::fd::OwnedFd, CoreError> {
-    rustix::fs::openat(
-        rustix::fs::CWD,
-        base,
-        UPLOAD_DIR_FLAGS,
-        rustix::fs::Mode::empty(),
-    )
-    .map_err(|err| {
-        CoreError::new(
-            "NOT_FOUND",
-            format!(
-                "worker directory unavailable: {}",
-                std::io::Error::from(err)
-            ),
-        )
-    })
-}
-
-// The type of `name` in `dir`, links not followed: `None` when absent, a
-// link is `UploadFsError::Link`.
-fn upload_entry_kind(
-    dir: &std::os::fd::OwnedFd,
-    name: &std::ffi::OsStr,
-) -> Result<Option<rustix::fs::FileType>, UploadFsError> {
-    match rustix::fs::statat(dir, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(stat) => match rustix::fs::FileType::from_raw_mode(stat.st_mode) {
-            rustix::fs::FileType::Symlink => Err(UploadFsError::Link),
-            kind => Ok(Some(kind)),
-        },
-        Err(rustix::io::Errno::NOENT) => Ok(None),
-        Err(errno) => Err(errno.into()),
-    }
-}
-
-// Opens the directory `name` of `dir` without following a link: a link
-// there (`ELOOP`, or `ENOTDIR` where a platform answers that) is
-// `UploadFsError::Link`.
-fn open_upload_subdir(
-    dir: &std::os::fd::OwnedFd,
-    name: &std::ffi::OsStr,
-) -> Result<std::os::fd::OwnedFd, UploadFsError> {
-    match rustix::fs::openat(dir, name, UPLOAD_DIR_FLAGS, rustix::fs::Mode::empty()) {
-        Ok(fd) => Ok(fd),
-        Err(rustix::io::Errno::LOOP) => Err(UploadFsError::Link),
-        Err(rustix::io::Errno::NOTDIR) => match upload_entry_kind(dir, name) {
-            Err(UploadFsError::Link) => Err(UploadFsError::Link),
-            _ => Err(rustix::io::Errno::NOTDIR.into()),
-        },
-        Err(errno) => Err(errno.into()),
-    }
-}
-
-// The normal segments of a relative path (`.` dropped; `..` never reaches
-// here: refused for `?path=`, normalized away by `enclosed_name` for entries).
-fn upload_segments(relative: &std::path::Path) -> Vec<&std::ffi::OsStr> {
-    relative
-        .components()
-        .filter_map(|component| match component {
-            std::path::Component::Normal(segment) => Some(segment),
-            _ => None,
-        })
-        .collect()
+    version_dir::open_canonical_dir(base)
+        .map_err(|err| CoreError::new("NOT_FOUND", format!("worker directory unavailable: {err}")))
 }
 
 // Splits the `?path=` of an upload into its existing part — opened segment by
@@ -3729,15 +3647,15 @@ fn split_upload_path(
     let mut dir = open_upload_base(base)?;
     let mut existing = std::path::PathBuf::new();
     let mut missing = std::path::PathBuf::new();
-    let segments = upload_segments(std::path::Path::new(rel));
+    let segments = segments(std::path::Path::new(rel));
     for (position, segment) in segments.iter().enumerate() {
         if !missing.as_os_str().is_empty() {
             missing.push(segment);
             continue;
         }
-        match upload_entry_kind(&dir, segment).map_err(UploadFsError::path_error)? {
+        match entry_kind(&dir, segment).map_err(DirError::path_error)? {
             Some(rustix::fs::FileType::Directory) => {
-                dir = open_upload_subdir(&dir, segment).map_err(UploadFsError::path_error)?;
+                dir = open_subdir(&dir, segment, READ_DIR).map_err(DirError::path_error)?;
                 existing.push(segment);
                 continue;
             }
@@ -3765,20 +3683,20 @@ thread_local! {
 // non-directory found at `name` in `dir`, selected with calls that change
 // nothing on disk. Below a file it is `Not a directory`; on the last segment
 // of the walk it is `File exists`. EDG-40: a link there is
-// `UploadFsError::Link`. `None` when the obstacle is gone or became a
+// `DirError::Link`. `None` when the obstacle is gone or became a
 // directory (a race): the caller then creates the level through the record.
 fn upload_obstacle_error(
     dir: &std::os::fd::OwnedFd,
     name: &std::ffi::OsStr,
     is_last: bool,
-) -> Option<UploadFsError> {
+) -> Option<DirError> {
     #[cfg(test)]
     if let Some(hook) = UPLOAD_BEFORE_OBSTACLE_ERROR.with(|hook| hook.borrow_mut().take()) {
         hook();
     }
-    match upload_entry_kind(dir, name) {
-        Err(UploadFsError::Link) => Some(UploadFsError::Link),
-        Err(UploadFsError::Io(_)) | Ok(None) | Ok(Some(rustix::fs::FileType::Directory)) => None,
+    match entry_kind(dir, name) {
+        Err(DirError::Link) => Some(DirError::Link),
+        Err(DirError::Io(_)) | Ok(None) | Ok(Some(rustix::fs::FileType::Directory)) => None,
         Ok(Some(_)) if is_last => Some(rustix::io::Errno::EXIST.into()),
         Ok(Some(_)) => Some(rustix::io::Errno::NOTDIR.into()),
     }
@@ -3798,14 +3716,14 @@ fn upload_obstacle_error(
 fn probe_upload_target(
     dir: &std::os::fd::OwnedFd,
     name: &std::ffi::OsStr,
-) -> Result<std::fs::Metadata, UploadFsError> {
+) -> Result<std::fs::Metadata, DirError> {
     let flags = rustix::fs::OFlags::WRONLY
         | rustix::fs::OFlags::NOFOLLOW
         | rustix::fs::OFlags::NONBLOCK
         | rustix::fs::OFlags::CLOEXEC;
     let fd = match rustix::fs::openat(dir, name, flags, rustix::fs::Mode::empty()) {
         Ok(fd) => fd,
-        Err(rustix::io::Errno::LOOP) => return Err(UploadFsError::Link),
+        Err(rustix::io::Errno::LOOP) => return Err(DirError::Link),
         Err(errno) => return Err(errno.into()),
     };
     let metadata = std::fs::File::from(fd).metadata()?;
@@ -3849,21 +3767,8 @@ fn backup_copy(
     name: &std::ffi::OsStr,
     backup: &std::path::Path,
     mode: u32,
-) -> Result<(), UploadFsError> {
-    let flags = rustix::fs::OFlags::RDONLY
-        | rustix::fs::OFlags::NOFOLLOW
-        | rustix::fs::OFlags::NONBLOCK
-        | rustix::fs::OFlags::CLOEXEC;
-    let fd = match rustix::fs::openat(dir, name, flags, rustix::fs::Mode::empty()) {
-        Ok(fd) => fd,
-        Err(rustix::io::Errno::LOOP) => return Err(UploadFsError::Link),
-        Err(errno) => return Err(errno.into()),
-    };
-    let stat = rustix::fs::fstat(&fd)?;
-    if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::RegularFile {
-        return Err(std::io::Error::other("not a regular file").into());
-    }
-    let mut source = std::fs::File::from(fd);
+) -> Result<(), DirError> {
+    let mut source = version_dir::open_file(dir, name)?;
     let mut copy = std::fs::File::create(backup)?;
     std::io::copy(&mut source, &mut copy)?;
     use std::os::unix::fs::PermissionsExt;
@@ -3968,7 +3873,7 @@ fn upload_before_publish_point() {
     }
 }
 
-fn upload_fault_point(steps: usize) -> Result<(), UploadFsError> {
+fn upload_fault_point(steps: usize) -> Result<(), DirError> {
     #[cfg(test)]
     if UPLOAD_FAULT_AFTER.with(|fault| fault.get()) == Some(steps) {
         return Err(std::io::Error::other("injected upload fault").into());
@@ -4023,7 +3928,7 @@ fn apply_staged_steps(
     steps: &mut Vec<UploadStep>,
 ) -> Result<(), CoreError> {
     let dest = ensure_upload_dirs(existing, std::path::Path::new(""), missing, steps)
-        .map_err(UploadFsError::path_error)?;
+        .map_err(DirError::path_error)?;
     let firsts = staged_file_firsts(staging, entries)
         .map_err(|err| upload_io(format!("failed to write file: {err}")))?;
     for (entry, first) in entries.iter().zip(firsts) {
@@ -4086,22 +3991,22 @@ fn staged_file_firsts(
 // created one (`prefix` + its path, relative to the existing part of
 // `?path=`) before the next step; returns the descriptor of the last one. A
 // non-directory in the way is the old `create_dir_all` error, a link is
-// `UploadFsError::Link`.
+// `DirError::Link`.
 fn ensure_upload_dirs(
     root: &std::os::fd::OwnedFd,
     prefix: &std::path::Path,
     relative: &std::path::Path,
     steps: &mut Vec<UploadStep>,
-) -> Result<std::os::fd::OwnedFd, UploadFsError> {
+) -> Result<std::os::fd::OwnedFd, DirError> {
     let mut dir = root.try_clone()?;
     let mut current = prefix.to_path_buf();
-    let segments = upload_segments(relative);
+    let segments = segments(relative);
     for (position, segment) in segments.iter().enumerate() {
         current.push(segment);
-        match upload_entry_kind(&dir, segment)? {
+        match entry_kind(&dir, segment)? {
             Some(rustix::fs::FileType::Directory) => {
                 upload_after_dir_check_point();
-                dir = open_upload_subdir(&dir, segment)?;
+                dir = open_subdir(&dir, segment, READ_DIR)?;
                 continue;
             }
             None => {}
@@ -4115,7 +4020,7 @@ fn ensure_upload_dirs(
         upload_fault_point(steps.len())?;
         rustix::fs::mkdirat(&dir, *segment, rustix::fs::Mode::from_raw_mode(0o777))?;
         steps.push(UploadStep::CreatedDir(current.clone()));
-        dir = open_upload_subdir(&dir, segment)?;
+        dir = open_subdir(&dir, segment, READ_DIR)?;
     }
     Ok(dir)
 }
@@ -4129,7 +4034,7 @@ fn apply_upload_file(
     at: std::path::PathBuf,
     backup_dir: &std::path::Path,
     steps: &mut Vec<UploadStep>,
-) -> Result<(), UploadFsError> {
+) -> Result<(), DirError> {
     upload_fault_point(steps.len())?;
     let backup_path = backup_dir.join(steps.len().to_string());
     let stat = match rustix::fs::statat(dir, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
@@ -4144,7 +4049,7 @@ fn apply_upload_file(
     };
     match rustix::fs::FileType::from_raw_mode(stat.st_mode) {
         // EDG-40: a final link is refused before any effect.
-        rustix::fs::FileType::Symlink => return Err(UploadFsError::Link),
+        rustix::fs::FileType::Symlink => return Err(DirError::Link),
         // Opening a directory for writing always fails (`Is a directory`);
         // the fallback only covers a platform that would let it through.
         rustix::fs::FileType::Directory => {
@@ -4201,11 +4106,9 @@ fn with_upload_parent(
     root: &std::os::fd::OwnedFd,
     path: &std::path::Path,
     op: impl FnOnce(&std::os::fd::OwnedFd, &std::ffi::OsStr) -> rustix::io::Result<()>,
-) -> Result<(), UploadFsError> {
-    let mut dir = root.try_clone()?;
-    for segment in upload_segments(path.parent().unwrap_or(std::path::Path::new(""))) {
-        dir = open_upload_subdir(&dir, segment)?;
-    }
+) -> Result<(), DirError> {
+    let parent = path.parent().unwrap_or(std::path::Path::new(""));
+    let dir = version_dir::open_beneath(root, parent, READ_DIR)?;
     let name = path
         .file_name()
         .ok_or_else(|| std::io::Error::other("empty upload path"))?;
@@ -4265,7 +4168,8 @@ struct DeleteWorkerFilesBody {
 }
 
 /// The path a delete of `rel` acts on: the canonical parent plus the last
-/// segment, which is never resolved.
+/// segment, which is never resolved. It only judges the path (EDG-107 needs the
+/// file behind a linked parent); the removal opens the path again.
 fn resolve_delete_target(
     base: &std::path::Path,
     rel: &str,
@@ -4315,23 +4219,30 @@ fn resolve_delete_target(
     Ok(parent.join(name))
 }
 
-fn delete_within(base: &std::path::Path, rel: &str) -> Result<(), CoreError> {
+/// EDG-41: removes `rel` through the descriptor of its parent, opened from
+/// `root` (the version dir, `base`) without following a link in any segment. A
+/// link in the last one is removed as a link.
+fn delete_within(
+    root: &std::os::fd::OwnedFd,
+    base: &std::path::Path,
+    rel: &str,
+) -> Result<(), CoreError> {
     let target = resolve_delete_target(base, rel)?;
-    let metadata = match std::fs::symlink_metadata(&target) {
-        Ok(metadata) => metadata,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Err(CoreError::new(
-                "NOT_FOUND",
-                format!("path not found: {err}"),
-            ));
+    version_dir::reached(Point::DeleteChecked);
+    let (parent, name) = rel.rsplit_once('/').unwrap_or(("", rel));
+    let name = std::ffi::OsStr::new(name);
+    let unreadable = |err: DirError| match err {
+        DirError::Link => CoreError::new("FORBIDDEN", "path crosses a symbolic link"),
+        DirError::Io(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            CoreError::new("NOT_FOUND", format!("path not found: {err}"))
         }
-        Err(err) => {
-            return Err(CoreError::new(
-                "DEPLOY_INTERNAL",
-                format!("cannot read path: {err}"),
-            ));
-        }
+        DirError::Io(err) => CoreError::new("DEPLOY_INTERNAL", format!("cannot read path: {err}")),
     };
+    let dir =
+        version_dir::open_beneath(root, std::path::Path::new(parent), version_dir::SEARCH_DIR)
+            .map_err(unreadable)?;
+    rustix::fs::statat(&dir, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
+        .map_err(|errno| unreadable(errno.into()))?;
     if target.file_name() == Some(std::ffi::OsStr::new(crate::deploy::REVISION_FILE)) {
         return Err(CoreError::new("FORBIDDEN", "reserved file"));
     }
@@ -4341,22 +4252,9 @@ fn delete_within(base: &std::path::Path, rel: &str) -> Result<(), CoreError> {
             "use the version delete to remove the whole version",
         ));
     }
-    if metadata.file_type().is_symlink() {
-        // Symlink some como ele mesmo — remove_file não segue o link: nem o
-        // marcador, nem a raiz, nem uma pasta fora da versão são tocados.
-        std::fs::remove_file(&target).map_err(|err| {
-            CoreError::new("DEPLOY_INTERNAL", format!("cannot remove symlink: {err}"))
-        })?;
-    } else if metadata.is_dir() {
-        std::fs::remove_dir_all(&target).map_err(|err| {
-            CoreError::new("DEPLOY_INTERNAL", format!("cannot remove directory: {err}"))
-        })?;
-    } else {
-        std::fs::remove_file(&target).map_err(|err| {
-            CoreError::new("DEPLOY_INTERNAL", format!("cannot remove file: {err}"))
-        })?;
-    }
-    Ok(())
+    version_dir::reached(Point::DeleteOpened);
+    version_dir::remove_entry(&dir, name)
+        .map_err(|err| CoreError::new("DEPLOY_INTERNAL", format!("cannot remove path: {err}")))
 }
 
 fn delete_worker_file_paths(
@@ -4389,6 +4287,7 @@ fn delete_worker_file_paths(
     let _slot =
         crate::deploy::claim_worker_mutation_slot(mutation_root, &worker.name, &worker.version)?;
     refuse_change_before_release(&state.index, principal, &worker.name, &worker.version)?;
+    let root = open_upload_base(&base)?;
     let mut deleted = Vec::new();
     let mut errors = Vec::new();
     // EDG-107: decided before the first removal and by the state the whole
@@ -4434,7 +4333,7 @@ fn delete_worker_file_paths(
     for (path, refused) in requested.paths.iter().zip(refused) {
         let removal = match &claims_error {
             Some(error) if refused => Err(error.clone()),
-            _ => delete_within(&base, path.trim_matches('/')),
+            _ => delete_within(&root, &base, path.trim_matches('/')),
         };
         match removal {
             Ok(()) => deleted.push(path.clone()),
@@ -4450,7 +4349,7 @@ fn delete_worker_file_paths(
     }
     let deleted_any = !deleted.is_empty();
     let revision = if deleted_any {
-        crate::deploy::bump_worker_revision(&base)?
+        crate::deploy::bump_worker_revision(&root)?
     } else {
         crate::deploy::worker_revision(&base).unwrap_or_default()
     };
@@ -4540,19 +4439,24 @@ fn list_worker_files(
     let rel = sub_path.unwrap_or("").trim_matches('/');
     let target = resolve_within(&base, rel)?;
 
-    let read = std::fs::read_dir(&target)
+    let relative = target.strip_prefix(&base).unwrap_or(&target);
+    let dir = version_dir::open_beneath(&open_upload_base(&base)?, relative, READ_DIR)
+        .map_err(|err| read_error(err, "BAD_REQUEST", "not a directory"))?;
+    let names = version_dir::names(&dir)
         .map_err(|err| CoreError::new("BAD_REQUEST", format!("not a directory: {err}")))?;
     let mut entries = Vec::new();
-    for entry in read.flatten() {
-        if is_edger_bundle_artifact(entry.file_name().as_ref()) {
+    for entry in names {
+        if is_edger_bundle_artifact(&entry) {
             continue;
         }
-        let meta = entry.metadata().ok();
-        let is_dir = meta.as_ref().is_some_and(|meta| meta.is_dir());
-        let size = meta.as_ref().map(|meta| meta.len()).unwrap_or(0);
+        let stat = rustix::fs::statat(&dir, &entry, rustix::fs::AtFlags::SYMLINK_NOFOLLOW).ok();
+        let is_dir = stat
+            .as_ref()
+            .is_some_and(|stat| FileType::from_raw_mode(stat.st_mode) == FileType::Directory);
+        let size = stat.map(|stat| stat.st_size as u64).unwrap_or(0);
         entries.push(json!({
             "kind": if is_dir { "dir" } else { "file" },
-            "name": entry.file_name().to_string_lossy(),
+            "name": entry.to_string_lossy(),
             "size": size,
         }));
     }
@@ -4585,25 +4489,38 @@ fn build_worker_file_download(
     let (base, worker) = resolve_worker_dir(state, principal, name, version)?;
     let rel = sub_path.unwrap_or("").trim_matches('/');
     let target = resolve_within(&base, rel)?;
-    let metadata = std::fs::symlink_metadata(&target)
-        .map_err(|err| CoreError::new("NOT_FOUND", format!("path not found: {err}")))?;
-    if metadata.file_type().is_symlink() {
+    let root = open_upload_base(&base)?;
+    let relative = target.strip_prefix(&base).unwrap_or(&target);
+    // The parent and the name in it; the version dir itself is its own `.`.
+    let parent = relative.parent().unwrap_or(std::path::Path::new(""));
+    let name = relative.file_name().unwrap_or(std::ffi::OsStr::new("."));
+    let dir = version_dir::open_beneath(&root, parent, version_dir::SEARCH_DIR)
+        .map_err(|err| read_error(err, "NOT_FOUND", "path not found"))?;
+    let stat = rustix::fs::statat(&dir, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
+        .map_err(|err| read_error(err.into(), "NOT_FOUND", "path not found"))?;
+    let kind = FileType::from_raw_mode(stat.st_mode);
+    if kind == FileType::Symlink {
         return Err(CoreError::new(
             "FORBIDDEN",
             "symlink downloads are not allowed",
         ));
     }
+    version_dir::reached(Point::ReadSeen);
 
     let fallback = format!("{}-{}", worker.name, worker.version);
     let target_name = target
         .file_name()
         .and_then(|value| value.to_str())
         .unwrap_or(&fallback);
-    if metadata.is_file() {
-        if metadata.len() > MAX_DEPLOY_PACKAGE_BYTES as u64 {
+    if kind == FileType::RegularFile {
+        if stat.st_size as u64 > MAX_DEPLOY_PACKAGE_BYTES as u64 {
             return Err(download_too_large());
         }
-        let bytes = std::fs::read(&target)
+        let file = version_dir::open_file(&dir, name)
+            .map_err(|err| read_error(err, "BAD_REQUEST", "cannot read file"))?;
+        let mut bytes = Vec::new();
+        file.take(MAX_DEPLOY_PACKAGE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
             .map_err(|err| CoreError::new("BAD_REQUEST", format!("cannot read file: {err}")))?;
         if bytes.len() > MAX_DEPLOY_PACKAGE_BYTES {
             return Err(download_too_large());
@@ -4614,20 +4531,22 @@ fn build_worker_file_download(
             filename: sanitize_download_filename(target_name),
         });
     }
-    if !metadata.is_dir() {
+    if kind != FileType::Directory {
         return Err(CoreError::new(
             "BAD_REQUEST",
             "path is not a file or directory",
         ));
     }
 
+    let directory = version_dir::open_subdir(&dir, name, READ_DIR)
+        .map_err(|err| read_error(err, "BAD_REQUEST", "cannot read directory"))?;
     let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     let mut total_bytes = 0_u64;
     let mut total_entries = 0_usize;
     append_directory_to_zip(
         &mut writer,
-        &target,
-        &target,
+        "",
+        &directory,
         &mut total_bytes,
         &mut total_entries,
     )?;
@@ -4647,16 +4566,14 @@ fn build_worker_file_download(
 
 fn append_directory_to_zip<W: Write + Seek>(
     writer: &mut zip::ZipWriter<W>,
-    root: &std::path::Path,
-    directory: &std::path::Path,
+    prefix: &str,
+    directory: &std::os::fd::OwnedFd,
     total_bytes: &mut u64,
     total_entries: &mut usize,
 ) -> Result<(), CoreError> {
-    let mut entries = std::fs::read_dir(directory)
-        .map_err(|err| CoreError::new("BAD_REQUEST", format!("cannot read directory: {err}")))?
-        .collect::<Result<Vec<_>, _>>()
+    let mut entries = version_dir::names(directory)
         .map_err(|err| CoreError::new("BAD_REQUEST", format!("cannot read directory: {err}")))?;
-    entries.sort_by_key(|entry| entry.file_name());
+    entries.sort();
 
     for entry in entries {
         *total_entries = total_entries
@@ -4665,25 +4582,18 @@ fn append_directory_to_zip<W: Write + Seek>(
         if *total_entries > MAX_DOWNLOAD_ENTRIES {
             return Err(download_too_large());
         }
-        let file_type = entry
-            .file_type()
+        let stat = rustix::fs::statat(directory, &entry, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
             .map_err(|err| CoreError::new("BAD_REQUEST", format!("cannot inspect entry: {err}")))?;
-        if file_type.is_symlink() {
+        let file_type = FileType::from_raw_mode(stat.st_mode);
+        if file_type == FileType::Symlink {
             continue;
         }
-        if is_edger_bundle_artifact(entry.file_name().as_ref()) {
+        if is_edger_bundle_artifact(&entry) {
             continue;
         }
-        let path = entry.path();
-        let relative = path
-            .strip_prefix(root)
-            .map_err(|_| CoreError::new("FORBIDDEN", "path escapes the download directory"))?;
-        let zip_name = relative
-            .components()
-            .map(|component| component.as_os_str().to_string_lossy())
-            .collect::<Vec<_>>()
-            .join("/");
-        if file_type.is_dir() {
+        version_dir::reached(Point::ReadSeen);
+        let zip_name = format!("{prefix}{}", entry.to_string_lossy());
+        if file_type == FileType::Directory {
             writer
                 .add_directory(
                     format!("{zip_name}/"),
@@ -4692,16 +4602,16 @@ fn append_directory_to_zip<W: Write + Seek>(
                 .map_err(|err| {
                     CoreError::new("BAD_REQUEST", format!("cannot archive directory: {err}"))
                 })?;
-            append_directory_to_zip(writer, root, &path, total_bytes, total_entries)?;
+            let inner = version_dir::open_subdir(directory, &entry, READ_DIR)
+                .map_err(|err| read_error(err, "BAD_REQUEST", "cannot read directory"))?;
+            let prefix = format!("{zip_name}/");
+            append_directory_to_zip(writer, &prefix, &inner, total_bytes, total_entries)?;
             continue;
         }
-        if !file_type.is_file() {
+        if file_type != FileType::RegularFile {
             continue;
         }
-        let length = entry
-            .metadata()
-            .map_err(|err| CoreError::new("BAD_REQUEST", format!("cannot inspect file: {err}")))?
-            .len();
+        let length = stat.st_size as u64;
         *total_bytes = total_bytes
             .checked_add(length)
             .ok_or_else(download_too_large)?;
@@ -4711,8 +4621,8 @@ fn append_directory_to_zip<W: Write + Seek>(
         writer
             .start_file(zip_name, zip::write::SimpleFileOptions::default())
             .map_err(|err| CoreError::new("BAD_REQUEST", format!("cannot archive file: {err}")))?;
-        let file = std::fs::File::open(&path)
-            .map_err(|err| CoreError::new("BAD_REQUEST", format!("cannot read file: {err}")))?;
+        let file = version_dir::open_file(directory, &entry)
+            .map_err(|err| read_error(err, "BAD_REQUEST", "cannot read file"))?;
         std::io::copy(&mut file.take(length), writer)
             .map_err(|err| CoreError::new("BAD_REQUEST", format!("cannot archive file: {err}")))?;
     }
