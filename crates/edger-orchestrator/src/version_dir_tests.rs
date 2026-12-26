@@ -180,6 +180,87 @@ async fn a_recursive_delete_does_not_enter_a_link() {
     assert!(lab.version.join("dir.moved/a.txt").exists());
 }
 
+/// Runs `hook` when a recursive delete meets its `count`-th directory.
+fn at_directory(count: usize, hook: impl FnOnce() + 'static) {
+    if count == 1 {
+        at(Point::TreeDirSeen, hook);
+    } else {
+        at(Point::TreeDirSeen, move || at_directory(count - 1, hook));
+    }
+}
+
+// [E1] [concurrency] The same below the first level, on the way down.
+#[tokio::test]
+async fn a_recursive_delete_does_not_enter_a_link_at_any_level() {
+    let _plane = crate::deploy::TEST_MUTATION_PLANE_LOCK.lock().await;
+    let lab = Lab::new();
+    let inner = lab.version.join("dir/inner");
+    let (aside, target) = (lab.version.join("aside"), lab.outside.join("dir/inner"));
+    at_directory(2, move || {
+        fs::rename(&inner, aside).unwrap();
+        symlink(target, inner).unwrap();
+    });
+    let body = lab.delete("dir").await;
+    assert!(!still_waiting());
+    assert_eq!(body["deleted"], json!(["dir"]), "{body}");
+    lab.assert_outside_untouched();
+    assert!(lab.version.join("aside/b.txt").exists());
+}
+
+// [E1] [concurrency] And on the way up: the directory it is in was taken to
+// another place, where `..` is not the directory it came from.
+#[tokio::test]
+async fn a_recursive_delete_does_not_go_up_to_another_directory() {
+    let _plane = crate::deploy::TEST_MUTATION_PLANE_LOCK.lock().await;
+    let lab = Lab::new();
+    fs::create_dir(lab.version.join("dir/inner/last")).unwrap();
+    fs::write(lab.version.join("dir/inner/last/c.txt"), "").unwrap();
+    fs::remove_file(lab.version.join("dir/a.txt")).unwrap();
+    let (inner, elsewhere) = (
+        lab.version.join("dir/inner"),
+        lab.version.with_file_name("elsewhere"),
+    );
+    fs::create_dir(&elsewhere).unwrap();
+    let moved = elsewhere.join("inner");
+    let to = moved.clone();
+    at_directory(3, move || fs::rename(inner, to).unwrap());
+    let body = lab.delete("dir").await;
+    assert!(!still_waiting());
+    assert_eq!(body["errors"][0]["code"], "DEPLOY_INTERNAL", "{body}");
+    assert!(moved.exists(), "nothing goes from the other directory");
+}
+
+// [E4] Another process removed a directory during the delete.
+#[tokio::test]
+async fn a_recursive_delete_goes_on_when_an_entry_is_already_gone() {
+    let _plane = crate::deploy::TEST_MUTATION_PLANE_LOCK.lock().await;
+    let lab = Lab::new();
+    let inner = lab.version.join("dir/inner");
+    at_directory(2, move || fs::remove_dir_all(inner).unwrap());
+    let body = lab.delete("dir").await;
+    assert!(!still_waiting());
+    assert_eq!(body["deleted"], json!(["dir"]), "{body}");
+    assert!(!lab.version.join("dir").exists());
+}
+
+// [lifetime] The descriptors of a delete do not grow with the depth.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_recursive_delete_keeps_few_descriptors() {
+    use crate::version_dir::testing::open_below;
+    let _plane = crate::deploy::TEST_MUTATION_PLANE_LOCK.lock().await;
+    let lab = Lab::new();
+    fs::create_dir_all(lab.version.join("deep").join("d/".repeat(60))).unwrap();
+    let root = lab.version.clone();
+    at_directory(50, move || {
+        let open = open_below(&root).len();
+        assert!((1..=5).contains(&open), "{open} descriptors");
+    });
+    let body = lab.delete("deep").await;
+    assert!(!still_waiting());
+    assert_eq!(body["deleted"], json!(["deep"]), "{body}");
+}
+
 // [E3] [concurrency]
 #[tokio::test]
 async fn a_read_whose_directory_becomes_a_link_after_the_check_is_refused() {
@@ -336,6 +417,20 @@ fn a_crash_before_the_rename_keeps_the_old_marker() {
     crate::deploy::write_enabled_marker(&lab.version, true).unwrap();
     let read = crate::deploy::read_enabled_override(&lab.version).unwrap();
     assert_eq!(read, Some(true));
+}
+
+// [E4] A rename that fails leaves no temporary file behind.
+#[test]
+fn a_marker_that_cannot_be_published_leaves_no_temporary_file() {
+    let lab = Lab::new();
+    fs::create_dir(lab.version.join(".edger-enabled")).unwrap();
+    crate::deploy::write_enabled_marker(&lab.version, true).unwrap_err();
+    let left = fs::read_dir(&lab.version)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.ends_with(".tmp"))
+        .count();
+    assert_eq!(left, 0);
 }
 
 // [E2] [persist] All three markers: the file reaches the disk before its name

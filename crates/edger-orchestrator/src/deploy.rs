@@ -811,7 +811,7 @@ pub fn install_worker_from_zip(
         // `enabled: false` e um marcador `enabled=true` sobrevivente
         // reativaria a versão no boot).
         if let Err(error) = purge_enabled_marker(&target) {
-            let _ = fs::remove_dir_all(&target);
+            let _ = version_dir::remove_tree(&target);
             let _ = fs::rename(&backup, &target);
             return Err(error);
         }
@@ -819,7 +819,7 @@ pub fn install_worker_from_zip(
         // `.edger-release` que viaja no pacote (mesmo desembrulhado na raiz
         // efetiva) não pode suprimir a execução do release da versão nova.
         if let Err(error) = purge_release_marker(&target) {
-            let _ = fs::remove_dir_all(&target);
+            let _ = version_dir::remove_tree(&target);
             let _ = fs::rename(&backup, &target);
             return Err(error);
         }
@@ -828,7 +828,7 @@ pub fn install_worker_from_zip(
             match index.replace_installed(target.clone(), manifest.clone(), info.origin) {
                 Ok(entry) => entry,
                 Err(error) => {
-                    let _ = fs::remove_dir_all(&target);
+                    let _ = version_dir::remove_tree(&target);
                     let _ = fs::rename(&backup, &target);
                     return Err(error);
                 }
@@ -848,13 +848,13 @@ pub fn install_worker_from_zip(
         // pacote não pode ativar a versão antes do release e do health
         // check (nem sobreviver ao boot no ramo cPanel mais antigo).
         if let Err(error) = purge_enabled_marker(&target) {
-            let _ = fs::remove_dir_all(&target);
+            let _ = version_dir::remove_tree(&target);
             return Err(error);
         }
         // EDG-24 (F3): mesmo motivo para o marcador de release — a resposta
         // `release: completed` tem que corresponder a uma execução real.
         if let Err(error) = purge_release_marker(&target) {
-            let _ = fs::remove_dir_all(&target);
+            let _ = version_dir::remove_tree(&target);
             return Err(error);
         }
         manifest.enabled = Some(false);
@@ -865,7 +865,7 @@ pub fn install_worker_from_zip(
         let mut mutable_index = index.clone();
         if let Err(error) = mutable_index.insert_installed(target.clone(), manifest.clone(), origin)
         {
-            let _ = fs::remove_dir_all(&target);
+            let _ = version_dir::remove_tree(&target);
             return Err(error);
         }
         target
@@ -909,7 +909,7 @@ pub fn commit_install(
             &installed.version,
             Path::new(&installed.source),
         );
-        fs::remove_dir_all(&replacement.path).map_err(|error| {
+        version_dir::remove_tree(&replacement.path).map_err(|error| {
             deploy_io(format!(
                 "failed to remove replacement backup {}: {error}",
                 replacement.path.display()
@@ -926,7 +926,7 @@ pub fn rollback_install(
     let target = PathBuf::from(&transaction.installed.source);
     let Some(replacement) = &transaction.replacement else {
         index.remove_worker(&transaction.installed.name, &transaction.installed.version)?;
-        fs::remove_dir_all(&target).map_err(|error| {
+        version_dir::remove_tree(&target).map_err(|error| {
             CoreError::new(
                 "DEPLOY_ROLLBACK_FAILED",
                 format!(
@@ -959,7 +959,7 @@ pub fn rollback_install(
         let _ = fs::rename(&rejected, &target);
         return Err(error);
     }
-    fs::remove_dir_all(&rejected).map_err(|error| {
+    version_dir::remove_tree(&rejected).map_err(|error| {
         deploy_io(format!(
             "failed to remove rejected replacement {}: {error}",
             rejected.display()
@@ -1080,7 +1080,7 @@ pub(crate) fn delete_worker_and(
     removed();
 
     for candidate in &prepared {
-        fs::remove_dir_all(&candidate.tombstone).map_err(|error| {
+        version_dir::remove_tree(&candidate.tombstone).map_err(|error| {
             deploy_io(format!(
                 "failed to remove deleted worker files {}: {error}",
                 candidate.tombstone.display()
@@ -2115,7 +2115,86 @@ pub(crate) fn extract_zip(
     destination: &Path,
     ignore_root_markers: bool,
 ) -> Result<(), CoreError> {
-    extract_zip_entries(bytes, destination, ignore_root_markers).map(|_| ())
+    extract_zip_entries(bytes, destination, ignore_root_markers, Below::Package).map(|_| ())
+}
+
+/// Where the entries of a zip go, for the limit of [`version_dir::MAX_LEVELS`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Below {
+    /// The root of a version, after `package_root` takes the wrapper folder off.
+    Package,
+    /// A directory this many levels below the root of a version.
+    Levels(usize),
+}
+
+/// Refuses a zip that would leave a version with more than
+/// [`version_dir::MAX_LEVELS`] directories one inside the other. An entry that
+/// the extraction refuses for another reason is left for it.
+fn refuse_deep_entries(
+    archive: &mut zip::ZipArchive<Cursor<&[u8]>>,
+    ignore_root_markers: bool,
+    below: Below,
+) -> Result<(), CoreError> {
+    let mut deepest = 0;
+    let mut tops = HashSet::new();
+    let mut root_files = false;
+    for index in 0..archive.len() {
+        let Ok(entry) = archive.by_index(index) else {
+            continue;
+        };
+        let Some(relative) = entry
+            .enclosed_name()
+            .filter(|relative| is_contained_relative(relative))
+        else {
+            continue;
+        };
+        if ignore_root_markers && is_root_marker(&relative) {
+            continue;
+        }
+        let names = relative.components().count();
+        let levels = if entry.is_dir() { names } else { names - 1 };
+        deepest = deepest.max(levels);
+        root_files |= levels == 0;
+        if tops.len() < 2 {
+            tops.extend(
+                relative
+                    .components()
+                    .next()
+                    .map(|top| top.as_os_str().to_owned()),
+            );
+        }
+    }
+    let levels = match below {
+        // The same choice as `package_root`.
+        Below::Package if tops.len() == 1 && !root_files => deepest - 1,
+        Below::Package => deepest,
+        Below::Levels(above) => above + deepest,
+    };
+    if levels > version_dir::MAX_LEVELS {
+        return Err(CoreError::new(
+            "DEPLOY_INVALID_PACKAGE",
+            format!(
+                "the package has more than {} folders one inside the other",
+                version_dir::MAX_LEVELS
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// EDG-21: the enabled toggle is operator state. A zip-root entry named like
+/// the marker (or its temp files) is dropped, never written, so a package or a
+/// files upload cannot ship or replace it. EDG-24: the release marker is EdgeR
+/// state, dropped the same way (a shipped marker would make the release command
+/// look already run for the fresh version).
+fn is_root_marker(relative: &Path) -> bool {
+    relative
+        .parent()
+        .is_none_or(|parent| parent.as_os_str().is_empty())
+        && relative
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| is_enabled_marker_name(name) || is_release_marker_name(name))
 }
 
 /// One entry `extract_zip_entries` wrote, relative to the destination.
@@ -2133,6 +2212,7 @@ pub(crate) fn extract_zip_entries(
     bytes: &[u8],
     destination: &Path,
     ignore_root_markers: bool,
+    below: Below,
 ) -> Result<Vec<ExtractedEntry>, CoreError> {
     let mut extracted = Vec::new();
     if bytes.len() > MAX_DEPLOY_PACKAGE_BYTES {
@@ -2152,6 +2232,7 @@ pub(crate) fn extract_zip_entries(
             "zip contains too many entries",
         ));
     }
+    refuse_deep_entries(&mut archive, ignore_root_markers, below)?;
     let mut expanded_bytes = 0_u64;
     for entry_index in 0..archive.len() {
         let mut entry = archive.by_index(entry_index).map_err(|err| {
@@ -2178,22 +2259,7 @@ pub(crate) fn extract_zip_entries(
             }
             return Err(path_denied(entry.name_raw()));
         };
-        // EDG-21: the enabled toggle is operator state — a zip-root entry
-        // named like the marker (or its temp files) is dropped, never
-        // written, so a package or a files upload cannot ship or replace it.
-        // EDG-24: the release marker is EdgeR state, dropped the same way
-        // (a shipped marker would make the release command look already
-        // run for the fresh version).
-        if ignore_root_markers
-            && relative
-                .parent()
-                .map(|parent| parent.as_os_str().is_empty())
-                .unwrap_or(true)
-            && relative
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| is_enabled_marker_name(name) || is_release_marker_name(name))
-        {
+        if ignore_root_markers && is_root_marker(&relative) {
             continue;
         }
         let target = destination.join(&relative);

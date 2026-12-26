@@ -302,7 +302,9 @@ worker fora do escopo da key responde `404` com `NOT_FOUND`.
 | Baixa um arquivo (`?path=`) ou empacota o diretório em
   `application/zip`. Symlink para dentro da versão é resolvido e servido;
   os que apontam para fora da pasta da versão são recusados (a rota de
-  apagar é a única que trata symlink sem segui-lo). Permission `files:read`.
+  apagar é a única que trata symlink sem segui-lo). Um diretório que passe de
+  256 pastas uma dentro da outra, contadas da raiz da versão, responde
+  `400 BAD_REQUEST` (EDG-41). Permission `files:read`.
 
 | `POST`
 | `/api/admin/workers/{name}/files`
@@ -315,6 +317,9 @@ worker fora do escopo da key responde `404` com `NOT_FOUND`.
   de outro app (`409 COLLISION`), também para a root key (EDG-107). O upload que
   deixaria `manifest.yaml` e `manifest.yml` juntos responde
   `400 DEPLOY_INVALID_PACKAGE` (EDG-109).
+  A versão aceita até 256 pastas uma dentro da outra, somando as do `?path=` e
+  as do zip. Acima disso responde `400`, antes de gravar: `BAD_REQUEST` quando
+  só o `?path=` já passa, `DEPLOY_INVALID_PACKAGE` nos outros casos (EDG-41).
   Responde a listagem atualizada e a nova `revision`; o worker é reciclado
   antes da resposta. Permission `files:write`.
 
@@ -328,7 +333,9 @@ worker fora do escopo da key responde `404` com `NOT_FOUND`.
   path: raiz (`.`), o arquivo reservado `.edger-revision` e o marcador
   reservado `.edger-enabled` (EDG-21) são recusados,
   `..` ou saída da pasta responde `FORBIDDEN` no item e path inexistente
-  responde `NOT_FOUND`; symlink é removido como link, nunca o destino. Se o
+  responde `NOT_FOUND`; symlink é removido como link, nunca o destino, e um
+  path que atravessa um symlink responde `FORBIDDEN`, mesmo que o link termine
+  dentro da versão (EDG-41). Se o
   estado final da chamada mudar o `name` ou a `version` do app, cada path que
   leva `manifest.yaml`, `manifest.yml` ou `package.json` responde
   `MANIFEST_IDENTITY_CHANGED` e fica no lugar, em qualquer ordem e também para a
@@ -345,7 +352,9 @@ worker fora do escopo da key responde `404` com `NOT_FOUND`.
   (formato, versão do EdgeR, data e caminhos de origem). Só root: `401`
   sem credencial, `403` com key não-root. O export espera até 30 s as
   mutações em curso (`503 STATE_BUSY` se estourar) e uma mutação nova durante
-  o export recebe `409 STATE_EXPORT_IN_PROGRESS`. Resposta em stream
+  o export recebe `409 STATE_EXPORT_IN_PROGRESS`. Uma pasta que está lá e não
+  pode ser lida responde `500 STATE_EXPORT_FAILED`, com o caminho dela no
+  zip: um backup sem ela passaria por completo. Resposta em stream
   (`application/zip`, `Content-Disposition: attachment`), sem o teto de 64 MiB
   do download de arquivos.
 |===

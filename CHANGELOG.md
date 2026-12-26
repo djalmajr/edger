@@ -25,6 +25,8 @@ All notable changes to EdgeR will be documented here.
 - WebIDE: Problems shows a manifest version that EdgeR would refuse, with the message of the deploy (EDG-145).
 - Deleting, listing and downloading the files of an app, and the markers EdgeR keeps in each version (`.edger-revision`, `.edger-enabled` and `.edger-release`), no longer go through a symbolic link out of the version directory. A delete whose path crosses a link answers `FORBIDDEN` for that path, a link that ends inside the version can still be listed and downloaded, and a marker that is a link counts as one that cannot be read (EDG-41).
 
+- A version has at most 256 folders one inside the other: an install or a files upload that would pass it is refused with 400 before any write, and so is the download of a folder that is deeper. A state export with a folder that it cannot read now fails and names it, instead of leaving it out (EDG-41).
+
 - With a managed database, the boot check that keeps the key files out of the directories that apps can read also resolves the path of the Deno cache by its text (EDG-143, EDG-146).
 
 - The unmaintained `chrono` (RUSTSEC-2026-0543) and `saffron` crates are gone: `jiff` keeps the time, and EdgeR reads the `cron` expressions itself, with the same accepted expressions, the same schedules and the same date texts. No expression can stop the cron of the other apps (EDG-100).

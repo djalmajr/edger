@@ -766,7 +766,7 @@ pub fn fingerprint_worker_dir(worker_dir: &Path) -> Result<String, IsolationErro
         )
     })?;
     let mut files: Vec<(String, u64, i64, i32)> = Vec::new();
-    collect_fingerprint_files(&root, &root, &mut files)?;
+    collect_fingerprint_files(&root, &mut files)?;
     files.sort();
     let mut hasher = Sha256::new();
     for (rel, size, secs, nanos) in &files {
@@ -782,59 +782,62 @@ pub fn fingerprint_worker_dir(worker_dir: &Path) -> Result<String, IsolationErro
     Ok(format!("{:x}", hasher.finalize()))
 }
 
+/// It does not call itself for each level: a tree can be as deep as a path.
 fn collect_fingerprint_files(
     root: &Path,
-    dir: &Path,
     out: &mut Vec<(String, u64, i64, i32)>,
 ) -> Result<(), IsolationError> {
-    let entries = std::fs::read_dir(dir).map_err(|err| {
-        IsolationError::new(
-            "DENO_BUNDLE_FINGERPRINT",
-            format!("failed to read {}: {err}", dir.display()),
-        )
-    })?;
-    for entry in entries {
-        let entry = entry.map_err(|err| {
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let entries = std::fs::read_dir(&dir).map_err(|err| {
             IsolationError::new(
                 "DENO_BUNDLE_FINGERPRINT",
-                format!("failed to read dir entry: {err}"),
+                format!("failed to read {}: {err}", dir.display()),
             )
         })?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if is_bundle_excluded_name(&name) {
-            continue; // cache dir, legacy bundle tempdirs and bridge scripts:
-                      // edger-owned artifacts never count into the key
+        for entry in entries {
+            let entry = entry.map_err(|err| {
+                IsolationError::new(
+                    "DENO_BUNDLE_FINGERPRINT",
+                    format!("failed to read dir entry: {err}"),
+                )
+            })?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if is_bundle_excluded_name(&name) {
+                continue; // cache dir, legacy bundle tempdirs and bridge scripts:
+                          // edger-owned artifacts never count into the key
+            }
+            let link_meta = match std::fs::symlink_metadata(entry.path()) {
+                Ok(meta) => meta,
+                Err(_) => continue, // vanished mid-walk: skip, the next walk re-keys
+            };
+            let is_dir = link_meta.file_type().is_dir();
+            if is_dir {
+                // Symlinked dirs are not followed: the bundler resolves them at
+                // bundle time and their targets are already covered by the
+                // (file:) graph validation.
+                pending.push(entry.path());
+                continue;
+            }
+            // Files (including symlinks to files): metadata follows the target.
+            let Ok(meta) = std::fs::metadata(entry.path()) else {
+                continue;
+            };
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok());
+            let (secs, nanos) = mtime.map_or((0, 0), |age| {
+                (age.as_secs() as i64, age.subsec_nanos() as i32)
+            });
+            let rel = entry
+                .path()
+                .strip_prefix(root)
+                .map(|rel| rel.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| name.into_owned());
+            out.push((rel, meta.len(), secs, nanos));
         }
-        let link_meta = match std::fs::symlink_metadata(entry.path()) {
-            Ok(meta) => meta,
-            Err(_) => continue, // vanished mid-walk: skip, the next walk re-keys
-        };
-        let is_dir = link_meta.file_type().is_dir();
-        if is_dir {
-            // Symlinked dirs are not followed: the bundler resolves them at
-            // bundle time and their targets are already covered by the
-            // (file:) graph validation.
-            collect_fingerprint_files(root, &entry.path(), out)?;
-            continue;
-        }
-        // Files (including symlinks to files): metadata follows the target.
-        let Ok(meta) = std::fs::metadata(entry.path()) else {
-            continue;
-        };
-        let mtime = meta
-            .modified()
-            .ok()
-            .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok());
-        let (secs, nanos) = mtime.map_or((0, 0), |age| {
-            (age.as_secs() as i64, age.subsec_nanos() as i32)
-        });
-        let rel = entry
-            .path()
-            .strip_prefix(root)
-            .map(|rel| rel.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| name.into_owned());
-        out.push((rel, meta.len(), secs, nanos));
     }
     Ok(())
 }
