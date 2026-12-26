@@ -80,8 +80,9 @@ pub use manifest_index_stub::{
     versions_to_retire, ManifestEntry, ManifestIndex, ReservedHosts, RetentionCandidate,
 };
 pub use manifest_loader::{
-    clear_persisted_routing_policy, load_manifests_at_boot, load_manifests_from_dirs,
-    load_manifests_from_roots, parse_runtime_worker_dirs, persist_routing_policy,
+    clear_persisted_routing_policy, discover_worker_dirs, load_manifests_at_boot,
+    load_manifests_from_dirs, load_manifests_from_roots, parse_runtime_worker_dirs,
+    persist_routing_policy,
 };
 pub use metrics::{egress_metrics_prometheus, pool_metrics_prometheus, EgressMetrics};
 pub use oidc::{JwksSource, OidcConfig, OidcDiscovery, OidcError, OidcValidator};
