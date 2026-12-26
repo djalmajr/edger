@@ -1,7 +1,7 @@
 import { expect } from "e2e";
 
 import { journey } from "../lib/journey.ts";
-import { createProject, editor, openWebIde } from "../lib/webide.ts";
+import { createProject, edit, editor, openFile, openWebIde } from "../lib/webide.ts";
 
 const test = journey("project-search");
 
@@ -73,5 +73,57 @@ test("project-search: the shortcut opens the search from the editor, and not ove
     await browser.keyboard.press("Control+Shift+F");
     await expect(search).toBeVisible();
     await expect(searchButton).toHaveAttribute("aria-pressed", "true");
+  });
+});
+
+test("project-search: the icon gives the focus, nothing found is said, and a result opens at its line", async ({
+  app,
+  browser,
+  edger,
+  screen,
+}) => {
+  const search = screen.getByRole("textbox", "Search project files");
+  const focused = () => browser.evaluate(() => document.activeElement?.getAttribute("aria-label") ?? "");
+  const nothing = screen.getByText("No results.", { exact: true });
+  const lines = Array.from({ length: 400 }, (_, index) => `<p>Line ${index + 1}</p>`);
+  lines[299] = `${"<b></b>".repeat(60)}needle`;
+  await openWebIde(app, screen, edger);
+  await createProject(screen);
+  await edit(browser, screen, "index.html", lines.join("\n"));
+  await openFile(screen, "manifest.yaml");
+
+  await test.step("2. The icon opens the search with the focus in its field", async () => {
+    await screen.getByRole("button", { name: "Search", exact: true }).tap();
+    await expect.poll(focused).toBe("Search project files");
+    await browser.keyboard.type("definitely-not-present");
+    await expect(search).toHaveValue("definitely-not-present");
+  });
+
+  await test.step("8. A search that finds nothing says so", async () => {
+    await expect(nothing).toBeVisible();
+  });
+
+  await test.step("10. A result opens its file with the cursor at the line, on the screen", async () => {
+    await screen.getByRole("button", { name: "Search", exact: true }).tap();
+    await browser.keyboard.type("needle");
+    await expect(search).toHaveValue("needle");
+    await expect(nothing).toHaveCount(0);
+    await screen.getByRole("button", /^300/).tap();
+    await expect.poll(focused).toBe("index.html editor");
+    const cursor = await browser.evaluate(() => {
+      const field = document.activeElement as HTMLTextAreaElement;
+      const before = field.value.slice(0, field.selectionStart);
+      const top = (before.split("\n").length - 1) * Number.parseFloat(getComputedStyle(field).lineHeight);
+      return {
+        after: field.value.slice(field.selectionStart, field.selectionStart + 6),
+        line: before.split("\n").length,
+        seen: top >= field.scrollTop && top < field.scrollTop + field.clientHeight,
+        selected: field.selectionEnd - field.selectionStart,
+        sideways: field.scrollLeft > 0,
+      };
+    });
+    expect(cursor).toEqual({ after: "needle", line: 300, seen: true, selected: 0, sideways: true });
+    await browser.keyboard.type("found ");
+    await expect(editor(screen, "index.html")).toHaveValue(lines.join("\n").replace("needle", "found needle"));
   });
 });

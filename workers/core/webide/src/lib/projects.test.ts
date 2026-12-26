@@ -45,6 +45,11 @@ describe("project model", () => {
     files: { "index.ts": "", "manifest.yaml": `name: app\n${line}\nentrypoint: index.ts\n` },
   });
 
+  const problems = (line: string) => {
+    const { files } = withVersion(line);
+    return lintDocument("manifest.yaml", files["manifest.yaml"], files);
+  };
+
   // The rule of the `semver` crate, which the install uses.
   it.each([
     "1.0.0",
@@ -61,6 +66,7 @@ describe("project model", () => {
   ])("accepts the version %s", (version) => {
     expect(validateProject(withVersion(`version: ${version}`)).version).toBe(version);
     expect(validateProject(withVersion(`version: "${version}"`)).version).toBe(version);
+    expect(problems(`version: "${version}"`)).toEqual([]);
   });
 
   it.each([
@@ -92,6 +98,9 @@ describe("project model", () => {
     expect(message).toContain(`"${version}" is not accepted`);
     const examples = message.match(/\d+\.\d+\.\d+(?:-[a-z.0-9]*\d)?/g)!.slice(-2);
     expect(examples).toEqual(["1.0.0", "1.0.0-rc.1"]);
+    // Problems says the same as the deploy, at the line of the version.
+    expect(problems(`version: "${version}"`)).toEqual([{ line: 2, message, severity: "error" }]);
+    expect(problems(`# note\nversion:\n  "${version}"`)).toEqual([{ line: 3, message, severity: "error" }]);
   });
 
   it.each([

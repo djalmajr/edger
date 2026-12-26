@@ -8,7 +8,7 @@ As lentes do produto vivem em `e2e/personas/`; elas substituem as personas
 genéricas do skill para representar conhecimento, risco e objetivos próprios de
 uma WebIDE EdgeR. Cada fluxo declara exatamente uma persona primária.
 
-Seis fluxos têm teste num navegador real, contra o binário do EdgeR, no job
+Sete fluxos têm teste num navegador real, contra o binário do EdgeR, no job
 `Browser tests` do CI. O título do teste começa pelo `id`; mudou o fluxo, mude o
 teste. Como rodar: `tests/browser/README.md`.
 
@@ -16,11 +16,12 @@ teste. Como rodar: `tests/browser/README.md`.
 - `tests/browser/tests/deploy-and-preview.e2e.ts`
 - `tests/browser/tests/failed-deploy-preserves-preview.e2e.ts`
 - `tests/browser/tests/dashboard-project-lifecycle.e2e.ts`: só o passo 13
-- `tests/browser/tests/project-search.e2e.ts`: só o passo 11, e o atalho com um
-  dialog aberto
+- `tests/browser/tests/layout-resizing-and-responsive.e2e.ts`
+- `tests/browser/tests/project-search.e2e.ts`: só os passos 2, 8, 10 e 11, e o
+  atalho com um dialog aberto
 - `tests/browser/tests/validation-and-safe-failure.e2e.ts`: só o passo 11
 
-Os outros 14, e os demais passos destes três últimos, são percorridos à mão. Relatórios de execução devem ser adicionados
+Os outros 13, e os demais passos dos três que têm só uma parte, são percorridos à mão. Relatórios de execução devem ser adicionados
 em `e2e/usability/` sem alterar os arquivos em `e2e/flows/`.
 
 ## Limite do Preview
@@ -57,12 +58,12 @@ abre a mesma versão em uma aba própria, sem esse limite.
 | `project-search` | Buscar texto, case e regex no projeto | webide-power-developer | 12 |
 | `lint-and-problems` | Produzir diagnósticos e navegar para problemas | webide-power-developer | 12 |
 | `validation-and-safe-failure` | Validar projeto sem realizar deploy | release-reliability-engineer | 11 |
-| `deploy-and-preview` | Implantar e operar o último preview válido | edger-platform-operator | 12 |
+| `deploy-and-preview` | Implantar e operar o último preview válido | edger-platform-operator | 14 |
 | `failed-deploy-preserves-preview` | Preservar preview anterior após falha | release-reliability-engineer | 11 |
 | `footer-panels-and-order` | Usar e reordenar painéis inferiores | edger-platform-operator | 10 |
 | `log-preservation` | Controlar preservação de logs entre deploys | edger-platform-operator | 11 |
 | `operational-terminal` | Usar somente comandos operacionais permitidos | adversarial-security-researcher | 14 |
-| `layout-resizing-and-responsive` | Redimensionar e usar layout compacto | ui-ux-responsive-auditor | 12 |
+| `layout-resizing-and-responsive` | Usar janelas largas e estreitas | ui-ux-responsive-auditor | 6 |
 | `keyboard-and-dialog-accessibility` | Operar navegação e diálogos por teclado | assistive-technology-developer | 13 |
 | `settings-preferences` | Pesquisar, alterar e restaurar preferências por escopo | assistive-technology-developer | 10 |
 
@@ -94,14 +95,14 @@ abre a mesma versão em uma aba própria, sem esse limite.
 | Tabs, tooltip, empty state, close e drag-and-drop | `editor-tabs-and-order` |
 | Highlight, Tab, Ctrl/Cmd+S, autosave e IndexedDB | `editor-autosave-and-persistence` |
 | Busca simples, case-sensitive, regex, regex inválida e shortcut | `project-search` |
-| Lint HTML, YAML, JSON e delimitadores JS/TS | `lint-and-problems` |
+| Lint HTML, YAML, JSON, delimitadores JS/TS e versão recusada | `lint-and-problems` |
 | Validate positivo/negativo e Logs | `validation-and-safe-failure` |
-| Deploy explícito, sete etapas, histórico, iframe e ações do preview | `deploy-and-preview` |
+| Deploy explícito, sete etapas, histórico, iframe, ações do preview e endereço dos apps que não vem | `deploy-and-preview` |
 | Falha de deploy e retenção do último preview | `failed-deploy-preserves-preview` |
 | Problems, Logs, Terminal, Deployments, toggles e ordem | `footer-panels-and-order` |
 | Preserve logs desmarcado/marcado e persistência da opção | `log-preservation` |
 | help, files, status, preview, validate, deploy, clear e comando inválido | `operational-terminal` |
-| Três splitters, persistência e breakpoints compactos | `layout-resizing-and-responsive` |
+| Larguras de janela e aviso abaixo de 640 px | `layout-resizing-and-responsive` |
 | Escape, overlay, Enter/Espaço, foco, tooltips e atalhos | `keyboard-and-dialog-accessibility` |
 | Settings, busca, categorias, User/Workspace, Modified e reset | `settings-preferences` |
 

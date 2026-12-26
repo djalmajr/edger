@@ -1,4 +1,4 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   getCoreRowModel,
   getPaginationRowModel,
@@ -55,6 +55,7 @@ import {
   type Principal,
 } from "../lib/api";
 import { useI18n } from "../lib/i18n";
+import { useLiveQuery } from "../lib/live-query";
 import {
   ColumnVisibilityMenu,
   columnVisibilityStorageKey,
@@ -65,6 +66,7 @@ import {
   DataGridColumnHeader,
   DEFAULT_PAGE_SIZE,
 } from "./data-grid";
+import { FailedRead } from "./live-state";
 import { PermissionBadges } from "./permission-badges";
 
 // Story 26.04: additional password users over the `/api/admin/users`
@@ -210,7 +212,7 @@ function UsersPanel({
 }) {
   const { locale, t } = useI18n();
   const queryClient = useQueryClient();
-  const usersQuery = useQuery({
+  const usersQuery = useLiveQuery({
     queryFn: () => listUsers(apiKey),
     queryKey: ["cpanel", "users"],
   });
@@ -536,27 +538,18 @@ function UsersPanel({
           </div>
         )}
       </div>
-      {usersQuery.isLoading && (
+      {usersQuery.loading && (
         <p className="text-sm text-foreground" role="status">
           {t("users.loading")}
         </p>
       )}
-      {usersQuery.error && (
-        <div className="flex items-center justify-between gap-3">
-          <p className="text-sm text-destructive" role="alert">
-            {describeError(usersQuery.error)}
-          </p>
-          <Button onClick={() => void usersQuery.refetch()} size="sm" variant="outline">
-            {t("users.retry")}
-          </Button>
-        </div>
-      )}
+      <FailedRead message={describeError} query={usersQuery} />
       {enableMutation.error && (
         <p className="text-sm text-destructive" role="alert">
           {describeError(enableMutation.error)}
         </p>
       )}
-      {!usersQuery.isLoading && !usersQuery.error && (
+      {usersQuery.data && (
         <DataGrid
           elasticColumnId="username"
           emptyText={search.trim() ? t("users.noResults") : t("users.empty")}

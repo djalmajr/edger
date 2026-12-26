@@ -263,3 +263,60 @@ test("permissions-by-profile: root, an operator and a key for one app see and do
     }
   });
 });
+
+test("permissions-by-profile: API Keys, Users and Settings keep their data when a new read fails", async ({
+  app,
+  browser,
+  edger,
+  screen,
+}) => {
+  const alert = screen.getByRole("alert");
+  const outdated = alert.filter({ hasText: /^Outdated data\. Last update: / });
+  const tryAgain = screen.getByRole("button", "Try again");
+  const key = { name: "deployer", namespaces: ["*"], permissions: ["workers:read"], workers: ["*"] };
+  const user = {
+    namespaces: ["*"],
+    password: newSecret(),
+    permissions: ["workers:read"],
+    username: "operator-01",
+    workers: ["*"],
+  };
+  for (const [path, body] of [["keys", key], ["users", user]] as const) {
+    const { status } = await edger.call(`/api/admin/${path}`, { body, key: edger.rootKey, method: "POST" });
+    expect(status).toBe(201);
+  }
+  await signIn(app, screen, edger, edger.rootKey);
+
+  for (const [name, path, data, error] of [
+    ["API Keys", "keys", "deployer", "Could not load API keys."],
+    ["Users", "users", "operator-01", "store unavailable"],
+    ["Settings", "settings", "Runtime version", "The settings could not be read."],
+  ] as const) {
+    await test.step(`12. ${name} says why it is empty, and later keeps what it has`, async () => {
+      const route = `**/api/admin/${path}`;
+      const shown = screen.getByText(data, { exact: true });
+      const failing = () =>
+        browser.route(route, (call) => call.fulfill({ json: { message: "store unavailable" }, status: 500 }));
+      await failing();
+      await section(screen, name).tap();
+      await expect(alert).toHaveText(error);
+      await expect(shown).toHaveCount(0);
+      await browser.unroute(route);
+      await tryAgain.tap();
+      await expect(shown).toBeVisible();
+      await expect(alert).toHaveCount(0);
+
+      await failing();
+      await screen.getByRole("button", "Refresh").first().tap();
+      await expect(outdated).toHaveCount(1);
+      await expect(alert).toHaveCount(1);
+      await expect(shown).toBeVisible();
+      await browser.unroute(route);
+      await tryAgain.tap();
+      await expect(alert).toHaveCount(0);
+      await expect(tryAgain).toHaveCount(0);
+      await expect(shown).toBeVisible();
+      await expect(screen.getByRole("button", "Account")).toBeVisible();
+    });
+  }
+});

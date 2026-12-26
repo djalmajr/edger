@@ -4,6 +4,16 @@ All notable changes to EdgeR will be documented here.
 
 ## [Unreleased]
 
+- Console: API Keys, Users and Settings keep their data, with the outdated data notice and a Try again button, when a new read fails; without data, they say what happened and have the same button (EDG-145).
+
+- WebIDE: the Preview says why when the address of the apps cannot be read, with a limit of 30 seconds and a Try again button, instead of staying empty, and it opens no app until it knows the right address (EDG-145).
+
+- WebIDE: the Search icon puts the focus in the field, a search without a match says "No results.", and a result opens the file with the cursor at its line (EDG-145).
+
+- WebIDE: below 640 px of width, the screen says that the editor needs a wider window instead of showing an empty area (EDG-145).
+
+- WebIDE: Problems shows a manifest version that EdgeR would refuse, with the message of the deploy (EDG-145).
+
 - With a managed database, the boot check that keeps the key files out of the directories that apps can read also resolves the path of the Deno cache by its text (EDG-143, EDG-146).
 
 - Console: a read that gets no answer ends after 30 seconds and shows the error, or the outdated data notice when there is data; writes, installs, uploads and downloads keep no limit. The Files tab of an app also says when it is loading or failed, instead of showing an empty folder, and has a button to try again (EDG-141).

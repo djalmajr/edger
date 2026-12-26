@@ -1,3 +1,4 @@
+import { withDeadline } from "./deadline";
 import {
   type Deployment,
   type Project,
@@ -86,21 +87,11 @@ function addDeployment(project: Project, deployment: Deployment): Project {
 type Sent = { name: string; version: string };
 
 /** Sends the package, with one deadline for the answer and its body. */
-async function install(archive: Blob, app: Sent): Promise<Record<string, unknown>> {
-  const controller = new AbortController();
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const deadline = new Promise<never>((_resolve, reject) => {
-    timer = setTimeout(() => {
-      // First the reason, then the abort: what the request does later is ignored.
-      reject(new Error(NO_ANSWER));
-      controller.abort();
-    }, INSTALL_TIMEOUT_MS);
+function install(archive: Blob, app: Sent): Promise<Record<string, unknown>> {
+  return withDeadline((signal) => request(archive, app, signal), {
+    limitMs: INSTALL_TIMEOUT_MS,
+    reason: new Error(NO_ANSWER),
   });
-  try {
-    return await Promise.race([request(archive, app, controller.signal), deadline]);
-  } finally {
-    clearTimeout(timer);
-  }
 }
 
 async function request(

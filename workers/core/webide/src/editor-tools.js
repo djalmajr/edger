@@ -1,4 +1,4 @@
-import { parseManifest } from "./lib/projects";
+import { parseManifest, versionProblem } from "./lib/projects";
 
 const LANGUAGE_BY_EXTENSION = {
   css: "CSS",
@@ -83,6 +83,8 @@ export function lintDocument(path, source, files) {
     for (const field of ["name", "version", "entrypoint"]) {
       if (!fields[field]) diagnostics.push({ line: 1, message: `Manifest ${field} is required.`, severity: "error" });
     }
+    const refused = fields.version && versionProblem(fields.version);
+    if (refused) diagnostics.push({ line: source.split("\n").findIndex((line) => line.startsWith("version:")) + 1, message: refused, severity: "error" });
     if (fields.entrypoint && files[fields.entrypoint] === undefined) diagnostics.push({ line: 1, message: `Entrypoint not found: ${fields.entrypoint}`, severity: "error" });
     if (fields.name && !/^[a-z0-9][a-z0-9._-]*$/.test(fields.name)) diagnostics.push({ line: 1, message: "Worker name must be URL-safe.", severity: "error" });
   }

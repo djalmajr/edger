@@ -375,13 +375,18 @@ export function isAcceptedVersion(version: string): boolean {
   return Boolean(numbers?.every((number) => BigInt(number) <= MAX_NUMBER));
 }
 
+/** Why EdgeR would refuse this version, or `undefined` when it accepts it. */
+export function versionProblem(version: string): string | undefined {
+  return isAcceptedVersion(version)
+    ? undefined
+    : `Manifest version "${version}" is not accepted. Use three numbers without leading zeros, such as 1.0.0 or 1.0.0-rc.1, or latest.`;
+}
+
 /** What a deploy needs. */
 export function validateProject(project: Pick<Project, "files">) {
   const manifest = validateFiles(project);
-  if (!isAcceptedVersion(manifest.version!))
-    throw new Error(
-      `Manifest version "${manifest.version}" is not accepted. Use three numbers without leading zeros, such as 1.0.0 or 1.0.0-rc.1, or latest.`,
-    );
+  const problem = versionProblem(manifest.version!);
+  if (problem) throw new Error(problem);
   return manifest;
 }
 

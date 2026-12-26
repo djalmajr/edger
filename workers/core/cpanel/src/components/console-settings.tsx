@@ -1,4 +1,3 @@
-import { useQuery } from "@tanstack/react-query";
 import { Button } from "@edger/ui/components/ui/button";
 import {
   Card,
@@ -9,6 +8,8 @@ import {
 import { RefreshCwIcon } from "@edger/ui/icons/lucide";
 import { apiJson, type Principal } from "../lib/api";
 import { useI18n } from "../lib/i18n";
+import { useLiveQuery } from "../lib/live-query";
+import { FailedRead } from "./live-state";
 
 // Read-only view over /api/admin/settings: the values are fixed at
 // installation startup, so the page renders values only — no inputs,
@@ -47,7 +48,7 @@ export function ConsoleSettings({
 
 function SettingsPanel({ apiKey }: { apiKey: string }) {
   const { t } = useI18n();
-  const settingsQuery = useQuery({
+  const settingsQuery = useLiveQuery({
     queryFn: () =>
       apiJson<InstallationSettings>(apiKey, "/api/admin/settings"),
     queryKey: ["cpanel", "settings"],
@@ -68,30 +69,21 @@ function SettingsPanel({ apiKey }: { apiKey: string }) {
   const flag = (enabled: boolean) =>
     enabled ? t("settings.enabled") : t("settings.disabled");
 
-  if (settingsQuery.isLoading) {
+  if (settingsQuery.loading) {
     return (
       <p className="text-sm text-foreground" role="status">
         {t("settings.loading")}
       </p>
     );
   }
-  if (settingsQuery.error || !settingsQuery.data) {
-    return (
-      <div className="flex items-center justify-between gap-3">
-        <p className="text-sm text-destructive" role="alert">
-          {t("settings.loadError")}
-        </p>
-        <Button
-          onClick={() => void settingsQuery.refetch()}
-          size="sm"
-          variant="outline"
-        >
-          {t("settings.retry")}
-        </Button>
-      </div>
-    );
-  }
+  const failedRead = (
+    <FailedRead
+      message={() => t("settings.loadError")}
+      query={settingsQuery}
+    />
+  );
   const data = settingsQuery.data;
+  if (!data) return failedRead;
   const row = (label: string, value: string) => (
     <div className="flex justify-between gap-3 border-b pb-2 last:border-0">
       <span className="text-muted-foreground">{label}</span>
@@ -112,6 +104,7 @@ function SettingsPanel({ apiKey }: { apiKey: string }) {
           {t("overview.refresh")}
         </Button>
       </div>
+      {failedRead}
       <div className="grid gap-4 lg:grid-cols-3">
         <Card>
           <CardHeader>

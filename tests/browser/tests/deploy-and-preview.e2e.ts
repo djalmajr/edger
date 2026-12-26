@@ -620,3 +620,86 @@ test("deploy-and-preview: a reload during a deploy keeps the draft and frees the
     await expect(deployButton(screen)).toBeEnabled();
   });
 });
+
+test("deploy-and-preview: without the address of the apps, the Preview says why and opens nothing until it has it", async ({
+  app,
+  browser,
+  edger,
+  screen,
+}) => {
+  const SESSION = "**/api/admin/session";
+  const alert = screen.getByRole("alert");
+  const reading = screen.getByText("Reading the address of the apps…");
+  const tryAgain = screen.getByRole("button", "Try again");
+  const frame = browser.locator(PREVIEW);
+  const failed = (reason: string) => `The address of the apps could not be read. ${reason}`;
+  const failing = () =>
+    browser.route(SESSION, (route) => route.fulfill({ json: { message: "store unavailable" }, status: 500 }));
+  await signIn(app, screen, edger, edger.rootKey);
+  await openWebIde(app, screen, edger);
+  await createProject(screen);
+  await edit(browser, screen, "index.html", page("1.0.0"));
+  await deployButton(screen).tap();
+  await expectPreview(browser, "1.0.0");
+  await browser.clock.install();
+
+  await test.step("13. An EdgeR that never answers is an error after 30 seconds", async () => {
+    let asked = 0;
+    const release: (() => void)[] = [];
+    await browser.route(SESSION, async (route) => {
+      asked += 1;
+      await new Promise<void>((done) => release.push(done));
+      await route.abort().catch(() => undefined);
+    });
+    try {
+      await browser.reload();
+      await expect.poll(() => asked).toBe(1);
+      await browser.clock.runFor(25_000);
+      await expect(reading).toBeVisible();
+      await expect(alert).toHaveCount(0);
+      await expect(tryAgain).toHaveCount(0);
+      await browser.clock.runFor(5_500);
+      await expect(alert).toHaveText(failed("No answer from EdgeR after 30 seconds."));
+      await expect(frame).toHaveCount(0);
+      await expect(screen.getByRole("button", "Open preview")).toBeDisabled();
+    } finally {
+      for (const done of release) done();
+      await browser.unroute(SESSION);
+    }
+  });
+
+  await test.step("13. An EdgeR that fails is an error with its reason", async () => {
+    await failing();
+    await browser.reload();
+    await expect(reading).toBeVisible();
+    await browser.clock.runFor(5_000);
+    await expect(alert).toHaveText(failed("Session failed (500)"));
+    await expect(frame).toHaveCount(0);
+    await browser.unroute(SESSION);
+  });
+
+  await test.step("14. Try again opens the version that was deployed", async () => {
+    await tryAgain.tap();
+    await expectPreview(browser, "1.0.0");
+    await expect(alert).toHaveCount(0);
+    await expect(tryAgain).toHaveCount(0);
+  });
+
+  await test.step("14. A later failure keeps the app open, with the notice", async () => {
+    await failing();
+    await screen.getByRole("button", "Refresh preview").tap();
+    await expect(preview(browser).getByRole("button", "Tap me")).toBeVisible();
+    await expect
+      .poll(async () => {
+        await browser.clock.runFor(3_000);
+        return alert.count();
+      })
+      .toBe(1);
+    await expect(alert).toHaveText(failed("Session failed (500)"));
+    await expectPreview(browser, "1.0.0");
+    await browser.unroute(SESSION);
+    await tryAgain.tap();
+    await expect(alert).toHaveCount(0);
+    await expectPreview(browser, "1.0.0");
+  });
+});
