@@ -55,6 +55,7 @@
 
 use anyhow::Context;
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -74,6 +75,7 @@ use edger_orchestrator::deploy::{
     stop_boot,
 };
 use edger_orchestrator::handover::{BootRole, Handover, LoadedState};
+use edger_orchestrator::log_writer;
 use edger_orchestrator::observability::{
     OperationalEventInput, OperationalEventLevel, OperationalEventSource, OperationalStore,
 };
@@ -400,13 +402,34 @@ fn listen_for_shutdown() -> tokio::sync::oneshot::Receiver<()> {
         tracing::info!("the signal arrived during the boot; exiting");
         stop_bundling(BUNDLE_STOP_WAIT);
         boot_release_ended().await;
+        log_writer::finish();
         std::process::exit(exit_code);
     });
     receiver
 }
 
+/// Dropped last, after the runtime: nothing logs any more, a panic included.
+struct FinishLogOnExit;
+
+impl Drop for FinishLogOnExit {
+    fn drop(&mut self) {
+        log_writer::finish();
+    }
+}
+
+fn main() -> ExitCode {
+    let _finish_log = FinishLogOnExit;
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            log_writer::stderr_line(&format!("Error: {error:?}"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn run() -> anyhow::Result<()> {
     let _tracing = init_tracing_from_env()?;
     let _stop_bundling = StopBundlingOnExit;
     let shutdown = listen_for_shutdown();

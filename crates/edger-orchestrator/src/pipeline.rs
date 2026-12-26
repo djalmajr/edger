@@ -186,6 +186,7 @@ async fn metrics_handler(
     body.push_str(&crate::metrics::leadership_metrics_prometheus(
         &state.server.leadership(),
     ));
+    body.push_str(&crate::metrics::log_metrics_prometheus());
     body.push_str(&cron_metrics_prometheus(&state.server.cron_metrics()));
     body.push_str(&crate::metrics::http_metrics_prometheus(
         &state.server.http_metrics(),

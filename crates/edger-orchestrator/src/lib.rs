@@ -20,6 +20,7 @@ pub mod egress_wasm_bridge;
 pub mod handover;
 mod isolated_origin;
 pub mod leadership;
+pub mod log_writer;
 pub mod managed_database_config;
 pub mod managed_database_egress;
 pub mod managed_database_isolate;

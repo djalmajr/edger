@@ -380,6 +380,19 @@ pub fn leadership_metrics_prometheus(leadership: &crate::leadership::Leadership)
     out
 }
 
+/// (EDG-123) Lines of the log that never reached the standard output.
+pub fn log_metrics_prometheus() -> String {
+    let mut out = String::new();
+    push_metric(
+        &mut out,
+        "edger_log_dropped_lines_total",
+        "counter",
+        "Log lines dropped because the standard output did not take them",
+        crate::log_writer::dropped_lines_total(),
+    );
+    out
+}
+
 pub fn http_metrics_prometheus(metrics: &HttpMetrics) -> String {
     let mut out = String::new();
     out.push_str("# HELP edger_http_requests_total HTTP requests handled by the orchestrator\n");
