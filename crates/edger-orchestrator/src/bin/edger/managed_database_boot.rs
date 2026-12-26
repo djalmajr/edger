@@ -91,11 +91,14 @@ pub(super) fn protection_roots(
             for worker in &workers {
                 roots.push(materialize(&worker.join(&path))?);
             }
-            roots.extend(
-                left_out
-                    .iter()
-                    .filter_map(|dir| dir.join(&path).canonicalize().ok()),
-            );
+            // The disk and the text can disagree about a `..`: after a link, or
+            // after a directory that does not exist. Deno may follow either.
+            roots.extend(left_out.iter().flat_map(|dir| {
+                let cache = dir.join(&path);
+                [cache.canonicalize(), by_text(&cache).canonicalize()]
+                    .into_iter()
+                    .flatten()
+            }));
             for root in &future_roots {
                 roots.push(future_cache_root(root, &path)?);
             }
@@ -104,6 +107,21 @@ pub(super) fn protection_roots(
     roots.sort();
     roots.dedup();
     Ok(roots)
+}
+
+/// `path` without `.` and `..`, resolved by the text alone.
+fn by_text(path: &Path) -> PathBuf {
+    let mut resolved = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            part => resolved.push(part),
+        }
+    }
+    resolved
 }
 
 #[cfg(all(test, unix))]
