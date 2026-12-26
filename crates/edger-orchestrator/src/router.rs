@@ -12,6 +12,7 @@ use std::collections::HashSet;
 
 use edger_core::{CoreError, ExecutionKind, WorkerRef, WorkerVisibility};
 
+use crate::apps_origin::HostSurface;
 use crate::manifest_index_stub::ManifestIndex;
 
 /// Reserved platform paths (no worker dispatch).
@@ -151,7 +152,7 @@ pub fn resolve_route(
     base_href: Option<&str>,
     index: &ManifestIndex,
 ) -> Result<ResolvedRoute, CoreError> {
-    resolve_route_with_internal(path, base_href, index, false)
+    resolve_route_with_internal(path, base_href, index, false, HostSurface::Shared)
 }
 
 /// Resolve a path while optionally admitting workers marked for trusted
@@ -162,8 +163,16 @@ pub(crate) fn resolve_route_with_internal(
     base_href: Option<&str>,
     index: &ManifestIndex,
     allow_internal: bool,
+    surface: HostSurface,
 ) -> Result<ResolvedRoute, CoreError> {
-    resolve_route_with_internal_excluding(path, base_href, index, allow_internal, &HashSet::new())
+    resolve_route_with_internal_excluding(
+        path,
+        base_href,
+        index,
+        allow_internal,
+        &HashSet::new(),
+        surface,
+    )
 }
 
 /// EDG-31 (emenda 3): resolve the path as if the plugin bases in
@@ -175,20 +184,28 @@ pub(crate) fn resolve_route_with_internal(
 /// takes exactly the route the router answers without that base — the next
 /// matching base, the nominal route, the homepage (or its absence) and the
 /// router's own errors, the `HOMEPAGE` signal included.
+///
+/// (EDG-118) What does not answer on `surface` is not looked up: the error is
+/// the one of an app that does not exist, whatever `allow_internal` says.
 pub(crate) fn resolve_route_with_internal_excluding(
     path: &str,
     _base_href: Option<&str>,
     index: &ManifestIndex,
     allow_internal: bool,
     excluded_bases: &HashSet<String>,
+    surface: HostSurface,
 ) -> Result<ResolvedRoute, CoreError> {
     let normalized = normalize_path(path);
 
     if let Some(kind) = reserved_kind(&normalized) {
+        if !surface.serves_control_plane() {
+            return Err(absent_app(&normalized));
+        }
         return Ok(ResolvedRoute::Reserved { kind });
     }
 
-    if let Some((plugin, remainder)) = index.plugin_for_path_excluding(&normalized, excluded_bases)
+    if let Some((plugin, remainder)) =
+        index.plugin_for_path_excluding(&normalized, excluded_bases, surface)
     {
         let worker = index.resolve_plugin_worker(&plugin)?;
         require_data_plane_visibility(&worker, allow_internal)?;
@@ -199,6 +216,7 @@ pub(crate) fn resolve_route_with_internal_excluding(
     }
 
     match PathParser::parse(&normalized) {
+        Ok(parsed) if !surface.serves_app(&parsed.name) => Err(absent_app(&normalized)),
         Ok(parsed) => {
             let worker = if allow_internal {
                 index.resolve_worker(&parsed.name, parsed.version.as_deref())?
@@ -214,13 +232,21 @@ pub(crate) fn resolve_route_with_internal_excluding(
             })
         }
         Err(err) if err.code == "HOMEPAGE" => match index.homepage() {
-            Some(worker) => {
+            Some(worker) if surface.serves_app(&worker.name) => {
                 require_data_plane_visibility(&worker, allow_internal)?;
                 Ok(ResolvedRoute::HomepageFallback { worker })
             }
-            None => Err(CoreError::new("NOT_FOUND", "no homepage configured")),
+            _ => Err(CoreError::new("NOT_FOUND", "no homepage configured")),
         },
         Err(err) => Err(err),
+    }
+}
+
+/// The error of `path` when no app has the name in it.
+pub(crate) fn absent_app(path: &str) -> CoreError {
+    match PathParser::parse(path) {
+        Ok(parsed) => CoreError::new("NOT_FOUND", format!("worker not found: {}", parsed.name)),
+        Err(err) => err,
     }
 }
 

@@ -60,6 +60,7 @@ import {
   WebhookIcon,
 } from "@edger/ui/icons/lucide";
 
+import { appsUrlQuery, previewAddress } from "../lib/apps-url";
 import {
   createProject,
   deleteProject,
@@ -183,6 +184,7 @@ export function Dashboard({ onOpenProject }: DashboardProps) {
     // Coming back from a project: its edits are newer than the cached list.
     refetchOnMount: "always",
   });
+  const { data: appsUrl } = useQuery(appsUrlQuery);
   const [section, setSection] = React.useState<"dashboard" | "projects">(
     "dashboard",
   );
@@ -289,7 +291,7 @@ export function Dashboard({ onOpenProject }: DashboardProps) {
               </strong>
               <small className="block truncate text-muted-foreground">
                 {project.previewUrl
-                  ? `Deployed at ${project.previewUrl}`
+                  ? `Deployed at ${previewAddress(project.previewUrl, appsUrl)}`
                   : "Local draft"}
               </small>
             </span>

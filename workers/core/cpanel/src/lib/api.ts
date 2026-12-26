@@ -198,6 +198,8 @@ export type RuntimePool = {
  */
 export type PartFailure = { message: string; since?: number };
 export type RuntimeData = {
+  /** Address of the apps without a domain of their own, when it is not the console. */
+  appsUrl?: string | null;
   metricsFailure?: PartFailure;
   metricsStats: {
     pool?: RuntimePool;
@@ -295,6 +297,7 @@ export async function apiDownload(
 }
 
 export interface AdminSession {
+  appsUrl?: string | null;
   mustChangePassword: boolean;
   principal: Principal;
   tenantRoutingEnabled: boolean;
@@ -314,12 +317,15 @@ export async function adminSession(
   signal?: AbortSignal,
 ): Promise<AdminSession> {
   const data = await apiJson<{
+    appsUrl?: unknown;
     mustChangePassword?: unknown;
     principal: Principal;
     tenantRoutingEnabled?: unknown;
     weightedRoutingEnabled?: unknown;
   }>(apiKey, "/api/admin/session", signal ? { signal } : {});
   return {
+    appsUrl:
+      typeof data.appsUrl === "string" && data.appsUrl ? data.appsUrl : null,
     mustChangePassword: data.mustChangePassword === true,
     principal: data.principal,
     tenantRoutingEnabled: data.tenantRoutingEnabled === true,
@@ -422,6 +428,7 @@ export async function loadAll(
       : { failure: undefined, value: undefined },
   ]);
   return {
+    appsUrl: identity.appsUrl,
     metricsFailure: metrics.failure,
     metricsStats: metrics.value ?? null,
     principal: identity.principal,
@@ -440,13 +447,20 @@ export function kindLabel(kind: unknown) {
   return String(kind);
 }
 
-export function workerUrl(worker: Worker, latest = false) {
+export function workerUrl(
+  worker: Worker,
+  latest = false,
+  appsUrl?: string | null,
+) {
   const scoped = worker.namespace
     ? `@${worker.namespace}/${worker.name}`
     : worker.name;
+  const path = latest ? scoped : `${scoped}@${worker.version}`;
+  // The core apps stay with the console.
+  if (appsUrl && worker.origin === "user") return `${appsUrl}/${path}`;
   // Workers live at the runtime root — which behind a stripping proxy is
   // the base's parent, not "/".
-  return runtimeUrl(latest ? scoped : `${scoped}@${worker.version}`);
+  return runtimeUrl(path);
 }
 
 export function routingPolicyPath(name: string): string {

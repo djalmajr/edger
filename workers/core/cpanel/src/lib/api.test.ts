@@ -47,6 +47,26 @@ describe("cPanel API helpers", () => {
     expect(workerUrl(worker, true)).toBe("http://localhost/@acme/hello");
   });
 
+  it("puts the user apps, and not the core ones, at the address of the apps", () => {
+    const appsUrl = "https://apps.example.com";
+    const user = { ...worker, origin: "user" as const };
+    expect(workerUrl(user, false, appsUrl)).toBe(
+      "https://apps.example.com/@acme/hello@1.2.3",
+    );
+    expect(workerUrl(user, true, appsUrl)).toBe(
+      "https://apps.example.com/@acme/hello",
+    );
+    expect(workerUrl(user, true, null)).toBe("http://localhost/@acme/hello");
+    for (const origin of ["core_bundled", "core_overlay"] as const)
+      expect(
+        workerUrl(
+          { ...worker, name: "webide", namespace: undefined, origin },
+          true,
+          appsUrl,
+        ),
+      ).toBe("http://localhost/webide");
+  });
+
   it("resolves runtime paths without escaping the base", () => {
     expect(runtimeUrl("/api/admin/session")).toBe("http://localhost/api/admin/session");
     expect(runtimeUrl("metrics/stats")).toBe("http://localhost/metrics/stats");

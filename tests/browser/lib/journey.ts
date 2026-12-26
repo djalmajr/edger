@@ -3,7 +3,7 @@ import { join, resolve } from "node:path";
 
 import { test as base } from "@e2e-dev/web";
 
-import { type Edger, startEdger } from "./edger.ts";
+import { type Edger, type EdgerOptions, startEdger } from "./edger.ts";
 import { newSecret } from "./secrets.ts";
 
 export type Answer = { body: any; status: number };
@@ -71,13 +71,13 @@ export function newLogFile(id: string): string {
  * The `test` of one journey. Each test that names `edger` gets its own EdgeR
  * with empty state, so the tests run in any order, and its own log file.
  */
-export function journey(id: string) {
+export function journey(id: string, options: Pick<EdgerOptions, "appsHost"> = {}) {
   return base.extend<{ edger: Runtime }>({
     edger: async ({}, use) => {
       const logFile = newLogFile(id);
       const rootKey = newSecret();
       const rootPassword = newSecret();
-      const edger = await startEdger({ logFile, rootKey, rootPassword });
+      const edger = await startEdger({ ...options, logFile, rootKey, rootPassword });
       try {
         await use(withCalls(edger, logFile, rootKey, rootPassword));
       } finally {

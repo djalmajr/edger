@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, PoisonError, RwLock};
 
 use edger_core::{
     create_worker_ref, ignored_manifest_values, is_dns_name, normalize_host_alias,
@@ -14,6 +14,7 @@ use edger_core::{
     WorkerVisibility,
 };
 
+use crate::apps_origin::{AppsUrl, HostSurface};
 use crate::deploy::shortened;
 use crate::router::{PathParser, PluginRef};
 use crate::routing_policy::{
@@ -23,10 +24,15 @@ use crate::routing_policy::{
 /// (EDG-103) Hosts the operator keeps for the control plane: no app may own
 /// one, so a request to them is always answered as an owner-less host.
 #[derive(Clone, Debug, Default)]
-pub struct ReservedHosts(BTreeSet<String>);
+pub struct ReservedHosts {
+    console: BTreeSet<String>,
+    /// (EDG-118) The address of the apps, whose host no app may own either.
+    apps: Option<AppsUrl>,
+}
 
 impl ReservedHosts {
     pub const VAR: &'static str = "EDGER_RESERVED_HOSTS";
+    pub const APPS_URL_VAR: &'static str = AppsUrl::VAR;
 
     /// Parse the comma-separated value of `EDGER_RESERVED_HOSTS`. Empty items
     /// are skipped. An item that could never match a request (a URL, a
@@ -38,31 +44,76 @@ impl ReservedHosts {
             if item.trim().is_empty() {
                 continue;
             }
-            let host = normalize_host_alias(item)
-                .ok()
-                .flatten()
-                .filter(|host| is_dns_name(host))
-                .ok_or_else(|| {
-                    CoreError::new(
-                        "VALIDATION_ERROR",
-                        format!(
-                            "{}: invalid host {item:?}: expected a plain host name (letters, digits, '-', '_' and dots; punycode for an internationalized name)",
-                            Self::VAR
-                        ),
-                    )
-                })?;
+            let host = plain_host(item).ok_or_else(|| {
+                CoreError::new(
+                    "VALIDATION_ERROR",
+                    format!(
+                        "{}: invalid host {item:?}: expected a plain host name (letters, digits, '-', '_' and dots; punycode for an internationalized name)",
+                        Self::VAR
+                    ),
+                )
+            })?;
             hosts.insert(host);
         }
-        Ok(Self(hosts))
+        Ok(Self {
+            console: hosts,
+            apps: None,
+        })
+    }
+
+    /// (EDG-118) Add the value of `EDGER_APPS_URL`; an empty one changes
+    /// nothing. Without a console host there is no address to separate the
+    /// apps from, and a console host cannot be the one of the apps.
+    pub fn with_apps_url(mut self, raw: &str) -> Result<Self, CoreError> {
+        self.apps = AppsUrl::parse(raw)?;
+        let Some(apps) = &self.apps else {
+            return Ok(self);
+        };
+        if self.console.is_empty() {
+            return Err(AppsUrl::refused(
+                raw,
+                &format!("{} has to list the console host", Self::VAR),
+            ));
+        }
+        if self.console.contains(&apps.host) {
+            return Err(AppsUrl::refused(
+                raw,
+                &format!("its host is also in {}", Self::VAR),
+            ));
+        }
+        Ok(self)
+    }
+
+    /// (EDG-118) What answers a request to `authority`, the one it was routed
+    /// by. No header but `Host` counts, and no credential does.
+    fn surface(&self, authority: Option<&str>) -> HostSurface {
+        let Some(apps) = &self.apps else {
+            return HostSurface::Shared;
+        };
+        match authority.and_then(|host| normalize_host_alias(host).ok().flatten()) {
+            Some(host) if host == apps.host => HostSurface::Apps,
+            Some(host) if self.console.contains(&host) => HostSurface::Console,
+            _ => HostSurface::Shared,
+        }
     }
 
     /// Split normalized aliases into the ones an app may own and the
     /// reserved ones.
     fn split(&self, aliases: Vec<String>) -> (Vec<String>, Vec<String>) {
-        aliases
-            .into_iter()
-            .partition(|alias| !self.0.contains(alias))
+        aliases.into_iter().partition(|alias| !self.reserves(alias))
     }
+
+    fn reserves(&self, alias: &str) -> bool {
+        self.console.contains(alias) || self.apps.as_ref().is_some_and(|apps| apps.host == alias)
+    }
+}
+
+/// The normalized form of a plain host name, or `None` for anything else.
+pub(crate) fn plain_host(raw: &str) -> Option<String> {
+    normalize_host_alias(raw)
+        .ok()
+        .flatten()
+        .filter(|host| is_dns_name(host))
 }
 
 #[derive(Clone, Debug)]
@@ -411,6 +462,22 @@ impl ManifestIndex {
             .read()
             .map(|state| state.reserved_hosts.clone())
             .unwrap_or_default()
+    }
+
+    /// (EDG-118) What answers on the host of a request.
+    pub(crate) fn host_surface(&self, authority: Option<&str>) -> HostSurface {
+        // The hosts are written only at construction, so a poisoned lock still
+        // has the right ones, and never opens an address to the other side.
+        let state = self.inner.read().unwrap_or_else(PoisonError::into_inner);
+        state.reserved_hosts.surface(authority)
+    }
+
+    /// (EDG-118) The origin of the apps without a host of their own, when it is
+    /// not the one of the console.
+    pub fn apps_url(&self) -> Option<String> {
+        let state = self.inner.read().unwrap_or_else(PoisonError::into_inner);
+        let apps = state.reserved_hosts.apps.as_ref();
+        apps.map(|apps| apps.origin.clone())
     }
 
     /// (EDG-115) A copy that shares nothing with this index. A clone is only
@@ -1033,7 +1100,7 @@ impl ManifestIndex {
     }
 
     pub fn plugin_for_path(&self, path: &str) -> Option<(PluginRef, String)> {
-        self.plugin_for_path_excluding(path, &HashSet::new())
+        self.plugin_for_path_excluding(path, &HashSet::new(), HostSurface::Shared)
     }
 
     /// EDG-31 (emenda 3): o mesmo lookup de `plugin_for_path` — mesma ordem
@@ -1042,14 +1109,16 @@ impl ManifestIndex {
     /// `excluded_bases`. O pipeline o usa quando um alias de plugin recusa
     /// a requisição na origem: o caminho original é resolvido de novo como
     /// se a base recusada não estivesse configurada.
-    pub fn plugin_for_path_excluding(
+    /// (EDG-118) Pula também a base de um app que não responde em `surface`.
+    pub(crate) fn plugin_for_path_excluding(
         &self,
         path: &str,
         excluded_bases: &HashSet<String>,
+        surface: HostSurface,
     ) -> Option<(PluginRef, String)> {
         let state = self.inner.read().ok()?;
         for plugin in &state.plugins {
-            if excluded_bases.contains(&plugin.base) {
+            if excluded_bases.contains(&plugin.base) || !surface.serves_app(&plugin.name) {
                 continue;
             }
             let covered = path

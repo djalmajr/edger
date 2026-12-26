@@ -489,6 +489,7 @@ async fn session(State(state): State<OrchestratorState>, headers: HeaderMap) -> 
     let result = async {
         let principal = authenticate_unrestricted(&state, &headers).await?;
         Ok::<_, CoreError>(AdminSessionResponse {
+            apps_url: state.index.apps_url(),
             principal,
             must_change_password: state.auth.must_change_password(&headers)?,
             tenant_routing_enabled: state.server.tenant_routing_enabled(),

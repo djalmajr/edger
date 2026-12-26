@@ -685,7 +685,7 @@ function Workers({
                               </Badge>
                             </TableCell>
                             <TableCell className="font-mono text-xs">
-                              {workerUrl(worker, latest)}
+                              {workerUrl(worker, latest, data.appsUrl)}
                             </TableCell>
                             <TableCell>
                               {worker.status === "disabled" ? (
@@ -727,7 +727,7 @@ function Workers({
                                   label="Open URL"
                                   onClick={() =>
                                     window.open(
-                                      workerUrl(worker, latest),
+                                      workerUrl(worker, latest, data.appsUrl),
                                       "_blank",
                                       "noopener,noreferrer",
                                     )

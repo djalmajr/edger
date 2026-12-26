@@ -38,6 +38,10 @@ data:
   # comma-separated string instead of a list.
   EDGER_RESERVED_HOSTS: {{ if kindIs "slice" . }}{{ join "," . | quote }}{{ else }}{{ . | quote }}{{ end }}
   {{- end }}
+  {{- with .Values.appsUrl }}
+  # Address of the apps without a host of their own (EDG-118).
+  EDGER_APPS_URL: {{ . | quote }}
+  {{- end }}
   {{- if .Values.tenantRouting.enabled }}
   # O token do API client Tenancit vem do Secret montado no Deployment
   # (EDGER_TENANCIT_TOKEN_FILE); apenas a URL do endpoint entra aqui.

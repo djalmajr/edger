@@ -61,6 +61,13 @@ questions:
     default: ""
     group: Runtime
 
+  - variable: appsUrl
+    label: Apps URL
+    description: Address of its own for the apps without a domain, such as https://apps.example.com. Needs the console host in Reserved Hosts. DNS, certificate and route are up to you.
+    type: string
+    default: ""
+    group: Runtime
+
   - variable: cron.enabled
     label: Enable Cron Jobs
     description: Enables manifest cron[] jobs through EDGER_CRON_ENABLED.

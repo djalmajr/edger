@@ -39,3 +39,6 @@ isolado muda apenas após sucesso da versão solicitada.
 
 O Preview tem origem isolada: ali o app não tem `localStorage`, cookies nem
 chamadas à própria API. Para testar isso, use Open preview.
+
+Com `EDGER_APPS_URL`, o Preview e o Open preview abrem o mesmo caminho nesse
+endereço.
