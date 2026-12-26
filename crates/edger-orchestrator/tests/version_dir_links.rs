@@ -302,6 +302,53 @@ async fn markers_keep_their_text_their_mode_and_their_reading() {
     assert_eq!(leftovers, 0);
 }
 
+// [E4] A directory that only lets through (no read permission) is not in the
+// way, as with a path. Root ignores the permission, and passes too.
+#[tokio::test]
+async fn a_directory_without_read_permission_is_gone_through() {
+    let lab = Lab::new(|_| {});
+    let dir = lab.version.join("dir");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o311)).unwrap();
+    let uri = "files/download?version=1.0.0&path=dir%2Finner%2Fb.txt";
+    let (status, bytes) = lab.send("GET", uri, None).await;
+    let deleted = lab.delete(&["dir/inner/b.txt", "dir/a.txt"]).await;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!((status.as_u16(), bytes.as_slice()), (200, &b"bb"[..]));
+    assert_eq!(deleted, ["deleted", "deleted"]);
+}
+
+// [E4] A package with a directory named as a marker installs without it.
+#[tokio::test]
+async fn an_install_drops_a_directory_named_as_a_marker() {
+    let lab = Lab::new(|_| {});
+    let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (name, text) in [
+        (
+            "manifest.yaml",
+            "name: app\nversion: \"2.0.0\"\nentrypoint: index.ts\nkind: fetch\n",
+        ),
+        ("index.ts", ""),
+        (".edger-enabled/a/b.txt", "x"),
+        (".edger-release/c.txt", "x"),
+    ] {
+        let options = zip::write::SimpleFileOptions::default();
+        writer.start_file(name, options).unwrap();
+        std::io::Write::write_all(&mut writer, text.as_bytes()).unwrap();
+    }
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/admin/workers/install")
+        .header("authorization", "Bearer test-root")
+        .body(Body::from(writer.finish().unwrap().into_inner()))
+        .unwrap();
+    let response = lab.app.clone().oneshot(request).await.unwrap();
+    assert!(response.status().is_success(), "{}", response.status());
+    let installed = lab.version.with_file_name("app");
+    assert!(installed.join("index.ts").exists());
+    assert!(!installed.join(".edger-release").exists());
+    assert!(!installed.join(".edger-enabled").is_dir());
+}
+
 // With links.
 
 #[tokio::test]

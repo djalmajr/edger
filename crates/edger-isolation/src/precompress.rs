@@ -230,12 +230,12 @@ fn collect_fullstack_candidates(staging_root: &Path, config: &WorkerConfig) -> V
 /// links are skipped, their targets never walked): a link is not a package
 /// asset, and following it would let the walk — and the variant writes —
 /// escape the staging root.
+///
+/// It does not call itself for each level: a tree can be as deep as a path.
 fn walk_regular_files(root: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = fs::read_dir(root) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
+    // The entries still to look at, the next one last.
+    let mut pending = entries_backwards(root);
+    while let Some(path) = pending.pop() {
         let hidden = path
             .file_name()
             .map(|name| name.to_string_lossy().starts_with('.'))
@@ -251,11 +251,20 @@ fn walk_regular_files(root: &Path, out: &mut Vec<PathBuf>) {
             continue;
         }
         if file_type.is_dir() {
-            walk_regular_files(&path, out);
+            pending.extend(entries_backwards(&path));
         } else if file_type.is_file() {
             out.push(path);
         }
     }
+}
+
+fn entries_backwards(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<_> = entries.flatten().map(|entry| entry.path()).collect();
+    paths.reverse();
+    paths
 }
 
 fn process_file(

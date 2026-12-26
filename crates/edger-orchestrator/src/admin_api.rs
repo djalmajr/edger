@@ -35,7 +35,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 use crate::deploy::{
     commit_install, delete_worker_and, extract_zip_entries, install_worker_from_zip,
     refuse_change_before_release, rollback_install, run_worker_release_with_events,
-    with_bounded_message, MAX_DEPLOY_PACKAGE_BYTES,
+    with_bounded_message, Below, MAX_DEPLOY_PACKAGE_BYTES,
 };
 use crate::manifest_index_stub::{is_core_app, require_core_root, ManifestOwner};
 use crate::manifest_loader::{
@@ -3310,6 +3310,13 @@ fn resolve_within(base: &std::path::Path, sub_path: &str) -> Result<std::path::P
     Ok(target)
 }
 
+fn too_many_levels() -> String {
+    format!(
+        "the path has more than {} folders one inside the other",
+        version_dir::MAX_LEVELS
+    )
+}
+
 // A link met after `resolve_within` was swapped in since.
 fn read_error(err: DirError, code: &str, context: &str) -> CoreError {
     match err {
@@ -3507,6 +3514,10 @@ fn write_worker_files(
     // já existe é aberta segmento a segmento a partir da versão, o resto é
     // criado (e desfeito num rollback) junto com as entradas do zip.
     // EDG-40: nenhum segmento pode ser link simbólico (403 FORBIDDEN).
+    let above = segments(std::path::Path::new(rel)).len();
+    if above > version_dir::MAX_LEVELS {
+        return Err(CoreError::new("BAD_REQUEST", too_many_levels()));
+    }
     let (existing_dir, existing, missing) = split_upload_path(&base, rel)?;
     // EDG-24 review (F1): whether the upload lands on the version root is
     // decided by the destination itself, not by the path spelling: `.` and
@@ -3537,7 +3548,12 @@ fn write_worker_files(
     // EDG-39 fase 1: tudo é extraído e validado num staging irmão da versão
     // (mesmo filesystem, para o rename); uma recusa aqui só apaga o staging.
     let staging = upload_temp_dir(mutation_root)?;
-    let entries = extract_zip_entries(zip_bytes, staging.path(), at_version_root)?;
+    let entries = extract_zip_entries(
+        zip_bytes,
+        staging.path(),
+        at_version_root,
+        Below::Levels(above),
+    )?;
     // EDG-24/EDG-103/EDG-109: before any write to the version, whoever sends the
     // upload.
     let manifests = manifests.unwrap_or_default();
@@ -4541,15 +4557,7 @@ fn build_worker_file_download(
     let directory = version_dir::open_subdir(&dir, name, READ_DIR)
         .map_err(|err| read_error(err, "BAD_REQUEST", "cannot read directory"))?;
     let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-    let mut total_bytes = 0_u64;
-    let mut total_entries = 0_usize;
-    append_directory_to_zip(
-        &mut writer,
-        "",
-        &directory,
-        &mut total_bytes,
-        &mut total_entries,
-    )?;
+    zip_directory(&mut writer, directory, segments(relative).len())?;
     let archive = writer
         .finish()
         .map_err(|err| CoreError::new("BAD_REQUEST", format!("cannot finish archive: {err}")))?
@@ -4564,58 +4572,79 @@ fn build_worker_file_download(
     })
 }
 
-fn append_directory_to_zip<W: Write + Seek>(
-    writer: &mut zip::ZipWriter<W>,
-    prefix: &str,
-    directory: &std::os::fd::OwnedFd,
-    total_bytes: &mut u64,
-    total_entries: &mut usize,
-) -> Result<(), CoreError> {
-    let mut entries = version_dir::names(directory)
-        .map_err(|err| CoreError::new("BAD_REQUEST", format!("cannot read directory: {err}")))?;
-    entries.sort();
+/// A directory that [`zip_directory`] is in.
+struct ZipLevel {
+    directory: std::os::fd::OwnedFd,
+    // The path of its entries in the archive, up to the name.
+    prefix: String,
+    entries: std::vec::IntoIter<std::ffi::OsString>,
+}
 
-    for entry in entries {
-        *total_entries = total_entries
-            .checked_add(1)
-            .ok_or_else(download_too_large)?;
-        if *total_entries > MAX_DOWNLOAD_ENTRIES {
+impl ZipLevel {
+    fn new(directory: std::os::fd::OwnedFd, prefix: String) -> Result<Self, CoreError> {
+        let mut entries = version_dir::names(&directory).map_err(|err| {
+            CoreError::new("BAD_REQUEST", format!("cannot read directory: {err}"))
+        })?;
+        entries.sort();
+        Ok(Self {
+            directory,
+            prefix,
+            entries: entries.into_iter(),
+        })
+    }
+}
+
+/// Archives what is in `directory`, which is `above` levels below the root of
+/// the version. It keeps one descriptor per level, `MAX_LEVELS` at most.
+fn zip_directory<W: Write + Seek>(
+    writer: &mut zip::ZipWriter<W>,
+    directory: std::os::fd::OwnedFd,
+    above: usize,
+) -> Result<(), CoreError> {
+    let mut total_bytes = 0_u64;
+    let mut total_entries = 0_usize;
+    let mut levels = vec![ZipLevel::new(directory, String::new())?];
+    while let Some(level) = levels.last_mut() {
+        let Some(entry) = level.entries.next() else {
+            levels.pop();
+            continue;
+        };
+        let directory = &level.directory;
+        total_entries += 1;
+        if total_entries > MAX_DOWNLOAD_ENTRIES {
             return Err(download_too_large());
         }
         let stat = rustix::fs::statat(directory, &entry, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
             .map_err(|err| CoreError::new("BAD_REQUEST", format!("cannot inspect entry: {err}")))?;
         let file_type = FileType::from_raw_mode(stat.st_mode);
-        if file_type == FileType::Symlink {
-            continue;
-        }
-        if is_edger_bundle_artifact(&entry) {
+        if file_type == FileType::Symlink || is_edger_bundle_artifact(&entry) {
             continue;
         }
         version_dir::reached(Point::ReadSeen);
-        let zip_name = format!("{prefix}{}", entry.to_string_lossy());
+        let zip_name = format!("{}{}", level.prefix, entry.to_string_lossy());
         if file_type == FileType::Directory {
+            let inner = version_dir::open_subdir(directory, &entry, READ_DIR)
+                .map_err(|err| read_error(err, "BAD_REQUEST", "cannot read directory"))?;
+            if above + levels.len() > version_dir::MAX_LEVELS {
+                return Err(CoreError::new("BAD_REQUEST", too_many_levels()));
+            }
+            let prefix = format!("{zip_name}/");
             writer
-                .add_directory(
-                    format!("{zip_name}/"),
-                    zip::write::SimpleFileOptions::default(),
-                )
+                .add_directory(prefix.as_str(), zip::write::SimpleFileOptions::default())
                 .map_err(|err| {
                     CoreError::new("BAD_REQUEST", format!("cannot archive directory: {err}"))
                 })?;
-            let inner = version_dir::open_subdir(directory, &entry, READ_DIR)
-                .map_err(|err| read_error(err, "BAD_REQUEST", "cannot read directory"))?;
-            let prefix = format!("{zip_name}/");
-            append_directory_to_zip(writer, &prefix, &inner, total_bytes, total_entries)?;
+            levels.push(ZipLevel::new(inner, prefix)?);
             continue;
         }
         if file_type != FileType::RegularFile {
             continue;
         }
         let length = stat.st_size as u64;
-        *total_bytes = total_bytes
+        total_bytes = total_bytes
             .checked_add(length)
             .ok_or_else(download_too_large)?;
-        if *total_bytes > MAX_DEPLOY_PACKAGE_BYTES as u64 {
+        if total_bytes > MAX_DEPLOY_PACKAGE_BYTES as u64 {
             return Err(download_too_large());
         }
         writer

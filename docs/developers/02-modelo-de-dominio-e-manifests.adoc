@@ -97,6 +97,10 @@ não são conferidos, porque o comando pode criá-los; os valores são. Uma vers
 já está no disco carrega com o padrão do campo e um `warn` no log a cada carga. O
 envio de arquivos (`files`) não faz essas conferências.
 
+A instalação também recusa, com `400` `DEPLOY_INVALID_PACKAGE` e antes de gravar,
+um pacote com mais de 256 pastas uma dentro da outra. A pasta única que embrulha o
+pacote não conta. O envio de arquivos tem o mesmo limite (EDG-41).
+
 ==== WorkerConfig normalizado
 
 `parse_worker_config` converte manifest em `WorkerConfig` com defaults:

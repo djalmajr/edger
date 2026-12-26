@@ -43,7 +43,7 @@ use serde::Serialize;
 
 use crate::api_keys::ApiKeyService;
 use crate::app_secrets::AppSecretVault;
-use crate::deploy::begin_state_export;
+use crate::deploy::{begin_state_export, shortened};
 use crate::manifest_index_stub::ManifestIndex;
 
 /// Limite de espera do export na rota (D36): o `begin_state_export` recebe o
@@ -182,7 +182,6 @@ fn build_zip(
         walk_directory(
             &mut writer,
             root,
-            root,
             &format!("user-roots/{position}"),
             true,
             &excluded_paths,
@@ -192,7 +191,6 @@ fn build_zip(
     if let Some(overlay) = overlay_root {
         walk_directory(
             &mut writer,
-            overlay,
             overlay,
             "core-overlay",
             false,
@@ -291,7 +289,7 @@ fn build_zip(
 /// Caminhos absolutos excluídos em qualquer ponto da árvore: o arquivo do
 /// banco e os sidecars dele, e a cache do Deno quando fica dentro de uma raiz
 /// exportada. Canonicalização do lado do banco espelha a do walk (o entry é
-/// canonicalizado ao ser visitado).
+/// comparado pelo caminho canônico dele).
 fn excluded_paths(
     keys: Option<&ApiKeyService>,
     secrets: Option<&AppSecretVault>,
@@ -345,40 +343,73 @@ fn file_zip_options(size: u64) -> zip::write::SimpleFileOptions {
     zip::write::SimpleFileOptions::default().large_file(file_needs_zip64(size))
 }
 
-/// Percorre `dir` recursivamente, entrando no ZIP sob `prefix`. `user_root`
-/// ativa a exclusão do `.edger/` do topo (somente na primeira profundidade).
+/// Uma pasta em que [`walk_directory`] está.
+struct ExportLevel {
+    dir: PathBuf,
+    /// O caminho canônico dela. O walk não segue link, então o de cada entrada
+    /// é este mais o nome; resolver cada um de novo custa dezenas de segundos
+    /// numa árvore funda, com as mudanças do admin paradas.
+    real: PathBuf,
+    /// O caminho das entradas dela no ZIP, sem a barra final.
+    prefix: String,
+    entries: std::vec::IntoIter<std::fs::DirEntry>,
+}
+
+impl ExportLevel {
+    /// `None` quando a pasta não existe (mais). Uma que está lá e não abre é um
+    /// erro: sem ela, o backup passaria por completo.
+    fn open(dir: PathBuf, real: PathBuf, prefix: String) -> Result<Option<Self>, CoreError> {
+        let cannot_read = |err: std::io::Error| {
+            CoreError::new(
+                "STATE_EXPORT_FAILED",
+                format!("cannot read directory {}: {err}", shortened(&prefix)),
+            )
+        };
+        if !dir.try_exists().map_err(cannot_read)? {
+            tracing::warn!(path = %dir.display(), "state export: directory does not exist, skipping");
+            return Ok(None);
+        }
+        let mut entries = std::fs::read_dir(&dir)
+            .and_then(|entries| entries.collect::<Result<Vec<_>, _>>())
+            .map_err(cannot_read)?;
+        entries.sort_by_key(|entry| entry.file_name());
+        Ok(Some(Self {
+            dir,
+            real,
+            prefix,
+            entries: entries.into_iter(),
+        }))
+    }
+}
+
+/// Percorre `base` inteira, entrando no ZIP sob `prefix`. `user_root` ativa a
+/// exclusão do `.edger/` do topo. Não chama a si mesma a cada nível: a árvore
+/// pode ser tão funda quanto um caminho, e a pilha da thread não acompanha.
 fn walk_directory<W: Write + Seek>(
     writer: &mut zip::ZipWriter<W>,
     base: &Path,
-    dir: &Path,
     prefix: &str,
     user_root: bool,
     excluded: &BTreeSet<PathBuf>,
     skipped: &mut u64,
 ) -> Result<(), CoreError> {
-    if !dir.exists() {
-        tracing::warn!(path = %dir.display(), "state export: root does not exist, skipping");
-        return Ok(());
-    }
-    let mut entries = std::fs::read_dir(dir)
-        .map_err(|err| {
-            CoreError::new(
-                "STATE_EXPORT_FAILED",
-                format!("cannot read directory {}: {err}", dir.display()),
-            )
-        })?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|err| {
-            CoreError::new(
-                "STATE_EXPORT_FAILED",
-                format!("cannot read directory {}: {err}", dir.display()),
-            )
-        })?;
-    entries.sort_by_key(|entry| entry.file_name());
-
-    for entry in entries {
+    let mut levels = Vec::new();
+    levels.extend(ExportLevel::open(
+        base.to_path_buf(),
+        canonical_or_raw(base),
+        prefix.to_owned(),
+    )?);
+    while let Some(level) = levels.last_mut() {
+        let Some(entry) = level.entries.next() else {
+            levels.pop();
+            continue;
+        };
+        let ExportLevel {
+            dir, real, prefix, ..
+        } = level;
         let path = entry.path();
         let name = entry.file_name();
+        let real = real.join(&name);
         let file_type = entry.file_type().map_err(|err| {
             CoreError::new(
                 "STATE_EXPORT_FAILED",
@@ -404,7 +435,7 @@ fn walk_directory<W: Write + Seek>(
             {
                 continue;
             }
-            if excluded.contains(&canonical_or_raw(&path)) {
+            if excluded.contains(&real) {
                 continue;
             }
             writer
@@ -418,15 +449,8 @@ fn walk_directory<W: Write + Seek>(
                         format!("cannot archive directory {name_str}: {err}"),
                     )
                 })?;
-            walk_directory(
-                writer,
-                base,
-                &path,
-                &format!("{prefix}/{name_str}"),
-                false,
-                excluded,
-                skipped,
-            )?;
+            let prefix = format!("{prefix}/{name_str}");
+            levels.extend(ExportLevel::open(path, real, prefix)?);
             continue;
         }
         if !file_type.is_file() {
@@ -443,7 +467,7 @@ fn walk_directory<W: Write + Seek>(
         {
             continue;
         }
-        if excluded.contains(&canonical_or_raw(&path)) {
+        if excluded.contains(&real) {
             continue;
         }
         add_file_to_zip(writer, &path, &format!("{prefix}/{name_str}"))?;
@@ -686,6 +710,37 @@ mod tests {
                 }
                 Err(err) => panic!("código inesperado: {}", err.code),
             }
+        }
+    }
+
+    /// EDG-41: o banco dentro de uma raiz fica fora do walk, em qualquer nível
+    /// e com a raiz atrás de um link, e a entrada seguinte entra.
+    #[cfg(unix)]
+    #[test]
+    fn a_database_inside_a_root_is_left_out_through_a_linked_root() {
+        let _lock = TEST_BUILD_LOCK.blocking_lock();
+
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("real/app/data");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("z.txt"), "x").unwrap();
+        let root = temp.path().join("linked");
+        std::os::unix::fs::symlink("real", &root).unwrap();
+        let key_file = temp.path().join("key");
+        std::fs::write(&key_file, [7u8; 32]).unwrap();
+        let key = super::super::load_master_key_file(&key_file).unwrap();
+        let vault = AppSecretVault::open(data.join("app-secrets.db"), key).unwrap();
+
+        let export = build_zip(&[root], None, None, Some(&vault), Some(temp.path())).unwrap();
+        let archive = zip::ZipArchive::new(std::fs::File::open(&export.path).unwrap()).unwrap();
+        let names: Vec<_> = archive.file_names().map(|name| name.unwrap()).collect();
+        assert_eq!(
+            names.iter().filter(|name| name.contains(".db")).count(),
+            1,
+            "{names:?}"
+        );
+        for name in ["app-secrets.db", "user-roots/0/app/data/z.txt"] {
+            assert!(names.iter().any(|found| found == name), "{names:?}");
         }
     }
 

@@ -34,6 +34,11 @@ pub(crate) const SEARCH_DIR: OFlags = READ_DIR.union(OFlags::PATH);
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 pub(crate) const SEARCH_DIR: OFlags = READ_DIR;
 
+/// Directories one inside the other that a version may have below its own. An
+/// upload or an install that would pass it is refused before any write, and a
+/// download of a deeper tree, which only something else can have made, too.
+pub(crate) const MAX_LEVELS: usize = 256;
+
 pub(crate) enum DirError {
     /// A symbolic link: refused, never followed.
     Link,
@@ -250,27 +255,106 @@ pub(crate) fn sync_dir(dir: &OwnedFd) {
 /// Removes `name` from `dir`: a directory with all it holds, anything else as
 /// the entry it is. A link is removed as a link, one swapped in during the
 /// walk included.
+///
+/// Any depth: it neither calls itself nor keeps a descriptor per level. It goes
+/// back up by `..`, and stops with an error when that is not the directory it
+/// came down from (somebody moved the tree meanwhile).
 pub(crate) fn remove_entry(dir: &OwnedFd, name: &OsStr) -> std::io::Result<()> {
+    let mut at = dir.try_clone()?;
+    let mut levels = vec![Level {
+        name: OsString::new(),
+        identity: identity(&at)?,
+        children: vec![name.to_os_string()],
+    }];
+    loop {
+        let top = levels.len() == 1;
+        let Some(level) = levels.last_mut() else {
+            return Ok(());
+        };
+        if let Some(name) = level.children.pop() {
+            match remove_or_enter(&at, &name) {
+                Ok(None) => {}
+                Ok(Some((inner, children))) => {
+                    levels.push(Level {
+                        name,
+                        identity: identity(&inner)?,
+                        children,
+                    });
+                    at = inner;
+                }
+                // Somebody else removed it.
+                Err(err) if !top && err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
+            continue;
+        }
+        let emptied = std::mem::take(&mut level.name);
+        levels.pop();
+        let Some(parent) = levels.last() else {
+            return Ok(());
+        };
+        at = rustix::fs::openat(&at, "..", SEARCH_DIR, Mode::empty())?;
+        if identity(&at)? != parent.identity {
+            return Err(std::io::Error::other("the directory was moved"));
+        }
+        rustix::fs::unlinkat(&at, &emptied, AtFlags::REMOVEDIR)?;
+    }
+}
+
+/// A directory that [`remove_entry`] is in.
+struct Level {
+    /// Its name in the level above.
+    name: OsString,
+    identity: (u64, u64),
+    /// What is still to remove from it.
+    children: Vec<OsString>,
+}
+
+fn identity(dir: &OwnedFd) -> std::io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = File::from(dir.try_clone()?).metadata()?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+/// Removes `name` from `dir`, or opens it when it is a directory that holds
+/// something: then the answer is its descriptor and the names in it.
+fn remove_or_enter(
+    dir: &OwnedFd,
+    name: &OsStr,
+) -> std::io::Result<Option<(OwnedFd, Vec<OsString>)>> {
     let stat = rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+    let mut flags = AtFlags::empty();
     if FileType::from_raw_mode(stat.st_mode) == FileType::Directory {
         reached(Point::TreeDirSeen);
         match open_subdir(dir, name, READ_DIR) {
             Ok(inner) => {
-                for child in names(&inner)? {
-                    match remove_entry(&inner, &child) {
-                        // Somebody else removed it.
-                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                        removed => removed?,
-                    }
+                let children = names(&inner)?;
+                if !children.is_empty() {
+                    return Ok(Some((inner, children)));
                 }
-                drop(inner);
-                return Ok(rustix::fs::unlinkat(dir, name, AtFlags::REMOVEDIR)?);
+                flags = AtFlags::REMOVEDIR;
             }
             Err(DirError::Link) => {}
             Err(DirError::Io(err)) => return Err(err),
         }
     }
-    Ok(rustix::fs::unlinkat(dir, name, AtFlags::empty())?)
+    rustix::fs::unlinkat(dir, name, flags)?;
+    Ok(None)
+}
+
+/// [`remove_entry`] by path, for a whole version directory: only `path` itself
+/// is not followed.
+pub(crate) fn remove_tree(path: &Path) -> std::io::Result<()> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| std::io::Error::other("not the path of an entry"))?;
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let flags = SEARCH_DIR.difference(OFlags::NOFOLLOW);
+    let parent = rustix::fs::openat(CWD, parent, flags, Mode::empty())?;
+    remove_entry(&parent, name)
 }
 
 #[cfg(test)]
