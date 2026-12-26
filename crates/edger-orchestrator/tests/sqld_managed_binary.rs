@@ -836,6 +836,24 @@ fn the_relative_cache_of_an_app_left_out_is_protected_and_never_created() {
         &mut cmd,
         "a key file lies inside a guest-readable root",
     );
+
+    // `none` does not exist, and Deno resolves the path by its text. Nothing is
+    // created to find that out.
+    let app = external.join("app");
+    fs::create_dir(&app).unwrap();
+    fs::write(app.join("manifest.yaml"), "name: [").unwrap();
+    symlink(&app, fx.root.path().join("workers/linked")).unwrap();
+    let key = external.join("shared/admin-key");
+    private_admin_key(&key);
+    let mut cmd = fx.command(true);
+    cmd.env("EDGER_DENO_CACHE_ROOT", "none/../../shared")
+        .env("EDGER_SQLD_ADMIN_KEY_FILE", key);
+    expect_boot_rejection(
+        &fx,
+        &mut cmd,
+        "a key file lies inside a guest-readable root",
+    );
+    assert!(!app.join("none").exists());
 }
 
 #[test]
@@ -2061,9 +2079,9 @@ fn configured_edger_prewarms_canary_without_a_worker_request() {
     let report = cleanup.expect("subreaper cleanup protocol");
     assert!(report.ok(), "prewarm cleanup unproven: {report:?}");
     let entry = observed.expect("the Deno was verified");
-    let outcome = report
-        .outcome(entry.pid, &entry.start)
-        .expect("the verified Deno is in the cleanup report");
+    // Not listed when EdgeR itself ended and reaped it first. The cleanup left
+    // an empty tree, and `process_absent` below looks for the process again.
+    let outcome = report.outcome(entry.pid, &entry.start).unwrap_or("gone");
     assert!(
         ["exited", "killed", "gone"].contains(&outcome),
         "unexpected outcome {outcome}"
@@ -2200,9 +2218,8 @@ fn hanging_prewarm_cleanup(fail: fn(&mut SubreaperTree, &ImportWitness), crash_f
     let report = cleanup.expect("subreaper cleanup protocol");
     assert!(report.ok(), "forced-failure cleanup unproven: {report:?}");
     let found = spawned.expect("the Deno was seen in the tree");
-    let outcome = report
-        .outcome(found.pid, &found.start)
-        .expect("the Deno is in the cleanup report");
+    // As in the test above: EdgeR may have ended and reaped it first.
+    let outcome = report.outcome(found.pid, &found.start).unwrap_or("gone");
     assert!(
         ["exited", "killed", "gone"].contains(&outcome),
         "unexpected outcome {outcome}"
