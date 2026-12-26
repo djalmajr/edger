@@ -1082,12 +1082,11 @@ echo 'const bundled = true;' > "$out"
 
         /// What a new process of the app does.
         async fn resolve(&self) -> Result<(), IsolationError> {
+            // `hang` with a text: it hangs, and its own limit is far away.
+            let hang = std::fs::read_to_string(self.root.path().join("hang"));
+            let at_its_limit = hang.is_ok_and(|text| text.is_empty());
             let limits = BundleLimits {
-                timeout: Duration::from_millis(if self.root.path().join("hang").exists() {
-                    400
-                } else {
-                    30_000
-                }),
+                timeout: Duration::from_millis(if at_its_limit { 400 } else { 30_000 }),
                 ..BundleLimits::default()
             };
             crate::DenoCliBundler::new(self.deno().to_string_lossy())
@@ -1157,6 +1156,38 @@ echo 'const bundled = true;' > "$out"
         lab.hang(true);
         assert!(!crate::is_bundle_pause(&lab.error().await));
         assert_eq!(lab.move_end_of_pause(Duration::ZERO), 60);
+    }
+
+    /// The same way, with the bundle stopped for the memory of the container.
+    #[cfg(all(target_os = "linux", feature = "multiproc"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_bundle_stopped_for_the_container_waits_a_minute_and_does_not_count() {
+        let lab = Arc::new(Lab::new("evicted-app"));
+        for (evicted, expected) in [
+            (true, 60),
+            (true, 60),
+            (false, 60),
+            (false, 120),
+            (true, 60),
+            (false, 240),
+        ] {
+            let hang = if evicted { "far from its limit" } else { "" };
+            std::fs::write(lab.root.path().join("hang"), hang).unwrap();
+            let before = lab.bundles();
+            let visitor = Arc::clone(&lab);
+            let visit = tokio::spawn(async move { visitor.error().await });
+            if evicted {
+                while lab.bundles() == before {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                assert!(evict_running_bundle().is_some());
+            }
+            let err = visit.await.unwrap();
+            let stopped = err.message.contains("container was running out of memory");
+            assert_eq!(stopped, evicted, "{err}");
+            assert!(crate::is_bundle_pause(&lab.error().await));
+            assert_eq!(lab.move_end_of_pause(Duration::ZERO), expected, "{err}");
+        }
     }
 
     /// Together at the end of a pause, with and without the shared cache.
