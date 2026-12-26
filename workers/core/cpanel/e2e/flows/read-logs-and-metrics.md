@@ -25,6 +25,7 @@ Achar as visitas de um app, com e sem erro, e entender uma falha.
 9. **com os dados na tela, deixe a API falhar de novo** → os dados ficam, com o aviso `Outdated data. Last update: <data e hora>.`; o aviso não muda nas falhas seguintes e some na primeira resposta boa.
 10. **encerre o EdgeR com o console aberto** → a sessão continua, e Logs e Overview mostram os últimos dados com o mesmo aviso.
 11. **abra Logs em 390 px de largura** → a busca e o filtro de níveis cabem na tela e funcionam, e a página não rola na horizontal.
+12. **abra Logs de um app enquanto a API recebe o pedido e nunca responde** → a tela mostra que está carregando e, 30 s depois do pedido, o erro `No answer from EdgeR after 30 seconds.`; com os dados já na tela, eles ficam, com o aviso de dado velho. Só as leituras têm esse limite.
 
 ## Expected result
 

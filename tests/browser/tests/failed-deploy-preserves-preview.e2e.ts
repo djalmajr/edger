@@ -167,6 +167,8 @@ test("failed-deploy-preserves-preview: Logs has the error of the failed attempt"
 }) => {
   await failValidation({ app, browser, edger, screen });
   // The header is now about the draft, so the message can only be in Logs.
+  await screen.getByRole("button", "Dismiss message").tap();
+  await expect(screen.getByRole("alert")).toHaveCount(0);
   await edit(browser, screen, "manifest.yaml", manifest("1.0.1"));
   await openPanel(screen, "logs");
   await expect(screen.getByText("DEPLOY", { exact: true }).first()).toBeVisible();
@@ -245,6 +247,62 @@ for (const [name, answer, message] of [
     await expect(deployButton(screen)).toBeEnabled();
     await expectPreview(browser, "1.0.0");
     await expectOnlyHealthyVersion(edger);
+  });
+}
+
+for (const [name, answer] of [
+  ["the page of a proxy", { body: "<h1>Sign in</h1>", contentType: "text/html", status: 200 }],
+  ["another JSON", { json: { status: "ok" }, status: 200 }],
+] as const) {
+  test(`failed-deploy-preserves-preview: a 200 with ${name} is not a deploy`, async ({
+    app,
+    browser,
+    edger,
+    screen,
+  }) => {
+    const message =
+      "The answer (200) did not come from an EdgeR installation. The version may have been installed: check Workers in the console before deploying again.";
+    const alert = screen.getByRole("alert");
+    const focused = () =>
+      browser.evaluate(() => document.activeElement?.getAttribute("aria-label") ?? document.activeElement?.textContent ?? "");
+    await deployHealthyVersion({ app, browser, edger, screen });
+    await edit(browser, screen, "manifest.yaml", manifest("1.0.1"));
+    let release!: () => void;
+    let gate = Promise.resolve();
+    await browser.route("**/api/admin/workers/install", async (route) => {
+      await gate;
+      await route.fulfill(answer);
+    });
+
+    await test.step("11. The message is on the screen, with the focus, and in Logs", async () => {
+      await deployButton(screen).tap();
+      await expect(alert).toHaveText(message);
+      await expect.poll(focused).toBe(message);
+      await expect(screen.getByText(message)).toHaveCount(2);
+      await openPanel(screen, "deployments");
+      await expect(screen.getByText("Upload: failed")).toBeVisible();
+      await expect(screen.getByText("Succeeded", { exact: true })).toHaveCount(1);
+      await expect(screen.getByText("Failed", { exact: true })).toHaveCount(1);
+      await expect(screen.getByText(message)).toHaveCount(2);
+      await expectPreview(browser, "1.0.0");
+      await expectOnlyHealthyVersion(edger);
+    });
+
+    await test.step("11. The focus stays with who is writing when the failure comes", async () => {
+      gate = new Promise((done) => (release = done));
+      try {
+        await deployButton(screen).tap();
+        await expect(alert).toHaveCount(0);
+        await screen.getByRole("textbox", "manifest.yaml editor").tap();
+      } finally {
+        release();
+      }
+      await expect(alert).toHaveText(message);
+      await browser.keyboard.type("#");
+      expect(await focused()).toBe("manifest.yaml editor");
+      await screen.getByRole("button", "Dismiss message").tap();
+      await expect(alert).toHaveCount(0);
+    });
   });
 }
 

@@ -8,15 +8,19 @@ As lentes do produto vivem em `e2e/personas/`; elas substituem as personas
 genéricas do skill para representar conhecimento, risco e objetivos próprios de
 uma WebIDE EdgeR. Cada fluxo declara exatamente uma persona primária.
 
-Três fluxos têm teste num navegador real, contra o binário do EdgeR, no job
+Seis fluxos têm teste num navegador real, contra o binário do EdgeR, no job
 `Browser tests` do CI. O título do teste começa pelo `id`; mudou o fluxo, mude o
 teste. Como rodar: `tests/browser/README.md`.
 
 - `tests/browser/tests/empty-dashboard-and-first-project.e2e.ts`
 - `tests/browser/tests/deploy-and-preview.e2e.ts`
 - `tests/browser/tests/failed-deploy-preserves-preview.e2e.ts`
+- `tests/browser/tests/dashboard-project-lifecycle.e2e.ts`: só o passo 13
+- `tests/browser/tests/project-search.e2e.ts`: só o passo 11, e o atalho com um
+  dialog aberto
+- `tests/browser/tests/validation-and-safe-failure.e2e.ts`: só o passo 11
 
-Os outros 17 são percorridos à mão. Relatórios de execução devem ser adicionados
+Os outros 14, e os demais passos destes três últimos, são percorridos à mão. Relatórios de execução devem ser adicionados
 em `e2e/usability/` sem alterar os arquivos em `e2e/flows/`.
 
 ## Limite do Preview
@@ -45,16 +49,16 @@ abre a mesma versão em uma aba própria, sem esse limite.
 | `dashboard-and-project-navigation` | Navegar e localizar projetos | webide-first-time-author | 7 |
 | `project-template-catalog` | Explorar e criar todos os starters suportados | webide-first-time-author | 13 |
 | `import-project-folder` | Importar pastas Static, Routes e Fetch e rejeitar pasta inválida | webide-first-time-author | 13 |
-| `dashboard-project-lifecycle` | Duplicar, renomear e excluir projetos | webide-power-developer | 12 |
+| `dashboard-project-lifecycle` | Duplicar, renomear e excluir projetos | webide-power-developer | 13 |
 | `workbench-layout-and-navigation` | Compreender e alternar as regiões do workbench | webide-first-time-author | 9 |
 | `explorer-file-folder-lifecycle` | Criar, organizar, renomear e excluir paths | webide-power-developer | 17 |
 | `editor-tabs-and-order` | Abrir, fechar, reordenar e restaurar tabs | webide-power-developer | 12 |
 | `editor-autosave-and-persistence` | Editar e restaurar rascunho sem deploy | release-reliability-engineer | 10 |
 | `project-search` | Buscar texto, case e regex no projeto | webide-power-developer | 12 |
 | `lint-and-problems` | Produzir diagnósticos e navegar para problemas | webide-power-developer | 12 |
-| `validation-and-safe-failure` | Validar projeto sem realizar deploy | release-reliability-engineer | 10 |
+| `validation-and-safe-failure` | Validar projeto sem realizar deploy | release-reliability-engineer | 11 |
 | `deploy-and-preview` | Implantar e operar o último preview válido | edger-platform-operator | 12 |
-| `failed-deploy-preserves-preview` | Preservar preview anterior após falha | release-reliability-engineer | 10 |
+| `failed-deploy-preserves-preview` | Preservar preview anterior após falha | release-reliability-engineer | 11 |
 | `footer-panels-and-order` | Usar e reordenar painéis inferiores | edger-platform-operator | 10 |
 | `log-preservation` | Controlar preservação de logs entre deploys | edger-platform-operator | 11 |
 | `operational-terminal` | Usar somente comandos operacionais permitidos | adversarial-security-researcher | 14 |

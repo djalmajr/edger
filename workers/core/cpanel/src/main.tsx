@@ -184,6 +184,7 @@ import {
   kindLabel,
   loadAll,
   missingReason,
+  retryRead,
   SESSION_KEY,
   type OperationalEvent,
   type Principal,
@@ -202,7 +203,11 @@ import {
   type FileEntry,
   type FilesDeleteResponse,
 } from "./lib/files";
-import { LoadError, StaleNotice } from "./components/live-state";
+import {
+  LoadError,
+  MissingPermission,
+  StaleNotice,
+} from "./components/live-state";
 import { MetricCard } from "./components/metric-card";
 import {
   cpanelBasePath,
@@ -1420,6 +1425,7 @@ function Files({
   setPath(path: string): void;
   target: Target;
 }) {
+  const { t } = useI18n();
   const queryClient = useQueryClient();
   const fileInput = React.useRef<HTMLInputElement>(null);
   const [downloadError, setDownloadError] = React.useState("");
@@ -1431,8 +1437,9 @@ function Files({
     () => new Set(),
   );
   const canDownload = can(principal, "files:read");
+  const filesKey = ["cpanel", "files", apiKey, target, path];
   const filesQuery = useQuery({
-    queryKey: ["cpanel", "files", apiKey, target, path],
+    queryKey: filesKey,
     queryFn: () =>
       apiJson<{ entries: FileEntry[] }>(
         apiKey,
@@ -1642,6 +1649,19 @@ function Files({
               </Button>
             </div>
           )}
+          <div className="mb-3 empty:hidden">
+            <StaleNotice
+              since={dataStaleSince(queryClient, filesKey, filesQuery)}
+            />
+            {!filesQuery.data && (
+              <LoadError messages={[filesQuery.error?.message]} />
+            )}
+            {filesQuery.isLoading && (
+              <p className="text-sm text-foreground" role="status">
+                {t("files.loading")}
+              </p>
+            )}
+          </div>
           <div className="overflow-hidden rounded-lg border">
             <Table>
               <TableHeader>
@@ -1767,7 +1787,7 @@ function Files({
                     </TableRow>
                   );
                 })}
-                {!filesQuery.isLoading && entries.length === 0 && (
+                {filesQuery.data && entries.length === 0 && (
                   <TableRow>
                     {deletable && <TableCell />}
                     <TableCell
@@ -2182,6 +2202,19 @@ function Shell({
     }).catch(() => undefined);
     await queryClient.invalidateQueries({ queryKey: ["cpanel"] });
   };
+  const canObserve = can(data.principal, "observability:read");
+  const canReadFiles = can(data.principal, "files:read");
+  const hasTabs = route.target
+    ? canReadFiles || canObserve
+    : canObserve && ["observability", "logs"].includes(route.view);
+  // The permission that the open screen needs and the credential lacks. The
+  // screen is then not mounted, so it asks the API for nothing.
+  const missingPermission =
+    route.view === "files" && !canReadFiles
+      ? "files:read"
+      : ["observability", "logs"].includes(route.view) && !canObserve
+        ? "observability:read"
+        : undefined;
   const targetWorker = route.target
     ? data.workers.find(
         (worker) =>
@@ -2280,13 +2313,12 @@ function Shell({
             <div
               className={
                 ["workers", "users", "keys", "sessions", "settings"].includes(route.view) ||
-                (route.view === "overview" &&
-                  !can(data.principal, "workers:install"))
+                (!hasTabs && !can(data.principal, "workers:install"))
                   ? "hidden"
                   : "mb-4 flex min-h-8 items-center gap-3"
               }
             >
-              {route.target && (
+              {route.target && hasTabs && (
                 <Tabs
                   value={route.view}
                   onValueChange={(value) =>
@@ -2298,8 +2330,10 @@ function Shell({
                   }
                 >
                   <TabsList>
-                    <TabsTrigger value="files">Files</TabsTrigger>
-                    {can(data.principal, "observability:read") && (
+                    {canReadFiles && (
+                      <TabsTrigger value="files">Files</TabsTrigger>
+                    )}
+                    {canObserve && (
                       <>
                         <TabsTrigger value="observability">
                           Observability
@@ -2310,9 +2344,7 @@ function Shell({
                   </TabsList>
                 </Tabs>
               )}
-              {!route.target &&
-                can(data.principal, "observability:read") &&
-                ["observability", "logs"].includes(route.view) && (
+              {!route.target && hasTabs && (
                   <Tabs
                     value={route.view}
                     onValueChange={(value) =>
@@ -2389,7 +2421,10 @@ function Shell({
             {route.view === "settings" && (
               <ConsoleSettings apiKey={apiKey} principal={data.principal} />
             )}
-            {route.view === "observability" && (
+            {missingPermission && (
+              <MissingPermission permission={missingPermission} />
+            )}
+            {route.view === "observability" && !missingPermission && (
               <Observability
                 apiKey={apiKey}
                 data={data}
@@ -2397,10 +2432,10 @@ function Shell({
                 target={route.target}
               />
             )}
-            {route.view === "logs" && (
+            {route.view === "logs" && !missingPermission && (
               <Logs apiKey={apiKey} target={route.target} />
             )}
-            {route.view === "files" && route.target && targetWorker && (
+            {route.view === "files" && !missingPermission && route.target && targetWorker && (
               <Files
                 apiKey={apiKey}
                 deletable={
@@ -2573,7 +2608,7 @@ declare module "@tanstack/react-router" {
   }
 }
 const queryClient = new QueryClient({
-  defaultOptions: { queries: { retry: 1, staleTime: 10_000 } },
+  defaultOptions: { queries: { retry: retryRead, staleTime: 10_000 } },
 });
 const root = document.getElementById("root");
 if (!root) throw new Error("root element not found");

@@ -26,7 +26,7 @@ correta no editor.
 8. **desative regex e case-sensitive e preencha `definitely-not-present`** → o resumo mostra `No results.` sem grupos vazios.
 9. **preencha novamente `hello`** → a busca simples volta a funcionar.
 10. **clique em um resultado de outro arquivo** → o arquivo abre em tab e o cursor é posicionado na linha informada.
-11. **pressione Ctrl/Cmd+Shift+F a partir do editor** → SEARCH volta a abrir com o input focado.
+11. **pressione Ctrl/Cmd+Shift+F a partir do editor** → SEARCH volta a abrir com o input focado e o texto da busca selecionado; o texto do editor não muda.
 12. **clique no ícone Explorer** → a árvore retorna e o arquivo localizado continua selecionado.
 
 ## Expected result

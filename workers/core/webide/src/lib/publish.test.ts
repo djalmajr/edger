@@ -41,6 +41,9 @@ function fakeIndexedDb(rows: Map<string, Project>, fails: () => boolean) {
 }
 type Answer = { body?: unknown; status?: number } | Error;
 
+/** What EdgeR answers to an install, in part. */
+const INSTALLED = { name: "app", origin: "user", version: "1.0.0" };
+
 const rows = new Map<string, Project>();
 /** How many of the next writes fail. */
 let failingWrites = 0;
@@ -75,7 +78,7 @@ beforeEach(async () => {
             value instanceof Error
               ? reject(value)
               : resolve(
-                  new Response(JSON.stringify(value.body ?? {}), {
+                  new Response(JSON.stringify(value.body ?? INSTALLED), {
                     status: value.status ?? 201,
                   }),
                 ),
@@ -160,7 +163,7 @@ describe("publishProject", () => {
     const running = publish.publishProject(screen.project, {
       preserveLogs: true,
     });
-    sent[0].answer({ body: { worker: "app" } });
+    sent[0].answer({ body: INSTALLED });
     await running;
     for (const project of [screen.project, rows.get(id)!]) {
       expect(project).toMatchObject({
@@ -521,4 +524,99 @@ describe("a write that fails", () => {
       await next;
       expect(rows.get(project.id)!.deployments).toHaveLength(1);
     });
+});
+
+describe("a good status without the answer of an installation", () => {
+  const json = (body: unknown) => () => new Response(JSON.stringify(body));
+  for (const [what, status, response] of [
+    ["the HTML of a proxy", 200, () => new Response("<h1>Sign in</h1>")],
+    ["an empty body", 200, () => new Response("")],
+    ["a body cut in the middle", 200, () => new Response('{"name":"app","version":"1.0')],
+    ["another JSON", 200, json({ status: "ok" })],
+    ["an empty object", 200, json({})],
+    ["null", 200, json(null)],
+    ["a list", 200, json([INSTALLED])],
+    ["no version", 200, json({ name: "app" })],
+    ["no name", 200, json({ version: "1.0.0" })],
+    ["a version that is not a text", 200, json({ name: "app", version: 1 })],
+    ["no content", 204, () => new Response(null, { status: 204 })],
+  ] as Array<[string, number, () => Response]>)
+    it(`is a failure: ${what}`, async () => {
+      const { id } = await newProject();
+      const screen = await openProject(id);
+      const first = publish.publishProject(screen.project, { preserveLogs: true });
+      sent[0].answer({});
+      await first;
+      screen.apply((current) => ({
+        ...current,
+        files: {
+          ...current.files,
+          "manifest.yaml": current.files["manifest.yaml"].replace("1.0.0", "1.0.1"),
+        },
+      }));
+      const second = publish.publishProject(screen.project, { preserveLogs: true });
+      sent[1].respond(response());
+      await second;
+
+      const message = `The answer (${status}) did not come from an EdgeR installation. The version may have been installed: check Workers in the console before deploying again.`;
+      expect(publish.getPublication()?.outcome).toEqual({ message, ok: false });
+      expect(statuses()?.[2]).toBe("failed");
+      for (const project of [screen.project, rows.get(id)!]) {
+        expect(project.previewUrl).toBe("/app@1.0.0");
+        expect(project.version).toBe("1.0.0");
+        expect(project.deployments).toMatchObject([
+          { message, status: "Failed" },
+          { status: "Succeeded" },
+        ]);
+        expect(project.logs.at(-1)).toMatchObject({ level: "error", message, source: "DEPLOY" });
+      }
+    });
+
+  it("is a success with 200 and the JSON of an installation", async () => {
+    const project = await newProject();
+    const running = publish.publishProject(project, { preserveLogs: true });
+    sent[0].answer({ status: 200 });
+    await running;
+    expect(publish.getPublication()?.outcome?.ok).toBe(true);
+  });
+});
+
+describe("a version that EdgeR does not accept", () => {
+  it("fails in the validation, and nothing is sent", async () => {
+    const project = await newProject();
+    project.files["manifest.yaml"] = "name: app\nversion: 1.0\nentrypoint: index.html\n";
+    await publish.publishProject(project, { preserveLogs: true });
+    expect(sent).toHaveLength(0);
+    expect(statuses()).toEqual(["failed", ...Array(6).fill("pending")]);
+    expect(rows.get(project.id)!.logs.at(-1)).toMatchObject({
+      level: "error",
+      message: expect.stringMatching(/^Manifest version "1\.0" is not accepted\. .*1\.0\.0-rc\.1, or latest\.$/),
+    });
+  });
+});
+
+describe("duplicateSavedProject", () => {
+  it("copies the edit that was asked for just before", async () => {
+    const { id } = await newProject();
+    void projects.updateProject(id, (current) => ({
+      ...current,
+      files: { ...current.files, "index.html": "last edit" },
+    }));
+    await projects.duplicateSavedProject(id);
+    const copy = [...rows.values()].find((project) => project.id !== id)!;
+    expect(rows.size).toBe(2);
+    expect(copy.name).toBe("app-copy");
+    expect(copy.files["index.html"]).toBe("last edit");
+    expect(copy.files["manifest.yaml"]).toContain("name: app-copy");
+    expect(rows.get(id)!.name).toBe("app");
+  });
+
+  it("says that the project was deleted meanwhile, and creates nothing", async () => {
+    const { id } = await newProject();
+    void projects.deleteProject(id);
+    await expect(projects.duplicateSavedProject(id)).rejects.toThrow(
+      "This project is no longer in this browser.",
+    );
+    expect(rows.size).toBe(0);
+  });
 });

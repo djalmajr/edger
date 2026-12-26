@@ -27,6 +27,7 @@ Gerenciar o ciclo de vida dos rascunhos locais sem afetar workers implantados.
 10. **limpe a busca** → o inventário completo reaparece ordenado por atualização recente.
 11. **clique na célula Updated do projeto original** → o workbench abre, provando que as ações de linha não quebraram sua navegação.
 12. **volte ao dashboard** → somente os projetos preservados aparecem e nenhuma ação alterou deployments remotos.
+13. **abra um projeto, edite um arquivo, volte ao dashboard e clique logo em Duplicate project** → a cópia tem a última edição, mesmo que a lista ainda não tenha sido relida.
 
 ## Expected result
 

@@ -15,6 +15,9 @@ const EVENTS = "/api/admin/observability/events";
 const WORKERS = "/api/admin/workers";
 const SUMMARY = "/api/admin/workers/error-summary";
 const STATS = "/metrics/stats";
+const FILES = "/api/admin/workers/shop/files";
+const KEYS = "/api/admin/keys";
+const NO_ANSWER = "No answer from EdgeR after 30 seconds.";
 
 type Answer = () => Promise<Response> | Response;
 // The body of a real Response is read outside the simulated clock.
@@ -62,7 +65,7 @@ const shopAndDisabledBlog = json({
 });
 let api = { ...good };
 
-globalThis.fetch = vi.fn(async (input: RequestInfo | URL) =>
+globalThis.fetch = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) =>
   (api[new URL(String(input)).pathname] ?? json({}))(),
 ) as typeof fetch;
 
@@ -117,6 +120,21 @@ async function signIn() {
   fireEvent.change(field, { target: { value: "root-key" } });
   fireEvent.submit(field.closest("form") as HTMLFormElement);
   await pass(500);
+}
+
+/** Opens an address of the console, as the address bar or a link does. */
+async function open(path: string) {
+  history.replaceState(null, "", path);
+  dispatchEvent(new PopStateEvent("popstate"));
+  await pass(500);
+}
+
+/** A credential that is not root, with these permissions. */
+function allow(...permissions: string[]) {
+  api["/api/admin/session"] = json({
+    mustChangePassword: false,
+    principal: { isRoot: false, name: "operator-01", permissions, role: "operator" },
+  });
 }
 
 /** The credential has no observability:read, and the server refuses what needs it. */
@@ -569,6 +587,134 @@ describe("screens that read the API every 5 s", () => {
       expect(changes.length).toBeGreaterThan(0);
     },
   );
+
+  it.each([
+    ["Logs", EVENTS, "Loading logs", "worker.deploy"],
+    ["Observability", SERIES, "Loading metrics", "41"],
+  ] as const)(
+    "read timeout: %s shows an error 30 s after a first read without an answer",
+    async (name, path, loading, data) => {
+      api[path] = never;
+      await signIn();
+      await SCREENS[name]();
+      await pass(29_000);
+      expect(text()).toContain(loading);
+      expect(alerts()).toEqual([]);
+      await pass(1100);
+      for (let step = 0; step < 80; step += 1) {
+        expect(alerts()).toEqual([NO_ANSWER]);
+        expect(text()).not.toContain(loading);
+        await pass(500);
+      }
+      api[path] = good[path];
+      await pass(36_000);
+      expect(alerts()).toEqual([]);
+      expect(text()).toContain(data);
+    },
+  );
+
+  it.each([
+    ["Overview", SERIES, "41"],
+    ["Overview", WORKERS, "shop@1.0.0"],
+    ["Overview", STATS, "2 active · 5 idle"],
+    ["Observability", SERIES, "41"],
+    ["Logs", EVENTS, "worker.deploy"],
+  ] as const)(
+    "read timeout: %s keeps its data with a notice when %s stops answering",
+    async (name, path, data) => {
+      await signIn();
+      await SCREENS[name]();
+      await pass(5100);
+      api[path] = never;
+      await pass(29_000);
+      expect(alerts()).toEqual([]);
+      await pass(6500);
+      const said = alerts();
+      expect(said).toHaveLength(1);
+      expect(said[0]).toMatch(/^Outdated data\. Last update: /);
+      expect(text()).toContain(data);
+      await pass(40_000);
+      expect(alerts()).toEqual(said);
+      expect(sessionStorage.getItem(SESSION_KEY)).toBe("root-key");
+
+      api[path] = good[path];
+      await pass(36_000);
+      expect(alerts()).toEqual([]);
+    },
+  );
+
+  it("read timeout: Files shows an error, never an empty folder", async () => {
+    api[FILES] = never;
+    await signIn();
+    await open("/cpanel/workers/shop/1.0.0/files");
+    expect(text()).toContain("Loading files");
+    expect(text()).not.toContain("This folder is empty.");
+    await pass(30_100);
+    expect(alerts()).toEqual([NO_ANSWER]);
+    expect(text()).not.toContain("Loading files");
+    expect(text()).not.toContain("This folder is empty.");
+
+    // The next visit gets the list, and an empty one is said to be empty.
+    api[FILES] = json({ entries: [] });
+    await SCREENS.Workers();
+    await open("/cpanel/workers/shop/1.0.0/files");
+    expect(alerts()).toEqual([]);
+    expect(text()).toContain("This folder is empty.");
+  });
+
+  const NOWHERE = "Ask the operator for access.";
+  const missing = (permission: string) =>
+    `This account does not have the ${permission} permission. ${NOWHERE}`;
+  const tabs = () => screen.queryAllByRole("tab").map((tab) => tab.textContent);
+
+  it.each([
+    ["/cpanel/observability", "observability:read", SERIES],
+    ["/cpanel/observability/logs", "observability:read", EVENTS],
+    ["/cpanel/workers/shop/1.0.0/observability", "observability:read", SERIES],
+    ["/cpanel/workers/shop/1.0.0/logs", "observability:read", EVENTS],
+    ["/cpanel/workers/shop/1.0.0/files", "files:read", FILES],
+    ["/cpanel/keys", "keys:manage", KEYS],
+  ] as const)(
+    "missing permission: %s says that %s is missing and asks for nothing",
+    async (path, permission, route) => {
+      const asked = vi.mocked(globalThis.fetch);
+      const reads = () =>
+        asked.mock.calls.filter(
+          ([input]) => new URL(String(input)).pathname === route,
+        ).length;
+      const all = ["files:read", "keys:manage", "observability:read"];
+      allow("workers:read", ...all.filter((name) => name !== permission));
+      await signIn();
+      await SCREENS.Workers();
+      asked.mockClear();
+      await open(path);
+      await pass(12_000);
+      expect(text()).toContain(missing(permission));
+      expect(text().split(NOWHERE)).toHaveLength(2);
+      expect(alerts()).toEqual([]);
+      expect(text()).not.toMatch(/Loading|No data|No events|folder is empty|New API key/);
+      expect(reads()).toBe(0);
+
+      // Given the permission, the same screen opens and reads.
+      allow("workers:read", ...all);
+      await pass(6000);
+      expect(text()).not.toContain(NOWHERE);
+      expect(reads()).toBeGreaterThan(0);
+    },
+  );
+
+  it.each([
+    [["files:read", "observability:read"], ["Files", "Observability", "Logs"]],
+    [["files:read"], ["Files"]],
+    [["observability:read"], ["Observability", "Logs"]],
+    [[], []],
+  ])("missing permission: with %j an app has the tabs %j", async (permissions, names) => {
+    allow("workers:read", ...permissions);
+    await signIn();
+    await open("/cpanel/workers/shop/1.0.0/logs");
+    expect(screen.getByRole("heading", { name: "shop" })).toBeTruthy();
+    expect(tabs()).toEqual(names);
+  });
 
   it("a credential that the server refuses still ends the session", async () => {
     await signIn();

@@ -7,7 +7,7 @@ that is removed at the end, so the tests run in any order. An interrupted run
 (Ctrl-C, SIGTERM) also ends EdgeR and removes the directory; SIGKILL on the
 runner does not, and leaves `edger-browser-*` in the temporary directory.
 
-Each journey of `workers/core/cpanel/e2e/flows/`, and each of the three of
+Each journey of `workers/core/cpanel/e2e/flows/`, and each of those of
 `workers/core/webide/e2e/flows/` that its README lists, has one test or more;
 their titles start with the `id` of the journey. `service-worker-scope`,
 `apps-address` and `apps-address-switch` are not journeys: they test rules of the

@@ -26,8 +26,9 @@ efeitos remotos.
 8. **observe o Preview** → ele não mudou por causa de nenhuma validação.
 9. **recarregue a página e abra Logs** → os eventos locais de validação persistidos permanecem disponíveis.
 10. **confirme que o botão Deploy continua habilitado e separado de Validate** → validação é um preflight, não um deploy implícito.
+11. **altere version para `1.0` e valide, depois para `01.0.0` e clique em Deploy project** → as duas vezes a mensagem diz que a versão não é aceita e dá os exemplos `1.0.0`, `1.0.0-rc.1` e `latest`, aparece na tela e em Logs e recebe o foco; nada é enviado ao EdgeR.
 
 ## Expected result
 
-Validate cobre manifesto, nome e entrypoint, registra sucesso/falha em Logs e
+Validate cobre manifesto, nome, entrypoint e versão, registra sucesso/falha em Logs e
 nunca cria deployment nem troca o preview.

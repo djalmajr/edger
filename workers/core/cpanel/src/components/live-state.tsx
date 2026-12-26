@@ -18,6 +18,16 @@ export function StaleNotice({ since }: { since: number | undefined }) {
   );
 }
 
+/** The whole screen of a credential that lacks its permission. */
+export function MissingPermission({ permission }: { permission: string }) {
+  const { t } = useI18n();
+  return (
+    <p className="text-sm text-muted-foreground">
+      {t("access.missing").replace("{permission}", permission)}
+    </p>
+  );
+}
+
 /** Why there is nothing to show yet; equal messages appear once. */
 export function LoadError({
   messages,

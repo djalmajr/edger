@@ -28,6 +28,7 @@ Dar a cada pessoa ou automação só o acesso necessário, sem depender do que a
 8. **entre com a chave restrita e abra Workers** → só `shop` aparece na lista, e só Overview e Workers no menu.
 9. **habilite a 1.0.0 de `shop`** → ela volta a responder.
 10. **chame a API com a chave restrita para mexer em `blog`, publicar outro app, trocar a padrão e ler chaves** → `blog` responde 404, como um app que não existe, as outras recebem 403, e nada muda.
+11. **com a mesma chave, abra pela URL Observability, Logs, API Keys e as telas Observability, Logs e Files de `shop`** → cada uma diz só `This account does not have the <permissão> permission. Ask the operator for access.`, sem erro nem número, e não pede o dado à API; `shop` não tem as abas Files, Observability e Logs.
 
 ## Expected result
 

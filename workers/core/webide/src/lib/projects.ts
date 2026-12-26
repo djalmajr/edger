@@ -303,8 +303,12 @@ export function slugify(value: string) {
 }
 
 export function parseManifest(text: string) {
-  const value = (key: string) =>
-    text.match(new RegExp(`^${key}:\\s*["']?([^"'\\n]+)`, "m"))?.[1]?.trim();
+  // A value ends at its line, and without quotes also at a comment.
+  const value = (key: string) => {
+    const [, quote, content] =
+      text.match(new RegExp(`^${key}:[ \\t]*(["']?)([^"'\\n]+)`, "m")) ?? [];
+    return (quote ? content : content?.replace(/(^|\s)#.*/, ""))?.trim();
+  };
   return {
     entrypoint: value("entrypoint"),
     kind: value("kind"),
@@ -324,7 +328,32 @@ export function validateFilePath(path: string) {
   }
 }
 
+const NUMBER = "(?:0|[1-9]\\d*)";
+const PRERELEASE = `(?:${NUMBER}|\\d*[A-Za-z-][0-9A-Za-z-]*)`;
+const SEMVER = new RegExp(
+  `^(${NUMBER})\\.(${NUMBER})\\.(${NUMBER})(?:-${PRERELEASE}(?:\\.${PRERELEASE})*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$`,
+);
+const MAX_NUMBER = 2n ** 64n - 1n;
+
+/** The rule of EdgeR for a version (`is_routable_version`): the install refuses any other. */
+export function isAcceptedVersion(version: string): boolean {
+  if (version === "latest") return true;
+  const numbers = SEMVER.exec(version)?.slice(1, 4);
+  return Boolean(numbers?.every((number) => BigInt(number) <= MAX_NUMBER));
+}
+
+/** What a deploy needs. */
 export function validateProject(project: Pick<Project, "files">) {
+  const manifest = validateFiles(project);
+  if (!isAcceptedVersion(manifest.version!))
+    throw new Error(
+      `Manifest version "${manifest.version}" is not accepted. Use three numbers without leading zeros, such as 1.0.0 or 1.0.0-rc.1, or latest.`,
+    );
+  return manifest;
+}
+
+/** What a project needs to open here. Its version can still be fixed in the editor. */
+function validateFiles(project: Pick<Project, "files">) {
   const manifest = project.files["manifest.yaml"];
   if (!manifest) throw new Error("manifest.yaml is required");
   const parsed = parseManifest(manifest);
@@ -387,7 +416,7 @@ export function createProject(
   };
 }
 
-export function duplicateProject(source: Project): Project {
+function duplicateProject(source: Project): Project {
   const copy = structuredClone(source);
   const now = new Date().toISOString();
   copy.id = makeId();
@@ -409,6 +438,13 @@ export function duplicateProject(source: Project): Project {
   copy.createdAt = now;
   copy.updatedAt = now;
   return copy;
+}
+
+/** Saves a copy of the project as the browser has it now, with every edit asked for before. */
+export async function duplicateSavedProject(id: string): Promise<void> {
+  const saved = await loadProject(id);
+  if (!saved) throw new Error("This project is no longer in this browser.");
+  await saveProject(duplicateProject(saved.project));
 }
 
 export async function importProject(filesList: FileList): Promise<Project> {
@@ -474,6 +510,6 @@ export async function importProject(filesList: FileList): Promise<Project> {
     updatedAt: now,
     version: manifest.version,
   };
-  validateProject(project);
+  validateFiles(project);
   return project;
 }

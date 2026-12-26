@@ -4,6 +4,8 @@ import {
   adminLogout,
   adminSession,
   ApiError,
+  apiDownload,
+  apiJson,
   can,
   canChangeApp,
   changeMyPassword,
@@ -24,6 +26,7 @@ import {
   passwordPolicyIssues,
   putRoutingPolicy,
   resetUserPassword,
+  retryRead,
   routingPolicyPath,
   runtimeUrl,
   updateUser,
@@ -658,5 +661,91 @@ describe("console credential policy mirrors", () => {
     expect(isValidUsername("Upper")).toBe(false);
     expect(isValidUsername("space name")).toBe(false);
     expect(isValidUsername("".concat("x".repeat(33)))).toBe(false);
+  });
+});
+
+describe("apiJson read limit", () => {
+  const originalFetch = globalThis.fetch;
+  beforeEach(() => void vi.useFakeTimers());
+  afterEach(() => {
+    vi.useRealTimers();
+    globalThis.fetch = originalFetch;
+  });
+
+  /** A server that never answers, and what each request asked for. */
+  function silentServer(answer: () => Promise<unknown> = () => new Promise(() => {})) {
+    const inits: RequestInit[] = [];
+    globalThis.fetch = ((_url: string, init: RequestInit) => {
+      inits.push(init);
+      return answer();
+    }) as typeof fetch;
+    return inits;
+  }
+  function follow(promise: Promise<unknown>) {
+    const state = { reason: undefined as unknown, settled: false };
+    promise.then(
+      () => void (state.settled = true),
+      (reason) => Object.assign(state, { reason, settled: true }),
+    );
+    return state;
+  }
+
+  it.each([undefined, "GET", "get"])(
+    "ends a read (%s) at 30 s and stops its request",
+    async (method) => {
+      const inits = silentServer();
+      const read = follow(apiJson("key", "/api/admin/keys", method ? { method } : {}));
+      await vi.advanceTimersByTimeAsync(29_999);
+      expect(read.settled).toBe(false);
+      expect(inits[0].signal?.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(read.reason).toMatchObject({
+        message: "No answer from EdgeR after 30 seconds.",
+      });
+      expect(inits[0].signal?.aborted).toBe(true);
+      expect(retryRead(0, read.reason)).toBe(false);
+    },
+  );
+
+  it("counts the body of the answer too", async () => {
+    silentServer(async () => ({ ok: true, text: () => new Promise(() => {}) }));
+    const read = follow(apiJson("key", "/api/admin/keys"));
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(read.reason).toBeInstanceOf(Error);
+  });
+
+  it.each(["POST", "PUT", "PATCH", "DELETE"])("leaves a write (%s) without a limit", async (method) => {
+    const inits = silentServer();
+    const write = follow(apiJson("key", "/api/admin/workers/rescan", { method }));
+    await vi.advanceTimersByTimeAsync(3_600_000);
+    expect(write.settled).toBe(false);
+    expect(inits[0].signal?.aborted).not.toBe(true);
+  });
+
+  it("leaves a download without a limit", async () => {
+    const inits = silentServer();
+    const download = follow(apiDownload("key", "/api/admin/state/export"));
+    await vi.advanceTimersByTimeAsync(3_600_000);
+    expect(download.settled).toBe(false);
+    expect(inits[0].signal?.aborted).not.toBe(true);
+  });
+
+  it("still stops when the caller gives up, and leaves no timer behind", async () => {
+    const inits = silentServer();
+    const caller = new AbortController();
+    void follow(apiJson("key", "/api/admin/keys", { signal: caller.signal }));
+    caller.abort();
+    expect(inits[0].signal?.aborted).toBe(true);
+
+    silentServer(async () => new Response("{}"));
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(await apiJson("key", "/api/admin/keys")).toEqual({});
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("asks once more after another failure", () => {
+    expect(retryRead(0, new TypeError("Failed to fetch"))).toBe(true);
+    expect(retryRead(1, new TypeError("Failed to fetch"))).toBe(false);
   });
 });
