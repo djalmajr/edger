@@ -23,7 +23,7 @@ organização preferida.
 5. **clique em Deployments** → etapas recentes e histórico local aparecem.
 6. **arraste Deployments para antes de Problems** → o indicador de destino aparece e a ordem muda ao soltar.
 7. **arraste Logs para depois de Terminal** → a segunda ordem é aplicada sem trocar o conteúdo dos painéis.
-8. **clique no ícone Hide panel do header** → footer e splitter horizontal desaparecem.
+8. **clique no ícone Hide panel do header** → o footer desaparece.
 9. **clique em Show panel e selecione Logs** → o painel retorna, abre a tab escolhida e mantém a ordem reconfigurada.
 10. **recarregue a página** → visibilidade, tab atual e ordem personalizada persistem.
 

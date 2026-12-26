@@ -1,4 +1,8 @@
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  useQuery,
+  useQueryClient,
+  type UseQueryResult,
+} from "@tanstack/react-query";
 import * as React from "react";
 import { flushSync } from "react-dom";
 
@@ -160,6 +164,36 @@ function ActionButton({
       </TooltipTrigger>
       <TooltipContent>{label}</TooltipContent>
     </Tooltip>
+  );
+}
+
+/** Why the Preview has no address yet, or an address that could not be checked again. */
+function AppsAddress({ query }: { query: UseQueryResult<string | null> }) {
+  return (
+    <div className="flex max-w-sm flex-col items-start gap-2 text-sm">
+      {query.isError ? (
+        <p className="text-red-700" role="alert">
+          The address of the apps could not be read. {query.error.message}
+        </p>
+      ) : (
+        <p role="status">
+          {query.errorUpdateCount
+            ? "Trying again…"
+            : "Reading the address of the apps…"}
+        </p>
+      )}
+      {/* It stays during the next attempt, and so does the focus. */}
+      {query.errorUpdateCount > 0 && (
+        <Button
+          className="border-neutral-300 bg-white text-black hover:bg-neutral-100 hover:text-black dark:border-neutral-300 dark:bg-white dark:hover:bg-neutral-100"
+          onClick={() => void query.refetch()}
+          size="sm"
+          variant="outline"
+        >
+          Try again
+        </Button>
+      )}
+    </div>
   );
 }
 
@@ -336,7 +370,7 @@ function LoadedWorkbench({
   const appsUrl = useQuery(appsUrlQuery);
   // Empty until the address of the apps is known: the path alone could open
   // on the host of the console, where no app answers.
-  const previewUrl = appsUrl.isPending
+  const previewUrl = appsUrl.data === undefined
     ? ""
     : previewAddress(project.previewUrl, appsUrl.data);
   const { refetch: readAppsUrl } = appsUrl;
@@ -485,6 +519,12 @@ function LoadedWorkbench({
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [saveNow]);
+  const openSearch = React.useCallback(() => {
+    // The field must be on the page before it can have the focus.
+    flushSync(() => setSidebar("search"));
+    searchRef.current?.focus({ preventScroll: true });
+    searchRef.current?.select();
+  }, []);
   const dialogOpen = settingsOpen || fileDialog !== null;
   React.useEffect(() => {
     if (dialogOpen) return;
@@ -493,14 +533,11 @@ function LoadedWorkbench({
         return;
       if (event.key.toLowerCase() !== "f") return;
       event.preventDefault();
-      // The field must be on the page before it can have the focus.
-      flushSync(() => setSidebar("search"));
-      searchRef.current?.focus({ preventScroll: true });
-      searchRef.current?.select();
+      openSearch();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [dialogOpen]);
+  }, [dialogOpen, openSearch]);
   // The focus goes to the message from the button that started it, never from
   // where the person is writing by then. role="alert" announces it anyway.
   React.useEffect(() => {
@@ -570,6 +607,23 @@ function LoadedWorkbench({
   function selectFile(path: string) {
     setSelected(path);
     setOpenTabs((tabs) => (tabs.includes(path) ? tabs : [...tabs, path]));
+  }
+  /** Opens a file with the cursor at a line, in the middle of the editor. */
+  function openAt(path: string, line: number, column = 0) {
+    // The editor must have the text of this file before it can have the cursor.
+    flushSync(() => selectFile(path));
+    const editor = editorRef.current;
+    if (!editor) return;
+    // Its own text, where every line ends with one character.
+    const before = editor.value.split("\n").slice(0, line - 1);
+    const at = before.reduce((sum, text) => sum + text.length + 1, column);
+    editor.setSelectionRange(at, at);
+    // The browser brings the cursor to the screen; how far is up to it.
+    editor.blur();
+    editor.focus();
+    if (settings.editor.wordWrap) return;
+    const lineHeight = Number.parseFloat(getComputedStyle(editor).lineHeight);
+    editor.scrollTop = (line - 0.5) * lineHeight - editor.clientHeight / 2;
   }
   function closeTab(path: string) {
     setOpenTabs((tabs) => {
@@ -964,7 +1018,7 @@ function LoadedWorkbench({
           <ActionButton
             label="Search"
             pressed={sidebar === "search"}
-            onClick={() => setSidebar("search")}
+            onClick={openSearch}
           >
             <SearchIcon className="size-5" />
           </ActionButton>
@@ -1030,16 +1084,26 @@ function LoadedWorkbench({
                 </InputGroupButton>
               </InputGroup>
               {searchResult.error && (
-                <p className="mt-2 text-xs text-destructive">
+                <p className="mt-2 text-xs text-destructive" role="alert">
                   {searchResult.error}
                 </p>
               )}
+              {/* Always on the page, so a screen reader announces its text. */}
+              <p className="mt-2 text-xs" role="status">
+                {search &&
+                  !searchResult.error &&
+                  searchResult.results.length === 0 &&
+                  "No results."}
+              </p>
               <div className="mt-2 flex flex-col gap-2">
                 {searchResult.results.map((result) => (
                   <div key={result.path}>
                     <button
                       className="w-full truncate text-left text-xs font-medium"
-                      onClick={() => selectFile(result.path)}
+                      onClick={() => {
+                        const [first] = result.matches;
+                        openAt(result.path, first.line, first.start);
+                      }}
                       type="button"
                     >
                       {result.path}
@@ -1048,7 +1112,9 @@ function LoadedWorkbench({
                       <button
                         className="block w-full truncate rounded px-2 py-1 text-left font-mono text-xs text-muted-foreground hover:bg-accent"
                         key={`${match.line}-${match.start}`}
-                        onClick={() => selectFile(result.path)}
+                        onClick={() =>
+                          openAt(result.path, match.line, match.start)
+                        }
                         type="button"
                       >
                         <span className="mr-2 text-primary">{match.line}</span>
@@ -1062,8 +1128,11 @@ function LoadedWorkbench({
           )}
         </ScrollArea>
 
+        <p className="p-3 text-sm sm:hidden">
+          The editor needs a wider window, of 640 px or more.
+        </p>
         <section
-          className={`grid min-h-0 ${footerVisible ? "grid-rows-[minmax(0,1fr)_16rem]" : "grid-rows-[minmax(0,1fr)_0]"}`}
+          className={`grid min-h-0 max-sm:hidden ${footerVisible ? "grid-rows-[minmax(0,1fr)_16rem]" : "grid-rows-[minmax(0,1fr)_0]"}`}
         >
           <div
             className={`grid min-h-0 ${previewVisible ? "grid-cols-[minmax(0,3fr)_minmax(18rem,2fr)]" : "grid-cols-1"}`}
@@ -1197,7 +1266,7 @@ function LoadedWorkbench({
             </section>
 
             {previewVisible && (
-              <aside className="grid min-h-0 grid-rows-[2.5rem_minmax(0,1fr)] border-l bg-white text-black">
+              <aside className="grid min-h-0 grid-rows-[2.5rem_auto_minmax(0,1fr)] border-l bg-white text-black">
                 <header className="flex items-center gap-2 border-b px-3 text-sm">
                   <strong>Preview</strong>
                   <span className="ml-auto" />
@@ -1222,6 +1291,13 @@ function LoadedWorkbench({
                     <ExternalLinkIcon />
                   </ActionButton>
                 </header>
+                <div>
+                  {previewUrl && appsUrl.isError && (
+                    <div className="border-b px-3 py-2">
+                      <AppsAddress query={appsUrl} />
+                    </div>
+                  )}
+                </div>
                 {previewUrl ? (
                   <iframe
                     className="size-full border-0"
@@ -1232,7 +1308,9 @@ function LoadedWorkbench({
                     title="Deployed project preview"
                   />
                 ) : project.previewUrl ? (
-                  <div />
+                  <div className="grid place-items-center p-8">
+                    <AppsAddress query={appsUrl} />
+                  </div>
                 ) : (
                   <div className="grid place-items-center bg-muted/30 p-8 text-center">
                     <div>

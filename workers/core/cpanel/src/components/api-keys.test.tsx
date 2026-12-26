@@ -523,6 +523,25 @@ describe("ApiKeys permission editing", () => {
     expect(screen.getByRole("dialog")).toBeTruthy();
     expect(screen.queryByText(/egk_SECRET_SHOULD_NOT_APPEAR/)).toBeNull();
   });
+
+  it("announces a key that was not created, and keeps the form", async () => {
+    fetchMock.mockImplementation(async (_input: RequestInfo | URL, init?: RequestInit) =>
+      init?.method === "POST"
+        ? jsonResponse({ message: "denied" }, 403)
+        : jsonResponse({ keys: [makeKey()] }),
+    );
+    globalThis.fetch = fetchMock;
+
+    await renderKeys();
+    const user = userEvent.setup();
+    await screen.findByText("studio-key");
+    await user.click(screen.getByRole("button", { name: "New key" }));
+    await user.type(screen.getByLabelText("Name"), "deployer");
+    await user.click(screen.getByRole("button", { name: "Create" }));
+
+    expect((await screen.findByRole("alert")).textContent).toMatch(/creat/i);
+    expect(screen.getByLabelText<HTMLInputElement>("Name").value).toBe("deployer");
+  });
 });
 
 describe("ApiKeys hosts", () => {

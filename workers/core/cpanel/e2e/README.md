@@ -15,7 +15,7 @@ Mudou a jornada, mude o teste. Como rodar: `tests/browser/README.md`.
 | `switch-the-default-version` | Trocar a versão padrão e voltar | 4 |
 | `disable-and-enable-a-version` | Tirar uma versão do ar e colocá-la de volta | 3 |
 | `read-logs-and-metrics` | Achar as visitas de um app nos logs e nas métricas | 12 |
-| `permissions-by-profile` | Ver e fazer só o que o perfil permite | 11 |
+| `permissions-by-profile` | Ver e fazer só o que o perfil permite | 12 |
 
 `persona` só aparece quando o perfil muda o que se vê, como em
 `permissions-by-profile`.

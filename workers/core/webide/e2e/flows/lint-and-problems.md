@@ -23,7 +23,7 @@ linha problemática.
 5. **clique no problema de TypeScript** → o cursor salta para a linha do delimitador.
 6. **crie `broken.html` e preencha `<html><body><h1>Flow`** → Problems lista tags HTML não fechadas.
 7. **crie `broken.yaml` e insira uma linha indentada com Tab** → Problems informa que YAML deve usar espaços.
-8. **abra `manifest.yaml` e remova temporariamente `version`** → Problems informa o campo obrigatório ausente.
+8. **abra `manifest.yaml`, troque `version` por `1.0` e depois remova o campo** → Problems aponta a linha com a mesma mensagem do deploy, `Manifest version "1.0" is not accepted. …`; sem o campo, informa que ele é obrigatório.
 9. **restaure `version` e altere entrypoint para `missing.js`** → Problems informa `Entrypoint not found: missing.js`.
 10. **restaure o manifesto válido** → os diagnósticos de manifesto desaparecem sem deploy.
 11. **corrija ou exclua `broken.json`, `broken.ts`, `broken.html` e `broken.yaml` pelos menus do Explorer** → cada diagnóstico some quando seu arquivo deixa de ser inválido.

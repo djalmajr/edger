@@ -31,6 +31,8 @@ por todo o pipeline.
 10. **aguarde a conclusão e abra Deployments** → o novo registro Succeeded aparece antes do anterior.
 11. **observe e interaja com o Preview** → o iframe agora usa `/<name>@1.0.1` e continua funcional.
 12. **recarregue a página** → projeto, histórico e último preview bem-sucedido são restaurados.
+13. **recarregue a página enquanto o EdgeR falha ou não responde** → o Preview diz que lê o endereço dos apps e depois `The address of the apps could not be read.`, com o motivo (sem resposta, depois de 30 s) e o botão Try again; ele não abre o app em endereço nenhum até saber o certo.
+14. **clique em Try again quando o EdgeR voltar** → o Preview abre a última versão implantada. Se uma leitura seguinte falhar, em Refresh preview, o app continua aberto, com o mesmo aviso acima dele.
 
 ## Expected result
 

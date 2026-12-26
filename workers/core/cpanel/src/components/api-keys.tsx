@@ -1,4 +1,4 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   getCoreRowModel,
   getPaginationRowModel,
@@ -45,7 +45,7 @@ import {
   DEFAULT_PAGE_SIZE,
 } from "./data-grid";
 import { EditKeyDialog } from "./edit-key-dialog";
-import { MissingPermission } from "./live-state";
+import { FailedRead, MissingPermission } from "./live-state";
 import { PermissionBadges } from "./permission-badges";
 import {
   apiJson,
@@ -57,6 +57,7 @@ import {
   type Principal,
 } from "../lib/api";
 import { useI18n } from "../lib/i18n";
+import { useLiveQuery } from "../lib/live-query";
 
 // A gestão segue o padrão tenancit/Studio: escopos por checkbox, o segredo
 // aparece UMA vez na criação, revogação é terminal e o delete só existe para
@@ -118,7 +119,7 @@ export function ApiKeys({
   const { locale, t } = useI18n();
   const queryClient = useQueryClient();
   const manageable = canManageKeys(principal);
-  const keysQuery = useQuery({
+  const keysQuery = useLiveQuery({
     queryKey: ["cpanel", "keys", apiKey],
     queryFn: () =>
       apiJson<{ keys: ApiKey[] }>(apiKey, "/api/admin/keys").then(
@@ -424,15 +425,12 @@ export function ApiKeys({
         )}
       </div>
 
-      {keysQuery.error ? (
-        <p className="text-sm text-destructive">
-          {t("keys.loadError")}
-        </p>
-      ) : (
+      <FailedRead message={() => t("keys.loadError")} query={keysQuery} />
+      {!keysQuery.error && (
         <DataGrid
           elasticColumnIds={["name", "keyPrefix"]}
           emptyText={
-            keysQuery.isLoading
+            keysQuery.loading
               ? t("keys.loading")
               : search.trim()
                 ? t("keys.noResults")
@@ -660,7 +658,7 @@ function CreateKeyDialog({
             </div>
           </div>
           {create.error && (
-            <p className="text-sm text-destructive">
+            <p className="text-sm text-destructive" role="alert">
               {t("keys.create.error")}
             </p>
           )}

@@ -127,7 +127,6 @@ coverage=(
   'validate'
   'deploy'
   'clear'
-  'splitter'
   'viewport'
   'Search settings'
   'Modified in Workspace'

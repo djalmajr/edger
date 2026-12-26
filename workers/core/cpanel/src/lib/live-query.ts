@@ -64,13 +64,13 @@ function discardData(entry: Query | undefined) {
   entry.setState({ data: undefined, dataUpdatedAt: 0, status: "pending" });
 }
 
-/** A query that is read again on an interval, with the states a screen shows. */
+/** A query with the states a screen shows. With an interval, it is read again by itself. */
 export function useLiveQuery<TData>(options: {
   /** `false` when the credential may not read it: no read, and no old data. */
   enabled?: boolean;
   queryFn(): Promise<TData>;
   queryKey: QueryKey;
-  refetchInterval: number;
+  refetchInterval?: number;
 }): LiveQuery<TData> {
   const queryClient = useQueryClient();
   const { enabled = true, queryKey } = options;

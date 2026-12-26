@@ -895,6 +895,121 @@ describe("screens that read the API every 5 s", () => {
     expect(tabs()).toEqual(names);
   });
 
+  const USERS = "/api/admin/users";
+  const SETTINGS = "/api/admin/settings";
+  const READ_ONCE = [
+    [
+      "API Keys",
+      KEYS,
+      { keys: [{ createdAt: 1, id: 1, keyPrefix: "egk_ab", name: "deployer", namespaces: ["*"], permissions: ["workers:read"], role: "operator", workers: ["*"] }] },
+      "deployer",
+      "Could not load API keys.",
+      "Loading API keys",
+    ],
+    [
+      "Users",
+      USERS,
+      { users: [{ createdAt: 1, disabled: false, id: 2, isRoot: false, lastLoginAt: null, manageable: true, mustChangePassword: false, namespaces: ["*"], permissions: ["workers:read"], role: "operator", username: "olivia", workers: ["*"] }] },
+      "olivia",
+      "store unavailable",
+      "Loading users",
+    ],
+    [
+      "Settings",
+      SETTINGS,
+      { loginMaxFailures: 5, loginWindowSeconds: 300, passwordEnabled: true, passwordMaxLength: 64, passwordMinLength: 8, runtimeVersion: "0.9.1", sessionTtlSeconds: 86_400, tenantRoutingEnabled: false, weightedRoutingEnabled: false },
+      "0.9.1",
+      "The settings could not be read.",
+      "Loading settings",
+    ],
+  ] as const;
+  const visit = async (name: string) => {
+    await click(screen.getByRole("button", { name }));
+    await pass(500);
+  };
+  const tryAgain = () => screen.queryByRole("button", { name: "Try again" });
+
+  it.each(READ_ONCE)(
+    "read once: %s keeps its data with a notice and a button when a new read fails",
+    async (name, path, body, data) => {
+      api[path] = json(body);
+      await signIn();
+      const before = Date.now();
+      await visit(name);
+      expect(text()).toContain(data);
+      expect(alerts()).toEqual([]);
+      expect(tryAgain()).toBeNull();
+
+      // A later visit reads again.
+      await SCREENS.Overview();
+      await pass(12_000);
+      api[path] = broken;
+      await visit(name);
+      await pass(1500);
+      const times = [0, 1000].map((later) => notice(before + later));
+      const said = alerts();
+      expect(said).toHaveLength(1);
+      expect(times).toContain(said[0]);
+      expect(text()).toContain(data);
+      expect(sessionStorage.getItem(SESSION_KEY)).toBe("root-key");
+
+      // Another failure changes nothing.
+      await click(tryAgain() as HTMLElement);
+      await pass(1500);
+      expect(alerts()).toEqual(said);
+      expect(text()).toContain(data);
+
+      api[path] = json(body);
+      await click(tryAgain() as HTMLElement);
+      await pass(500);
+      expect(alerts()).toEqual([]);
+      expect(tryAgain()).toBeNull();
+      expect(text()).toContain(data);
+    },
+  );
+
+  it.each(READ_ONCE)(
+    "read once: %s says why it has nothing to show, and reads again on request",
+    async (name, path, body, data, failure, loading) => {
+      api[path] = broken;
+      await signIn();
+      await visit(name);
+      expect(text()).toContain(loading);
+      await pass(1500);
+      expect(alerts()).toEqual([failure]);
+      expect(text()).not.toContain(loading);
+      expect(text()).not.toMatch(/No API keys|No additional users/);
+      api[path] = json(body);
+      await click(tryAgain() as HTMLElement);
+      await pass(500);
+      expect(alerts()).toEqual([]);
+      expect(text()).toContain(data);
+    },
+  );
+
+  it.each(READ_ONCE)(
+    "read once: %s forgets its data when the server refuses it, and a refused credential ends the session",
+    async (name, path, body, data, failure) => {
+      api[path] = json(body);
+      await signIn();
+      await visit(name);
+      expect(text()).toContain(data);
+      await SCREENS.Overview();
+      await pass(12_000);
+      api[path] = json({ message: "store unavailable" }, 403);
+      await visit(name);
+      await pass(1500);
+      expect(alerts()).toEqual([failure]);
+      expect(text()).not.toContain(data);
+      expect(sessionStorage.getItem(SESSION_KEY)).toBe("root-key");
+
+      for (const route of Object.keys(api)) api[route] = json({ message: "unauthorized" }, 401);
+      await pass(8000);
+      expect(sessionStorage.getItem(SESSION_KEY)).toBeNull();
+      expect(screen.getByRole("button", { name: "Sign in with token" })).toBeTruthy();
+    },
+  );
+
   it("a credential that the server refuses still ends the session", async () => {
     await signIn();
     // A proxy in front may refuse with HTML.
