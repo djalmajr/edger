@@ -459,11 +459,15 @@ async fn worker_scope_filters_inventory_and_gates_mutations() {
     state
         .server
         .worker_errors()
-        .record("hello", "req-1", 500, "BOOM", "hello quebrou");
-    state
-        .server
-        .worker_errors()
-        .record("other", "req-2", 500, "BOOM", "segredo do vizinho");
+        .record("hello", "1.0.0", "req-1", 500, "BOOM", "hello quebrou");
+    state.server.worker_errors().record(
+        "other",
+        "1.0.0",
+        "req-2",
+        500,
+        "BOOM",
+        "segredo do vizinho",
+    );
     let app = build_pipeline(state);
 
     let (_, scoped, _) = create_key(

@@ -19,6 +19,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use edger_core::CoreError;
 use tokio::sync::watch;
 use tokio::time::Instant;
+use tracing::Instrument;
 
 /// Error code of a change refused by an instance that is not the leader.
 pub const STANDBY_CODE: &str = "EDGER_STANDBY";
@@ -227,6 +228,30 @@ impl ChangePermit {
 /// otherwise the lock could be released while the disk is still changing.
 pub fn current_change() -> Option<ChangePermit> {
     CURRENT_CHANGE.try_with(Clone::clone).ok()
+}
+
+/// (EDG-142) Run `work` in a task of its own and wait for it: a client that goes
+/// away stops the wait, never the work. The task is part of the change of the
+/// caller until it ends, so the shutdown waits for it as for any other
+/// ([`Leadership::changes_ended`]). A panic goes on in who waits.
+pub async fn to_the_end<F>(work: F) -> F::Output
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    let work = work.in_current_span();
+    let task = match current_change() {
+        Some(change) => tokio::spawn(CURRENT_CHANGE.scope(change, work)),
+        None => tokio::spawn(work),
+    };
+    match task.await {
+        Ok(output) => output,
+        Err(error) => match error.try_into_panic() {
+            Ok(panic) => std::panic::resume_unwind(panic),
+            // Only the end of the runtime cancels it, and it ends this too.
+            Err(_) => std::future::pending().await,
+        },
+    }
 }
 
 /// Outcome of one attempt to take the lock.

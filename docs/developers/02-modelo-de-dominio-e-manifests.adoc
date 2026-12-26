@@ -210,6 +210,10 @@ Regras relevantes:
   inclusive esses.
 * `latest` escolhe a maior versão semver disponível; se só houver `latest`, usa
   `latest`.
+* Uma versão habilitada que não é semver completo não pode ser comparada. Se for
+  pública, o app não responde sem versão no endereço. Se for interna (um rascunho),
+  ela fica fora da escolha e as outras versões respondem; só um pedido por essa
+  versão exata a alcança (EDG-142). Nos dois casos a carga escreve um `warn`.
 * Namespaces vêm do formato `@scope/name`.
 * A request entregue ao worker recebe path reescrito sem o prefixo do worker.
 * O header `x-base` preserva o base público, como `/hello-world`.

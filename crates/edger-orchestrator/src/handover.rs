@@ -49,6 +49,12 @@ const LOCK_DENIED: &str = "the leader lock is there and cannot be opened: anothe
 const RETRY_MIN: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(30);
 
+/// (EDG-141) How long the app secrets or the database records may be the only
+/// thing that holds a takeover, counted from when the leader left. Without them
+/// every process starts again; without a leader nothing can be changed, not even
+/// to repair them.
+const OUTSIDE_STATE_WAIT: Duration = Duration::from_secs(60);
+
 /// What this instance is when it starts.
 #[derive(Debug)]
 pub enum BootRole {
@@ -389,6 +395,8 @@ impl Successor {
     async fn lead_when_free(self, lock: LeaderLock, mut stop: watch::Receiver<bool>) -> Duty {
         let mut retry = RETRY_MIN;
         let mut warned = false;
+        // Since when the outside state cannot be read, without a leader.
+        let mut unread_since: Option<Instant> = None;
         // The boot already said it.
         let mut warn_denied_at = Instant::now() + DENIED_WARN_EVERY;
         loop {
@@ -399,6 +407,8 @@ impl Successor {
             let held = match lock.try_acquire() {
                 Ok(LockAttempt::Held(held)) => held,
                 Ok(LockAttempt::Busy) => {
+                    // There is a leader again.
+                    unread_since = None;
                     warn_denied_at = Instant::now();
                     continue;
                 }
@@ -433,7 +443,7 @@ impl Successor {
                     }
                     return Duty::default();
                 }
-                taken = self.take_over() => taken,
+                taken = self.take_over(&mut unread_since) => taken,
             };
             match taken {
                 Ok(()) => {
@@ -458,15 +468,21 @@ impl Successor {
                 }
                 Err(error) => {
                     drop(held);
+                    // The try that leads without the outside state is not later
+                    // than its time.
+                    let left = unread_since
+                        .map(|since| OUTSIDE_STATE_WAIT.saturating_sub(since.elapsed()))
+                        .filter(|left| !left.is_zero());
+                    let wait = left.map_or(retry, |left| retry.min(left));
                     tracing::warn!(
                         code = %error.code,
                         error = ?error.message,
-                        retry_ms = retry.as_millis() as u64,
+                        retry_ms = wait.as_millis() as u64,
                         "cannot read the state again; still on standby with the apps already loaded"
                     );
                     tokio::select! {
                         _ = stop.changed() => return Duty::default(),
-                        () = tokio::time::sleep(retry) => {}
+                        () = tokio::time::sleep(wait) => {}
                     }
                     retry = (retry * 2).min(RETRY_MAX);
                 }
@@ -475,16 +491,34 @@ impl Successor {
     }
 
     /// Put in service what the last leader left on the volume. Nothing changes
-    /// in this instance when it cannot be read.
-    async fn take_over(&self) -> Result<(), CoreError> {
+    /// in this instance when it cannot be read, except for the outside state
+    /// once it could not be read for [`OUTSIDE_STATE_WAIT`], counted in
+    /// `unread_since`: then every process starts again.
+    async fn take_over(&self, unread_since: &mut Option<Instant>) -> Result<(), CoreError> {
+        let started = Instant::now();
         let live = &self.state.index;
         let serving = live.clone();
         // Nobody else changes them any more: this instance has the lock.
-        let now = OutsideState::read(live, &self.state.server).await?;
+        let now = match OutsideState::read(live, &self.state.server).await {
+            Ok(now) => {
+                *unread_since = None;
+                Some(now)
+            }
+            Err(error) if unread_since.get_or_insert(started).elapsed() >= OUTSIDE_STATE_WAIT => {
+                tracing::warn!(
+                    code = %error.code,
+                    error = ?error.message,
+                    waited_s = OUTSIDE_STATE_WAIT.as_secs(),
+                    "the app secrets or the database records still cannot be read; leading without them, and every app process starts again: restore the file of the vault (EDGER_APP_SECRETS_DB) or of the database registry (EDGER_SQLD_REGISTRY_DB), then recycle the apps that use it"
+                );
+                None
+            }
+            Err(error) => return Err(error),
+        };
         let loaded = Arc::clone(&self.loaded);
         let (fresh, stale) = tokio::task::spawn_blocking(move || {
             let fresh = load_manifests_at_takeover(&serving)?;
-            let stale = stale_versions(&serving, &loaded, &fresh, &now);
+            let stale = stale_versions(&serving, &loaded, &fresh, now.as_ref());
             Ok::<_, CoreError>((fresh, stale))
         })
         .await
@@ -530,12 +564,12 @@ impl Successor {
 
 /// The versions of `serving` whose processes must not go on: removed, turned
 /// off, or with another configuration, other files, other secrets or another
-/// database.
+/// database. All of them when `now` could not be read.
 fn stale_versions(
     serving: &ManifestIndex,
     loaded: &LoadedState,
     fresh: &ManifestIndex,
-    now: &OutsideState,
+    now: Option<&OutsideState>,
 ) -> Vec<(String, String)> {
     let fresh = fresh
         .worker_refs()
@@ -555,7 +589,8 @@ fn stale_versions(
                     && loaded
                         .outside
                         .as_ref()
-                        .is_some_and(|then| then.same_for(new, now))
+                        .zip(now)
+                        .is_some_and(|(then, now)| then.same_for(new, now))
             });
             (!same).then_some(key)
         })
@@ -628,7 +663,7 @@ mod tests {
             revisions,
             outside: then,
         };
-        let mut names: Vec<_> = stale_versions(serving, &loaded, &fresh, now)
+        let mut names: Vec<_> = stale_versions(serving, &loaded, &fresh, Some(now))
             .into_iter()
             .map(|(name, _)| name)
             .collect();
@@ -825,5 +860,213 @@ mod tests {
             .expect("the exit waits forever");
         assert_eq!(started.elapsed().as_secs(), 300);
         assert!(matches!(lock.try_acquire().unwrap(), LockAttempt::Busy));
+    }
+
+    /// EDG-141 [E4]: what holds a takeover, and for how long.
+    #[cfg(unix)]
+    mod unread_outside_state {
+        use super::*;
+        use crate::auth::ControlAuth;
+        use edger_worker::{PoolConfig, WorkerPool};
+        use std::sync::Arc;
+
+        struct Mock;
+
+        impl edger_worker::IsolateFactory for Mock {
+            fn create_isolate(&self, _worker: &WorkerRef) -> Box<dyn edger_core::Isolate> {
+                Box::new(edger_isolation::MockIsolate::new())
+            }
+        }
+
+        struct Standby {
+            root: tempfile::TempDir,
+            lock: LeaderLock,
+            leadership: Leadership,
+            _stop: watch::Sender<bool>,
+            started: Instant,
+            _task: JoinHandle<Duty>,
+        }
+
+        impl Standby {
+            /// On standby, with the lock free and a vault that can be read.
+            async fn start(prepare: impl FnOnce(&Self)) -> Self {
+                let root = tempfile::tempdir().unwrap();
+                write_app(root.path(), "app", PROCESS);
+                let index = load_manifests_from_dirs(&[root.path().to_path_buf()]).unwrap();
+                index.set_roots(vec![root.path().to_path_buf()]);
+                let server = ServerState::new_unready();
+                let pool = WorkerPool::with_factory(PoolConfig::default(), Arc::new(Mock));
+                server.mark_ready(pool.clone());
+                server.set_app_secrets(Arc::new(vault(&root)));
+                let leadership = server.leadership();
+                leadership.set_role(LeadershipRole::Standby);
+                let loaded = LoadedState::read(&index, &server).await;
+                assert!(loaded.outside.is_some());
+                let successor = Successor {
+                    state: OrchestratorState {
+                        server,
+                        pool,
+                        index,
+                        auth: ControlAuth::with_static_key("root"),
+                    },
+                    app: Router::new(),
+                    cron: None,
+                    loaded: Arc::new(loaded),
+                };
+                let lock = LeaderLock::for_worker_roots(&[root.path().to_path_buf()]).unwrap();
+                let (stop, stopped) = watch::channel(false);
+                let (go, gone) = tokio::sync::oneshot::channel::<()>();
+                let waiting = lock.clone();
+                let task = tokio::spawn(async move {
+                    let _ = gone.await;
+                    successor.lead_when_free(waiting, stopped).await
+                });
+                let standby = Self {
+                    root,
+                    lock,
+                    leadership,
+                    _stop: stop,
+                    started: Instant::now(),
+                    _task: task,
+                };
+                prepare(&standby);
+                go.send(()).unwrap();
+                standby
+            }
+
+            fn sql(&self, sql: &str) {
+                let vault = rusqlite::Connection::open(self.root.path().join("vault.db")).unwrap();
+                vault.execute_batch(sql).unwrap();
+            }
+
+            fn break_vault(&self) {
+                self.sql("ALTER TABLE app_secrets RENAME COLUMN nonce TO hidden");
+            }
+
+            fn repair_vault(&self) {
+                self.sql("ALTER TABLE app_secrets RENAME COLUMN hidden TO nonce");
+            }
+
+            fn break_index(&self) {
+                let policies = self.root.path().join(".edger-routing");
+                std::fs::create_dir_all(&policies).unwrap();
+                std::fs::write(policies.join("broken.json"), "{").unwrap();
+            }
+
+            fn repair_index(&self) {
+                std::fs::remove_file(self.root.path().join(".edger-routing/broken.json")).unwrap();
+            }
+
+            async fn at(&self, seconds: u64) {
+                tokio::time::sleep_until(self.started + Duration::from_secs(seconds)).await;
+            }
+
+            fn leads(&self) -> bool {
+                self.leadership.is_leader()
+            }
+
+            /// The whole seconds it took to lead.
+            async fn led_after(&self) -> u64 {
+                while !self.leads() {
+                    assert!(
+                        self.started.elapsed() < Duration::from_secs(3600),
+                        "never led"
+                    );
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                self.started.elapsed().as_secs()
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn it_leads_without_it_after_a_minute() {
+            let standby = Standby::start(Standby::break_vault).await;
+            standby.at(59).await;
+            assert!(!standby.leads(), "too early");
+            assert!((60..=61).contains(&standby.led_after().await));
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_vault_that_is_back_in_time_is_waited_for() {
+            let standby = Standby::start(Standby::break_vault).await;
+            standby.at(20).await;
+            standby.repair_vault();
+            assert!((20..59).contains(&standby.led_after().await));
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn another_failure_holds_it_for_as_long_as_it_lasts() {
+            let standby = Standby::start(Standby::break_index).await;
+            standby.at(1800).await;
+            assert!(!standby.leads(), "it leads on a state it could not read");
+            standby.repair_index();
+            assert!((1800..=1831).contains(&standby.led_after().await));
+        }
+
+        /// Class variant: both. The minute ends the wait for the vault only.
+        #[tokio::test(start_paused = true)]
+        async fn an_unread_vault_does_not_cover_another_failure() {
+            let standby = Standby::start(|standby| {
+                standby.break_vault();
+                standby.break_index();
+            })
+            .await;
+            standby.at(600).await;
+            assert!(!standby.leads());
+            standby.repair_index();
+            assert!((600..=631).contains(&standby.led_after().await));
+        }
+
+        /// The minute is of one failure in a row: it starts again when the vault
+        /// was read in between.
+        #[tokio::test(start_paused = true)]
+        async fn a_read_in_between_starts_the_minute_again() {
+            let standby = Standby::start(|standby| {
+                standby.break_vault();
+                standby.break_index();
+            })
+            .await;
+            standby.at(20).await;
+            standby.repair_vault();
+            // Read at least once until here: a try comes every 30 s at most.
+            standby.at(55).await;
+            standby.break_vault();
+            standby.repair_index();
+            standby.at(110).await;
+            assert!(!standby.leads(), "the first failure was counted");
+            assert!((110..=150).contains(&standby.led_after().await));
+        }
+
+        /// It is counted from when the leader left, and a new leader is one.
+        #[tokio::test(start_paused = true)]
+        async fn another_leader_starts_the_minute_again() {
+            let standby = Standby::start(Standby::break_vault).await;
+            standby.at(40).await;
+            let LockAttempt::Held(leader) = standby.lock.try_acquire().unwrap() else {
+                panic!("free between two tries");
+            };
+            standby.at(100).await;
+            assert!(!standby.leads());
+            drop(leader);
+            standby.at(158).await;
+            assert!(!standby.leads(), "the time of the other leader was counted");
+            assert!((160..=162).contains(&standby.led_after().await));
+        }
+
+        #[test]
+        fn without_the_state_of_now_every_process_starts_again() {
+            let root = tempfile::tempdir().unwrap();
+            for name in ["one", "two"] {
+                write_app(root.path(), name, PROCESS);
+            }
+            let index = load_manifests_from_dirs(&[root.path().to_path_buf()]).unwrap();
+            let loaded = LoadedState {
+                revisions: revisions(&index),
+                outside: Some(outside(&vault(&root), &[])),
+            };
+            let now = outside(&vault(&root), &[]);
+            assert!(stale_versions(&index, &loaded, &index, Some(&now)).is_empty());
+            assert_eq!(stale_versions(&index, &loaded, &index, None).len(), 2);
+        }
     }
 }

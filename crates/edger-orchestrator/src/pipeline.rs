@@ -476,8 +476,11 @@ async fn dispatch_resolved_route(
     loop {
         match route {
             ResolvedRoute::Reserved { kind } => return Ok(handle_reserved(kind)?),
-            ResolvedRoute::PluginBase { plugin, remainder } => {
-                let worker = state.index.resolve_plugin_worker(&plugin)?;
+            ResolvedRoute::PluginBase {
+                plugin,
+                worker,
+                remainder,
+            } => {
                 let base = plugin.base.clone();
                 let input = CohortInput {
                     version_pinned: false,
@@ -1293,13 +1296,19 @@ async fn dispatch_to_worker(
         Ok(produced) => produced,
         Err(err) => {
             let status = map_error_status(&err).as_u16();
-            state.server.worker_errors().record(
+            let errors = state.server.worker_errors();
+            errors.record(
                 &worker.name,
+                &worker.version,
                 &request_id,
                 status,
                 &err.code,
                 &err.message,
             );
+            // Deleted while this visit ran: the delete already forgot the others.
+            if !state.index.has_version(&worker.name, &worker.version) {
+                errors.forget(&worker.name, Some(&worker.version));
+            }
             state
                 .server
                 .operational_events()

@@ -51,6 +51,8 @@ pub enum ResolvedRoute {
     },
     PluginBase {
         plugin: Box<PluginRef>,
+        /// The version that answers the base, read with the route.
+        worker: WorkerRef,
         remainder: String,
     },
 }
@@ -204,13 +206,13 @@ pub(crate) fn resolve_route_with_internal_excluding(
         return Ok(ResolvedRoute::Reserved { kind });
     }
 
-    if let Some((plugin, remainder)) =
+    if let Some((plugin, worker, remainder)) =
         index.plugin_for_path_excluding(&normalized, excluded_bases, surface)
     {
-        let worker = index.resolve_plugin_worker(&plugin)?;
         require_data_plane_visibility(&worker, allow_internal)?;
         return Ok(ResolvedRoute::PluginBase {
             plugin: Box::new(plugin),
+            worker,
             remainder,
         });
     }

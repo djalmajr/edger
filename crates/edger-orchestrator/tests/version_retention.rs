@@ -697,7 +697,11 @@ async fn a_failed_retention_rolls_back_and_keeps_the_promote() {
     assert_eq!(events[0].outcome.as_deref(), Some("failed"));
     assert_eq!(events[0].worker.as_deref(), Some("hello"));
     assert_eq!(events[0].code.as_deref(), Some("DEPLOY_IO"));
-    assert_eq!(live(&state, "hello"), set(&["1.0.0", "2.0.0"]));
+    // The promote warms 3.0.0 in the background, and no old version is recycled.
+    let kept = ["1.0.0", "2.0.0", "3.0.0"];
+    wait_live(&state, "hello", &kept).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(live(&state, "hello"), set(&kept));
     // The promote survives a restart, with the same enabled set.
     let reloaded = load(root.path());
     assert_eq!(

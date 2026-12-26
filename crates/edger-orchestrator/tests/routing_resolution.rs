@@ -400,7 +400,9 @@ fn plugin_base_takes_precedence_over_worker() {
 
     let route = resolve_route("/gateway/hook", None, &index).unwrap();
     match route {
-        ResolvedRoute::PluginBase { plugin, remainder } => {
+        ResolvedRoute::PluginBase {
+            plugin, remainder, ..
+        } => {
             assert_eq!(plugin.name, "gateway-plugin");
             assert_eq!(remainder, "hook");
         }

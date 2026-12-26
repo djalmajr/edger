@@ -18,7 +18,7 @@ Definir uma fronteira local-first para métricas, eventos, erros, console logs e
 |---|---|---|
 | Métricas | `/metrics` e `/metrics/stats` | Snapshot/agregados em memória |
 | Log do processo | saída padrão, por uma fila própria | 8.192 linhas e 8 MiB; o excesso é descartado e contado |
-| Erros recentes | Admin API de errors/error-summary | Ring de 20 por nome de worker |
+| Erros recentes | Admin API de errors/error-summary | Ring de 20 por nome de worker; apagar o app ou uma versão apaga os erros dele ou dela (EDG-142) |
 | Dispatch | store operacional e `tracing` estruturado | Até 2.000 eventos globais / 200 por identidade |
 | Console JS | stdout/stderr drenados para o store operacional | Bounded por linha, taxa, canal, identidade e capacidade global |
 | Explorador local | `/cpanel/observability/logs` e workspace por versão | filtros/deep links, detalhe e páginas de 100 eventos |
