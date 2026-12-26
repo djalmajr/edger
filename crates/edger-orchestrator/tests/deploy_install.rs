@@ -4968,6 +4968,10 @@ async fn files_upload_with_case_alias_names_keeps_the_last_entry() {
 #[tokio::test]
 async fn files_upload_over_a_read_only_file_is_refused_and_applies_nothing() {
     use std::os::unix::fs::PermissionsExt;
+    if rustix::process::geteuid().is_root() {
+        eprintln!("skipped: root writes over a read-only file");
+        return;
+    }
     let root = tempfile::tempdir().unwrap();
     let (app, source) = installed_zip_app(root.path()).await;
     fs::write(source.join("locked.txt"), "old").unwrap();
