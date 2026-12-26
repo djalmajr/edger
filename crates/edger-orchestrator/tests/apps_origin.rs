@@ -1013,20 +1013,20 @@ async fn invoke_is_never_a_page_with_the_option() {
         fixture.assert_no_app_called();
         for call in [("sec-fetch-dest", "empty"), ("sec-fetch-mode", "cors")] {
             let headers = [("host", CONSOLE), credential, call];
-            assert_app(
-                &fixture.call("GET", path, &headers).await,
-                "demo@2.0.0",
-                "call",
-            );
+            let reply = fixture.call("GET", path, &headers).await;
+            assert_app(&reply, "demo@2.0.0", "call");
         }
+        // Over plain HTTP the browser does not say that it opens a page.
+        let headers = [("host", CONSOLE), credential];
+        let reply = fixture.call("GET", path, &headers).await;
+        assert_app(&reply, "demo@2.0.0", "unknown");
+        assert_eq!(reply.headers["content-security-policy"], "sandbox");
 
         let shared = boot_with(auth(), reserved(CONSOLE, ""), write_user_apps);
         let headers = [("host", CONSOLE), credential, pages[0]];
-        assert_app(
-            &shared.call("GET", path, &headers).await,
-            "demo@2.0.0",
-            "off",
-        );
+        let reply = shared.call("GET", path, &headers).await;
+        assert_app(&reply, "demo@2.0.0", "off");
+        assert!(!reply.headers.contains_key("content-security-policy"));
     }
 }
 
