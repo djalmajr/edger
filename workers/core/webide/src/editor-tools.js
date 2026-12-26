@@ -20,24 +20,25 @@ export function languageFor(path) {
 }
 
 export function searchProjectFiles(files, query, { caseSensitive = false, regex = false } = {}) {
-  if (!query) return { error: null, matchCount: 0, results: [] };
+  if (!query) return { error: null, matchCount: 0, results: [], truncated: false };
   let pattern;
   try {
     const source = regex ? query : query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     pattern = new RegExp(source, caseSensitive ? "g" : "gi");
   } catch {
-    return { error: "Invalid regular expression", matchCount: 0, results: [] };
+    return { error: "Invalid regular expression", matchCount: 0, results: [], truncated: false };
   }
 
   const results = [];
   let matchCount = 0;
   for (const [path, content] of Object.entries(files).sort(([a], [b]) => a.localeCompare(b))) {
     const matches = [];
-    const lines = content.split("\n");
+    // As the editor breaks them, so a line and a column are the same there.
+    const lines = content.split(/\r\n?|\n/);
     for (let index = 0; index < lines.length && matches.length < 200 && matchCount < 2000; index += 1) {
       pattern.lastIndex = 0;
       for (const match of lines[index].matchAll(pattern)) {
-        if (!match[0]) break;
+        if (!match[0]) continue;
         matches.push({ line: index + 1, start: match.index || 0, end: (match.index || 0) + match[0].length, text: lines[index] });
         matchCount += 1;
         if (matches.length >= 200 || matchCount >= 2000) break;
@@ -46,7 +47,8 @@ export function searchProjectFiles(files, query, { caseSensitive = false, regex 
     if (matches.length) results.push({ path, matches });
     if (matchCount >= 2000) break;
   }
-  return { error: null, matchCount, results };
+  const truncated = matchCount >= 2000 || results.some(({ matches }) => matches.length >= 200);
+  return { error: null, matchCount, results, truncated };
 }
 
 export function reorderItems(items, from, target, side = "after") {
@@ -68,28 +70,38 @@ export function highlightCode(path, source) {
   return escapeHtml(source);
 }
 
+/** A problem at an offset of the text. The column starts at 0. */
+function problemAt(source, offset, message) {
+  const before = source.slice(0, offset).split("\n");
+  return { line: before.length, column: before.at(-1).length, message, severity: "error" };
+}
+
 export function lintDocument(path, source, files) {
   const diagnostics = [];
+  const report = (offset, message) => diagnostics.push(problemAt(source, offset, message));
   if (/\.json$/i.test(path)) {
-    try { JSON.parse(source); } catch (error) { diagnostics.push({ line: jsonErrorLine(source, error.message), message: error.message.replace(/^JSON\.parse: /, ""), severity: "error" }); }
+    try { JSON.parse(source); } catch (error) { report(jsonErrorOffset(source, error.message), error.message.replace(/^JSON\.parse: /, "")); }
   }
   if (/\.ya?ml$/i.test(path)) {
-    source.split("\n").forEach((line, index) => {
-      if (/\t/.test(line)) diagnostics.push({ line: index + 1, message: "YAML indentation must use spaces, not tabs.", severity: "error" });
-    });
+    for (const { index } of source.matchAll(/\t.*/g)) report(index, "YAML indentation must use spaces, not tabs.");
   }
   if (path === "manifest.yaml") {
     const fields = parseManifest(source);
+    /** Where the value of a field starts, or its line ends. */
+    const valueOf = (field) => {
+      const found = source.match(new RegExp(`^${field}:[ \\t]*`, "m"));
+      return found ? found.index + found[0].length : 0;
+    };
     for (const field of ["name", "version", "entrypoint"]) {
-      if (!fields[field]) diagnostics.push({ line: 1, message: `Manifest ${field} is required.`, severity: "error" });
+      if (!fields[field]) report(valueOf(field), `Manifest ${field} is required.`);
     }
     const refused = fields.version && versionProblem(fields.version);
-    if (refused) diagnostics.push({ line: source.split("\n").findIndex((line) => line.startsWith("version:")) + 1, message: refused, severity: "error" });
-    if (fields.entrypoint && files[fields.entrypoint] === undefined) diagnostics.push({ line: 1, message: `Entrypoint not found: ${fields.entrypoint}`, severity: "error" });
-    if (fields.name && !/^[a-z0-9][a-z0-9._-]*$/.test(fields.name)) diagnostics.push({ line: 1, message: "Worker name must be URL-safe.", severity: "error" });
+    if (refused) report(valueOf("version"), refused);
+    if (fields.entrypoint && files[fields.entrypoint] === undefined) report(valueOf("entrypoint"), `Entrypoint not found: ${fields.entrypoint}`);
+    if (fields.name && !/^[a-z0-9][a-z0-9._-]*$/.test(fields.name)) report(valueOf("name"), "Worker name must be URL-safe.");
   }
-  if (/\.(?:js|jsx|mjs|ts|tsx|css)$/i.test(path)) diagnostics.push(...lintDelimiters(source));
-  if (/\.html?$/i.test(path)) diagnostics.push(...lintHtml(source));
+  if (/\.(?:js|jsx|mjs|ts|tsx|css)$/i.test(path)) lintDelimiters(source, report);
+  if (/\.html?$/i.test(path)) lintHtml(source, report);
   return diagnostics.slice(0, 100);
 }
 
@@ -113,55 +125,70 @@ function yamlToken(value) { return value.startsWith("#") ? "comment" : /:$/.test
 function jsonToken(value) { return /^"/.test(value) ? (/"(?=\s*:)/.test(value) ? "property" : "string") : "literal"; }
 function scriptToken(value) { return /^\/\//.test(value) || /^\/\*/.test(value) ? "comment" : /^[`"']/.test(value) ? "string" : /^\d/.test(value) ? "number" : "keyword"; }
 
-function jsonErrorLine(source, message) {
-  const offset = Number(message.match(/position (\d+)/)?.[1]);
-  return Number.isFinite(offset) ? source.slice(0, offset).split("\n").length : 1;
+// The words of Chrome, Firefox and Safari. Only at the start: Chrome also
+// repeats a piece of the text in the message.
+const TEXT_ENDED = /^(?:JSON\.parse: |JSON Parse error: )?(?:unexpected end|unexpected EOF|unterminated|end of data)/i;
+
+/** Where the text stops being JSON. */
+function jsonErrorOffset(source, message) {
+  const position = message.match(/position (\d+)/)?.[1];
+  if (position) return Number(position);
+  // Not every browser and not every message says it. A start of the text that
+  // only fails because it ends is still good, so the first bad one is searched.
+  const isBad = (length) => {
+    try { JSON.parse(source.slice(0, length)); return false; } catch (error) {
+      const at = error.message.match(/position (\d+)/)?.[1];
+      return at ? Number(at) < length : !TEXT_ENDED.test(error.message);
+    }
+  };
+  let good = 0;
+  let bad = source.length + 1;
+  while (bad - good > 1) {
+    const middle = (good + bad) >> 1;
+    if (isBad(middle)) bad = middle;
+    else good = middle;
+  }
+  return good;
 }
 
-function lintDelimiters(source) {
-  const diagnostics = [];
+function lintDelimiters(source, report) {
   const stack = [];
   const pairs = { ")": "(", "]": "[", "}": "{" };
   let quote = "";
+  let quoteStart = 0;
   let escaped = false;
-  let line = 1;
   for (let index = 0; index < source.length; index += 1) {
     const char = source[index];
     const next = source[index + 1];
-    if (char === "\n") line += 1;
     if (quote) {
       if (escaped) escaped = false;
       else if (char === "\\") escaped = true;
       else if (char === quote) quote = "";
       continue;
     }
-    if (char === "/" && next === "/") { index = source.indexOf("\n", index); if (index < 0) break; line += 1; continue; }
-    if (char === "/" && next === "*") { const end = source.indexOf("*/", index + 2); if (end < 0) { diagnostics.push({ line, message: "Unclosed block comment.", severity: "error" }); break; } line += source.slice(index, end).split("\n").length - 1; index = end + 1; continue; }
-    if ('"\'`'.includes(char)) { quote = char; continue; }
-    if ("([{ ".includes(char) && char !== " ") stack.push({ char, line });
+    if (char === "/" && next === "/") { index = source.indexOf("\n", index); if (index < 0) break; continue; }
+    if (char === "/" && next === "*") { const end = source.indexOf("*/", index + 2); if (end < 0) { report(index, "Unclosed block comment."); break; } index = end + 1; continue; }
+    if ('"\'`'.includes(char)) { quote = char; quoteStart = index; continue; }
+    if ("([{".includes(char)) stack.push({ char, index });
     else if (pairs[char]) {
       const open = stack.pop();
-      if (!open || open.char !== pairs[char]) diagnostics.push({ line, message: `Unexpected ${char}.`, severity: "error" });
+      if (!open || open.char !== pairs[char]) report(index, `Unexpected ${char}.`);
     }
   }
-  if (quote) diagnostics.push({ line, message: "Unclosed string literal.", severity: "error" });
-  for (const open of stack.reverse()) diagnostics.push({ line: open.line, message: `Unclosed ${open.char}.`, severity: "error" });
-  return diagnostics;
+  if (quote) report(quoteStart, "Unclosed string literal.");
+  for (const open of stack.reverse()) report(open.index, `Unclosed ${open.char}.`);
 }
 
-function lintHtml(source) {
-  const diagnostics = [];
+function lintHtml(source, report) {
   const stack = [];
   const voidTags = new Set(["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"]);
   for (const match of source.matchAll(/<\/?([A-Za-z][\w:-]*)\b[^>]*>/g)) {
     const tag = match[1].toLowerCase();
-    const line = source.slice(0, match.index).split("\n").length;
     if (voidTags.has(tag) || /\/>$/.test(match[0])) continue;
     if (match[0].startsWith("</")) {
       const open = stack.pop();
-      if (!open || open.tag !== tag) diagnostics.push({ line, message: `Unexpected closing tag </${tag}>.`, severity: "error" });
-    } else stack.push({ tag, line });
+      if (!open || open.tag !== tag) report(match.index, `Unexpected closing tag </${tag}>.`);
+    } else stack.push({ tag, index: match.index });
   }
-  for (const open of stack.reverse()) diagnostics.push({ line: open.line, message: `Unclosed <${open.tag}> tag.`, severity: "error" });
-  return diagnostics;
+  for (const open of stack.reverse()) report(open.index, `Unclosed <${open.tag}> tag.`);
 }

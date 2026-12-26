@@ -8,7 +8,7 @@ As lentes do produto vivem em `e2e/personas/`; elas substituem as personas
 genéricas do skill para representar conhecimento, risco e objetivos próprios de
 uma WebIDE EdgeR. Cada fluxo declara exatamente uma persona primária.
 
-Sete fluxos têm teste num navegador real, contra o binário do EdgeR, no job
+Oito fluxos têm teste num navegador real, contra o binário do EdgeR, no job
 `Browser tests` do CI. O título do teste começa pelo `id`; mudou o fluxo, mude o
 teste. Como rodar: `tests/browser/README.md`.
 
@@ -17,11 +17,12 @@ teste. Como rodar: `tests/browser/README.md`.
 - `tests/browser/tests/failed-deploy-preserves-preview.e2e.ts`
 - `tests/browser/tests/dashboard-project-lifecycle.e2e.ts`: só o passo 13
 - `tests/browser/tests/layout-resizing-and-responsive.e2e.ts`
-- `tests/browser/tests/project-search.e2e.ts`: só os passos 2, 8, 10 e 11, e o
-  atalho com um dialog aberto
+- `tests/browser/tests/lint-and-problems.e2e.ts`: só os passos 2 a 8
+- `tests/browser/tests/project-search.e2e.ts`: todos menos o 9 e o 12, e o atalho
+  com um dialog aberto
 - `tests/browser/tests/validation-and-safe-failure.e2e.ts`: só o passo 11
 
-Os outros 13, e os demais passos dos três que têm só uma parte, são percorridos à mão. Relatórios de execução devem ser adicionados
+Os outros 12, e os demais passos dos quatro que têm só uma parte, são percorridos à mão. Relatórios de execução devem ser adicionados
 em `e2e/usability/` sem alterar os arquivos em `e2e/flows/`.
 
 ## Limite do Preview

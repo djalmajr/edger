@@ -16,6 +16,7 @@ import {
   type Principal,
   type UpdateKeyPermissionsRequest,
 } from "../lib/api";
+import { ActionError } from "./live-state";
 import { useI18n } from "../lib/i18n";
 import * as React from "react";
 
@@ -57,7 +58,10 @@ export function EditKeyDialog({
   }, [keyInfo.id, keyInfo.permissions, save.reset]);
 
   return (
-    <Dialog onOpenChange={(open) => !open && onClose()} open>
+    <Dialog
+      onOpenChange={(open) => !open && !save.isPending && onClose()}
+      open
+    >
       <DialogContent className="sm:max-w-xl">
         <DialogHeader>
           <DialogTitle>{t("keys.edit.title")}</DialogTitle>
@@ -93,11 +97,7 @@ export function EditKeyDialog({
             })}
           </div>
         </fieldset>
-        {save.error && (
-          <p className="text-sm text-destructive" role="alert">
-            {t("keys.edit.error")}
-          </p>
-        )}
+        <ActionError error={save.error}>{t("keys.edit.error")}</ActionError>
         <DialogFooter>
           <Button
             disabled={save.isPending}

@@ -99,8 +99,8 @@ describe("project model", () => {
     const examples = message.match(/\d+\.\d+\.\d+(?:-[a-z.0-9]*\d)?/g)!.slice(-2);
     expect(examples).toEqual(["1.0.0", "1.0.0-rc.1"]);
     // Problems says the same as the deploy, at the line of the version.
-    expect(problems(`version: "${version}"`)).toEqual([{ line: 2, message, severity: "error" }]);
-    expect(problems(`# note\nversion:\n  "${version}"`)).toEqual([{ line: 3, message, severity: "error" }]);
+    expect(problems(`version: "${version}"`)).toEqual([{ column: 9, line: 2, message, severity: "error" }]);
+    expect(problems(`# note\nversion:\n  "${version}"`)).toEqual([{ column: 8, line: 3, message, severity: "error" }]);
   });
 
   it.each([

@@ -320,3 +320,63 @@ test("permissions-by-profile: API Keys, Users and Settings keep their data when 
     });
   }
 });
+
+test("permissions-by-profile: a key that was not deleted says whether it still works", async ({
+  app,
+  browser,
+  edger,
+  screen,
+}) => {
+  const created = await edger.call("/api/admin/keys", {
+    body: { name: "deployer", namespaces: ["*"], permissions: ["workers:read"], workers: ["*"] },
+    key: edger.rootKey,
+    method: "POST",
+  });
+  const { id } = created.body.key;
+  const works = async () => (await edger.call("/api/admin/workers", { key: created.body.rawKey })).status === 200;
+  const dialog = screen.getByRole("dialog", "Delete key");
+  const confirm = dialog.getByRole("button", "Delete");
+  const alert = dialog.getByRole("alert");
+  const focused = () => browser.evaluate(() => document.activeElement?.getAttribute("role") ?? "");
+  const REVOKE = `**/api/admin/keys/${id}/revoke`;
+  const DELETE = `**/api/admin/keys/${id}`;
+  let release!: () => void;
+  const released = new Promise<void>((done) => (release = done));
+  const failure = { json: { message: "store unavailable" }, status: 500 };
+  await signIn(app, screen, edger, edger.rootKey);
+  await section(screen, "API Keys").tap();
+
+  await test.step("13. The confirmation waits for the answer, and says that the key still works", async () => {
+    await browser.route(REVOKE, async (route) => {
+      await released;
+      await route.fulfill(failure);
+    });
+    await screen.getByRole("button", "Delete deployer").tap();
+    await confirm.tap();
+    await expect(dialog.getByRole("button", "Deleting…")).toBeDisabled();
+    await browser.keyboard.press("Escape");
+    await dialog.getByRole("button", "Close").tap();
+    await expect(dialog).toBeVisible();
+    release();
+    await expect(alert).toHaveText("The key “deployer” still works: it was not deleted. Reason: store unavailable");
+    await expect.poll(focused).toBe("alert");
+    expect(await works()).toBe(true);
+    await browser.unroute(REVOKE);
+  });
+
+  await test.step("13. A key that was only revoked no longer works", async () => {
+    await browser.route(DELETE, (route) => route.fulfill(failure));
+    await confirm.tap();
+    await expect(alert).toHaveText(
+      "The key “deployer” no longer works, but it is still in the list. Reason: store unavailable",
+    );
+    expect(await works()).toBe(false);
+    await browser.unroute(DELETE);
+  });
+
+  await test.step("13. The next try deletes it", async () => {
+    await confirm.tap();
+    await expect(dialog).toHaveCount(0);
+    await expect(screen.getByText("deployer")).toHaveCount(0);
+  });
+});

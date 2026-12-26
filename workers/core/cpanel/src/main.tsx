@@ -159,6 +159,7 @@ import { PageTitleHelp } from "./components/page-title-help";
 import { PasswordChangeScreen } from "./components/password-change";
 import { Overview } from "./components/overview";
 import { RoutingPolicyPanel } from "./components/routing-policy";
+import { ConfirmDialog } from "./components/confirm-dialog";
 import { FirstLoadError } from "./components/first-load-error";
 import { AdminLogin } from "./components/login";
 import { ChangePasswordDialog, ConsoleUsers } from "./components/console-users";
@@ -205,6 +206,7 @@ import {
   type FilesDeleteResponse,
 } from "./lib/files";
 import {
+  ActionError,
   LoadError,
   MissingPermission,
   StaleNotice,
@@ -389,7 +391,7 @@ function Workers({
   const [deployOpen, setDeployOpen] = React.useState(false);
   const [page, setPage] = React.useState(0);
   const [pageSize, setPageSize] = React.useState(DEFAULT_PAGE_SIZE);
-  const [actionError, setActionError] = React.useState("");
+  const [actionError, setActionError] = React.useState<Error | null>(null);
   const [deleteTarget, setDeleteTarget] = React.useState<Worker | null>(null);
   const queryClient = useQueryClient();
   const { t } = useI18n();
@@ -435,6 +437,10 @@ function Workers({
   const kinds = [
     ...new Set(groups.map((group) => kindLabel(group.versions[0].kind))),
   ].sort();
+  async function showChange() {
+    await onRefresh();
+    await queryClient.invalidateQueries({ queryKey: ["cpanel"] });
+  }
   const toggleMutation = useMutation({
     mutationFn: ({ enable, worker }: { enable: boolean; worker: Worker }) =>
       apiJson(
@@ -442,13 +448,9 @@ function Workers({
         `/api/admin/workers/${encodeURIComponent(worker.name)}/${enable ? "enable" : "disable"}?version=${encodeURIComponent(worker.version)}`,
         { method: "POST" },
       ),
-    onSuccess: async () => {
-      setActionError("");
-      await onRefresh();
-      await queryClient.invalidateQueries({ queryKey: ["cpanel"] });
-    },
-    onError: (reason) =>
-      setActionError(reason instanceof Error ? reason.message : String(reason)),
+    onMutate: () => setActionError(null),
+    onSuccess: showChange,
+    onError: setActionError,
   });
   const promoteMutation = useMutation({
     mutationFn: (worker: Worker) =>
@@ -457,28 +459,9 @@ function Workers({
         `/api/admin/workers/${encodeURIComponent(worker.name)}/promote?version=${encodeURIComponent(worker.version)}`,
         { method: "POST" },
       ),
-    onSuccess: async () => {
-      setActionError("");
-      await onRefresh();
-      await queryClient.invalidateQueries({ queryKey: ["cpanel"] });
-    },
-    onError: (reason) =>
-      setActionError(reason instanceof Error ? reason.message : String(reason)),
-  });
-  const deleteMutation = useMutation({
-    mutationFn: (worker: Worker) =>
-      apiJson(
-        apiKey,
-        `/api/admin/workers/${encodeURIComponent(worker.name)}?version=${encodeURIComponent(worker.version)}`,
-        { method: "DELETE" },
-      ),
-    onSuccess: async () => {
-      setActionError("");
-      await onRefresh();
-      await queryClient.invalidateQueries({ queryKey: ["cpanel"] });
-    },
-    onError: (reason) =>
-      setActionError(reason instanceof Error ? reason.message : String(reason)),
+    onMutate: () => setActionError(null),
+    onSuccess: showChange,
+    onError: setActionError,
   });
   const deleteVersions = deleteTarget
     ? grouped.get(deleteTarget.name) ?? []
@@ -551,11 +534,9 @@ function Workers({
           )}
         </div>
       </div>
-      {actionError && (
-        <p className="rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-sm text-red-700 dark:text-destructive">
-          {actionError}
-        </p>
-      )}
+      <ActionError className="rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-red-700 dark:text-destructive" error={actionError}>
+        {actionError?.message}
+      </ActionError>
       <StaleNotice
         since={oldest(
           staleSince,
@@ -906,34 +887,27 @@ function Workers({
         open={deployOpen}
         onOpenChange={setDeployOpen}
       />
-      <Dialog
-        onOpenChange={(open) => !open && setDeleteTarget(null)}
-        open={deleteTarget !== null}
-      >
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>Delete version</DialogTitle>
-            <DialogDescription>{deleteDescription}</DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <Button
-              onClick={() => setDeleteTarget(null)}
-              variant="outline"
-            >
-              Cancel
-            </Button>
-            <Button
-              onClick={() => {
-                if (deleteTarget) deleteMutation.mutate(deleteTarget);
-                setDeleteTarget(null);
-              }}
-              variant="destructive"
-            >
-              Delete
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      {deleteTarget && (
+        <ConfirmDialog
+          action={() =>
+            apiJson(
+              apiKey,
+              `/api/admin/workers/${encodeURIComponent(deleteTarget.name)}?version=${encodeURIComponent(deleteTarget.version)}`,
+              { method: "DELETE" },
+            )
+          }
+          cancelLabel="Cancel"
+          confirmLabel="Delete"
+          description={deleteDescription}
+          key={`${deleteTarget.name}@${deleteTarget.version}`}
+          onClose={() => setDeleteTarget(null)}
+          onDone={() => {
+            setActionError(null);
+            void showChange();
+          }}
+          title="Delete version"
+        />
+      )}
     </div>
   );
 }
@@ -1429,7 +1403,7 @@ function Files({
   const { t } = useI18n();
   const queryClient = useQueryClient();
   const fileInput = React.useRef<HTMLInputElement>(null);
-  const [downloadError, setDownloadError] = React.useState("");
+  const [downloadError, setDownloadError] = React.useState<Error | null>(null);
   const [downloading, setDownloading] = React.useState<string | null>(null);
   const [fileErrors, setFileErrors] = React.useState<string[]>([]);
   const [pendingDelete, setPendingDelete] =
@@ -1456,16 +1430,22 @@ function Files({
     setFileErrors([]);
   }, [path, target.name, target.version]);
   const upload = useMutation({
-    mutationFn: (body: Uint8Array) =>
-      apiJson(
+    mutationFn: async (files: File[]) => {
+      const map: Record<string, Uint8Array> = {};
+      for (const file of files)
+        map[file.webkitRelativePath || file.name] = new Uint8Array(
+          await file.arrayBuffer(),
+        );
+      return apiJson(
         apiKey,
         `/api/admin/workers/${encodeURIComponent(target.name)}/files?${new URLSearchParams({ path, version: target.version })}`,
         {
-          body: bytesBody(body),
+          body: bytesBody(zipSync(map)),
           headers: { "content-type": "application/zip" },
           method: "POST",
         },
-      ),
+      );
+    },
     onSuccess: () => {
       setFileErrors([]);
       queryClient.invalidateQueries({ queryKey: ["cpanel", "files", apiKey, target] });
@@ -1475,36 +1455,19 @@ function Files({
   // root query only and refetch the open folder when it is not the root.
   // Partial failure is a 200 with a per-path errors list, and the per-item
   // notices clear on the next successful action.
-  const deleteFiles = useMutation({
-    mutationFn: (paths: string[]) =>
-      apiJson<FilesDeleteResponse>(
-        apiKey,
-        `/api/admin/workers/${encodeURIComponent(target.name)}/files/delete?${new URLSearchParams({ version: target.version })}`,
-        {
-          body: JSON.stringify({ paths }),
-          headers: { "content-type": "application/json" },
-          method: "POST",
-        },
-      ),
-    onSuccess: (data) => {
-      setPendingDelete(null);
-      setSelected(new Set());
-      setFileErrors(
-        data.errors.map((error) => `${error.path}: ${error.message}`),
-      );
-      for (const update of deleteEntriesCacheUpdates(path)) {
-        // The write/invalidation keys must match the read key exactly —
-        // including the worker target — or the mounted listing keeps showing
-        // the deleted file.
-        const queryKey = ["cpanel", "files", apiKey, target, update.path];
-        if (update.action === "set")
-          queryClient.setQueryData(queryKey, { entries: data.entries });
-        else queryClient.invalidateQueries({ queryKey });
-      }
-    },
-    onError: (reason) =>
-      setFileErrors([reason instanceof Error ? reason.message : String(reason)]),
-  });
+  function showDeletion(data: FilesDeleteResponse) {
+    setSelected(new Set());
+    setFileErrors(data.errors.map((error) => `${error.path}: ${error.message}`));
+    for (const update of deleteEntriesCacheUpdates(path)) {
+      // The write/invalidation keys must match the read key exactly —
+      // including the worker target — or the mounted listing keeps showing
+      // the deleted file.
+      const queryKey = ["cpanel", "files", apiKey, target, update.path];
+      if (update.action === "set")
+        queryClient.setQueryData(queryKey, { entries: data.entries });
+      else queryClient.invalidateQueries({ queryKey });
+    }
+  }
   function toggleSelected(name: string, checked: boolean) {
     setSelected((current) => {
       const next = new Set(current);
@@ -1526,18 +1489,14 @@ function Files({
       }),
     );
   }
-  async function pick(event: React.ChangeEvent<HTMLInputElement>) {
+  function pick(event: React.ChangeEvent<HTMLInputElement>) {
     const files = [...(event.currentTarget.files ?? [])];
-    const map: Record<string, Uint8Array> = {};
-    for (const file of files)
-      map[file.webkitRelativePath || file.name] = new Uint8Array(
-        await file.arrayBuffer(),
-      );
-    if (files.length) upload.mutate(zipSync(map));
+    // Without it, the browser says nothing when the same file is chosen again.
     event.currentTarget.value = "";
+    if (files.length) upload.mutate(files);
   }
   async function downloadPath(downloadPath: string) {
-    setDownloadError("");
+    setDownloadError(null);
     setDownloading(downloadPath);
     try {
       const { blob, filename } = await apiDownload(
@@ -1551,7 +1510,7 @@ function Files({
       link.click();
       window.setTimeout(() => URL.revokeObjectURL(url), 0);
     } catch (error) {
-      setDownloadError(error instanceof Error ? error.message : String(error));
+      setDownloadError(error instanceof Error ? error : new Error(String(error)));
     } finally {
       setDownloading(null);
     }
@@ -1581,7 +1540,7 @@ function Files({
       <Input
         className="hidden"
         multiple
-        onChange={(event) => void pick(event)}
+        onChange={pick}
         ref={fileInput}
         type="file"
       />
@@ -1612,21 +1571,20 @@ function Files({
               ))}
             </div>
           )}
-          {upload.error && (
-            <p className="mb-3 text-sm text-destructive">
-              {upload.error.message}
-            </p>
-          )}
-          {downloadError && (
-            <p className="mb-3 text-sm text-destructive">{downloadError}</p>
-          )}
-          {fileErrors.length > 0 && (
-            <div className="mb-3 space-y-1 rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-sm text-red-700 dark:text-destructive">
-              {fileErrors.map((line, index) => (
-                <p key={`${line}-${index}`}>{line}</p>
-              ))}
-            </div>
-          )}
+          <ActionError className="mb-3" error={upload.error}>
+            {upload.error?.message}
+          </ActionError>
+          <ActionError className="mb-3" error={downloadError}>
+            {downloadError?.message}
+          </ActionError>
+          <ActionError
+            className="mb-3 space-y-1 rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-red-700 dark:text-destructive"
+            error={fileErrors.length > 0 && fileErrors}
+          >
+            {fileErrors.map((line, index) => (
+              <p key={`${line}-${index}`}>{line}</p>
+            ))}
+          </ActionError>
           {deletable && selected.size > 0 && (
             <div className="mb-3 flex items-center gap-2">
               <span className="text-sm font-medium">
@@ -1813,32 +1771,29 @@ function Files({
           </div>
         </CardContent>
       </Card>
-      <Dialog
-        onOpenChange={(open) => !open && setPendingDelete(null)}
-        open={pendingDelete !== null}
-      >
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>{deleteText?.title}</DialogTitle>
-            <DialogDescription>{deleteText?.description}</DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <Button onClick={() => setPendingDelete(null)} variant="outline">
-              Cancel
-            </Button>
-            <Button
-              disabled={deleteFiles.isPending}
-              onClick={() => {
-                if (pendingDelete)
-                  deleteFiles.mutate(pendingDelete.map((item) => item.path));
-              }}
-              variant="destructive"
-            >
-              Delete
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      {pendingDelete && (
+        <ConfirmDialog
+          action={() =>
+            apiJson<FilesDeleteResponse>(
+              apiKey,
+              `/api/admin/workers/${encodeURIComponent(target.name)}/files/delete?${new URLSearchParams({ version: target.version })}`,
+              {
+                body: JSON.stringify({
+                  paths: pendingDelete.map((item) => item.path),
+                }),
+                headers: { "content-type": "application/json" },
+                method: "POST",
+              },
+            )
+          }
+          cancelLabel="Cancel"
+          confirmLabel="Delete"
+          description={deleteText?.description ?? ""}
+          onClose={() => setPendingDelete(null)}
+          onDone={showDeletion}
+          title={deleteText?.title ?? ""}
+        />
+      )}
     </>
   );
 }
@@ -1855,7 +1810,7 @@ function DeployDialog({
   open: boolean;
 }) {
   const [stage, setStage] = React.useState<{
-    error?: string;
+    error?: Error;
     file?: File;
     preview?: {
       entrypoint: string;
@@ -1930,7 +1885,7 @@ function DeployDialog({
       });
     } catch (reason) {
       setStage({
-        error: reason instanceof Error ? reason.message : String(reason),
+        error: reason instanceof Error ? reason : new Error(String(reason)),
       });
     }
   }
@@ -1953,17 +1908,16 @@ function DeployDialog({
       setStage({});
       onOpenChange(false);
     },
-    onError: (reason) =>
-      setStage((current) => ({ ...current, error: reason.message })),
+    onMutate: () => setStage((current) => ({ ...current, error: undefined })),
+    onError: (error) => setStage((current) => ({ ...current, error })),
   });
+  function close() {
+    if (deploy.isPending) return;
+    setStage({});
+    onOpenChange(false);
+  }
   return (
-    <Dialog
-      open={open}
-      onOpenChange={(next) => {
-        if (!next) setStage({});
-        onOpenChange(next);
-      }}
-    >
+    <Dialog onOpenChange={(next) => !next && close()} open={open}>
       <DialogContent
         className="sm:max-w-lg"
         onDragOver={(event) => event.preventDefault()}
@@ -1999,7 +1953,7 @@ function DeployDialog({
             const file = event.dataTransfer.files[0];
             if (!file) return;
             if (!file.name.toLowerCase().endsWith(".zip")) {
-              setStage({ error: "Only .zip packages are supported." });
+              setStage({ error: new Error("Only .zip packages are supported.") });
               return;
             }
             void stageFile(file);
@@ -2027,11 +1981,9 @@ function DeployDialog({
             }}
           />
         </button>
-        {stage.error && (
-          <p className="rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-sm text-red-700 dark:text-destructive">
-            {stage.error}
-          </p>
-        )}
+        <ActionError className="rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-red-700 dark:text-destructive" error={stage.error}>
+          {stage.error?.message}
+        </ActionError>
         {stage.preview && (
           <Card>
             <CardContent className="grid gap-2 p-4">
@@ -2049,7 +2001,11 @@ function DeployDialog({
           </Card>
         )}
         <DialogFooter>
-          <Button variant="outline" onClick={() => onOpenChange(false)}>
+          <Button
+            disabled={deploy.isPending}
+            onClick={close}
+            variant="outline"
+          >
             Cancel
           </Button>
           <Button
@@ -2204,12 +2160,18 @@ function Shell({
     history.pushState(null, "", routePath(next, cpanelBase));
     setRoute(next);
   }
+  const [rescanError, setRescanError] = React.useState<Error | null>(null);
+  React.useEffect(() => setRescanError(null), [route.view]);
   const refresh = async () => {
+    setRescanError(null);
     await apiJson(apiKey, "/api/admin/workers/rescan", {
       body: JSON.stringify({ dryRun: false }),
       headers: { "content-type": "application/json" },
       method: "POST",
-    }).catch(() => undefined);
+    }).catch((reason: Error) => {
+      // Without the permission, Refresh only reads the data again.
+      if (!isCredentialRefused(reason)) setRescanError(reason);
+    });
     await queryClient.invalidateQueries({ queryKey: ["cpanel"] });
   };
   const canObserve = can(data.principal, "observability:read");
@@ -2380,6 +2342,12 @@ function Shell({
                 <div className="contents" ref={setPageActionsElement} />
               </div>
             </div>
+            <ActionError error={rescanError}>
+              {t("refresh.rescanError").replace(
+                "{reason}",
+                () => rescanError?.message ?? "",
+              )}
+            </ActionError>
             {route.view === "overview" && (
               <Overview
                 apiKey={apiKey}
@@ -2580,6 +2548,10 @@ function CpanelApp() {
     sessionStorage.removeItem(SESSION_KEY);
     setApiKey("");
   }
+  function requireLogin(fromCredential: string) {
+    // As in onNewSession: a late answer must not end the session of another.
+    if (credentialRef.current === fromCredential) endSession();
+  }
   function onNewSession(newToken: string, fromCredential: string) {
     // A completion belonging to a session that ended or changed must never
     // restore the credential: compare the credential that started the
@@ -2609,7 +2581,7 @@ function CpanelApp() {
         apiKey={apiKey}
         onLogout={logout}
         onNewSession={onNewSession}
-        onRequireLogin={endSession}
+        onRequireLogin={() => requireLogin(apiKey)}
       />
     );
   if (!identity$.data || !runtime$.data)
@@ -2627,7 +2599,7 @@ function CpanelApp() {
       data={runtime$.data}
       logout={logout}
       onNewSession={(token) => onNewSession(token, apiKey)}
-      onRequireLogin={endSession}
+      onRequireLogin={() => requireLogin(apiKey)}
       staleSince={dataStaleSince(
         queryClient,
         runtimeKey,
@@ -2647,7 +2619,12 @@ declare module "@tanstack/react-router" {
   }
 }
 const queryClient = new QueryClient({
-  defaultOptions: { queries: { retry: retryRead, staleTime: 10_000 } },
+  defaultOptions: {
+    // Without a network an action fails at once. It never waits to run later,
+    // when the person no longer expects it.
+    mutations: { networkMode: "always" },
+    queries: { retry: retryRead, staleTime: 10_000 },
+  },
 });
 const root = document.getElementById("root");
 if (!root) throw new Error("root element not found");

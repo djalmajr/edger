@@ -127,3 +127,49 @@ test("project-search: the icon gives the focus, nothing found is said, and a res
     await expect(editor(screen, "index.html")).toHaveValue(lines.join("\n").replace("needle", "found needle"));
   });
 });
+
+test("project-search: the total, the marks and the two buttons follow what is searched", async ({
+  app,
+  browser,
+  edger,
+  screen,
+}) => {
+  const search = screen.getByRole("textbox", "Search project files");
+  const matchCase = screen.getByRole("button", "Match case");
+  const regex = screen.getByRole("button", "Use regular expression");
+  const total = (text: string) => screen.getByText(text, { exact: true });
+  const marks = browser.locator("mark");
+  await openWebIde(app, screen, edger);
+  await createProject(screen);
+  await edit(browser, screen, "index.html", "<h1>Hello</h1>\nsay hello, Hello");
+  await screen.getByRole("button", { name: "Search", exact: true }).tap();
+
+  await test.step("3. The total and the marks", async () => {
+    await search.fill("hello");
+    await expect(total("3 results in 1 file.")).toBeVisible();
+    await expect(marks).toHaveText(["Hello", "hello", "Hello"]);
+  });
+  await test.step("4. Match case, lower case", async () => {
+    await expect(matchCase).toHaveAttribute("aria-pressed", "false");
+    await matchCase.tap();
+    await expect(matchCase).toHaveAttribute("aria-pressed", "true");
+    await expect(marks).toHaveText(["hello"]);
+  });
+  await test.step("5. Match case, with a capital", async () => {
+    await search.fill("Hello");
+    await expect(total("2 results in 1 file.")).toBeVisible();
+    await expect(marks).toHaveText(["Hello", "Hello"]);
+  });
+  await test.step("6. A regular expression", async () => {
+    await expect(regex).toHaveAttribute("aria-pressed", "false");
+    await regex.tap();
+    await expect(regex).toHaveAttribute("aria-pressed", "true");
+    await search.fill("H[a-z]+o$");
+    await expect(marks).toHaveText(["Hello"]);
+  });
+  await test.step("7. A regular expression that is not valid", async () => {
+    await search.fill("[");
+    await expect(screen.getByRole("alert")).toHaveText("Invalid regular expression");
+    await expect(marks).toHaveCount(0);
+  });
+});
