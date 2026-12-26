@@ -55,15 +55,23 @@ pub(super) fn protection_roots(
     future_roots.push(overlay.clone());
     roots.push(overlay);
 
-    // A version that the boot left out counts too: a rescan can bring it in
-    // later, and this check does not run again (EDG-117).
-    let indexed = index.worker_refs().into_iter().map(|worker| worker.dir);
     let mut workers = Vec::new();
-    for dir in indexed.chain(discover_worker_dirs(&future_roots)?) {
-        let root = dir.canonicalize()?;
-        if !workers.contains(&root) {
-            workers.push(root.clone());
-            roots.push(root);
+    for worker in index.worker_refs() {
+        let root = worker.dir.canonicalize()?;
+        workers.push(root.clone());
+        roots.push(root);
+    }
+    // A version that the boot left out counts too: a rescan can bring it in
+    // later, and this check does not run again (EDG-117). It is only read: a
+    // broken app stops no boot, and what does not exist holds no key.
+    let mut left_out = Vec::new();
+    for dir in discover_worker_dirs(&future_roots)? {
+        match dir.canonicalize() {
+            Ok(root) if !workers.contains(&root) => {
+                left_out.push(root.clone());
+                roots.push(root);
+            }
+            _ => {}
         }
     }
 
@@ -83,6 +91,11 @@ pub(super) fn protection_roots(
             for worker in &workers {
                 roots.push(materialize(&worker.join(&path))?);
             }
+            roots.extend(
+                left_out
+                    .iter()
+                    .filter_map(|dir| dir.join(&path).canonicalize().ok()),
+            );
             for root in &future_roots {
                 roots.push(future_cache_root(root, &path)?);
             }

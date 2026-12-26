@@ -56,7 +56,7 @@ Um script de service worker recusado (`SERVICE_WORKER_SCOPE`, EDG-136) grava o e
 - `edger_log_dropped_lines_total` (counter, sem labels) em `/metrics` conta as linhas que não chegaram inteiras à saída: as que não couberam na fila e as que a saída recusou, por exemplo com o pipe fechado. O valor é do processo e zera quando ele reinicia. Um aumento diz que o log tem uma lacuna; os eventos do cPanel não passam por essa fila.
 - Quando a escrita volta, sai uma linha `warn` com `dropped_lines`, o número de linhas descartadas desde o aviso anterior, depois das linhas anteriores à lacuna. Ela vai direto para a saída, seja qual for o filtro de log.
 - Toda saída normal do processo (SIGTERM, SIGINT, erro na partida) escreve o que está na fila e espera no máximo 1 s por isso. `SIGKILL` perde o que ainda está na fila.
-- Duas escritas ainda vão direto para a saída de erro e podem esperar pelo leitor dela: as mensagens de limite de recurso de um processo (`memory_guard.rs`, em `edger-isolation`) e a mensagem de pânico do Rust.
+- As mensagens de limite de recurso de um processo de app também passam por aqui, com o nível `warn`; antes iam para a saída de erro. Uma escrita ainda vai direto para a saída de erro e pode esperar pelo leitor dela: a mensagem de pânico do Rust.
 
 ### Console dos workers
 
