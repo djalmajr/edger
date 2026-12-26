@@ -1733,3 +1733,107 @@ fn a_vault_that_stays_unreadable_holds_the_takeover_for_a_minute() {
     );
     assert_eq!(second.install(&page_zip("new", "new", "")).status, 201);
 }
+
+// --- a file put in the place of the vault (EDG-147) --------------------------
+
+fn vault_file(volume: &Volume) -> PathBuf {
+    volume.apps().join(".edger/app-secrets.db")
+}
+
+/// A copy of the vault as it is, in a file that a `mv` can put back.
+fn copy_vault(volume: &Volume, name: &str) -> PathBuf {
+    let copy = volume.path(name);
+    rusqlite::Connection::open(vault_file(volume))
+        .unwrap()
+        .execute("VACUUM INTO ?1", [copy.to_str().unwrap()])
+        .unwrap();
+    copy
+}
+
+fn secret_names(edger: &Edger, app: &str) -> Vec<String> {
+    let reply = edger.get(&format!("/api/admin/workers/{app}/secrets"));
+    assert_eq!(reply.status, 200, "{reply:?}");
+    let reply = reply.json();
+    let names = reply.as_array().unwrap().iter();
+    names
+        .map(|secret| secret["name"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// The admin routes, with the same process from the start to the end.
+#[test]
+fn a_vault_put_in_place_is_used_without_another_start() {
+    let volume = Volume::new();
+    let edger = Edger::start(&volume);
+    edger.put_token("app", "backup");
+    let backup = copy_vault(&volume, "backup.db");
+    let path = "/api/admin/workers/app/secrets/TOKEN";
+    assert_eq!(edger.call("DELETE", path, &[]).status, 200);
+    assert!(secret_names(&edger, "app").is_empty());
+
+    fs::remove_file(vault_file(&volume)).unwrap();
+    let body = json!({ "value": "lost" }).to_string();
+    let refused = edger.call("PUT", path, body.as_bytes());
+    assert_eq!(refused.status, 503, "{refused:?}");
+    assert_eq!(refused.json()["code"], "STORE_ERROR", "{refused:?}");
+    assert!(!vault_file(&volume).exists());
+
+    fs::rename(backup, vault_file(&volume)).unwrap();
+    assert_eq!(secret_names(&edger, "app"), ["TOKEN"]);
+    edger.put_token("later", "new");
+    let count: i64 = rusqlite::Connection::open(vault_file(&volume))
+        .unwrap()
+        .query_row("SELECT count(*) FROM app_secrets", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 2);
+}
+
+/// The whole way: the process of the app has the secret of the backup.
+#[test]
+#[ignore = "requires deno (EDGER_DENO_BIN)"]
+fn a_restored_vault_gives_the_secret_back_after_a_recycle() {
+    let volume = Volume::new();
+    volume.write_app(
+        "app",
+        &[
+            ("manifest.yaml", &secret_manifest("app", "")),
+            ("index.ts", SECRET_APP),
+        ],
+    );
+    let edger = Edger::start(&volume);
+    edger.put_token("app", "backup");
+    let backup = copy_vault(&volume, "backup.db");
+    edger.put_token("app", "wrong");
+    let before = edger.process("app");
+    assert_eq!(before.1, "wrong");
+    fs::rename(backup, vault_file(&volume)).unwrap();
+    let recycled = edger.call("POST", "/api/admin/workers/app/recycle?version=1.0.0", &[]);
+    assert_eq!(recycled.status, 200, "{recycled:?}");
+    let after = edger.process("app");
+    assert_eq!(after.1, "backup", "{}", edger.log());
+    assert_ne!(after.0, before.0);
+}
+
+/// EDG-148: the vault is locked by another process, so each read of an instance
+/// on standby holds the leader lock for 5 s. Two of them do not keep each other
+/// from leading.
+#[test]
+#[ignore = "takes over a minute: it waits for the vault as two instances do"]
+fn two_on_standby_with_a_locked_vault_do_not_wait_for_each_other() {
+    let volume = Volume::new();
+    let first = Edger::start(&volume);
+    let waiting = [Edger::start(&volume), Edger::start(&volume)];
+    let vault = rusqlite::Connection::open(vault_file(&volume)).unwrap();
+    vault.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    let left = Instant::now();
+    first.signal("-KILL");
+    let log = || format!("{}\n---\n{}", waiting[0].log(), waiting[1].log());
+    while !waiting.iter().any(Edger::is_leader) {
+        assert!(left.elapsed() < Duration::from_secs(90), "{}", log());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let took = left.elapsed().as_secs();
+    assert!((60..80).contains(&took), "{took}\n{}", log());
+    std::thread::sleep(Duration::from_secs(6));
+    assert_eq!(waiting.iter().filter(|edger| edger.is_leader()).count(), 1);
+}

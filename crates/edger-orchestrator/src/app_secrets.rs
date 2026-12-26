@@ -30,6 +30,8 @@ use edger_core::{AppSecretResolver, CoreError};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use zeroize::Zeroizing;
 
+use crate::app_secrets_file::VaultFile;
+
 /// Master key length in bytes (ChaCha20 key size).
 const KEY_LEN: usize = 32;
 /// ChaCha20-Poly1305 nonce size in bytes.
@@ -107,14 +109,41 @@ type EncryptedSecret = (Vec<u8>, Vec<u8>);
 pub(crate) type SecretMarks = HashMap<String, HashMap<String, Vec<u8>>>;
 
 pub struct AppSecretsStore {
-    conn: Mutex<Connection>,
+    slot: Mutex<Slot>,
     /// Caminho do arquivo de banco (None em memória).
     path: Option<PathBuf>,
+}
+
+/// (EDG-147) A conexão e o arquivo que ela tem aberto (`None` em memória).
+struct Slot {
+    conn: Connection,
+    file: Option<VaultFile>,
+}
+
+impl Slot {
+    /// Antes de cada operação: outro arquivo no caminho passa a ser o da
+    /// conexão, ou a operação falha sem tocar em nenhum dos dois.
+    fn follow(&mut self) -> Result<(), CoreError> {
+        let Some(file) = &mut self.file else {
+            return Ok(());
+        };
+        file.follow(
+            &mut self.conn,
+            Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS),
+        )
+        .map_err(|reason| {
+            CoreError::new(
+                "STORE_ERROR",
+                format!("the app secrets file was replaced and cannot be used: {reason}"),
+            )
+        })
+    }
 }
 
 impl AppSecretsStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, CoreError> {
         let path = path.as_ref();
+        let before = VaultFile::before_open(path);
         let mut conn = Connection::open(path).map_err(db_err)?;
         conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS))
             .map_err(db_err)?;
@@ -123,7 +152,10 @@ impl AppSecretsStore {
         // outros usuários do host: 0600 no arquivo (e sidecars, se houver).
         restrict_vault_permissions(path);
         Ok(Self {
-            conn: Mutex::new(conn),
+            slot: Mutex::new(Slot {
+                conn,
+                file: VaultFile::opened(path, before),
+            }),
             path: Some(path.to_path_buf()),
         })
     }
@@ -132,9 +164,47 @@ impl AppSecretsStore {
         let mut conn = Connection::open_in_memory().map_err(db_err)?;
         Self::init_schema(&mut conn)?;
         Ok(Self {
-            conn: Mutex::new(conn),
+            slot: Mutex::new(Slot { conn, file: None }),
             path: None,
         })
+    }
+
+    /// (EDG-147) Uma operação inteira sobre o arquivo que está no caminho
+    /// quando ela começa. A conferência é em TODA operação, não só depois de
+    /// uma falha: uma leitura no arquivo antigo não falha, só responde o que
+    /// não vale mais. A troca acontece antes de `work`, nunca dentro dele.
+    fn read_with<T>(
+        &self,
+        work: impl FnOnce(&mut Connection) -> Result<T, CoreError>,
+    ) -> Result<T, CoreError> {
+        self.run(work).map(|(done, _)| done)
+    }
+
+    /// [`Self::read_with`] para o que grava: só é sucesso se, depois do commit,
+    /// o arquivo da conexão ainda é o do caminho.
+    fn write_with<T>(
+        &self,
+        work: impl FnOnce(&mut Connection) -> Result<T, CoreError>,
+    ) -> Result<T, CoreError> {
+        match self.run(work)? {
+            (done, true) => Ok(done),
+            (_, false) => Err(CoreError::new(
+                "STORE_ERROR",
+                "the app secrets file was replaced during the change; try again",
+            )),
+        }
+    }
+
+    /// O resultado de `work` e se o arquivo ainda é o mesmo no fim.
+    fn run<T>(
+        &self,
+        work: impl FnOnce(&mut Connection) -> Result<T, CoreError>,
+    ) -> Result<(T, bool), CoreError> {
+        let mut slot = self.slot.lock().map_err(|_| lock_err())?;
+        slot.follow()?;
+        let done = work(&mut slot.conn);
+        let in_place = slot.file.as_mut().is_none_or(VaultFile::end_operation);
+        done.map(|done| (done, in_place))
     }
 
     /// Caminho do arquivo de banco, se o store persiste em arquivo.
@@ -145,13 +215,14 @@ impl AppSecretsStore {
     /// Cópia consistente do banco (padrão `api_keys::export_to`): `VACUUM
     /// INTO` sob a conexão própria; o destino deve ainda não existir.
     pub fn export_to(&self, target: &Path) -> Result<(), CoreError> {
-        let conn = self.conn.lock().map_err(|_| lock_err())?;
-        conn.execute(
-            "VACUUM INTO ?1",
-            params![target.to_string_lossy().into_owned()],
-        )
-        .map_err(db_err)?;
-        Ok(())
+        self.read_with(|conn| {
+            conn.execute(
+                "VACUUM INTO ?1",
+                params![target.to_string_lossy().into_owned()],
+            )
+            .map_err(db_err)?;
+            Ok(())
+        })
     }
 
     fn init_schema(conn: &mut Connection) -> Result<(), CoreError> {
@@ -184,30 +255,31 @@ impl AppSecretsStore {
         now: i64,
         max: usize,
     ) -> Result<(), CoreError> {
-        let conn = self.conn.lock().map_err(|_| lock_err())?;
-        let count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM app_secrets WHERE worker = ?1",
-                params![worker],
-                |row| row.get(0),
-            )
-            .map_err(db_err)?;
-        let exists: bool = conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM app_secrets WHERE worker = ?1 AND name = ?2)",
-                params![worker, name],
-                |row| row.get(0),
-            )
-            .map_err(db_err)?;
-        if !exists && count >= max as i64 {
-            return Err(CoreError::new(
-                "SECRETS_LIMIT",
-                format!(
-                    "worker {worker} already has the maximum of {max} app secrets; delete one first"
-                ),
-            ));
-        }
-        Self::execute_upsert(&conn, worker, name, nonce, ciphertext, now)
+        self.write_with(|conn| {
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM app_secrets WHERE worker = ?1",
+                    params![worker],
+                    |row| row.get(0),
+                )
+                .map_err(db_err)?;
+            let exists: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM app_secrets WHERE worker = ?1 AND name = ?2)",
+                    params![worker, name],
+                    |row| row.get(0),
+                )
+                .map_err(db_err)?;
+            if !exists && count >= max as i64 {
+                return Err(CoreError::new(
+                    "SECRETS_LIMIT",
+                    format!(
+                        "worker {worker} already has the maximum of {max} app secrets; delete one first"
+                    ),
+                ));
+            }
+            Self::execute_upsert(conn, worker, name, nonce, ciphertext, now)
+        })
     }
 
     fn execute_upsert(
@@ -254,113 +326,118 @@ impl AppSecretsStore {
         now: i64,
         max: usize,
     ) -> Result<bool, CoreError> {
-        let mut conn = self.conn.lock().map_err(|_| lock_err())?;
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(db_err)?;
-        let current: Option<EncryptedSecret> = tx
-            .query_row(
-                "SELECT nonce, ciphertext FROM app_secrets WHERE worker = ?1 AND name = ?2",
-                params![worker, name],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
-            .map_err(db_err)?;
-        match (&current, expected) {
-            (Some(_), None) | (None, Some(_)) => return Ok(false),
-            (Some((stored_nonce, stored_ct)), Some(want)) => {
-                let plain = decrypt(key, worker, name, stored_nonce, stored_ct)?;
-                if plain.as_str() != want {
-                    return Ok(false);
+        self.write_with(|conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(db_err)?;
+            let current: Option<EncryptedSecret> = tx
+                .query_row(
+                    "SELECT nonce, ciphertext FROM app_secrets WHERE worker = ?1 AND name = ?2",
+                    params![worker, name],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(db_err)?;
+            match (&current, expected) {
+                (Some(_), None) | (None, Some(_)) => return Ok(false),
+                (Some((stored_nonce, stored_ct)), Some(want)) => {
+                    let plain = decrypt(key, worker, name, stored_nonce, stored_ct)?;
+                    if plain.as_str() != want {
+                        return Ok(false);
+                    }
+                }
+                (None, None) => {
+                    let count: i64 = tx
+                        .query_row(
+                            "SELECT COUNT(*) FROM app_secrets WHERE worker = ?1",
+                            params![worker],
+                            |row| row.get(0),
+                        )
+                        .map_err(db_err)?;
+                    if count >= max as i64 {
+                        return Err(CoreError::new(
+                            "SECRETS_LIMIT",
+                            format!(
+                                "worker {worker} already has the maximum of {max} app secrets; delete one first"
+                            ),
+                        ));
+                    }
                 }
             }
-            (None, None) => {
-                let count: i64 = tx
-                    .query_row(
-                        "SELECT COUNT(*) FROM app_secrets WHERE worker = ?1",
-                        params![worker],
-                        |row| row.get(0),
-                    )
-                    .map_err(db_err)?;
-                if count >= max as i64 {
-                    return Err(CoreError::new(
-                        "SECRETS_LIMIT",
-                        format!(
-                            "worker {worker} already has the maximum of {max} app secrets; delete one first"
-                        ),
-                    ));
-                }
-            }
-        }
-        #[cfg(test)]
-        run_cas_window_hook();
-        Self::execute_upsert(&tx, worker, name, nonce, ciphertext, now)?;
-        tx.commit().map_err(db_err)?;
-        Ok(true)
+            #[cfg(test)]
+            run_cas_window_hook();
+            Self::execute_upsert(&tx, worker, name, nonce, ciphertext, now)?;
+            tx.commit().map_err(db_err)?;
+            Ok(true)
+        })
     }
 
     fn read(&self, worker: &str, name: &str) -> Result<Option<EncryptedSecret>, CoreError> {
-        let conn = self.conn.lock().map_err(|_| lock_err())?;
-        let row: Option<EncryptedSecret> = conn
-            .query_row(
-                "SELECT nonce, ciphertext FROM app_secrets WHERE worker = ?1 AND name = ?2",
-                params![worker, name],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
-            .map_err(db_err)?;
-        Ok(row)
+        self.read_with(|conn| {
+            let row: Option<EncryptedSecret> = conn
+                .query_row(
+                    "SELECT nonce, ciphertext FROM app_secrets WHERE worker = ?1 AND name = ?2",
+                    params![worker, name],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(db_err)?;
+            Ok(row)
+        })
     }
 
     fn delete(&self, worker: &str, name: &str) -> Result<bool, CoreError> {
-        let conn = self.conn.lock().map_err(|_| lock_err())?;
-        let removed = conn
-            .execute(
-                "DELETE FROM app_secrets WHERE worker = ?1 AND name = ?2",
-                params![worker, name],
-            )
-            .map_err(db_err)?;
-        Ok(removed > 0)
+        self.write_with(|conn| {
+            let removed = conn
+                .execute(
+                    "DELETE FROM app_secrets WHERE worker = ?1 AND name = ?2",
+                    params![worker, name],
+                )
+                .map_err(db_err)?;
+            Ok(removed > 0)
+        })
     }
 
     /// (EDG-115) The nonce of every secret, by worker and name. Each write draws
     /// a new one, so it tells two writes apart even within the same second, and
     /// it says nothing about the value.
     pub(crate) fn write_marks(&self) -> Result<SecretMarks, CoreError> {
-        let conn = self.conn.lock().map_err(|_| lock_err())?;
-        let mut stmt = conn
-            .prepare("SELECT worker, name, nonce FROM app_secrets")
-            .map_err(db_err)?;
-        let rows = stmt
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-            .map_err(db_err)?;
-        let mut marks = SecretMarks::new();
-        for row in rows {
-            let (worker, name, nonce): (String, String, Vec<u8>) = row.map_err(db_err)?;
-            marks.entry(worker).or_default().insert(name, nonce);
-        }
-        Ok(marks)
+        self.read_with(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT worker, name, nonce FROM app_secrets")
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .map_err(db_err)?;
+            let mut marks = SecretMarks::new();
+            for row in rows {
+                let (worker, name, nonce): (String, String, Vec<u8>) = row.map_err(db_err)?;
+                marks.entry(worker).or_default().insert(name, nonce);
+            }
+            Ok(marks)
+        })
     }
 
     fn list(&self, worker: &str) -> Result<Vec<(String, i64, i64)>, CoreError> {
-        let conn = self.conn.lock().map_err(|_| lock_err())?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT name, created_at, updated_at FROM app_secrets \
-                 WHERE worker = ?1 ORDER BY name",
-            )
-            .map_err(db_err)?;
-        let rows = stmt
-            .query_map(params![worker], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })
-            .map_err(db_err)?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (name, created_at, updated_at) = row.map_err(db_err)?;
-            out.push((name, created_at, updated_at));
-        }
-        Ok(out)
+        self.read_with(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT name, created_at, updated_at FROM app_secrets \
+                     WHERE worker = ?1 ORDER BY name",
+                )
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map(params![worker], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })
+                .map_err(db_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (name, created_at, updated_at) = row.map_err(db_err)?;
+                out.push((name, created_at, updated_at));
+            }
+            Ok(out)
+        })
     }
 }
 
@@ -1101,9 +1178,10 @@ mod tests {
     fn short_busy(vault: &AppSecretVault) {
         vault
             .store()
-            .conn
+            .slot
             .lock()
             .unwrap()
+            .conn
             .busy_timeout(Duration::from_millis(50))
             .unwrap();
     }
@@ -1394,7 +1472,7 @@ mod tests {
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let fenced = Arc::clone(&vault);
         let holder = std::thread::spawn(move || {
-            let fence = fenced.store().conn.lock().unwrap();
+            let fence = fenced.store().slot.lock().unwrap();
             held_tx.send(()).ok();
             let _ = release_rx.recv_timeout(std::time::Duration::from_secs(10));
             drop(fence);
@@ -1480,7 +1558,7 @@ mod tests {
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let fenced = Arc::clone(&vault);
         let holder = std::thread::spawn(move || {
-            let fence = fenced.store().conn.lock().unwrap();
+            let fence = fenced.store().slot.lock().unwrap();
             held_tx.send(()).ok();
             let _ = release_rx.recv_timeout(std::time::Duration::from_secs(10));
             drop(fence);
@@ -1650,3 +1728,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "app_secrets_replaced_tests.rs"]
+mod replaced_tests;

@@ -1388,6 +1388,38 @@ Resposta esperada:
 {"status":"ok"}
 ----
 
+[[restaurar-cofre-registro]]
+==== Restaurar o cofre de segredos ou o registro do banco
+
+O cofre (`EDGER_APP_SECRETS_DB`) e o registro do banco gerenciado
+(`EDGER_SQLD_REGISTRY_DB`) podem ser trocados com o EdgeR no ar (EDG-147). Antes de
+cada operação, o EdgeR confere se o arquivo do caminho ainda é o que ele tem aberto;
+se é outro, passa a usar o novo.
+
+. Ponha o backup no mesmo volume, com dono do EdgeR. No registro, o modo precisa ser
+  `0600`; no cofre, o próprio EdgeR ajusta.
+. Ponha o backup no lugar com `mv`.
+. Peça o `recycle` dos apps que usam os segredos ou o banco: um processo só recebe
+  o ambiente na partida.
+
+Use um backup feito com `VACUUM INTO` ou pela exportação de estado. O arquivo novo só
+entra em uso se for um arquivo regular na mesma pasta, com a estrutura esperada e, no
+registro, com a mesma chave e o mesmo orçamento. Senão, ou enquanto não houver
+arquivo no caminho, as operações falham (`503 STORE_ERROR` nas rotas de segredos),
+nenhum arquivo é criado e um `warn` diz o motivo; a operação seguinte confere de
+novo. Uma chave mestra diferente no cofre não impede a troca: os segredos dele
+não decifram, e o app sobe sem eles.
+
+O `-wal` e o `-shm` que o cofre antigo deixou são apagados na troca, para o SQLite não
+os aplicar ao arquivo novo. Um `-journal` com conteúdo ao lado do arquivo novo impede
+a troca até sair dali, e também um `-wal` que não se sabe de qual dos dois é (só quando
+o backup está em modo WAL).
+
+Uma gravação só responde sucesso se, logo depois do commit, o arquivo dela ainda é o do
+caminho. Uma troca depois dessa conferência descarta a gravação, como qualquer
+restauração. Um `PUT` do banco gerenciado interrompido pela troca do registro falha e
+pode ser repetido. Um cofre que não abriu na partida continua pedindo o reinício.
+
 ==== Troca de instância no mesmo volume
 
 Duas instâncias podem usar o mesmo volume enquanto uma substitui a outra, no
@@ -1433,12 +1465,13 @@ isso, ela atende visitas, mas recusa alterações e não roda o cron. Se a leitu
 voltar antes, ela assume normalmente. Depois de 60 s seguidos dessa falha, ela
 assume sem comparar e recicla todos os processos, com um `warn` que diz
 `leading without them` (EDG-122). Nesse caso, restaure o arquivo do cofre
-(`EDGER_APP_SECRETS_DB`) ou do registro do banco (`EDGER_SQLD_REGISTRY_DB`) *e
-reinicie a instância*. Só o `recycle` dos apps não basta: a instância guarda a
-conexão que abriu na partida e não enxerga um arquivo posto no lugar do antigo. Até
-lá, os apps que usam o arquivo podem subir sem os segredos ou falhar. Restaurar
-antes dos 60 s também pede o reinício quando o arquivo é trocado por outro. O
-prazo não vale para outra falha, como um app ou uma política de rota que impede a
+(`EDGER_APP_SECRETS_DB`) ou do registro do banco (`EDGER_SQLD_REGISTRY_DB`) e peça
+o `recycle` dos apps que usam o arquivo; não é preciso reiniciar a instância (ver
+<<restaurar-cofre-registro>>). Até lá, esses apps podem subir sem os segredos ou
+falhar. Quando duas instâncias estão em espera, a leitura de uma segura a trava por
+um momento, mas não conta como uma líder nova e não recomeça os 60 s da outra
+(EDG-148): quem está em espera marca a tentativa em `takeover.lock`, ao lado de
+`leader.lock`. O prazo não vale para outra falha, como um app ou uma política de rota que impede a
 releitura: aí a espera continua sem prazo. Se o estado não pôde ser lido na
 partida, ela também recicla todos os processos ao assumir. Um `recycle` pedido na
 líder vale só para os processos dela: sem mudança em um dos pontos acima, a troca

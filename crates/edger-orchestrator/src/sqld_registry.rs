@@ -94,6 +94,18 @@
 //! (ou root) malicioso está FORA do modelo. Fora de Unix, `open` devolve
 //! `Unsupported`.
 //!
+//! # Arquivo trocado (EDG-147)
+//!
+//! Cada transação confere antes, com o gate e a conexão tomados, se o arquivo do
+//! caminho ainda é o da conexão. Se é outro (um backup posto com `mv`), ele só
+//! entra em uso depois das checagens de um `open` que não cria nada: arquivo,
+//! schema, orçamento e master, mais nenhum `-journal` pendente ao lado, que o
+//! SQLite desfaria no arquivo errado. Senão, e com o caminho ausente, a operação
+//! falha com `Storage` e a próxima confere de novo. Depois do commit o caminho é
+//! conferido outra vez: uma gravação só é sucesso no arquivo que está nele.
+//! Uma sequência que depende de leituras anteriores diz em qual ledger começou
+//! ([`SqldLedger`]), e outro no lugar a interrompe antes de gravar.
+//!
 //! O arquivo guarda apenas o envelope da chave (nunca PKCS#8 em claro nem
 //! JWT). Cópias internas de ring/rusqlite não têm apagamento garantido.
 //!
@@ -104,7 +116,7 @@
 //! `rusqlite` já são dependências do crate.
 
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -116,6 +128,7 @@ use crate::sqld_signer::{
     SealedSqldSigningKey, SqldScopedToken, SqldSignerError, SqldSignerOwner, SqldSigningKey,
     MASTER_KEY_LEN, MAX_NAME_LEN, PUBLIC_KEY_LEN,
 };
+use crate::state_file::{settles_without_journal, FileId, ReplaceLog};
 
 /// Reserva mínima por app e orçamento mínimo (16 MiB).
 pub const MIN_QUOTA_BYTES: u64 = 16 * 1024 * 1024;
@@ -412,10 +425,24 @@ const SELECT_ROW: &str = "SELECT id, state, generation, sql_namespace, public_ke
  key_ciphertext, quota_bytes FROM sqld_registry \
  WHERE worker = ?1 AND rbac_tag = ?2 AND rbac_namespace = ?3";
 
+/// Qual dos arquivos que já estiveram no caminho; um a mais a cada troca.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SqldLedger(u64);
+
+struct OpenLedger {
+    conn: Connection,
+    /// `None` em memória.
+    id: Option<FileId>,
+    ledger: SqldLedger,
+    log: ReplaceLog,
+}
+
 /// Ledger durável. `Debug` não mostra a master nem o conteúdo.
 pub struct SqldProvisionRegistry {
     /// `Option` para que o `Drop` feche a conexão DENTRO do gate global.
-    conn: Mutex<Option<Connection>>,
+    open: Mutex<Option<OpenLedger>>,
+    /// `None` em memória.
+    path: Option<PathBuf>,
     master: Zeroizing<[u8; MASTER_KEY_LEN]>,
     budget: u64,
 }
@@ -441,8 +468,20 @@ impl SqldProvisionRegistry {
         // preflight, a abertura do SQLite e todo drop de `Connection` dos
         // caminhos de erro ficam dentro dele (ver `fd_gate`).
         let _gate = fd_gate();
-        let (conn, may_init) = secure_file::open_connection(path)?;
-        Self::finish_open(conn, may_init, true, dedicated_master, managed_budget_bytes)
+        let (conn, may_init, id) = secure_file::open_connection(path, true)?;
+        let conn = check_open(
+            conn,
+            may_init,
+            true,
+            &dedicated_master,
+            managed_budget_bytes,
+        )?;
+        Ok(Self::new(
+            conn,
+            Some((path.to_path_buf(), id)),
+            dedicated_master,
+            managed_budget_bytes,
+        ))
     }
 
     /// Ledger em memória, para testes unitários (sem arquivo).
@@ -453,51 +492,41 @@ impl SqldProvisionRegistry {
         validate_budget(managed_budget_bytes)?;
         let _gate = fd_gate();
         let conn = Connection::open_in_memory().map_err(storage)?;
-        Self::finish_open(conn, true, false, dedicated_master, managed_budget_bytes)
+        let conn = check_open(conn, true, false, &dedicated_master, managed_budget_bytes)?;
+        Ok(Self::new(
+            conn,
+            None,
+            dedicated_master,
+            managed_budget_bytes,
+        ))
     }
 
-    /// Chamado com o gate global já tomado. `persistent` = veio de `open`
-    /// (arquivo): só `journal_mode = delete` vale; `memory` só no `in_memory`.
-    fn finish_open(
-        mut conn: Connection,
-        may_init: bool,
-        persistent: bool,
+    fn new(
+        conn: Connection,
+        file: Option<(PathBuf, Option<FileId>)>,
         master: Zeroizing<[u8; MASTER_KEY_LEN]>,
         budget: u64,
-    ) -> Result<Self, SqldRegistryError> {
-        conn.busy_timeout(BUSY_TIMEOUT).map_err(storage)?;
-        conn.pragma_update(None, "synchronous", "FULL")
-            .map_err(storage)?;
-        let mode: String = conn
-            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
-            .map_err(storage)?;
-        // Em memória o SQLite reporta `memory`; arquivo só vale `delete` (um
-        // caminho que o SQLite leu como `:memory:` reporta `memory` e é
-        // recusado aqui).
-        let accepted = if persistent { "delete" } else { "memory" };
-        if mode != accepted {
-            return Err(SqldRegistryError::UnsafeJournalMode);
-        }
-        {
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(storage)?;
-            init_or_verify(&tx, may_init, budget, &master)?;
-            tx.commit().map_err(storage)?;
-        }
-        Ok(Self {
-            conn: Mutex::new(Some(conn)),
+    ) -> Self {
+        let (path, id) = file.unzip();
+        Self {
+            open: Mutex::new(Some(OpenLedger {
+                conn,
+                id: id.flatten(),
+                ledger: SqldLedger(0),
+                log: ReplaceLog::new("managed database registry"),
+            })),
+            path,
             master,
             budget,
-        })
+        }
     }
 
     /// Só testes: lê a conexão sob o gate (ordem gate -> conexão).
     #[cfg(test)]
     fn with_conn<T>(&self, f: impl FnOnce(&Connection) -> T) -> T {
         let _gate = fd_gate();
-        let guard = self.conn.lock().unwrap();
-        f(guard.as_ref().unwrap())
+        let guard = self.open.lock().unwrap();
+        f(&guard.as_ref().unwrap().conn)
     }
 
     /// Roda `f` numa transação `BEGIN IMMEDIATE` curta; só confirma se `f`
@@ -510,17 +539,81 @@ impl SqldProvisionRegistry {
         &self,
         f: impl FnOnce(&Transaction<'_>) -> Result<T, SqldRegistryError>,
     ) -> Result<T, SqldRegistryError> {
+        self.with_tx_in(None, f).map(|(_, value)| value)
+    }
+
+    /// [`Self::with_tx`] que diz em qual ledger rodou e, com `expected`, só roda
+    /// nele.
+    fn with_tx_in<T>(
+        &self,
+        expected: Option<SqldLedger>,
+        f: impl FnOnce(&Transaction<'_>) -> Result<T, SqldRegistryError>,
+    ) -> Result<(SqldLedger, T), SqldRegistryError> {
         let _gate = fd_gate();
-        let mut guard = self.conn.lock().map_err(|_| SqldRegistryError::Storage)?;
-        let conn = guard.as_mut().ok_or(SqldRegistryError::Storage)?;
-        let tx = conn
+        let mut guard = self.open.lock().map_err(|_| SqldRegistryError::Storage)?;
+        let open = guard.as_mut().ok_or(SqldRegistryError::Storage)?;
+        self.follow(open)?;
+        if expected.is_some_and(|expected| expected != open.ledger) {
+            return Err(SqldRegistryError::Storage);
+        }
+        let tx = open
+            .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage)?;
         check_budget(&tx, self.budget)?;
         verify_master_check(&tx, &self.master)?;
         let value = f(&tx)?;
         tx.commit().map_err(storage)?;
-        Ok(value)
+        if !self.in_place(open) {
+            return Err(SqldRegistryError::Storage);
+        }
+        Ok((open.ledger, value))
+    }
+
+    /// Se o arquivo do caminho ainda é o da conexão.
+    fn in_place(&self, open: &OpenLedger) -> bool {
+        match (&self.path, open.id) {
+            (Some(path), Some(id)) => FileId::at(path) == Some(id),
+            _ => true,
+        }
+    }
+
+    /// Faz da conexão a do arquivo que está no caminho (ver "Arquivo trocado").
+    /// Chamado com o gate e a conexão tomados, sem transação aberta: a conexão
+    /// antiga também fecha aqui dentro.
+    fn follow(&self, open: &mut OpenLedger) -> Result<(), SqldRegistryError> {
+        if self.in_place(open) {
+            open.log.in_place();
+            return Ok(());
+        }
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        let opened = if settles_without_journal(path) {
+            secure_file::open_connection(path, false).and_then(|(conn, _, id)| {
+                check_open(conn, false, true, &self.master, self.budget).map(|conn| (conn, id))
+            })
+        } else {
+            Err(SqldRegistryError::UnsafePath)
+        };
+        match opened {
+            Ok((conn, id)) => {
+                open.conn = conn;
+                open.id = id;
+                open.ledger = SqldLedger(open.ledger.0 + 1);
+                open.log.replaced();
+                Ok(())
+            }
+            Err(error) => {
+                open.log.refused(FileId::at(path), &error.to_string());
+                // Nada se sabe dos registros: não é o registro de UM app que
+                // não confere (`Integrity`).
+                Err(match error {
+                    SqldRegistryError::Busy => error,
+                    _ => SqldRegistryError::Storage,
+                })
+            }
+        }
     }
 
     fn find(
@@ -604,9 +697,21 @@ impl SqldProvisionRegistry {
         owner: &SqldRegistryOwner<'_>,
         quota_bytes: u64,
     ) -> Result<SqldRegistryRecord, SqldRegistryError> {
+        self.ensure_intent_in(None, owner, quota_bytes)
+    }
+
+    /// Esta e as outras `*_in`: `ledger` é o da leitura de que a operação
+    /// depende (ver [`Self::get_in`]); em outro ledger nada roda e o erro é
+    /// `Storage`.
+    pub(crate) fn ensure_intent_in(
+        &self,
+        ledger: Option<SqldLedger>,
+        owner: &SqldRegistryOwner<'_>,
+        quota_bytes: u64,
+    ) -> Result<SqldRegistryRecord, SqldRegistryError> {
         validate_owner(owner)?;
         validate_quota(quota_bytes, self.budget)?;
-        self.with_tx(|tx| {
+        self.with_tx_in(ledger, |tx| {
             if let Some(found) = self.find(tx, owner)? {
                 if found.record.quota_bytes != quota_bytes {
                     return Err(SqldRegistryError::QuotaConflict);
@@ -661,6 +766,7 @@ impl SqldProvisionRegistry {
                 generation: REGISTRY_GENERATION,
             })
         })
+        .map(|(_, record)| record)
     }
 
     /// Indica se há qualquer registro para o nome exato, em qualquer
@@ -686,8 +792,19 @@ impl SqldProvisionRegistry {
         &self,
         owner: &SqldRegistryOwner<'_>,
     ) -> Result<Option<SqldRegistryRecord>, SqldRegistryError> {
+        self.get_in(None, owner).map(|(_, record)| record)
+    }
+
+    /// [`Self::get`] que diz também de qual ledger é a resposta.
+    pub(crate) fn get_in(
+        &self,
+        ledger: Option<SqldLedger>,
+        owner: &SqldRegistryOwner<'_>,
+    ) -> Result<(SqldLedger, Option<SqldRegistryRecord>), SqldRegistryError> {
         validate_owner(owner)?;
-        self.with_tx(|tx| Ok(self.find(tx, owner)?.map(|found| found.record)))
+        self.with_tx_in(ledger, |tx| {
+            Ok(self.find(tx, owner)?.map(|found| found.record))
+        })
     }
 
     /// Registra que a chave pública `observed_remote_pubkey` (já validada
@@ -701,8 +818,17 @@ impl SqldProvisionRegistry {
         owner: &SqldRegistryOwner<'_>,
         observed_remote_pubkey: [u8; PUBLIC_KEY_LEN],
     ) -> Result<SqldRegistryRecord, SqldRegistryError> {
+        self.mark_proven_in(None, owner, observed_remote_pubkey)
+    }
+
+    pub(crate) fn mark_proven_in(
+        &self,
+        ledger: Option<SqldLedger>,
+        owner: &SqldRegistryOwner<'_>,
+        observed_remote_pubkey: [u8; PUBLIC_KEY_LEN],
+    ) -> Result<SqldRegistryRecord, SqldRegistryError> {
         validate_owner(owner)?;
-        let outcome = self.with_tx(|tx| {
+        let (_, outcome) = self.with_tx_in(ledger, |tx| {
             let mut found = self.find(tx, owner)?.ok_or(SqldRegistryError::NotFound)?;
             if found.record.state == SqldRegistryState::Conflict {
                 return Err(SqldRegistryError::Conflict);
@@ -730,8 +856,16 @@ impl SqldProvisionRegistry {
         &self,
         owner: &SqldRegistryOwner<'_>,
     ) -> Result<SqldRegistryRecord, SqldRegistryError> {
+        self.mark_conflict_in(None, owner)
+    }
+
+    pub(crate) fn mark_conflict_in(
+        &self,
+        ledger: Option<SqldLedger>,
+        owner: &SqldRegistryOwner<'_>,
+    ) -> Result<SqldRegistryRecord, SqldRegistryError> {
         validate_owner(owner)?;
-        self.with_tx(|tx| {
+        self.with_tx_in(ledger, |tx| {
             let mut found = self.find(tx, owner)?.ok_or(SqldRegistryError::NotFound)?;
             if found.record.state != SqldRegistryState::Conflict {
                 set_state(tx, found.id, SqldRegistryState::Conflict)?;
@@ -739,6 +873,7 @@ impl SqldProvisionRegistry {
             }
             Ok(found.record)
         })
+        .map(|(_, record)| record)
     }
 
     /// `Proven`/`Ready` → `Ready`. `Intent` é transição inválida; `Conflict`
@@ -747,8 +882,16 @@ impl SqldProvisionRegistry {
         &self,
         owner: &SqldRegistryOwner<'_>,
     ) -> Result<SqldRegistryRecord, SqldRegistryError> {
+        self.mark_ready_in(None, owner)
+    }
+
+    pub(crate) fn mark_ready_in(
+        &self,
+        ledger: Option<SqldLedger>,
+        owner: &SqldRegistryOwner<'_>,
+    ) -> Result<SqldRegistryRecord, SqldRegistryError> {
         validate_owner(owner)?;
-        self.with_tx(|tx| {
+        self.with_tx_in(ledger, |tx| {
             let mut found = self.find(tx, owner)?.ok_or(SqldRegistryError::NotFound)?;
             match found.record.state {
                 SqldRegistryState::Conflict => Err(SqldRegistryError::Conflict),
@@ -761,6 +904,7 @@ impl SqldProvisionRegistry {
                 }
             }
         })
+        .map(|(_, record)| record)
     }
 
     /// Assina o JWT escopado ao namespace SQL VINCULADO ao dono (não é
@@ -772,8 +916,20 @@ impl SqldProvisionRegistry {
         now_unix: i64,
         ttl_seconds: u64,
     ) -> Result<SqldScopedToken, SqldRegistryError> {
+        self.sign_scoped_token_in(None, owner, now_unix, ttl_seconds)
+    }
+
+    pub(crate) fn sign_scoped_token_in(
+        &self,
+        ledger: Option<SqldLedger>,
+        owner: &SqldRegistryOwner<'_>,
+        now_unix: i64,
+        ttl_seconds: u64,
+    ) -> Result<SqldScopedToken, SqldRegistryError> {
         validate_owner(owner)?;
-        let found = self.with_tx(|tx| self.find(tx, owner)?.ok_or(SqldRegistryError::NotFound))?;
+        let (_, found) = self.with_tx_in(ledger, |tx| {
+            self.find(tx, owner)?.ok_or(SqldRegistryError::NotFound)
+        })?;
         match found.record.state {
             SqldRegistryState::Intent => Err(SqldRegistryError::NotProven),
             SqldRegistryState::Conflict => Err(SqldRegistryError::Conflict),
@@ -784,6 +940,38 @@ impl SqldProvisionRegistry {
     }
 }
 
+/// Chamado com o gate global já tomado. `persistent` = veio de `open`
+/// (arquivo): só `journal_mode = delete` vale; `memory` só no `in_memory`.
+fn check_open(
+    mut conn: Connection,
+    may_init: bool,
+    persistent: bool,
+    master: &[u8; MASTER_KEY_LEN],
+    budget: u64,
+) -> Result<Connection, SqldRegistryError> {
+    conn.busy_timeout(BUSY_TIMEOUT).map_err(storage)?;
+    conn.pragma_update(None, "synchronous", "FULL")
+        .map_err(storage)?;
+    let mode: String = conn
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .map_err(storage)?;
+    // Em memória o SQLite reporta `memory`; arquivo só vale `delete` (um
+    // caminho que o SQLite leu como `:memory:` reporta `memory` e é
+    // recusado aqui).
+    let accepted = if persistent { "delete" } else { "memory" };
+    if mode != accepted {
+        return Err(SqldRegistryError::UnsafeJournalMode);
+    }
+    {
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        init_or_verify(&tx, may_init, budget, master)?;
+        tx.commit().map_err(storage)?;
+    }
+    Ok(conn)
+}
+
 impl Drop for SqldProvisionRegistry {
     /// Fecha a `Connection` DENTRO do gate global (ordem gate -> conexão),
     /// sem vazar o fd nem a conexão. O `close` do SQLite pode soltar locks
@@ -791,7 +979,7 @@ impl Drop for SqldProvisionRegistry {
     fn drop(&mut self) {
         let _gate = fd_gate();
         let slot = self
-            .conn
+            .open
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         drop(slot.take());
@@ -1017,7 +1205,7 @@ mod secure_file {
     use rustix::fs::{self, AtFlags, Mode, OFlags, Stat, CWD};
     use rustix::io::Errno;
 
-    use super::SqldRegistryError;
+    use super::{FileId, SqldRegistryError};
 
     const S_IFMT: u32 = 0o170_000;
     const S_IFREG: u32 = 0o100_000;
@@ -1094,9 +1282,12 @@ mod secure_file {
         Ok(())
     }
 
-    /// Devolve a conexão e se o arquivo está vazio/recém-criado (pode
-    /// receber o schema).
-    pub(super) fn open_connection(path: &Path) -> Result<(Connection, bool), SqldRegistryError> {
+    /// Devolve a conexão, se o arquivo está vazio/recém-criado (pode receber
+    /// o schema) e qual ele é. Sem `create`, um arquivo ausente é um erro.
+    pub(super) fn open_connection(
+        path: &Path,
+        create: bool,
+    ) -> Result<(Connection, bool, Option<FileId>), SqldRegistryError> {
         let name = path
             .file_name()
             .filter(|name| !name.is_empty())
@@ -1141,12 +1332,17 @@ mod secure_file {
         let dir_stat = fs::fstat(&dir).map_err(map_errno)?;
         check_private(&dir_stat, euid, S_IFDIR, 0o700)?;
 
-        let (file, created) = match fs::openat(
-            &dir,
-            name,
-            OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::from_bits_truncate(0o600),
-        ) {
+        let made = if create {
+            fs::openat(
+                &dir,
+                name,
+                OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::from_bits_truncate(0o600),
+            )
+        } else {
+            Err(Errno::EXIST)
+        };
+        let (file, created) = match made {
             Ok(file) => {
                 // O umask pode ter reduzido o modo; o arquivo é nosso.
                 fs::fchmod(&file, Mode::from_bits_truncate(0o600)).map_err(map_errno)?;
@@ -1185,7 +1381,8 @@ mod secure_file {
         if identity(&again) != identity(&st) {
             return Err(SqldRegistryError::UnsafePath);
         }
-        Ok((conn, may_init))
+        let id = std::fs::File::from(file).metadata().ok();
+        Ok((conn, may_init, id.as_ref().and_then(FileId::of)))
     }
 }
 
@@ -1195,9 +1392,12 @@ mod secure_file {
 
     use rusqlite::Connection;
 
-    use super::SqldRegistryError;
+    use super::{FileId, SqldRegistryError};
 
-    pub(super) fn open_connection(_path: &Path) -> Result<(Connection, bool), SqldRegistryError> {
+    pub(super) fn open_connection(
+        _path: &Path,
+        _create: bool,
+    ) -> Result<(Connection, bool, Option<FileId>), SqldRegistryError> {
         Err(SqldRegistryError::Unsupported)
     }
 }
@@ -3168,3 +3368,7 @@ mod tests {
         assert_eq!(err, SqldRegistryError::Unsupported);
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "sqld_registry_replaced_tests.rs"]
+mod replaced_tests;

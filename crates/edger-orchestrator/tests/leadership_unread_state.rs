@@ -108,6 +108,8 @@ async fn it_says_that_it_leads_only_when_it_does() {
     tokio::time::sleep(Duration::from_secs(40)).await;
     assert!(leadership.is_leader());
     assert_eq!(log.count(LEADS), 1);
-    assert_eq!(log.count("restart this instance"), 1);
+    // EDG-147: a file put in place is used without another start.
+    assert_eq!(log.count("restart this instance"), 0);
+    assert_eq!(log.count("this instance uses it from then on"), 1);
     handover.step_down(Some(Duration::from_secs(1))).await;
 }

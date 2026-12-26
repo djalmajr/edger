@@ -73,7 +73,7 @@ use crate::app_secrets::AppSecretVault;
 use crate::sqld_admin::{SqldAdminClient, SqldAdminError, SqldNamespaceConfig, SqldRemoteKey};
 use crate::sqld_backup::{BackupArtifact, SqldBackupError, SqldBackupStore};
 use crate::sqld_registry::{
-    SqldProvisionRegistry, SqldRegistryError, SqldRegistryOwner, SqldRegistryRecord,
+    SqldLedger, SqldProvisionRegistry, SqldRegistryError, SqldRegistryOwner, SqldRegistryRecord,
     SqldRegistryState, MIN_QUOTA_BYTES, QUOTA_ALIGN_BYTES,
 };
 use crate::sqld_signer::PUBLIC_KEY_LEN;
@@ -694,7 +694,7 @@ impl SqldProvisionService {
         &self,
         owner: &SqldOwner,
     ) -> Result<Option<SqldProvisionMetadata>, SqldProvisionError> {
-        let record = self.registry_get(owner).await?;
+        let (_, record) = self.registry_get(None, owner).await?;
         Ok(record.as_ref().map(SqldProvisionMetadata::from))
     }
 
@@ -748,7 +748,9 @@ impl SqldProvisionService {
         _turn: OwnerGuard,
     ) -> Result<SqldEnsureOutcome, SqldProvisionError> {
         // Estado atual: nada remoto ainda.
-        let existing = self.registry_get(owner).await?;
+        // (EDG-147) Tudo daqui em diante vale para este ledger: se outro
+        // arquivo toma o lugar dele no meio, o próximo passo falha sem gravar.
+        let (ledger, existing) = self.registry_get(None, owner).await?;
         match &existing {
             Some(rec) if rec.state == SqldRegistryState::Conflict => {
                 return Err(SqldProvisionError::KeyConflict)
@@ -768,13 +770,18 @@ impl SqldProvisionService {
         }
 
         self.inner.admin.probe_admin_auth().await?;
-        let record = self.registry_ensure_intent(owner, quota_bytes).await?;
+        let record = self
+            .registry_ensure_intent(ledger, owner, quota_bytes)
+            .await?;
         let allow_create = record.state == SqldRegistryState::Intent;
-        let proven = self.prove_remote(owner, &record, allow_create).await?;
+        let proven = self
+            .prove_remote(ledger, owner, &record, allow_create)
+            .await?;
 
         let token = {
             let _token_lock = self.inner.token_locks.acquire(owner).await;
-            self.ensure_token_locked(owner, &proven, true).await?
+            self.ensure_token_locked(ledger, owner, &proven, true)
+                .await?
         };
         let pages = self
             .inner
@@ -797,12 +804,13 @@ impl SqldProvisionService {
                 )
                 .await?;
             initial_backup = Some(artifact);
-            self.registry_mark_ready(owner).await?;
+            self.registry_mark_ready(ledger, owner).await?;
         }
         drop(token);
         let current = self
-            .registry_get(owner)
+            .registry_get(Some(ledger), owner)
             .await?
+            .1
             .ok_or(SqldProvisionError::NotFound)?;
         Ok(SqldEnsureOutcome {
             metadata: SqldProvisionMetadata::from(&current),
@@ -817,19 +825,18 @@ impl SqldProvisionService {
         if !self.inner.vault.is_available() {
             return Err(SqldProvisionError::Unavailable);
         }
-        let record = self
-            .registry_get(owner)
-            .await?
-            .ok_or(SqldProvisionError::NotFound)?;
+        let (ledger, record) = self.registry_get(None, owner).await?;
+        let record = record.ok_or(SqldProvisionError::NotFound)?;
         match record.state {
             SqldRegistryState::Ready => {}
             SqldRegistryState::Conflict => return Err(SqldProvisionError::KeyConflict),
             _ => return Err(SqldProvisionError::NotReady),
         }
-        let proven = self.prove_remote(owner, &record, false).await?;
+        let proven = self.prove_remote(ledger, owner, &record, false).await?;
         let token = {
             let _token_lock = self.inner.token_locks.acquire(owner).await;
-            self.ensure_token_locked(owner, &proven, false).await?
+            self.ensure_token_locked(ledger, owner, &proven, false)
+                .await?
         };
         let artifact = self
             .inner
@@ -844,6 +851,7 @@ impl SqldProvisionService {
     /// GET fresco decide. `allow_create` só vale para `Intent`.
     async fn prove_remote(
         &self,
+        ledger: SqldLedger,
         owner: &SqldOwner,
         record: &SqldRegistryRecord,
         allow_create: bool,
@@ -867,14 +875,16 @@ impl SqldProvisionService {
             } => {
                 let registry = Arc::clone(&self.inner.registry);
                 let owner = owner.clone();
-                self.offload(move || registry.mark_proven(&owner.registry(), observed))
-                    .await?
-                    .map_err(SqldProvisionError::from)
+                self.offload(move || {
+                    registry.mark_proven_in(Some(ledger), &owner.registry(), observed)
+                })
+                .await?
+                .map_err(SqldProvisionError::from)
             }
             SqldNamespaceConfig::Present { .. } => {
                 let registry = Arc::clone(&self.inner.registry);
                 let owner = owner.clone();
-                self.offload(move || registry.mark_conflict(&owner.registry()))
+                self.offload(move || registry.mark_conflict_in(Some(ledger), &owner.registry()))
                     .await?
                     .map_err(SqldProvisionError::from)?;
                 Err(SqldProvisionError::KeyConflict)
@@ -887,6 +897,7 @@ impl SqldProvisionService {
     /// `seed` = só o `ensure` explícito semeia valor ausente (CAS(None)).
     async fn ensure_token_locked(
         &self,
+        ledger: SqldLedger,
         owner: &SqldOwner,
         record: &SqldRegistryRecord,
         seed: bool,
@@ -895,8 +906,8 @@ impl SqldProvisionService {
             TokenState::Fresh(token) => Ok(token),
             TokenState::Foreign => Err(SqldProvisionError::TokenConflict),
             TokenState::Missing if !seed => Err(SqldProvisionError::TokenMissing),
-            TokenState::Missing => self.mint_and_store(owner, None).await,
-            TokenState::Renew(old) => self.mint_and_store(owner, Some(old)).await,
+            TokenState::Missing => self.mint_and_store(ledger, owner, None).await,
+            TokenState::Renew(old) => self.mint_and_store(ledger, owner, Some(old)).await,
         }
     }
 
@@ -904,6 +915,7 @@ impl SqldProvisionService {
     /// CAS perdida = falha fechada, sem laço.
     async fn mint_and_store(
         &self,
+        ledger: SqldLedger,
         owner: &SqldOwner,
         expected: Option<Zeroizing<String>>,
     ) -> Result<Zeroizing<String>, SqldProvisionError> {
@@ -915,7 +927,12 @@ impl SqldProvisionService {
             .offload(
                 move || -> Result<Option<Zeroizing<String>>, SqldProvisionError> {
                     let signed = registry
-                        .sign_scoped_token(&owner.registry(), now, TOKEN_TTL_SECONDS)
+                        .sign_scoped_token_in(
+                            Some(ledger),
+                            &owner.registry(),
+                            now,
+                            TOKEN_TTL_SECONDS,
+                        )
                         .map_err(SqldProvisionError::from)?;
                     let jwt = Zeroizing::new(signed.expose_jwt().to_owned());
                     let swapped = vault
@@ -976,11 +993,12 @@ impl SqldProvisionService {
 
     async fn registry_get(
         &self,
+        ledger: Option<SqldLedger>,
         owner: &SqldOwner,
-    ) -> Result<Option<SqldRegistryRecord>, SqldProvisionError> {
+    ) -> Result<(SqldLedger, Option<SqldRegistryRecord>), SqldProvisionError> {
         let registry = Arc::clone(&self.inner.registry);
         let owner = owner.clone();
-        self.offload(move || registry.get(&owner.registry()))
+        self.offload(move || registry.get_in(ledger, &owner.registry()))
             .await?
             .map_err(SqldProvisionError::from)
     }
@@ -995,20 +1013,27 @@ impl SqldProvisionService {
 
     async fn registry_ensure_intent(
         &self,
+        ledger: SqldLedger,
         owner: &SqldOwner,
         quota_bytes: u64,
     ) -> Result<SqldRegistryRecord, SqldProvisionError> {
         let registry = Arc::clone(&self.inner.registry);
         let owner = owner.clone();
-        self.offload(move || registry.ensure_intent(&owner.registry(), quota_bytes))
-            .await?
-            .map_err(SqldProvisionError::from)
+        self.offload(move || {
+            registry.ensure_intent_in(Some(ledger), &owner.registry(), quota_bytes)
+        })
+        .await?
+        .map_err(SqldProvisionError::from)
     }
 
-    async fn registry_mark_ready(&self, owner: &SqldOwner) -> Result<(), SqldProvisionError> {
+    async fn registry_mark_ready(
+        &self,
+        ledger: SqldLedger,
+        owner: &SqldOwner,
+    ) -> Result<(), SqldProvisionError> {
         let registry = Arc::clone(&self.inner.registry);
         let owner = owner.clone();
-        self.offload(move || registry.mark_ready(&owner.registry()))
+        self.offload(move || registry.mark_ready_in(Some(ledger), &owner.registry()))
             .await?
             .map(|_| ())
             .map_err(SqldProvisionError::from)
@@ -1058,8 +1083,8 @@ impl SqldTokenResolver {
     async fn resolve_token(&self) -> Option<String> {
         let service = &self.service;
         let owner = &*self.owner;
-        let record = match service.registry_get(owner).await {
-            Ok(record) => record,
+        let (ledger, record) = match service.registry_get(None, owner).await {
+            Ok(found) => found,
             Err(_) => return None,
         };
         let Some(record) = record else {
@@ -1087,18 +1112,20 @@ impl SqldTokenResolver {
         match service.read_token_state(owner, &record).await.ok()? {
             TokenState::Fresh(token) => Some((*token).clone()),
             TokenState::Missing | TokenState::Foreign => None,
-            TokenState::Renew(old) => match service.mint_and_store(owner, Some(old)).await {
-                Ok(token) => Some((*token).clone()),
-                // The other instance on this volume renewed it first (EDG-115):
-                // its token serves, read once more and never overwritten.
-                Err(SqldProvisionError::TokenConflict) => {
-                    match service.read_token_state(owner, &record).await.ok()? {
-                        TokenState::Fresh(token) => Some((*token).clone()),
-                        _ => None,
+            TokenState::Renew(old) => {
+                match service.mint_and_store(ledger, owner, Some(old)).await {
+                    Ok(token) => Some((*token).clone()),
+                    // The other instance on this volume renewed it first (EDG-115):
+                    // its token serves, read once more and never overwritten.
+                    Err(SqldProvisionError::TokenConflict) => {
+                        match service.read_token_state(owner, &record).await.ok()? {
+                            TokenState::Fresh(token) => Some((*token).clone()),
+                            _ => None,
+                        }
                     }
+                    Err(_) => None,
                 }
-                Err(_) => None,
-            },
+            }
         }
     }
 }
