@@ -241,6 +241,29 @@ async fn an_app_that_leaks_falls_and_the_neighbor_never_notices() {
     }
 }
 
+// (EDG-140) Both files are declared: `entrypoint` is the one that runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fullstack_app_opens_the_same_file_after_the_kill() {
+    let lab = Lab::new(|root| {
+        app(root, "ssr", 256, LEAKY);
+        let dir = root.join("ssr");
+        let manifest = fs::read_to_string(dir.join("manifest.yaml")).unwrap();
+        let manifest = manifest.replace(
+            "kind: fetch",
+            "kind: fullstack\nadapter: hono\nssrEntrypoint: ssr.ts",
+        );
+        fs::write(dir.join("manifest.yaml"), manifest).unwrap();
+        let ssr = "Deno.serve(() => new Response('the other file'));\n";
+        fs::write(dir.join("ssr.ts"), ssr).unwrap();
+    });
+    let (_, before) = lab.get("/ssr/pid").await;
+    assert_memory_error(&lab.get("/ssr/leak").await, 256);
+    let (status, after) = lab.get("/ssr/pid").await;
+    assert_eq!(status, 200, "{after}");
+    let pid = |text: &str| text.parse::<u32>().expect(text);
+    assert_ne!(pid(&before), pid(&after));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_leak_below_its_own_limit_falls_when_the_container_is_full() {
     let lab = Lab::new(|root| {

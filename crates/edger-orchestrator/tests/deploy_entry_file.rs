@@ -1003,8 +1003,7 @@ async fn a_js_fullstack_starts_with_ssr_entrypoint_next_to_other_main_files() {
     assert_eq!(lab.get("/demo/").await, (StatusCode::OK, "from ssr".into()));
 }
 
-const KINDS: &str =
-    "serverless, fetch, routes, backend, spa, static, static-spa, wasm, ssr, fullstack";
+const KINDS: &str = "serverless, fetch, routes, backend, spa, static, wasm, ssr, fullstack";
 
 #[tokio::test]
 async fn an_unknown_kind_is_refused_by_every_way_to_install() {
@@ -1056,6 +1055,33 @@ async fn an_unknown_kind_is_refused_by_every_way_to_install() {
     let (status, body) = lab.admin("POST", &uri, package("1.0.0", bad, &files)).await;
     assert_refused(status, &body, parts);
     assert_eq!(lab.state(), before);
+}
+
+#[tokio::test]
+async fn static_spa_never_serves_the_source_of_a_server() {
+    const SPA: &str = "kind: static-spa\n";
+    let page = ("index.html", "<p>page</p>");
+    let server = js("from the server");
+    let server = ("index.ts", server.as_str());
+
+    let lab = Lab::new();
+    let (status, body) = lab
+        .admin("POST", INSTALL, package("1.0.0", SPA, &[page]))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, body) = lab.get("/demo/").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("<p>page</p>"), "{body}");
+
+    let refused: &[&str] = &["kind \"static-spa\" is not accepted", KINDS];
+    assert_all_refused(&[(SPA, &[server], refused)]).await;
+
+    // On disk it runs, as it always did, and the log says what is wrong.
+    let write = |apps: &Path| write_version(apps, "1.0.0", SPA, &[server]);
+    let (lab, log) = logged(async { Lab::with_apps(write) }).await;
+    assert_eq!(log.matches(IGNORED_WARN).count(), 1, "{log}");
+    let answer = (StatusCode::OK, "from the server".into());
+    assert_eq!(lab.get("/demo/").await, answer);
 }
 
 /// Installs `demo` with an `index.ts` and `line` in the manifest.

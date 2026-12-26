@@ -305,7 +305,11 @@ pub fn prepare_fullstack_request(
     }
 
     let mut config = config.clone();
-    config.entrypoint = Some(ssr_entrypoint.to_string());
+    // The `entrypoint` of the manifest wins in every process of the app, the
+    // one that replaces a process killed between two requests included.
+    if config.entrypoint.is_none() {
+        config.entrypoint = Some(ssr_entrypoint.to_string());
+    }
     Ok((req, config))
 }
 
@@ -828,6 +832,15 @@ mod tests {
         assert_eq!(req.uri, "/tanstack-demo/about?tab=1");
         assert_eq!(req.base_href.as_deref(), Some("/tanstack-demo/"));
         assert_eq!(config.entrypoint.as_deref(), Some("server/server.js"));
+    }
+
+    #[test]
+    fn the_entrypoint_of_the_manifest_wins_over_ssr_entrypoint() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = config(root.path());
+        config.entrypoint = Some("other.ts".into());
+        let (_, config) = prepare_fullstack_request(req("/about"), &config).unwrap();
+        assert_eq!(config.entrypoint.as_deref(), Some("other.ts"));
     }
 
     // ---- EDG-33: the absolute (vhost) uri form ---------------------------
