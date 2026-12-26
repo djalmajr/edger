@@ -393,6 +393,14 @@ struct AppSecretVaultInner {
     /// realmente termina — o job em voo nunca é preemptado: o SQLite em voo
     /// roda até o fim e o permit sai com o job.
     lookup_slot: Arc<tokio::sync::Semaphore>,
+    /// (EDG-52 06b) Só em teste: quantos jobs bloqueantes o `resolve_secret`
+    /// DESTE cofre criou. Um contador do processo somaria os dos testes ao
+    /// lado, que correm em threads paralelas.
+    #[cfg(test)]
+    jobs_spawned: std::sync::atomic::AtomicUsize,
+    /// (EDG-52 06b) Só em teste: o próximo job deste cofre paniqueia.
+    #[cfg(test)]
+    panic_next_job: std::sync::atomic::AtomicBool,
 }
 
 impl AppSecretVaultInner {
@@ -446,6 +454,10 @@ impl AppSecretVault {
                 store,
                 key,
                 lookup_slot: Arc::new(tokio::sync::Semaphore::new(1)),
+                #[cfg(test)]
+                jobs_spawned: Default::default(),
+                #[cfg(test)]
+                panic_next_job: Default::default(),
             }),
         }
     }
@@ -577,28 +589,6 @@ fn run_cas_window_hook() {
     }
 }
 
-/// (EDG-52 06b) Instrumentação privada de teste: conta os jobs bloqueantes
-/// offloadados criados pelo `resolve_secret` (processo inteiro — os testes
-/// de offload se serializam em `OFFLOAD_TEST_LOCK`) e força um job a
-/// paniquear para provar o fail closed do join. Nunca existe no build de
-/// produção.
-#[cfg(test)]
-static JOBS_SPAWNED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// (EDG-52 06b) Força o PRÓXIMO job offloadado a paniquear (só em teste).
-#[cfg(test)]
-static FORCED_JOB_PANIC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-#[cfg(test)]
-fn jobs_spawned_for_test() -> &'static std::sync::atomic::AtomicUsize {
-    &JOBS_SPAWNED
-}
-
-#[cfg(test)]
-fn reset_jobs_spawned_for_test() {
-    JOBS_SPAWNED.store(0, std::sync::atomic::Ordering::SeqCst);
-}
-
 /// `AppSecretResolver` para os dois backends (processo e WASM): cada nome
 /// declarado é injetado só no env DO worker — no backend de processo, no
 /// spawn; no backend WASM, no Store fresco de cada execução.
@@ -618,7 +608,9 @@ impl AppSecretResolver for AppSecretVault {
             Err(_) => return None,
         };
         #[cfg(test)]
-        jobs_spawned_for_test().fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner
+            .jobs_spawned
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let inner = Arc::clone(&self.inner);
         let worker = worker.to_owned();
         let name = name.to_owned();
@@ -633,7 +625,10 @@ impl AppSecretResolver for AppSecretVault {
         let job = tokio::task::spawn_blocking(move || {
             let _slot = permit;
             #[cfg(test)]
-            if FORCED_JOB_PANIC.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            if inner
+                .panic_next_job
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
                 panic!("forced app secret lookup job failure (test only)");
             }
             inner
@@ -1378,15 +1373,6 @@ mod tests {
         );
     }
 
-    /// (EDG-52 06b) Serializa os testes de offload no contador de jobs de
-    /// processo inteiro (os testes de unidade correm em threads paralelas).
-    static OFFLOAD_TEST_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
-        std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
-
-    async fn offload_test_lock() -> tokio::sync::MutexGuard<'static, ()> {
-        OFFLOAD_TEST_LOCK.lock().await
-    }
-
     /// (EDG-52 06b, TDD seed) While the REAL connection is fenced by a test
     /// thread, the resolution must keep the Tokio `current_thread` runtime
     /// responsive: the offloaded lookup waits on the fenced
@@ -1396,7 +1382,6 @@ mod tests {
     /// the same mutex and the timer cannot tick during the fenced window.
     #[tokio::test(flavor = "current_thread")]
     async fn the_resolver_keeps_the_tokio_thread_responsive_on_a_fenced_real_connection() {
-        let _guard = offload_test_lock().await;
         let (_dir, path) = temp_db();
         let vault = Arc::new(AppSecretVault::open(&path, key(1)).unwrap());
         vault.set("w", "APP_SECRET", "canary-value-1").unwrap();
@@ -1487,9 +1472,6 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn the_in_flight_lookup_holds_the_slot_until_the_real_release_and_admission_is_cancellable(
     ) {
-        let _guard = offload_test_lock().await;
-        reset_jobs_spawned_for_test();
-
         let (_dir, path) = temp_db();
         let vault = Arc::new(AppSecretVault::open(&path, key(1)).unwrap());
         vault.set("w", "APP_SECRET", "canary-value-1").unwrap();
@@ -1528,7 +1510,7 @@ mod tests {
             // The offload spawned exactly one blocking job, holding the
             // per-vault slot (capacity 1).
             assert_eq!(
-                jobs_spawned_for_test().load(Ordering::SeqCst),
+                vault.inner.jobs_spawned.load(Ordering::SeqCst),
                 1,
                 "the offload must have spawned exactly one blocking job"
             );
@@ -1548,7 +1530,7 @@ mod tests {
                 "the second caller must time out at admission while the slot is held"
             );
             assert_eq!(
-                jobs_spawned_for_test().load(Ordering::SeqCst),
+                vault.inner.jobs_spawned.load(Ordering::SeqCst),
                 1,
                 "a caller cancelled at admission must not spawn a new blocking job"
             );
@@ -1594,7 +1576,7 @@ mod tests {
         .unwrap();
         assert_eq!(value.as_str(), "canary-value-1");
         assert_eq!(
-            jobs_spawned_for_test().load(Ordering::SeqCst),
+            vault.inner.jobs_spawned.load(Ordering::SeqCst),
             2,
             "only the in-flight and the fresh lookup may have spawned a job"
         );
@@ -1607,9 +1589,6 @@ mod tests {
     /// and the admission slot is never touched.
     #[tokio::test(flavor = "current_thread")]
     async fn an_unavailable_vault_resolves_to_none_without_io_and_without_a_job() {
-        let _guard = offload_test_lock().await;
-        reset_jobs_spawned_for_test();
-
         let vault = AppSecretVault::unavailable();
         let value = tokio::time::timeout(
             std::time::Duration::from_secs(5),
@@ -1619,7 +1598,7 @@ mod tests {
         .expect("an unavailable vault must answer at once");
         assert!(value.is_none(), "an unavailable vault fails closed to None");
         assert_eq!(
-            jobs_spawned_for_test().load(Ordering::SeqCst),
+            vault.inner.jobs_spawned.load(Ordering::SeqCst),
             0,
             "no blocking job (no I/O) for a missing master key"
         );
@@ -1638,13 +1617,10 @@ mod tests {
     /// next lookup is admitted and resolves the real value.
     #[tokio::test(flavor = "current_thread")]
     async fn a_panicked_lookup_job_fails_closed_and_frees_the_slot() {
-        let _guard = offload_test_lock().await;
-        reset_jobs_spawned_for_test();
-
         let (_dir, path) = temp_db();
         let vault = AppSecretVault::open(&path, key(1)).unwrap();
         vault.set("w", "APP_SECRET", "canary-value-1").unwrap();
-        FORCED_JOB_PANIC.store(true, Ordering::SeqCst);
+        vault.inner.panic_next_job.store(true, Ordering::SeqCst);
 
         let value = tokio::time::timeout(
             std::time::Duration::from_secs(10),
@@ -1668,7 +1644,7 @@ mod tests {
         .unwrap();
         assert_eq!(value.as_str(), "canary-value-1");
         assert_eq!(
-            jobs_spawned_for_test().load(Ordering::SeqCst),
+            vault.inner.jobs_spawned.load(Ordering::SeqCst),
             2,
             "one job per lookup, panic included"
         );
