@@ -4,7 +4,8 @@ All notable changes to EdgeR will be documented here.
 
 ## [Unreleased]
 
-- With a managed database, the boot check that keeps the key files out of the directories that apps can read also resolves a relative cache path by its text, for the apps that the boot leaves out (EDG-143).
+- With a managed database, the boot check that keeps the key files out of the directories that apps can read also resolves the path of the Deno cache by its text (EDG-143, EDG-146).
+
 - Console: a read that gets no answer ends after 30 seconds and shows the error, or the outdated data notice when there is data; writes, installs, uploads and downloads keep no limit. The Files tab of an app also says when it is loading or failed, instead of showing an empty folder, and has a button to try again (EDG-141).
 
 - Console: only a credential that EdgeR refuses (401 or 403) ends the session. When the first load gets no answer, a network failure, a 5xx or something that is not the answer of EdgeR, the console keeps the session, says what happened, tries again by itself and has a button for it. The sign-in page says when the credential was refused (EDG-141).

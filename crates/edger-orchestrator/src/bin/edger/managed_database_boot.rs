@@ -17,7 +17,7 @@ fn materialize(path: &Path) -> anyhow::Result<PathBuf> {
 // The unknown future worker is one abstract component. While it remains on
 // the stack the existing scan root covers the result; after it is cancelled,
 // the rest of the path is resolved by the filesystem from the known root.
-fn future_cache_root(scan_root: &Path, relative: &Path) -> anyhow::Result<PathBuf> {
+fn future_cache_path(scan_root: &Path, relative: &Path) -> anyhow::Result<PathBuf> {
     let mut depth = 1usize;
     let mut components = relative.components();
     for component in components.by_ref() {
@@ -27,7 +27,7 @@ fn future_cache_root(scan_root: &Path, relative: &Path) -> anyhow::Result<PathBu
             Component::ParentDir => {
                 depth -= 1;
                 if depth == 0 {
-                    return materialize(&scan_root.join(components.as_path()));
+                    return Ok(scan_root.join(components.as_path()));
                 }
             }
             _ => anyhow::bail!("relative cache path has a root component"),
@@ -85,14 +85,12 @@ pub(super) fn protection_roots(
         cache.as_deref(),
     ) {
         if path.is_absolute() {
-            roots.push(materialize(&path)?);
+            roots.extend(cache_places(&path)?);
         } else {
-            roots.push(materialize(&cwd.join(&path))?);
+            roots.extend(cache_places(&cwd.join(&path))?);
             for worker in &workers {
-                roots.push(materialize(&worker.join(&path))?);
+                roots.extend(cache_places(&worker.join(&path))?);
             }
-            // The disk and the text can disagree about a `..`: after a link, or
-            // after a directory that does not exist. Deno may follow either.
             roots.extend(left_out.iter().flat_map(|dir| {
                 let cache = dir.join(&path);
                 [cache.canonicalize(), by_text(&cache).canonicalize()]
@@ -100,13 +98,22 @@ pub(super) fn protection_roots(
                     .flatten()
             }));
             for root in &future_roots {
-                roots.push(future_cache_root(root, &path)?);
+                roots.extend(cache_places(&future_cache_path(root, &path)?)?);
             }
         }
     }
     roots.sort();
     roots.dedup();
     Ok(roots)
+}
+
+/// The disk and the text can disagree about a `..`: after a link, or after a
+/// directory that does not exist. Deno may follow either, so both count. Only
+/// the place on the disk is created, as the cache of an app that is served.
+fn cache_places(path: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    let mut places = vec![materialize(path)?];
+    places.extend(by_text(path).canonicalize().ok());
+    Ok(places)
 }
 
 /// `path` without `.` and `..`, resolved by the text alone.
@@ -136,16 +143,35 @@ mod tests {
         std::fs::create_dir(&scan).unwrap();
         let scan = scan.canonicalize().unwrap();
         assert_eq!(
-            future_cache_root(&scan, Path::new("nested/../cache")).unwrap(),
+            future_cache_path(&scan, Path::new("nested/../cache")).unwrap(),
             scan
         );
         assert_eq!(
-            future_cache_root(&scan, Path::new("nested/../../shared")).unwrap(),
+            materialize(&future_cache_path(&scan, Path::new("nested/../../shared")).unwrap())
+                .unwrap(),
             scan.join("shared").canonicalize().unwrap()
         );
         assert_eq!(
-            future_cache_root(&scan, Path::new("../..")).unwrap(),
+            materialize(&future_cache_path(&scan, Path::new("../..")).unwrap()).unwrap(),
             tmp.path().canonicalize().unwrap()
+        );
+    }
+
+    #[test]
+    fn a_parent_after_a_link_counts_on_the_disk_and_by_the_text() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("external/a/b")).unwrap();
+        std::fs::create_dir(root.join("scan")).unwrap();
+        symlink(root.join("external/a/b"), root.join("scan/link")).unwrap();
+        let path = future_cache_path(&root.join("scan"), Path::new("../link/../../shared"));
+        let path = path.unwrap();
+        assert_eq!(cache_places(&path).unwrap(), [root.join("external/shared")]);
+        assert!(!root.join("shared").exists());
+        std::fs::create_dir(root.join("shared")).unwrap();
+        assert_eq!(
+            cache_places(&path).unwrap(),
+            [root.join("external/shared"), root.join("shared")]
         );
     }
 
