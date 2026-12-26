@@ -17,6 +17,8 @@ Tirar uma versão do ar sem apagar nada e colocá-la de volta.
 1. No entry point, **abra Workers e expanda o app** → 1.1.0 aparece como Default, 1.0.0 como Enabled, e as duas respondem.
 2. **abra Worker actions da 1.1.0 e clique em Disable version** → ela aparece como Disabled, com Open URL desabilitado; o endereço dela responde 404 e o endereço sem versão passa para 1.0.0.
 3. **abra Worker actions da 1.1.0 e clique em Enable version** → ela volta a responder no próprio endereço e, por ser a mais nova, também no endereço sem versão.
+4. **abra Worker actions da 1.1.0 e clique em Disable version enquanto a API falha** → o motivo aparece acima da lista, com o foco nele, e a versão continua como estava. Na tentativa seguinte, o aviso some.
+5. **abra Worker actions da 1.0.0, clique em Delete version e confirme enquanto a API falha** → a confirmação continua aberta e diz o motivo, com o foco nele; nada é apagado.
 
 ## Expected result
 

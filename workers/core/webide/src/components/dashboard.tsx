@@ -182,6 +182,8 @@ export function Dashboard({ onOpenProject }: DashboardProps) {
   const projectsQuery = useQuery({
     queryKey: ["webide", "projects"],
     queryFn: loadProjects,
+    // The projects are in this browser: no network is needed.
+    networkMode: "always",
     // Coming back from a project: its edits are newer than the cached list.
     refetchOnMount: "always",
   });
@@ -203,6 +205,7 @@ export function Dashboard({ onOpenProject }: DashboardProps) {
   );
   const mutation = useMutation({
     mutationFn: async (operation: () => Promise<void>) => operation(),
+    networkMode: "always",
     onSuccess: async () => {
       setError("");
       setProjectDialog(null);

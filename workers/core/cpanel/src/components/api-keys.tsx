@@ -44,8 +44,9 @@ import {
   DataGridColumnHeader,
   DEFAULT_PAGE_SIZE,
 } from "./data-grid";
+import { ConfirmDialog } from "./confirm-dialog";
 import { EditKeyDialog } from "./edit-key-dialog";
-import { FailedRead, MissingPermission } from "./live-state";
+import { ActionError, FailedRead, MissingPermission } from "./live-state";
 import { PermissionBadges } from "./permission-badges";
 import {
   apiJson,
@@ -119,12 +120,13 @@ export function ApiKeys({
   const { locale, t } = useI18n();
   const queryClient = useQueryClient();
   const manageable = canManageKeys(principal);
+  const listKeys = () =>
+    apiJson<{ keys: ApiKey[] }>(apiKey, "/api/admin/keys").then(
+      (data) => data.keys ?? [],
+    );
   const keysQuery = useLiveQuery({
     queryKey: ["cpanel", "keys", apiKey],
-    queryFn: () =>
-      apiJson<{ keys: ApiKey[] }>(apiKey, "/api/admin/keys").then(
-        (data) => data.keys ?? [],
-      ),
+    queryFn: listKeys,
     enabled: manageable,
   });
 
@@ -142,17 +144,37 @@ export function ApiKeys({
   // terminal e delete só remove key revogada) e então remove o registro. O
   // revoke isolado continua existindo na API/MCP para quem quer matar a
   // credencial mantendo a linha de auditoria.
-  const remove = useMutation({
-    mutationFn: async (key: ApiKey) => {
+  async function remove(key: ApiKey) {
+    try {
       if (!key.revokedAt) {
         await apiJson(apiKey, `/api/admin/keys/${key.id}/revoke`, {
           method: "POST",
         });
       }
       await apiJson(apiKey, `/api/admin/keys/${key.id}`, { method: "DELETE" });
-    },
-    onSettled: invalidate,
-  });
+    } catch (reason) {
+      // Only the list says what the failed request left: it may have been
+      // done without its answer, or stopped after the revocation.
+      const keys = await listKeys().catch(() => undefined);
+      const left = keys?.find(({ id }) => id === key.id);
+      if (keys && !left) return;
+      if (left) setConfirmDelete(left);
+      void invalidate();
+      throw new Error(
+        t(
+          !left
+            ? "keys.delete.unknown"
+            : left.revokedAt
+              ? "keys.delete.revoked"
+              : "keys.delete.stillWorks",
+        )
+          .replace("{name}", () => key.name)
+          .replace("{reason}", () =>
+            reason instanceof Error ? reason.message : String(reason),
+          ),
+      );
+    }
+  }
 
   const columns = React.useMemo<ColumnDef<ApiKey>[]>(
     () => [
@@ -465,36 +487,22 @@ export function ApiKeys({
         />
       )}
 
-      <Dialog
-        onOpenChange={(open) => !open && setConfirmDelete(null)}
-        open={Boolean(confirmDelete)}
-      >
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>{t("keys.delete.title")}</DialogTitle>
-            <DialogDescription>
-              {t("keys.delete.description").replace(
-                "{name}",
-                confirmDelete?.name ?? "",
-              )}
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <Button onClick={() => setConfirmDelete(null)} variant="outline">
-              {t("keys.cancel")}
-            </Button>
-            <Button
-              onClick={() => {
-                if (confirmDelete) remove.mutate(confirmDelete);
-                setConfirmDelete(null);
-              }}
-              variant="destructive"
-            >
-              {t("keys.delete.confirm")}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      {confirmDelete && (
+        <ConfirmDialog
+          action={() => remove(confirmDelete)}
+          cancelLabel={t("keys.cancel")}
+          confirmLabel={t("keys.delete.confirm")}
+          description={t("keys.delete.description").replace(
+            "{name}",
+            confirmDelete.name,
+          )}
+          key={confirmDelete.id}
+          onClose={() => setConfirmDelete(null)}
+          onDone={() => void invalidate()}
+          pendingLabel={t("keys.delete.pending")}
+          title={t("keys.delete.title")}
+        />
+      )}
     </div>
   );
 }
@@ -540,6 +548,11 @@ function CreateKeyDialog({
     },
   });
 
+  const { reset: forgetError } = create;
+  React.useEffect(() => {
+    if (!open) forgetError();
+  }, [forgetError, open]);
+
   const creatorPermissions = principal.isRoot
     ? null
     : (principal.permissions ?? []);
@@ -550,7 +563,10 @@ function CreateKeyDialog({
       .filter(Boolean);
 
   return (
-    <Dialog onOpenChange={(next) => !next && onClose()} open={open}>
+    <Dialog
+      onOpenChange={(next) => !next && !create.isPending && onClose()}
+      open={open}
+    >
       {/* O default do DialogContent é `sm:max-w-sm`, e nele o rótulo do campo
           de workers quebra em duas linhas: o input desce e desalinha do par ao
           lado. Este formulário tem duas colunas de verdade — onze permissions
@@ -657,14 +673,16 @@ function CreateKeyDialog({
               ))}
             </div>
           </div>
-          {create.error && (
-            <p className="text-sm text-destructive" role="alert">
-              {t("keys.create.error")}
-            </p>
-          )}
+          <ActionError error={create.error}>
+            {t("keys.create.error")}
+          </ActionError>
         </div>
         <DialogFooter>
-          <Button onClick={onClose} variant="outline">
+          <Button
+            disabled={create.isPending}
+            onClick={onClose}
+            variant="outline"
+          >
             {t("keys.cancel")}
           </Button>
           <Button
@@ -702,9 +720,22 @@ function RevealDialog({
 }) {
   const { t } = useI18n();
   const [copied, setCopied] = React.useState(false);
+  const [copyError, setCopyError] = React.useState<unknown>(null);
   React.useEffect(() => {
-    if (created) setCopied(false);
+    if (!created) return;
+    setCopied(false);
+    setCopyError(null);
   }, [created]);
+  async function copy(secret: string) {
+    setCopyError(null);
+    try {
+      // The browser has no clipboard on an address without HTTPS.
+      await navigator.clipboard.writeText(secret);
+      setCopied(true);
+    } catch (reason) {
+      setCopyError(reason);
+    }
+  }
   return (
     <Dialog onOpenChange={(open) => !open && onClose()} open={Boolean(created)}>
       <DialogContent>
@@ -719,10 +750,7 @@ function RevealDialog({
           <Button
             aria-label={t("keys.reveal.copy")}
             onClick={() => {
-              if (created)
-                void navigator.clipboard
-                  .writeText(created.rawKey)
-                  .then(() => setCopied(true));
+              if (created) void copy(created.rawKey);
             }}
             size="icon"
             variant="outline"
@@ -730,6 +758,7 @@ function RevealDialog({
             {copied ? <CheckIcon /> : <CopyIcon />}
           </Button>
         </div>
+        <ActionError error={copyError}>{t("keys.reveal.copyError")}</ActionError>
         <DialogFooter>
           <Button onClick={onClose}>{t("keys.reveal.done")}</Button>
         </DialogFooter>

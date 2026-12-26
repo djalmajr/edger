@@ -24,6 +24,7 @@ import {
   type RoutingPolicy,
   type Worker,
 } from "../lib/api";
+import { ActionError } from "./live-state";
 import { type TranslationKey, useI18n } from "../lib/i18n";
 import {
   appFullName,
@@ -215,7 +216,7 @@ function RoutingPolicyForm({
   const [pendingPolicy, setPendingPolicy] = React.useState<RoutingPolicy | null>(
     null,
   );
-  const [failure, setFailure] = React.useState<string | null>(null);
+  const [failure, setFailure] = React.useState<Error | null>(null);
   const outcome = draftOutcome(name, draft);
   const issues = outcome.kind === "invalid" ? outcome.issues : [];
   const showIssues = attempted && issues.length > 0;
@@ -242,7 +243,7 @@ function RoutingPolicyForm({
       onSaved(policy);
     },
     onError: (error) => {
-      setFailure(error instanceof Error ? error.message : t("routing.actionError"));
+      setFailure(error);
     },
   });
   const remove = useMutation({
@@ -253,7 +254,7 @@ function RoutingPolicyForm({
       onRemoved();
     },
     onError: (error) => {
-      setFailure(error instanceof Error ? error.message : t("routing.actionError"));
+      setFailure(error);
     },
   });
   const pending = save.isPending || remove.isPending;
@@ -523,11 +524,9 @@ function RoutingPolicyForm({
           ))}
         </ul>
       )}
-      {failure && confirm === null && (
-        <p className="text-sm text-destructive" role="alert">
-          {failure}
-        </p>
-      )}
+      <ActionError error={confirm === null && failure}>
+        {failure?.message || t("routing.actionError")}
+      </ActionError>
       <div className="flex flex-wrap items-center gap-2">
         <Button disabled={locked || pending} type="submit">
           {t("routing.save")}
@@ -555,11 +554,9 @@ function RoutingPolicyForm({
             <DialogTitle>{t("routing.confirmSaveTitle")}</DialogTitle>
             <DialogDescription>{confirmCopy}</DialogDescription>
           </DialogHeader>
-          {failure && (
-            <p className="text-sm text-destructive" role="alert">
-              {failure}
-            </p>
-          )}
+          <ActionError error={failure}>
+            {failure?.message || t("routing.actionError")}
+          </ActionError>
           <DialogFooter>
             <Button
               disabled={pending}
@@ -592,11 +589,9 @@ function RoutingPolicyForm({
             <DialogTitle>{t("routing.confirmDeleteTitle")}</DialogTitle>
             <DialogDescription>{t("routing.confirmDeleteBody")}</DialogDescription>
           </DialogHeader>
-          {failure && (
-            <p className="text-sm text-destructive" role="alert">
-              {failure}
-            </p>
-          )}
+          <ActionError error={failure}>
+            {failure?.message || t("routing.actionError")}
+          </ActionError>
           <DialogFooter>
             <Button
               disabled={pending}

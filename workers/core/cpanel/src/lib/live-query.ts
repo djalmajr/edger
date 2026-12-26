@@ -77,14 +77,16 @@ export function useLiveQuery<TData>(options: {
   const result = useQuery<TData>({
     ...options,
     queryFn: async () => {
+      // Taken before the read: by the time of a late answer, the key may be
+      // the one of another session.
+      const asked = findEntry(queryClient, queryKey);
       try {
         return await options.queryFn();
       } catch (reason) {
         // Any other failure keeps the last good answer.
         if (isCredentialRefused(reason)) {
-          const refused = findEntry(queryClient, queryKey);
-          discardData(refused);
-          if (refused) lastErrors.set(refused, reason as Error);
+          discardData(asked);
+          if (asked) lastErrors.set(asked, reason as Error);
         }
         throw reason;
       }

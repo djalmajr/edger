@@ -4,6 +4,16 @@ All notable changes to EdgeR will be documented here.
 
 ## [Unreleased]
 
+- Console: an action that fails now says so, with the focus on the reason. A failed deletion of a key says whether the key still works; a confirmation stays open until its answer and can be tried again. This also covers users, sessions, versions, files, the copy of a new key and Refresh, and without a network an action fails at once instead of running later (EDG-149).
+
+- Console: a refusal that arrives late, from a session that ended, no longer takes the data or the session from the next one (EDG-149).
+
+- WebIDE: a click on a problem takes the cursor to its line and column (EDG-149).
+
+- WebIDE: the search shows how many results it found and marks each one, a regular expression no longer skips the rest of a line, and `$` works in files with Windows line endings (EDG-149).
+
+- WebIDE: without a network, a project opens and the Preview says what happened; below 640 px of width, the buttons of the Preview and of the panel leave the header (EDG-149).
+
 - Console: API Keys, Users and Settings keep their data, with the outdated data notice and a Try again button, when a new read fails; without data, they say what happened and have the same button (EDG-145).
 
 - WebIDE: the Preview says why when the address of the apps cannot be read, with a limit of 30 seconds and a Try again button, instead of staying empty, and it opens no app until it knows the right address (EDG-145).

@@ -31,6 +31,20 @@ test("layout-resizing-and-responsive: a narrow window says that the editor needs
   const button = (name: string) => screen.getByRole("button", { exact: true, name });
   const editorWidth = () =>
     browser.evaluate(() => document.querySelector("textarea")!.getBoundingClientRect().width);
+  /** What the Tab key reaches in the header, from its first button. */
+  const tabStops = async () => {
+    await button("Dashboard").focus();
+    const names: string[] = [];
+    for (;;) {
+      const name = await browser.evaluate(() => {
+        const active = document.activeElement;
+        return active?.closest("main > header") ? (active.getAttribute("aria-label") ?? "") : null;
+      });
+      if (name === null) return names;
+      names.push(name);
+      await browser.keyboard.press("Tab");
+    }
+  };
   const resize = (width: number) => browser.setViewport({ height: 844, width });
 
   await test.step("1. A wide window shows every region", async () => {
@@ -71,6 +85,8 @@ test("layout-resizing-and-responsive: a narrow window says that the editor needs
       for (const region of [text, preview, panel]) await expect(region).toBeHidden();
       await expect(explorer).toBeVisible();
       await expect(button("Deploy project")).toBeVisible();
+      for (const name of ["Hide preview", "Hide panel"]) await expect(button(name)).toHaveCount(0);
+      expect(await tabStops()).toEqual(["Dashboard", "Validate project", "Deploy project"]);
       expect(await outside(browser)).toEqual({ page: false, regions: 0 });
     }
   });
@@ -89,5 +105,6 @@ test("layout-resizing-and-responsive: a narrow window says that the editor needs
     await expect(notice).toBeHidden();
     await expect(text).toHaveValue("<p>draft</p>");
     for (const region of [text, preview, panel]) await expect(region).toBeVisible();
+    expect(await tabStops()).toEqual(["Dashboard", "Hide preview", "Hide panel", "Validate project", "Deploy project"]);
   });
 });

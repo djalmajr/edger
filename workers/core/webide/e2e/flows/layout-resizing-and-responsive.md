@@ -20,7 +20,7 @@ rascunho.
 1. No entry point, com viewport de 1280 px, **abra o projeto preparado** → Explorer, editor, Preview e footer aparecem, sem rolagem horizontal da página. As medidas são fixas: não há divisor para arrastar.
 2. **escreva no editor e reduza a janela para 700 px** → as mesmas regiões continuam no lugar; o editor fica estreito ao lado do Preview.
 3. **clique em Hide preview e em Hide panel** → o editor ocupa a área do Preview e a do footer; Show preview e Show panel trazem os dois de volta.
-4. **reduza a janela para 390 px** → no lugar do editor, do Preview e do footer aparece `The editor needs a wider window, of 640 px or more.`; o header, o Explorer e a busca continuam, sem rolagem horizontal da página.
+4. **reduza a janela para 390 px** → no lugar do editor, do Preview e do footer aparece `The editor needs a wider window, of 640 px or more.`; Hide preview e Hide panel somem do header, também para o Tab; o resto do header, o Explorer e a busca continuam, sem rolagem horizontal da página.
 5. **pressione Ctrl/Cmd+Shift+F** → a busca abre com o input focado, e o aviso continua.
 6. **volte ao viewport de 1280 px** → as regiões voltam, com o texto que foi escrito, e o aviso some.
 

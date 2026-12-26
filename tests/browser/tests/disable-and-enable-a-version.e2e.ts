@@ -51,3 +51,50 @@ test("disable-and-enable-a-version: a disabled version stops answering and an en
     expect(await served("/shop")).toBe("1.1.0");
   });
 });
+
+test("disable-and-enable-a-version: a change that EdgeR did not make is said, with the focus on the reason", async ({
+  app,
+  browser,
+  edger,
+  screen,
+}) => {
+  await install(edger, "shop", "1.0.0");
+  await install(edger, "shop", "1.1.0");
+  const alert = screen.getByRole("alert");
+  const dialog = screen.getByRole("dialog", "Delete version");
+  const focused = () => browser.evaluate(() => document.activeElement?.getAttribute("role") ?? "");
+  const failing = (path: string) =>
+    browser.route(path, (route) => route.fulfill({ json: { message: "store unavailable" }, status: 500 }));
+  await signIn(app, screen, edger, edger.rootKey);
+  await openApp(screen, "shop");
+
+  await test.step("4. Disable version", async () => {
+    const DISABLE = "**/api/admin/workers/shop/disable?*";
+    await failing(DISABLE);
+    await chooseAction(screen, "1.1.0", "Disable version");
+    await expect(alert).toHaveText("store unavailable");
+    await expect.poll(focused).toBe("alert");
+    // The menu gives the focus back when its animation ends: the message keeps it.
+    await browser.evaluate(() => new Promise<boolean>((done) => setTimeout(() => done(true), 500)));
+    expect(await focused()).toBe("alert");
+    await expect(versionRow(screen, "1.1.0")).toContainText("Default");
+    await browser.unroute(DISABLE);
+    await chooseAction(screen, "1.1.0", "Disable version");
+    await expect(versionRow(screen, "1.1.0")).toContainText("Disabled");
+    await expect(alert).toHaveCount(0);
+  });
+
+  await test.step("5. Delete version", async () => {
+    const DELETE = "**/api/admin/workers/shop?*";
+    await failing(DELETE);
+    await chooseAction(screen, "1.0.0", "Delete version");
+    await dialog.getByRole("button", "Delete").tap();
+    await expect(dialog.getByRole("alert")).toHaveText("store unavailable");
+    await expect.poll(focused).toBe("alert");
+    expect((await edger.call("/shop@1.0.0")).status).toBe(200);
+    await browser.unroute(DELETE);
+    await dialog.getByRole("button", "Delete").tap();
+    await expect(dialog).toHaveCount(0);
+    await expect(versionRow(screen, "1.0.0")).toHaveCount(0);
+  });
+});

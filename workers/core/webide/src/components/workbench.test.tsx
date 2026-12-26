@@ -21,7 +21,7 @@ vi.mock("../lib/projects", async (original) => ({
 }));
 
 const { act, cleanup, fireEvent, render, screen } = await import("@testing-library/react");
-const { QueryClient, QueryClientProvider } = await import("@tanstack/react-query");
+const { onlineManager, QueryClient, QueryClientProvider } = await import("@tanstack/react-query");
 const { TooltipProvider } = await import("@edger/ui/components/ui/tooltip");
 const { ThemeProvider } = await import("@edger/ui/lib/theme");
 const { createProject } = await import("../lib/projects");
@@ -123,6 +123,21 @@ describe("the Preview and the address of the apps", () => {
     expect(tryAgain()).toBeNull();
   });
 
+  it("says that the network is out, and does not wait for it to come back", async () => {
+    // What React Query learns from the browser; the request then fails.
+    onlineManager.setOnline(false);
+    try {
+      answer = down;
+      await open(deployed);
+      await pass(5000);
+      expect(alerts()).toEqual([failed("Failed to fetch")]);
+      expect(tryAgain()).toBeTruthy();
+      expect(frame()).toBeNull();
+    } finally {
+      onlineManager.setOnline(true);
+    }
+  });
+
   it("keeps the app at the address that it knows when a new read fails, and says so", async () => {
     answer = session(APPS);
     await open(deployed);
@@ -181,11 +196,48 @@ describe("the search of the project", () => {
     expect(regions()).toEqual([region]);
     expect(region.textContent).toBe("No results.");
     search("hello");
-    expect(region.textContent).toBe("");
+    expect(region.textContent).toBe("2 results in 2 files.");
+    search("const");
+    expect(region.textContent).toBe("1 result in 1 file.");
     fireEvent.click(button("Use regular expression"));
     search("[");
     expect(region.textContent).toBe("");
     expect(alerts()).toEqual(["Invalid regular expression"]);
+  });
+
+  it("says which of its buttons are on", async () => {
+    await open({ files });
+    fireEvent.click(button("Search"));
+    for (const name of ["Match case", "Use regular expression"]) {
+      const toggle = button(name);
+      expect(toggle.getAttribute("aria-pressed")).toBe("false");
+      fireEvent.click(toggle);
+      expect(toggle.getAttribute("aria-pressed")).toBe("true");
+      fireEvent.click(toggle);
+      expect(toggle.getAttribute("aria-pressed")).toBe("false");
+    }
+  });
+
+  it("marks what it found, with a little of the line before it", async () => {
+    const line = `  ${"a".repeat(40)} hello, and hello again  `;
+    await open({ files: { ...files, "main.js": line } });
+    fireEvent.click(button("Search"));
+    search("HELLO");
+    const marks = Array.from(document.querySelectorAll("mark"));
+    expect(marks.map((mark) => mark.textContent)).toEqual(["Hello", "hello", "hello"]);
+    expect(marks[1].closest("button")?.textContent).toBe(`1…${"a".repeat(9)} hello, and hello again`);
+    expect(marks[0].closest("button")?.textContent).toBe("1<h1>Hello</h1>");
+  });
+
+  it("counts every result, also the ones that the list leaves out", async () => {
+    await open({ files: { ...files, "main.js": "hello\n".repeat(25) } });
+    fireEvent.click(button("Search"));
+    search("hello");
+    expect(regions()[0].textContent).toBe("26 results in 2 files.");
+    expect(document.querySelectorAll("mark")).toHaveLength(21);
+    expect(screen.getByText("5 more in this file")).toBeTruthy();
+    fireEvent.change(field(), { target: { value: "" } });
+    expect(regions()[0].textContent).toBe("");
   });
 
   it("opens a result with the cursor where the text is", async () => {
@@ -214,6 +266,10 @@ describe("Problems", () => {
       selected: "manifest.yaml",
     });
     fireEvent.click(button("1 problem"));
-    expect(button(/^Ln 2: Manifest version "1\.0" is not accepted\. Use three numbers/)).toBeTruthy();
+    fireEvent.click(button(/^Ln 2: Manifest version "1\.0" is not accepted\. Use three numbers/));
+    const editor = screen.getByLabelText<HTMLTextAreaElement>("manifest.yaml editor");
+    expect(document.activeElement).toBe(editor);
+    expect(editor.selectionStart).toBe(editor.value.indexOf('"1.0"'));
+    expect(editor.selectionEnd).toBe(editor.selectionStart);
   });
 });

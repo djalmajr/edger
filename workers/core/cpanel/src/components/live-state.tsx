@@ -1,5 +1,7 @@
 import { Button } from "@edger/ui/components/ui/button";
 import { CircleAlertIcon } from "@edger/ui/icons/lucide";
+import { cn } from "@edger/ui/lib/utils";
+import * as React from "react";
 
 import { useI18n } from "../lib/i18n";
 import type { LiveQuery } from "../lib/live-query";
@@ -17,6 +19,45 @@ export function StaleNotice({ since }: { since: number | undefined }) {
         new Date(since).toLocaleString(locale),
       )}
     </p>
+  );
+}
+
+/**
+ * Why an action failed. The focus goes to it, except from where the person is
+ * writing or from a dialog that is open over it.
+ */
+export function ActionError({
+  children,
+  className,
+  error,
+}: {
+  children: React.ReactNode;
+  className?: string;
+  /** Nothing is shown without it. Another failure is another object. */
+  error: unknown;
+}) {
+  const message = React.useRef<HTMLDivElement>(null);
+  React.useEffect(() => {
+    if (!error || !message.current) return;
+    const active = document.activeElement;
+    if (active?.matches("input, select, textarea")) return;
+    const dialog = document.querySelector('[role="dialog"]');
+    if (dialog && !dialog.contains(message.current)) return;
+    message.current.focus();
+  }, [error]);
+  if (!error) return null;
+  return (
+    <div
+      className={cn(
+        "rounded-sm text-sm break-words text-destructive outline-none focus-visible:ring-2 focus-visible:ring-ring",
+        className,
+      )}
+      ref={message}
+      role="alert"
+      tabIndex={-1}
+    >
+      {children}
+    </div>
   );
 }
 

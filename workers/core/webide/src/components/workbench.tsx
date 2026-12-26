@@ -75,6 +75,8 @@ import {
   highlightCode,
   languageFor,
   lintDocument,
+  type ProjectSearch,
+  type SearchMatch,
   searchProjectFiles,
 } from "../editor-tools.js";
 import {
@@ -144,6 +146,7 @@ function ActionButton({
   label,
   pressed,
   children,
+  className,
   ...props
 }: React.ComponentProps<typeof Button> & { label: string; pressed?: boolean }) {
   return (
@@ -153,7 +156,7 @@ function ActionButton({
           <Button
             aria-label={label}
             aria-pressed={pressed}
-            className={pressed ? "bg-accent text-accent-foreground" : undefined}
+            className={cn(pressed && "bg-accent text-accent-foreground", className)}
             size="icon-sm"
             variant="ghost"
             {...props}
@@ -164,6 +167,30 @@ function ActionButton({
       </TooltipTrigger>
       <TooltipContent>{label}</TooltipContent>
     </Tooltip>
+  );
+}
+
+/** How many matches of one file the list shows. */
+const SHOWN_MATCHES = 20;
+
+function searchSummary({ matchCount, results, truncated }: ProjectSearch) {
+  if (matchCount === 0) return "No results.";
+  const plural = (count: number, one: string) =>
+    `${count} ${one}${count === 1 ? "" : "s"}`;
+  return `${plural(matchCount, "result")}${truncated ? " or more" : ""} in ${plural(results.length, "file")}.`;
+}
+
+/** The line of a match, from a little before it, so the narrow list shows the match. */
+function MatchedText({ match }: { match: SearchMatch }) {
+  const before = [...match.text.slice(0, match.start).trimStart()];
+  return (
+    <>
+      {before.length > 12 ? `…${before.slice(-10).join("")}` : before.join("")}
+      <mark className="rounded-sm bg-primary/20 text-foreground dark:bg-primary/60">
+        {match.text.slice(match.start, match.end)}
+      </mark>
+      {match.text.slice(match.end).trimEnd()}
+    </>
   );
 }
 
@@ -264,6 +291,8 @@ export function Workbench({
   const projectQuery = useQuery({
     queryKey: ["webide", "project", projectId, opening],
     queryFn: () => loadProject(projectId),
+    // The projects are in this browser: they open without a network too.
+    networkMode: "always",
     gcTime: 0,
     staleTime: 0,
   });
@@ -940,7 +969,9 @@ function LoadedWorkbench({
         <span className="ml-auto truncate text-xs text-muted-foreground">
           {message}
         </span>
+        {/* Without the editor there is no Preview and no panel to show. */}
         <ActionButton
+          className="max-sm:hidden"
           label={previewVisible ? "Hide preview" : "Show preview"}
           pressed={previewVisible}
           onClick={() => {
@@ -955,6 +986,7 @@ function LoadedWorkbench({
           <EyeIcon />
         </ActionButton>
         <ActionButton
+          className="max-sm:hidden"
           label={footerVisible ? "Hide panel" : "Show panel"}
           pressed={footerVisible}
           onClick={() => {
@@ -1070,6 +1102,7 @@ function LoadedWorkbench({
                 />
                 <InputGroupButton
                   aria-label="Match case"
+                  aria-pressed={caseSensitive}
                   className={caseSensitive ? "bg-accent" : ""}
                   onClick={() => setCaseSensitive((value) => !value)}
                 >
@@ -1077,6 +1110,7 @@ function LoadedWorkbench({
                 </InputGroupButton>
                 <InputGroupButton
                   aria-label="Use regular expression"
+                  aria-pressed={regex}
                   className={regex ? "bg-accent" : ""}
                   onClick={() => setRegex((value) => !value)}
                 >
@@ -1090,10 +1124,7 @@ function LoadedWorkbench({
               )}
               {/* Always on the page, so a screen reader announces its text. */}
               <p className="mt-2 text-xs" role="status">
-                {search &&
-                  !searchResult.error &&
-                  searchResult.results.length === 0 &&
-                  "No results."}
+                {search && !searchResult.error && searchSummary(searchResult)}
               </p>
               <div className="mt-2 flex flex-col gap-2">
                 {searchResult.results.map((result) => (
@@ -1108,19 +1139,25 @@ function LoadedWorkbench({
                     >
                       {result.path}
                     </button>
-                    {result.matches.slice(0, 20).map((match) => (
+                    {result.matches.slice(0, SHOWN_MATCHES).map((match) => (
                       <button
-                        className="block w-full truncate rounded px-2 py-1 text-left font-mono text-xs text-muted-foreground hover:bg-accent"
+                        className="block w-full truncate rounded px-2 py-1 text-left font-mono text-xs hover:bg-accent"
                         key={`${match.line}-${match.start}`}
                         onClick={() =>
                           openAt(result.path, match.line, match.start)
                         }
                         type="button"
                       >
-                        <span className="mr-2 text-primary">{match.line}</span>
-                        {match.text.trim()}
+                        <span className="mr-2 text-foreground/70">{match.line}</span>
+                        <MatchedText match={match} />
                       </button>
                     ))}
+                    {result.matches.length > SHOWN_MATCHES && (
+                      <p className="px-2 py-1 text-xs">
+                        {result.matches.length - SHOWN_MATCHES} more in this
+                        file
+                      </p>
+                    )}
                   </div>
                 ))}
               </div>
@@ -1423,9 +1460,9 @@ function LoadedWorkbench({
                     <button
                       className="flex w-full items-start gap-3 rounded p-2 text-left hover:bg-accent"
                       key={`${diagnostic.line}-${index}`}
-                      onClick={() => {
-                        editorRef.current?.focus();
-                      }}
+                      onClick={() =>
+                        openAt(selected, diagnostic.line, diagnostic.column)
+                      }
                       type="button"
                     >
                       <CircleAlertIcon className="size-4 text-destructive" />

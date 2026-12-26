@@ -61,12 +61,13 @@ import {
   columnVisibilityStorageKey,
   useColumnVisibility,
 } from "./column-visibility";
+import { ConfirmDialog } from "./confirm-dialog";
 import {
   DataGrid,
   DataGridColumnHeader,
   DEFAULT_PAGE_SIZE,
 } from "./data-grid";
-import { FailedRead } from "./live-state";
+import { ActionError, FailedRead } from "./live-state";
 import { PermissionBadges } from "./permission-badges";
 
 // Story 26.04: additional password users over the `/api/admin/users`
@@ -227,26 +228,9 @@ function UsersPanel({
   const [search, setSearch] = React.useState("");
   const invalidate = () =>
     queryClient.invalidateQueries({ queryKey: ["cpanel", "users"] });
-  const disableMutation = useMutation({
-    mutationFn: (user: AdminUser) => updateUser(apiKey, user.id, { disabled: true }),
-    onSuccess: () => {
-      setDisableTarget(null);
-      void invalidate();
-    },
-  });
   const enableMutation = useMutation({
     mutationFn: (user: AdminUser) => updateUser(apiKey, user.id, { disabled: false }),
-    onSuccess: () => {
-      setDisableTarget(null);
-      void invalidate();
-    },
-  });
-  const deleteMutation = useMutation({
-    mutationFn: (user: AdminUser) => deleteUser(apiKey, user.id),
-    onSuccess: () => {
-      setDeleteTarget(null);
-      void invalidate();
-    },
+    onSuccess: () => void invalidate(),
   });
 
   // Shared DataGrid, the same shape as the API keys screen: 15 rows per page
@@ -544,11 +528,9 @@ function UsersPanel({
         </p>
       )}
       <FailedRead message={describeError} query={usersQuery} />
-      {enableMutation.error && (
-        <p className="text-sm text-destructive" role="alert">
-          {describeError(enableMutation.error)}
-        </p>
-      )}
+      <ActionError error={enableMutation.error}>
+        {describeError(enableMutation.error)}
+      </ActionError>
       {usersQuery.data && (
         <DataGrid
           elasticColumnId="username"
@@ -582,66 +564,31 @@ function UsersPanel({
         />
       )}
       {deleteTarget && (
-        <Dialog
-          onOpenChange={(open) => !open && setDeleteTarget(null)}
-          open
-        >
-          <DialogContent>
-            <DialogHeader>
-              <DialogTitle>{t("users.delete.title")}</DialogTitle>
-              <DialogDescription>{t("users.delete.description")}</DialogDescription>
-            </DialogHeader>
-            {deleteMutation.error && (
-              <p className="text-sm text-destructive" role="alert">
-                {describeError(deleteMutation.error)}
-              </p>
-            )}
-            <DialogFooter>
-              <Button onClick={() => setDeleteTarget(null)} variant="outline">
-                {t("users.cancel")}
-              </Button>
-              <Button
-                disabled={deleteMutation.isPending}
-                onClick={() => deleteMutation.mutate(deleteTarget)}
-                variant="destructive"
-              >
-                {deleteMutation.isPending
-                  ? t("users.deleting")
-                  : t("users.confirm")}
-              </Button>
-            </DialogFooter>
-          </DialogContent>
-        </Dialog>
+        <ConfirmDialog
+          action={() => deleteUser(apiKey, deleteTarget.id)}
+          cancelLabel={t("users.cancel")}
+          confirmLabel={t("users.confirm")}
+          description={t("users.delete.description")}
+          key={deleteTarget.id}
+          onClose={() => setDeleteTarget(null)}
+          onDone={() => void invalidate()}
+          pendingLabel={t("users.deleting")}
+          title={t("users.delete.title")}
+        />
       )}
       {disableTarget && (
-        <Dialog
-          onOpenChange={(open) => !open && setDisableTarget(null)}
-          open
-        >
-          <DialogContent>
-            <DialogHeader>
-              <DialogTitle>{t("users.disable.title")}</DialogTitle>
-              <DialogDescription>{t("users.disable.description")}</DialogDescription>
-            </DialogHeader>
-            {disableMutation.error && (
-              <p className="text-sm text-destructive" role="alert">
-                {describeError(disableMutation.error)}
-              </p>
-            )}
-            <DialogFooter>
-              <Button onClick={() => setDisableTarget(null)} variant="outline">
-                {t("users.cancel")}
-              </Button>
-              <Button
-                disabled={disableMutation.isPending}
-                onClick={() => disableMutation.mutate(disableTarget)}
-                variant="destructive"
-              >
-                {t("users.confirm")}
-              </Button>
-            </DialogFooter>
-          </DialogContent>
-        </Dialog>
+        <ConfirmDialog
+          action={() =>
+            updateUser(apiKey, disableTarget.id, { disabled: true })
+          }
+          cancelLabel={t("users.cancel")}
+          confirmLabel={t("users.confirm")}
+          description={t("users.disable.description")}
+          key={disableTarget.id}
+          onClose={() => setDisableTarget(null)}
+          onDone={() => void invalidate()}
+          title={t("users.disable.title")}
+        />
       )}
     </div>
   );
@@ -690,14 +637,16 @@ function CreateUserDialog({
       onCreated();
     },
   });
+  const { reset: forgetError } = create;
   React.useEffect(() => {
     if (!open) {
       // Close always clears the form: no password-shaped value outlives the
       // dialog, whether it succeeded or was cancelled.
       setUsername("");
       setPassword("");
+      forgetError();
     }
-  }, [open]);
+  }, [forgetError, open]);
   const usernameOk = username === "" || isValidUsername(username);
   const passwordOk = password === "" || passwordPolicyIssues(password).length === 0;
   // The values the request would carry (an empty CSV defaults to ["*"]),
@@ -727,7 +676,10 @@ function CreateUserDialog({
     });
   };
   return (
-    <Dialog onOpenChange={(next) => !next && onClose()} open={open}>
+    <Dialog
+      onOpenChange={(next) => !next && !create.isPending && onClose()}
+      open={open}
+    >
       <DialogContent className="sm:max-w-xl">
         <DialogHeader>
           <DialogTitle>{t("users.new")}</DialogTitle>
@@ -819,14 +771,16 @@ function CreateUserDialog({
               {t("users.invalidWorkers")}
             </p>
           )}
-          {create.error && (
-            <p className="text-sm text-destructive" role="alert">
-              {describeError(create.error)}
-            </p>
-          )}
+          <ActionError error={create.error}>
+            {describeError(create.error)}
+          </ActionError>
         </div>
         <DialogFooter>
-          <Button onClick={onClose} variant="outline">
+          <Button
+            disabled={create.isPending}
+            onClick={onClose}
+            variant="outline"
+          >
             {t("users.cancel")}
           </Button>
           <Button
@@ -898,7 +852,10 @@ function EditUserDialog({
       csv(workers).length ? csv(workers) : ["*"],
     );
   return (
-    <Dialog onOpenChange={(open) => !open && onClose()} open>
+    <Dialog
+      onOpenChange={(open) => !open && !save.isPending && onClose()}
+      open
+    >
       <DialogContent className="sm:max-w-xl">
         <DialogHeader>
           <DialogTitle>{t("users.edit.title")}</DialogTitle>
@@ -959,14 +916,16 @@ function EditUserDialog({
               {t("users.invalidWorkers")}
             </p>
           )}
-          {save.error && (
-            <p className="text-sm text-destructive" role="alert">
-              {describeError(save.error)}
-            </p>
-          )}
+          <ActionError error={save.error}>
+            {describeError(save.error)}
+          </ActionError>
         </div>
         <DialogFooter>
-          <Button onClick={onClose} variant="outline">
+          <Button
+            disabled={save.isPending}
+            onClick={onClose}
+            variant="outline"
+          >
             {t("users.cancel")}
           </Button>
           <Button
@@ -1006,7 +965,10 @@ function ResetPasswordDialog({
   });
   const passwordOk = password === "" || passwordPolicyIssues(password).length === 0;
   return (
-    <Dialog onOpenChange={(open) => !open && onClose()} open>
+    <Dialog
+      onOpenChange={(open) => !open && !reset.isPending && onClose()}
+      open
+    >
       <DialogContent>
         <DialogHeader>
           <DialogTitle>{t("users.reset.title")}</DialogTitle>
@@ -1029,14 +991,16 @@ function ResetPasswordDialog({
               </p>
             )}
           </div>
-          {reset.error && (
-            <p className="text-sm text-destructive" role="alert">
-              {describeError(reset.error)}
-            </p>
-          )}
+          <ActionError error={reset.error}>
+            {describeError(reset.error)}
+          </ActionError>
         </div>
         <DialogFooter>
-          <Button onClick={onClose} variant="outline">
+          <Button
+            disabled={reset.isPending}
+            onClick={onClose}
+            variant="outline"
+          >
             {t("users.cancel")}
           </Button>
           <Button
@@ -1083,12 +1047,14 @@ export function ChangePasswordDialog({
       else onRequireLogin();
     },
   });
+  const { reset: forgetError } = change;
   React.useEffect(() => {
     if (!open) {
       setCurrent("");
       setNext("");
+      forgetError();
     }
-  }, [open]);
+  }, [forgetError, open]);
   const nextOk = next === "" || passwordPolicyIssues(next).length === 0;
   function describeChangeError(reason: unknown): string {
     if (reason instanceof ApiError) {
@@ -1098,7 +1064,10 @@ export function ChangePasswordDialog({
     return t("users.networkError");
   }
   return (
-    <Dialog onOpenChange={(next) => !next && onOpenChange(false)} open={open}>
+    <Dialog
+      onOpenChange={(next) => !next && !change.isPending && onOpenChange(false)}
+      open={open}
+    >
       <DialogContent>
         <DialogHeader>
           <DialogTitle>{t("account.changePassword.title")}</DialogTitle>
@@ -1137,14 +1106,16 @@ export function ChangePasswordDialog({
               </p>
             )}
           </div>
-          {change.error && (
-            <p className="text-sm text-destructive" role="alert">
-              {describeChangeError(change.error)}
-            </p>
-          )}
+          <ActionError error={change.error}>
+            {describeChangeError(change.error)}
+          </ActionError>
         </div>
         <DialogFooter>
-          <Button onClick={() => onOpenChange(false)} variant="outline">
+          <Button
+            disabled={change.isPending}
+            onClick={() => onOpenChange(false)}
+            variant="outline"
+          >
             {t("users.cancel")}
           </Button>
           <Button

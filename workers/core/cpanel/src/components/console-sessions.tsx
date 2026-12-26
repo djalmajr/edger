@@ -1,4 +1,4 @@
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useQueryClient } from "@tanstack/react-query";
 import {
   getCoreRowModel,
   getPaginationRowModel,
@@ -9,14 +9,6 @@ import {
 } from "@tanstack/react-table";
 import { Badge } from "@edger/ui/components/ui/badge";
 import { Button } from "@edger/ui/components/ui/button";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@edger/ui/components/ui/dialog";
 import { Input } from "@edger/ui/components/ui/input";
 import { RefreshCwIcon } from "@edger/ui/icons/lucide";
 import * as React from "react";
@@ -28,6 +20,7 @@ import {
 import { apiJson, isUserManager, type Principal } from "../lib/api";
 import { useI18n } from "../lib/i18n";
 import { useLiveQuery } from "../lib/live-query";
+import { ConfirmDialog } from "./confirm-dialog";
 import { StaleNotice } from "./live-state";
 
 // The backend contract serves only the connected sessions, epochs in
@@ -92,18 +85,6 @@ function SessionsPanel({ apiKey }: { apiKey: string }) {
   const invalidate = () =>
     queryClient.invalidateQueries({ queryKey: ["cpanel", "sessions"] });
 
-  const revoke = useMutation({
-    mutationFn: (session: AdminSession) =>
-      apiJson(
-        apiKey,
-        `/api/admin/sessions/${encodeURIComponent(session.id)}`,
-        { method: "DELETE" },
-      ),
-    onSuccess: () => {
-      setRevoking(null);
-      void invalidate();
-    },
-  });
 
   const columns = React.useMemo<ColumnDef<AdminSession>[]>(
     () => [
@@ -199,19 +180,16 @@ function SessionsPanel({ apiKey }: { apiKey: string }) {
           // it — it keeps its disabled rendering with the logout hint.
           // A session the caller cannot revoke renders no action at all.
           if (!session.current && !session.revocable) return null;
-          const disabled = session.current || revoke.isPending;
           return (
             <div className="flex justify-end">
               <Button
-                disabled={disabled}
+                disabled={session.current}
                 size="sm"
                 title={session.current ? t("sessions.currentHint") : undefined}
                 variant="outline"
                 onClick={() => setRevoking(session)}
               >
-                {revoking?.id === session.id && revoke.isPending
-                  ? t("sessions.revoking")
-                  : t("sessions.revoke")}
+                {t("sessions.revoke")}
               </Button>
             </div>
           );
@@ -219,7 +197,7 @@ function SessionsPanel({ apiKey }: { apiKey: string }) {
         size: 112,
       },
     ],
-    [locale, revoke, revoking, t],
+    [locale, t],
   );
 
   // Local, case-insensitive filter over username and role; an empty term
@@ -306,43 +284,27 @@ function SessionsPanel({ apiKey }: { apiKey: string }) {
       )}
 
       {revoking && (
-        <Dialog
-          onOpenChange={(open) => !open && setRevoking(null)}
-          open
-        >
-          <DialogContent>
-            <DialogHeader>
-              <DialogTitle>{t("sessions.revokeTitle")}</DialogTitle>
-              <DialogDescription>
-                {t("sessions.revokeDescription").replace(
-                  "{username}",
-                  revoking.username,
-                )}
-              </DialogDescription>
-            </DialogHeader>
-            {revoke.error && (
-              <p className="text-sm text-destructive" role="alert">
-                {revoke.error instanceof Error && revoke.error.message
-                  ? revoke.error.message
-                  : t("sessions.revokeError")}
-              </p>
-            )}
-            <DialogFooter>
-              <Button onClick={() => setRevoking(null)} variant="outline">
-                {t("sessions.cancel")}
-              </Button>
-              <Button
-                disabled={revoke.isPending}
-                onClick={() => revoke.mutate(revoking)}
-                variant="destructive"
-              >
-                {revoke.isPending
-                  ? t("sessions.revoking")
-                  : t("sessions.revoke")}
-              </Button>
-            </DialogFooter>
-          </DialogContent>
-        </Dialog>
+        <ConfirmDialog
+          action={() =>
+            apiJson(
+              apiKey,
+              `/api/admin/sessions/${encodeURIComponent(revoking.id)}`,
+              { method: "DELETE" },
+            )
+          }
+          cancelLabel={t("sessions.cancel")}
+          confirmLabel={t("sessions.revoke")}
+          describeError={(reason) => reason.message || t("sessions.revokeError")}
+          description={t("sessions.revokeDescription").replace(
+            "{username}",
+            revoking.username,
+          )}
+          key={revoking.id}
+          onClose={() => setRevoking(null)}
+          onDone={() => void invalidate()}
+          pendingLabel={t("sessions.revoking")}
+          title={t("sessions.revokeTitle")}
+        />
       )}
     </div>
   );
