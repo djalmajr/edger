@@ -330,12 +330,24 @@ export function parseManifest(text: string) {
   };
 }
 
-/** The manifest with another name, whose value may be on the line after the key. */
+/**
+ * The manifest with another name. The lines that go on with the old value
+ * leave; comments and empty lines stay.
+ */
 export function renameInManifest(text: string, name: string) {
-  return text.replace(
-    /^name:.*(?:\r?\n(?:[ \t]*\r?\n)*[ \t]+\S.*)*/m,
-    () => `name: ${name}`,
-  );
+  const lines = text.split("\n");
+  const at = lines.findIndex((line) => line.startsWith("name:"));
+  if (at < 0) return text;
+  const after = lines.slice(at + 1);
+  const isValue = (line: string) => /^[ \t]+[^\s#]/.test(line);
+  const next = after.findIndex((line) => /^[^\s#]/.test(line));
+  const end = next < 0 ? after.length : next;
+  return [
+    ...lines.slice(0, at),
+    `name: ${name}${lines[at].endsWith("\r") ? "\r" : ""}`,
+    ...after.slice(0, end).filter((line) => !isValue(line)),
+    ...after.slice(end),
+  ].join("\n");
 }
 
 export function validateFilePath(path: string) {

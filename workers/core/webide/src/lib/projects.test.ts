@@ -5,6 +5,7 @@ import {
   createProject,
   importProject,
   parseManifest,
+  renameInManifest,
   slugify,
   validateFilePath,
   validateProject,
@@ -139,6 +140,20 @@ describe("project model", () => {
     const { files } = withVersion(line);
     const found = lintDocument("manifest.yaml", files["manifest.yaml"], files);
     expect(found.map(({ message }: { message: string }) => message)).toEqual(messages);
+  });
+
+  it.each([
+    ["name: app\nversion: 1.0.0\n", "name: new\nversion: 1.0.0\n"],
+    ["name: app\r\nversion: 1.0.0\r\n", "name: new\r\nversion: 1.0.0\r\n"],
+    ["version: 1.0.0\nname: app", "version: 1.0.0\nname: new"],
+    ["name:\n  app\nversion: 1.0.0\n", "name: new\nversion: 1.0.0\n"],
+    ["name: >-\n  app\nversion: 1.0.0\n", "name: new\nversion: 1.0.0\n"],
+    ["name: app\n  # keep\n\nversion: 1.0.0\n", "name: new\n  # keep\n\nversion: 1.0.0\n"],
+    ["name:\n# keep\n  app\nversion: 1.0.0\n", "name: new\n# keep\nversion: 1.0.0\n"],
+    ["name: app\nenv:\n  name: other\n", "name: new\nenv:\n  name: other\n"],
+    ["kind: fetch\n", "kind: fetch\n"],
+  ])("a rename changes only the name: %j", (before, after) => {
+    expect(renameInManifest(before, "new")).toBe(after);
   });
 
   it("still imports a folder whose version has to be fixed", async () => {
