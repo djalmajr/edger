@@ -2416,6 +2416,8 @@ function Shell({
             {route.view === "files" && !missingPermission && route.target && targetWorker && (
               <Files
                 apiKey={apiKey}
+                // Its errors and choices are of one version.
+                key={`${route.target.name}@${route.target.version}`}
                 deletable={
                   can(data.principal, "files:delete") &&
                   targetWorker.origin === "user"

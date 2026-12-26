@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 
-import { lintDocument, searchProjectFiles } from "./editor-tools.js";
+import { lintDocument, MAX_PROBLEMS, searchProjectFiles } from "./editor-tools.js";
 
 /** Each problem as the text that comes right after its place. */
 const placesOf = (path: string, source: string) =>
@@ -33,6 +33,27 @@ describe("the place of a problem", () => {
       placesOf("manifest.yaml", '# note\nentrypoint: missing.js\nname:  Bad Name\nversion: "1.0"\n'),
     ).toEqual(['"1.0"', "missing.js", "Bad Name"]);
     expect(placesOf("manifest.yaml", "name: a\nversion:\nentrypoint: x")).toEqual(["", "x"]);
+  });
+
+  it.each([
+    ["a.yaml", "\t\n"],
+    ["a.ts", ")\n"],
+    ["a.ts", "(\n"],
+    ["a.html", "</p>\n"],
+    ["a.html", "<p>\n"],
+  ])("in %s stops at the limit, in the same order and in little time: %j", (path, line) => {
+    const inOrder = (count: number) => lintDocument(path, line.repeat(count), {});
+    const few = inOrder(MAX_PROBLEMS - 1);
+    expect(few).toHaveLength(MAX_PROBLEMS - 1);
+    const start = performance.now();
+    const many = inOrder(30_000);
+    // It took more than 10 s when each problem read the text again.
+    expect(performance.now() - start).toBeLessThan(1500);
+    expect(many).toHaveLength(MAX_PROBLEMS);
+    const lines = many.map((problem) => problem.line);
+    // What is not closed is told from the last one.
+    const first = /^[(<]/.test(line) && !line.startsWith("</") ? 30_000 : 1;
+    expect(lines).toEqual(Array.from({ length: MAX_PROBLEMS }, (_, at) => Math.abs(first - (first > 1 ? at : -at))));
   });
 
   // The messages of Firefox and Safari, which Node does not give.
@@ -71,9 +92,33 @@ describe("the search", () => {
     expect(find(text.replaceAll("\r\n", "\n"), ";$")).toEqual([[1, 7, 8], [3, 8, 9]]);
   });
 
-  it("says when it stopped before the end", () => {
-    const search = (count: number) => searchProjectFiles({ a: "x\n".repeat(count) }, "x");
-    expect(search(199)).toMatchObject({ matchCount: 199, truncated: false });
-    expect(search(300)).toMatchObject({ matchCount: 200, truncated: true });
+  it("says when it stopped before the end of a file", () => {
+    const search = (count: number) => searchProjectFiles({ a: "x\n".repeat(count), b: "x" }, "x");
+    expect(search(199)).toMatchObject({
+      matchCount: 200, moreFiles: false, results: [{ truncated: false }, { truncated: false }], truncated: false,
+    });
+    expect(search(300)).toMatchObject({
+      matchCount: 201, moreFiles: false, results: [{ truncated: true }, { truncated: false }], truncated: true,
+    });
+  });
+
+  it("says when it stopped before the last files", () => {
+    const search = (files: number) =>
+      searchProjectFiles(Object.fromEntries(Array.from({ length: files }, (_, at) => [`${at}`, "x\n".repeat(150)])), "x");
+    expect(search(13)).toMatchObject({ matchCount: 1950, moreFiles: false, truncated: false });
+    expect(search(20)).toMatchObject({ matchCount: 2000, moreFiles: true, truncated: true });
+    expect(search(20).results.at(-1)).toMatchObject({ truncated: true });
+  });
+
+  it("gives up on a long line that only has empty matches, and says so", () => {
+    const start = performance.now();
+    const found = searchProjectFiles({ a: `${"a".repeat(100_000)}\nzzz` }, ".*zzz|", { regex: true });
+    // It took more than 5 s when each position was tried.
+    expect(performance.now() - start).toBeLessThan(2500);
+    expect(found.results).toMatchObject([{ matches: [{ end: 3, line: 2, start: 0 }], truncated: true }]);
+    const none = searchProjectFiles({ a: `${"a".repeat(9000)}1` }, "[0-9]*", { regex: true });
+    expect(none).toEqual({ error: null, matchCount: 0, moreFiles: true, results: [], truncated: true });
+    // A line of the size that people write is read to its end.
+    expect(find(`${"a".repeat(1500)}1`, "[0-9]*")).toEqual([[1, 1500, 1501]]);
   });
 });

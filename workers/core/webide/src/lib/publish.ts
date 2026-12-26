@@ -18,7 +18,7 @@ const STEPS = [
   "Activation",
   "Complete",
 ];
-const MAX_DEPLOYMENTS = 50;
+export const MAX_DEPLOYMENTS = 50;
 // An answer that never comes must not hold the only publication of the page.
 // EdgeR gives a release command 300 s (RELEASE_TIMEOUT) and answers after it,
 // so this has to stay well above that.

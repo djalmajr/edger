@@ -246,6 +246,68 @@ describe("a key that was not deleted", () => {
     );
   });
 
+  const EXPIRED = { ...key(1, "deployer"), expiresAt: 5 };
+  const ENDED = "The key “deployer” no longer works, but it is still in the list. Reason: store unavailable";
+  const NOT_CONFIRMED =
+    "The key “deployer” no longer works, but its removal from the list could not be confirmed. Reason: ";
+  it.each([
+    ["expired", EXPIRED, [REVOKE], good[LIST], ENDED],
+    ["expired, with no list", EXPIRED, [REVOKE], down, `${NOT_CONFIRMED}store unavailable`],
+    ["already revoked, with no list", key(1, "deployer", 5), [DELETE], down, `${NOT_CONFIRMED}store unavailable`],
+    ["revoked just now, with no list", key(1, "deployer"), [DELETE], down, `${NOT_CONFIRMED}store unavailable`],
+  ] as const)("no longer works when it is %s", async (_what, first, fails, list, said) => {
+    api[LIST] = json({ keys: [first] });
+    await remove();
+    if (list === down) api[LIST] = down;
+    for (const call of fails) api[call] = broken;
+    await click(inDialog("Delete"));
+    await pass(300);
+    expect(within(dialog()!).getByRole("alert").textContent).toBe(said);
+
+    // The next failure, with nothing to read, does not take that back.
+    for (const call of [REVOKE, DELETE, LIST]) api[call] = down;
+    await click(inDialog("Delete"));
+    await pass(300);
+    expect(within(dialog()!).getByRole("alert").textContent).toBe(`${NOT_CONFIRMED}Failed to fetch`);
+  });
+
+  it("says it once, however long the list takes", async () => {
+    await remove();
+    const list = held(good[LIST]);
+    api[REVOKE] = broken;
+    api[LIST] = list.answer;
+    await click(inDialog("Delete"));
+    await pass(5000);
+    expect(alerts()).toEqual([]);
+    expect(inDialog("Cancel").hasAttribute("disabled")).toBe(true);
+    list.release();
+    await pass(300);
+    const said = "The key “deployer” still works: it was not deleted. Reason: store unavailable";
+    expect(alerts()).toEqual([said]);
+    api[LIST] = down;
+    await pass(20_000);
+    expect(within(dialog()!).getByRole("alert").textContent).toBe(said);
+  });
+
+  it.each([[{}], [null], [{ keys: null }], [{ status: "ok" }]])("is not gone because the answer to the list was %j", async (body) => {
+    await remove();
+    api[REVOKE] = broken;
+    api[LIST] = json(body);
+    await click(inDialog("Delete"));
+    await pass(300);
+    expect(within(dialog()!).getByRole("alert").textContent).toBe(
+      "The key “deployer” may still work: the deletion could not be confirmed. Reason: store unavailable",
+    );
+  });
+
+  it("is not missing from a screen whose list has no keys", async () => {
+    api[LIST] = json({});
+    await open("/cpanel/keys");
+    await pass(1500);
+    expect(alerts()).toEqual(["Could not load API keys."]);
+    expect(text()).not.toContain("No API keys yet");
+  });
+
   it("is not a failure when only the answer was lost", async () => {
     await remove();
     api[DELETE] = down;
@@ -305,6 +367,30 @@ describe("an action of the page", () => {
     await choose("gone.txt");
     expect(alerts()).toEqual(["The file could not be read"]);
     expect(writes()).toEqual([]);
+  });
+
+  it("forgets the errors of a version when another one opens", async () => {
+    await open(FILES);
+    api["POST /api/admin/workers/shop/files"] = broken;
+    api["GET /api/admin/workers/shop/files/download"] = broken;
+    await choose("c.txt");
+    await inRow("a.txt", "Download a.txt")();
+    await pass(300);
+    expect(alerts()).toEqual(["store unavailable", "store unavailable"]);
+    await open(FILES.replace("1.0.0", "1.1.0"));
+    expect(text()).toContain("a.txt");
+    expect(alerts()).toEqual([]);
+
+    // Nor does it get the ones that come late.
+    const late = held(broken);
+    api["POST /api/admin/workers/shop/files"] = late.answer;
+    api["GET /api/admin/workers/shop/files/download"] = late.answer;
+    await choose("c.txt");
+    await inRow("a.txt", "Download a.txt")();
+    await open(FILES);
+    late.release();
+    await pass(300);
+    expect(alerts()).toEqual([]);
   });
 
   it("says which files were not deleted", async () => {
