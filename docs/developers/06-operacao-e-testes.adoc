@@ -1341,8 +1341,8 @@ Requisitos operacionais:
   3339 UTC com milissegundos; `null` enquanto draining, antes do primeiro
   sleep da task, quando o deadline comprometido não é representável — um
   intervalo `@every` próximo do maior `Duration` não cabe num `Instant`
-  monotônico nem num `DateTime<Utc>` — e quando o deadline cai depois de
-  9999-12-31T23:59:59.999Z: cabe num `DateTime<Utc>`, mas sairia com ano
+  monotônico nem num `jiff::civil::DateTime` — e quando o deadline cai depois de
+  9999-12-31T23:59:59.999Z, onde esse tipo termina: um deadline posterior sairia com ano
   estendido RFC 3339 (`+10000-...`) que alguns clientes não conseguem fazer
   o parse; a conversão e o commit do deadline
   usam aritmética verificada, então um manifest válido nunca dá panic no

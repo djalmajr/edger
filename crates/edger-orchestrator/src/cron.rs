@@ -71,7 +71,7 @@
 //! mono_now)`, saturating to the current instant when the deadline has
 //! already fired — the snapshot never shows an expired deadline as the
 //! next run). The wall clock is injectable (`CronSchedulerConfig::
-//! with_wall`, default `Utc::now`), so a civil wall adjustment (NTP step,
+//! with_wall`, default `utc_now`), so a civil wall adjustment (NTP step,
 //! suspend) is picked up on the next republish without touching the
 //! task's committed monotonic deadline. The snapshot is also republished
 //! during the shutdown transitions (after every generation is signaled and
@@ -100,7 +100,7 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::http::{header, Method, Request, StatusCode};
 use axum::Router;
-use chrono::{DateTime, Datelike, Utc};
+use jiff::civil::DateTime;
 /// An injectable wall clock (EDG-34): returns the current civil instant.
 /// The task sleeps are driven by the monotonic clock
 /// (`tokio::time::Instant`); the wall clock is consulted only at the read
@@ -109,7 +109,11 @@ use chrono::{DateTime, Datelike, Utc};
 /// CURRENT wall↔monotonic relationship, never a boot-time anchor. The
 /// default is the real civil clock; the paused-clock tests inject a wall
 /// that follows the (virtual) monotonic clock, plus a jump offset.
-pub type WallClock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
+///
+/// The value is always UTC. It is a civil `DateTime` and not a
+/// `jiff::Timestamp` because the latter ends at 9999-12-30T22:00:00Z, before
+/// the last instant that `nextRunAt` can show (EDG-100).
+pub type WallClock = Arc<dyn Fn() -> DateTime + Send + Sync>;
 /// The version resolver of the supervisor's per-pass memo (EDG-34 round
 /// 4, F1): given the index and a worker name, the version the unversioned
 /// route resolves to right now, or `None`. Default:
@@ -121,14 +125,15 @@ use edger_core::{
     parse_duration_string_to_ms, CoreError, CronJob, WorkerRef, INTERNAL_REQUEST_HEADER,
     MIN_CRON_EVERY_MS,
 };
-use saffron::Cron;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{Id, JoinHandle, JoinSet};
 use tower::ServiceExt;
 use uuid::Uuid;
 
+use crate::cron_expression::Cron;
 use crate::manifest_index_stub::ManifestIndex;
 
+const UNIX_EPOCH: DateTime = DateTime::constant(1970, 1, 1, 0, 0, 0, 0);
 const DEFAULT_METHOD: &str = "GET";
 /// How long a shutdown lets in-flight dispatches finish before aborting
 /// the stragglers (config `with_shutdown_grace`).
@@ -274,12 +279,11 @@ pub struct CronJobInfo {
     pub method: String,
     pub state: CronJobState,
     /// The next dispatch instant the task is waiting for (`null` while
-    /// draining, before the task's first sleep, when the committed
-    /// deadline cannot be represented as a UTC instant, or when the
-    /// deadline falls after 9999-12-31T23:59:59.999Z — an instant that
-    /// still fits a `DateTime<Utc>` but would serialize with an RFC 3339
-    /// extended year that some clients cannot parse, EDG-34 round 4).
-    pub next_run_at: Option<DateTime<Utc>>,
+    /// draining, before the task's first sleep, or when the committed
+    /// deadline falls after 9999-12-31T23:59:59.999Z, where `DateTime` ends:
+    /// a later instant would serialize with an RFC 3339 extended year that
+    /// some clients cannot parse, EDG-34 round 4). Always UTC.
+    pub next_run_at: Option<DateTime>,
 }
 
 /// The read-only snapshot of the jobs the supervisor tracks (EDG-34),
@@ -308,7 +312,7 @@ pub struct CronSchedulerConfig {
     shutdown_grace: Duration,
     shutdown_abort_wait: Duration,
     /// The injectable wall clock (EDG-34); default: the real civil clock
-    /// (`Utc::now`).
+    /// (`utc_now`).
     wall: WallClock,
     /// The injectable version resolver of the supervisor's per-pass memo
     /// (EDG-34 round 4, F1); default:
@@ -337,7 +341,7 @@ impl CronSchedulerConfig {
             reconcile_interval: DEFAULT_RECONCILE_INTERVAL,
             shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
             shutdown_abort_wait: DEFAULT_SHUTDOWN_ABORT_WAIT,
-            wall: Arc::new(Utc::now),
+            wall: Arc::new(utc_now),
             version_resolver: Arc::new(|index, name| index.resolve_default_version(name)),
         }
     }
@@ -362,7 +366,7 @@ impl CronSchedulerConfig {
         self
     }
 
-    /// The injectable wall clock (EDG-34; default `Utc::now`): the deadline
+    /// The injectable wall clock (EDG-34; default `utc_now`): the deadline
     /// → UTC conversion at snapshot build time and a wall-clock schedule's
     /// next fire read the current instant from it.
     pub fn with_wall(mut self, wall: WallClock) -> Self {
@@ -426,6 +430,11 @@ struct CronJobKey {
     method: String,
 }
 
+/// The current instant in UTC: the default [`WallClock`].
+pub fn utc_now() -> DateTime {
+    jiff::tz::Offset::UTC.to_datetime(jiff::Timestamp::now())
+}
+
 #[derive(Clone, Debug)]
 enum CronSchedule {
     Every(Duration),
@@ -449,10 +458,11 @@ impl CronSchedule {
         }
 
         let normalized = normalize_standard_cron(schedule)?;
-        let expression = normalized
-            .parse::<Cron>()
-            .map_err(|_| invalid_schedule(schedule))?;
-        if !expression.any() || expression.next_after(Utc::now()).is_none() {
+        let expression = Cron::parse(&normalized).ok_or_else(|| invalid_schedule(schedule))?;
+        if expression
+            .next_after(jiff::Timestamp::now().as_second())
+            .is_none()
+        {
             return Err(invalid_schedule(schedule));
         }
 
@@ -462,32 +472,31 @@ impl CronSchedule {
         })
     }
 
-    fn delay_after(&self, now: DateTime<Utc>) -> Result<Duration, CoreError> {
+    /// How long after `now` the next dispatch is. For an expression, `now`
+    /// loses its seconds first, so the instant is a whole minute after it.
+    fn delay_after(&self, now: DateTime) -> Result<Duration, CoreError> {
         match self {
             Self::Every(interval) => Ok(*interval),
-            Self::WallClock { .. } => self
-                .next_fire_after(now)?
-                .signed_duration_since(now)
-                .to_std()
-                .map_err(|_| CoreError::new("CRON_SCHEDULE_INVALID", "cron fired in the past")),
-        }
-    }
-
-    fn next_fire_after(&self, now: DateTime<Utc>) -> Result<DateTime<Utc>, CoreError> {
-        match self {
-            Self::Every(interval) => {
-                let delta = chrono::Duration::from_std(*interval).map_err(|_| {
-                    CoreError::new("CRON_SCHEDULE_INVALID", "cron interval is too large")
-                })?;
-                // Checked: an interval that does not fit the representable
-                // UTC range is an error, not a panic in the supervisor.
-                now.checked_add_signed(delta).ok_or_else(|| {
-                    CoreError::new("CRON_SCHEDULE_INVALID", "cron interval is too large")
-                })
+            Self::WallClock { expression, source } => {
+                let subsec = now.subsec_nanosecond().unsigned_abs();
+                let second = now
+                    .duration_since(UNIX_EPOCH)
+                    .as_nanos()
+                    .div_euclid(1_000_000_000);
+                let second = i64::try_from(second).map_err(|_| invalid_schedule(source))?;
+                let next = expression
+                    .next_after(second)
+                    .ok_or_else(|| invalid_schedule(source))?;
+                u64::try_from(next - second)
+                    .ok()
+                    .and_then(|delay| {
+                        Duration::from_secs(delay)
+                            .checked_sub(Duration::from_nanos(u64::from(subsec)))
+                    })
+                    .ok_or_else(|| {
+                        CoreError::new("CRON_SCHEDULE_INVALID", "cron fired in the past")
+                    })
             }
-            Self::WallClock { expression, source } => expression
-                .next_after(now)
-                .ok_or_else(|| invalid_schedule(source)),
         }
     }
 }
@@ -848,15 +857,12 @@ impl JobState {
                 // wall↔monotonic relationship (`wall_now + (deadline -
                 // mono_now)`) with checked operations at every step:
                 // saturating to the current instant when the deadline has
-                // already fired, and `null` when a deadline that does not
-                // fit a `DateTime<Utc>` (a `@every` interval near the
-                // largest `Duration`) cannot be represented — the shared
-                // supervisor never panics on a manifest value — or when
-                // the instant falls after the year 9999: it still fits a
-                // `DateTime<Utc>`, but it would serialize with an RFC 3339
-                // extended year (`+10000-...`) that some clients cannot
-                // parse, so it publishes `null` exactly as the
-                // unrepresentable case does (EDG-34 round 4).
+                // already fired, and `null` when the deadline (a `@every`
+                // interval near the largest `Duration`) falls after the
+                // year 9999, where `DateTime` ends — the shared supervisor
+                // never panics on a manifest value, and an RFC 3339
+                // extended year (`+10000-...`), which some clients cannot
+                // parse, is never published (EDG-34 round 4).
                 let next_run_at = if gen.stopped {
                     None
                 } else {
@@ -871,13 +877,8 @@ impl JobState {
                                 // The deadline still lies ahead: convert
                                 // it with the current wall↔monotonic
                                 // relationship; `null` when the result
-                                // does not fit a representable UTC
-                                // instant (or lies after the year 9999,
-                                // above).
-                                Some(delta) => chrono::Duration::from_std(delta)
-                                    .ok()
-                                    .and_then(|delta| wall_now.checked_add_signed(delta))
-                                    .filter(|at| at.year() < 10000),
+                                // lies after the year 9999 (above).
+                                Some(delta) => wall_now.checked_add(delta).ok(),
                                 // The committed deadline already fired (a
                                 // dispatch is running or the sleep is
                                 // about to be replaced): the current
@@ -1701,7 +1702,7 @@ fn invalid_schedule(schedule: &str) -> CoreError {
 mod tests {
     use super::*;
 
-    use chrono::TimeZone;
+    use std::str::FromStr;
 
     // A started blocking task models a supervisor stuck in a synchronous
     // reconciliation poll: abort cannot interrupt it. Constructing the
@@ -1753,16 +1754,13 @@ mod tests {
         assert!(scheduler.supervisor.is_none());
     }
 
-    fn datetime(
-        year: i32,
-        month: u32,
-        day: u32,
-        hour: u32,
-        minute: u32,
-        second: u32,
-    ) -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(year, month, day, hour, minute, second)
-            .unwrap()
+    fn datetime(year: i16, month: i8, day: i8, hour: i8, minute: i8, second: i8) -> DateTime {
+        jiff::civil::date(year, month, day).at(hour, minute, second, 0)
+    }
+
+    /// The instant that the task sleeps until.
+    fn next_fire_after(schedule: &CronSchedule, now: DateTime) -> DateTime {
+        now.checked_add(schedule.delay_after(now).unwrap()).unwrap()
     }
 
     #[test]
@@ -1804,9 +1802,7 @@ mod tests {
     #[test]
     fn schedule_parser_accepts_standard_midnight_cron() {
         let schedule = CronSchedule::parse("0 0 * * *").unwrap();
-        let next = schedule
-            .next_fire_after(datetime(2024, 1, 1, 23, 59, 30))
-            .unwrap();
+        let next = next_fire_after(&schedule, datetime(2024, 1, 1, 23, 59, 30));
 
         assert_eq!(next, datetime(2024, 1, 2, 0, 0, 0));
     }
@@ -1814,9 +1810,7 @@ mod tests {
     #[test]
     fn schedule_parser_accepts_standard_monday_day_of_week() {
         let schedule = CronSchedule::parse("0 9 * * 1").unwrap();
-        let next = schedule
-            .next_fire_after(datetime(2024, 1, 7, 8, 0, 0))
-            .unwrap();
+        let next = next_fire_after(&schedule, datetime(2024, 1, 7, 8, 0, 0));
 
         assert_eq!(next, datetime(2024, 1, 8, 9, 0, 0));
     }
@@ -1824,9 +1818,7 @@ mod tests {
     #[test]
     fn schedule_parser_accepts_five_minute_step_cron() {
         let schedule = CronSchedule::parse("*/5 * * * *").unwrap();
-        let next = schedule
-            .next_fire_after(datetime(2024, 1, 1, 0, 2, 30))
-            .unwrap();
+        let next = next_fire_after(&schedule, datetime(2024, 1, 1, 0, 2, 30));
 
         assert_eq!(next, datetime(2024, 1, 1, 0, 5, 0));
     }
@@ -1837,6 +1829,325 @@ mod tests {
 
         assert_eq!(err.code, "CRON_SCHEDULE_INVALID");
         assert!(err.message.contains("not a cron"));
+    }
+
+    /// (EDG-100) What `saffron` 0.1.0 and `chrono` 0.4.45 answered, written
+    /// down before they left the project: expression, instant, next
+    /// dispatch. The last column is data: never recompute it from the code.
+    const NEXT_DISPATCH: &[(&str, &str, &str)] = &[
+        (
+            "*/5 * * * *",
+            "2026-06-10T10:02:30.500",
+            "2026-06-10T10:05:00",
+        ),
+        ("*/5 * * * *", "2026-06-10T10:05:00", "2026-06-10T10:10:00"),
+        (
+            "*/5 * * * *",
+            "2026-06-10T10:59:59.999999999",
+            "2026-06-10T11:00:00",
+        ),
+        ("* * * * *", "2026-12-31T23:59:00", "2027-01-01T00:00:00"),
+        ("0 0 29 2 *", "2097-01-01T00:00:00", "2104-02-29T00:00:00"),
+        ("0 0 29 2 *", "2024-02-29T00:00:00", "2028-02-29T00:00:00"),
+        ("0 0 31 * *", "2026-01-31T00:00:30", "2026-03-31T00:00:00"),
+        (
+            "59 23 31 12 *",
+            "9999-01-01T00:00:00",
+            "9999-12-31T23:59:00",
+        ),
+        (
+            "5,40 3,20 * * *",
+            "2026-06-10T03:05:01",
+            "2026-06-10T03:40:00",
+        ),
+        (
+            "5,40 3,20 * * *",
+            "2026-06-10T20:40:00",
+            "2026-06-11T03:05:00",
+        ),
+        (
+            "10-20/4 * * * *",
+            "2026-06-10T10:14:00",
+            "2026-06-10T10:18:00",
+        ),
+        (
+            "10-20/4 * * * *",
+            "2026-06-10T10:18:00",
+            "2026-06-10T11:10:00",
+        ),
+        ("50/4 * * * *", "2026-06-10T10:54:00", "2026-06-10T10:58:00"),
+        ("55-3 * * * *", "2026-06-10T10:03:00", "2026-06-10T10:54:00"),
+        (
+            "55-3/3 * * * *",
+            "2026-06-10T10:01:00",
+            "2026-06-10T10:55:00",
+        ),
+        (
+            "55-3/3 * * * *",
+            "2026-06-10T10:58:00",
+            "2026-06-10T11:01:00",
+        ),
+        (
+            "0 22-2/3 * * *",
+            "2026-06-10T01:00:00",
+            "2026-06-10T22:00:00",
+        ),
+        ("30,* * * * *", "2026-06-10T10:01:00", "2026-06-10T10:30:00"),
+        (
+            "0 0 1 11-3/2 *",
+            "2026-01-15T00:00:00",
+            "2026-03-01T00:00:00",
+        ),
+        (
+            "0 0 1 11-3/2 *",
+            "2026-03-15T00:00:00",
+            "2026-11-01T00:00:00",
+        ),
+        ("0 0 1 11-2 *", "2026-02-15T00:00:00", "2026-10-01T00:00:00"),
+        (
+            "0 0 28-3/2 * *",
+            "2026-06-28T00:00:00",
+            "2026-06-30T00:00:00",
+        ),
+        (
+            "0 0 28-3/2 * *",
+            "2026-07-02T12:00:00",
+            "2026-07-03T00:00:00",
+        ),
+        (
+            "0 0 1 jan,Jul *",
+            "2026-01-01T00:00:00",
+            "2026-07-01T00:00:00",
+        ),
+        ("007 08 * * *", "2026-06-10T00:00:00", "2026-06-10T08:07:00"),
+        ("0 0 L * *", "2026-02-01T00:00:00", "2026-02-28T00:00:00"),
+        ("0 0 L * *", "2028-02-01T00:00:00", "2028-02-29T00:00:00"),
+        ("0 0 L-3 * *", "2026-06-10T00:00:00", "2026-06-27T00:00:00"),
+        ("0 0 L-30 * *", "2026-06-10T00:00:00", "2026-07-01T00:00:00"),
+        ("0 0 LW * *", "2026-05-10T00:00:00", "2026-05-29T00:00:00"),
+        ("0 0 LW * *", "2026-02-10T00:00:00", "2026-02-27T00:00:00"),
+        ("0 0 L-3W * *", "2026-06-10T00:00:00", "2026-06-26T00:00:00"),
+        ("0 0 L-2W * *", "2026-02-01T00:00:00", "2026-02-26T00:00:00"),
+        (
+            "0 0 L-30W * *",
+            "2026-07-15T00:00:00",
+            "2026-08-03T00:00:00",
+        ),
+        (
+            "0 12 L-1W * *",
+            "2026-05-10T00:00:00",
+            "2026-05-29T12:00:00",
+        ),
+        (
+            "0 12 L-3W * *",
+            "2026-02-20T13:00:00",
+            "2026-02-25T12:00:00",
+        ),
+        (
+            "0 12 L-1W * *",
+            "2026-01-30T13:00:00",
+            "2026-02-27T12:00:00",
+        ),
+        (
+            "0 12 L-3W * *",
+            "2026-06-29T06:00:00",
+            "2026-06-29T12:00:00",
+        ),
+        (
+            "0 12 L-3W * *",
+            "2026-06-29T12:00:00",
+            "2026-07-28T12:00:00",
+        ),
+        ("0 0 15W * *", "2026-08-01T00:00:00", "2026-08-14T00:00:00"),
+        ("0 0 15W * *", "2026-11-01T00:00:00", "2026-11-16T00:00:00"),
+        ("0 0 15W * *", "2026-06-01T00:00:00", "2026-06-15T00:00:00"),
+        ("0 0 1W * *", "2026-07-15T00:00:00", "2026-08-03T00:00:00"),
+        ("0 0 31W * *", "2026-05-10T00:00:00", "2026-05-29T00:00:00"),
+        ("0 0 31W * *", "2026-09-01T00:00:00", "2026-10-30T00:00:00"),
+        ("0 0 31W * *", "2027-07-01T00:00:00", "2027-07-30T00:00:00"),
+        ("0 9 * * 1", "2026-06-10T00:00:00", "2026-06-15T09:00:00"),
+        ("0 0 * * 0", "2026-06-10T00:00:00", "2026-06-14T00:00:00"),
+        ("0 0 * * 7", "2026-06-10T00:00:00", "2026-06-14T00:00:00"),
+        ("0 0 * * SUN", "2026-06-10T00:00:00", "2026-06-14T00:00:00"),
+        ("0 0 * * 5-7", "2026-06-10T00:00:00", "2026-06-12T00:00:00"),
+        ("0 0 * * 5-7", "2026-06-13T00:00:00", "2026-06-14T00:00:00"),
+        (
+            "0 0 * * FRI-SUN",
+            "2026-06-10T00:00:00",
+            "2026-06-11T00:00:00",
+        ),
+        (
+            "0 0 * * FRI-MON/2",
+            "2026-06-10T00:00:00",
+            "2026-06-12T00:00:00",
+        ),
+        (
+            "0 0 * * FRI-MON/2",
+            "2026-06-12T00:00:00",
+            "2026-06-19T00:00:00",
+        ),
+        ("0 0 * * */2", "2026-06-10T00:00:00", "2026-06-11T00:00:00"),
+        ("0 0 * * */2", "2026-06-13T00:00:00", "2026-06-14T00:00:00"),
+        (
+            "0 0 * * 1-5/2",
+            "2026-06-10T00:00:00",
+            "2026-06-12T00:00:00",
+        ),
+        ("0 0 * * 3/2", "2026-06-10T00:00:00", "2026-06-12T00:00:00"),
+        ("0 0 * * L", "2026-06-10T00:00:00", "2026-06-13T00:00:00"),
+        ("0 0 * * 2L", "2026-06-10T00:00:00", "2026-06-29T00:00:00"),
+        ("0 0 * * FRIL", "2026-06-10T00:00:00", "2026-06-26T00:00:00"),
+        ("0 0 * * SUNL", "2026-02-10T00:00:00", "2026-02-22T00:00:00"),
+        (
+            "0 0 * * MON#2",
+            "2026-06-10T00:00:00",
+            "2026-07-13T00:00:00",
+        ),
+        (
+            "0 0 * * MON#5",
+            "2026-07-01T00:00:00",
+            "2026-08-31T00:00:00",
+        ),
+        ("0 0 13 * FRI", "2026-06-10T00:00:00", "2026-06-12T00:00:00"),
+        ("0 0 13 * FRI", "2026-06-12T00:00:00", "2026-06-13T00:00:00"),
+        ("0 0 13 * *", "2026-06-12T00:00:00", "2026-06-13T00:00:00"),
+        (
+            "0 0 */1 * FRI",
+            "2026-06-10T00:00:00",
+            "2026-06-11T00:00:00",
+        ),
+        ("0 0 31 2 MON", "2026-02-24T00:00:00", "2027-02-01T00:00:00"),
+        (
+            "0 0 LW * MON#1",
+            "2026-06-02T00:00:00",
+            "2026-06-30T00:00:00",
+        ),
+        (
+            "0 12 L-28W * *",
+            "2027-02-01T06:00:00",
+            "2027-02-01T12:00:00",
+        ),
+        (
+            "35 1 L-30W JUN,JUL *",
+            "2071-06-01T00:00:00",
+            "2071-06-01T01:35:00",
+        ),
+        (
+            "35 1 L-30W JUN MON#2",
+            "2071-06-01T00:00:00",
+            "2071-06-01T01:35:00",
+        ),
+    ];
+
+    /// (EDG-100) What the same version refused, or never had a date for.
+    const REFUSED: &[&str] = &[
+        "0 0 31 2 *",
+        "0 0 31W 2 *",
+        "0 0 L-29 2 *",
+        "0 0 * * 2#1",
+        "60 * * * *",
+        "* 24 * * *",
+        "* * 0 * *",
+        "* * 32 * *",
+        "* * * 13 *",
+        "* * * * 8",
+        "*/0 * * * *",
+        "*/60 * * * *",
+        "*-5 * * * *",
+        "*,5 * * * *",
+        "+5 * * * *",
+        "5- * * * *",
+        "5,,6 * * * *",
+        "99999999999999999999 * * * *",
+        "* * ? * *",
+        "* * l * *",
+        "* * L-31 * *",
+        "* * L,5 * *",
+        "* * 15W,3 * *",
+        "* * W * *",
+        "* * * JANUARY *",
+        "* * * * MON#6",
+        "* * * * MON#1,TUE",
+        "* * * * 5-1",
+        "* * * * 0L",
+        "@daily",
+        "* * * *",
+        "0 * * * * *",
+    ];
+
+    #[test]
+    fn cron_expressions_keep_the_dispatches_of_saffron() {
+        let mut wrong = Vec::new();
+        for (expression, now, expected) in NEXT_DISPATCH {
+            let now: DateTime = now.parse().unwrap();
+            let next = CronSchedule::parse(expression)
+                .map(|schedule| next_fire_after(&schedule, now).to_string());
+            if next.as_deref().ok() != Some(*expected) {
+                wrong.push(format!(
+                    "{expression:?} from {now}: expected {expected}, got {next:?}"
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn cron_expressions_refused_by_saffron_stay_refused() {
+        for expression in REFUSED {
+            let err = CronSchedule::parse(expression)
+                .err()
+                .unwrap_or_else(|| panic!("{expression:?} was accepted"));
+            assert_eq!(err.code, "CRON_SCHEDULE_INVALID", "{expression:?}");
+        }
+    }
+
+    /// (EDG-100) No June has 31 days, so this one has no date, not even on
+    /// the Monday where the two like it in `NEXT_DISPATCH` have one. Asked
+    /// to the expression: `CronSchedule::parse` only looks from today on.
+    #[test]
+    fn cron_expression_without_a_date_has_none_on_any_day() {
+        let monday = jiff::Timestamp::from_str("2071-06-01T00:00:00Z").unwrap();
+        let expression = Cron::parse("35 1 L-30W JUN *").unwrap();
+        assert_eq!(expression.next_after(monday.as_second()), None);
+    }
+
+    /// (EDG-100) `saffron` panicked with these two, and a panic here would
+    /// stop the cron of every app: a range of months that counts past
+    /// December, and a letter whose lowercase starts like an ASCII one.
+    #[test]
+    fn cron_expressions_that_made_saffron_panic_do_not_panic() {
+        let schedule = CronSchedule::parse("0 0 1 11-3/2 *").unwrap();
+        assert_eq!(
+            next_fire_after(&schedule, datetime(2026, 11, 20, 0, 0, 0)),
+            datetime(2027, 3, 1, 0, 0, 0)
+        );
+        assert!(CronSchedule::parse("0 0 * * FR\u{130}").is_err());
+    }
+
+    /// (EDG-100) A long list is read in linear time, and an expression
+    /// without a date ends the search.
+    #[test]
+    fn cron_expressions_of_any_size_end() {
+        let started = std::time::Instant::now();
+        let list = vec!["0-59/7"; 200_000].join(",");
+        assert!(CronSchedule::parse(&format!("{list} * * * *")).is_ok());
+        assert!(CronSchedule::parse(&format!("{list}, * * * *")).is_err());
+        assert!(CronSchedule::parse("0 0 30,31 2 *").is_err());
+        assert!(CronSchedule::parse("* * 31W 2 *").is_err());
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    /// (EDG-100) The next dispatch can be after the last instant that
+    /// `DateTime` holds: the task still sleeps until it.
+    #[test]
+    fn cron_expression_crosses_the_year_9999() {
+        let schedule = CronSchedule::parse("*/5 * * * *").unwrap();
+        assert_eq!(
+            schedule
+                .delay_after(datetime(9999, 12, 31, 23, 59, 30))
+                .unwrap(),
+            Duration::from_secs(30)
+        );
     }
 
     #[test]
@@ -1902,7 +2213,7 @@ mod tests {
         tokio::time::pause();
         let metrics = CronMetrics::default();
         let (events_tx, _events_rx) = mpsc::channel(JOB_EVENTS_CAPACITY);
-        let mut state = JobState::new(&metrics, events_tx, Arc::new(Utc::now));
+        let mut state = JobState::new(&metrics, events_tx, Arc::new(utc_now));
         let index = ManifestIndex::new();
         // The per-pass memo the job-set change lines resolve through
         // (EDG-34 round 4, F1): the default resolver.

@@ -306,6 +306,21 @@ async fn state_export_zip_has_state_and_excludes_internals() {
     // RFC3339 UTC (offset +00:00 ou Z).
     let created_at = manifest["createdAt"].as_str().unwrap();
     assert!(created_at.contains('T') && (created_at.ends_with('Z') || created_at.contains('+')));
+    // EDG-100: segundos inteiros e `Z`, e o mesmo instante no nome do arquivo.
+    let shape: String = created_at
+        .chars()
+        .map(|ch| if ch.is_ascii_digit() { '0' } else { ch })
+        .collect();
+    assert_eq!(shape, "0000-00-00T00:00:00Z", "{created_at}");
+    assert_eq!(
+        disposition,
+        format!(
+            "attachment; filename=\"edger-state-{}.zip\"",
+            created_at.replace(['-', ':'], "")
+        )
+    );
+    let age = jiff::Timestamp::now().duration_since(created_at.parse().unwrap());
+    assert!((0..60).contains(&age.as_secs()), "{created_at}");
     assert_eq!(
         manifest["userRoots"][0].as_str().unwrap(),
         user_root.to_string_lossy().as_ref()
