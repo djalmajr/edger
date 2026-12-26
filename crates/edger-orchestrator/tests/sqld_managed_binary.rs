@@ -758,6 +758,50 @@ fn indexed_disabled_and_staged_symlink_targets_are_protected() {
     }
 }
 
+/// The boot leaves the app out, and a rescan can bring it in later (EDG-117).
+#[test]
+fn a_symlink_target_left_out_of_the_boot_is_protected() {
+    let _tcp_fixture_guard = tcp_fixture_test_guard();
+    use std::os::unix::fs::symlink;
+    let valid = "name: other\nversion: \"1.0.0\"\nkind: fetch\nentrypoint: index.ts\n";
+    for (reason, manifest, root) in [
+        ("invalid manifest", "name: [", "workers"),
+        ("link to the outside", valid, "workers"),
+        (
+            "disabled in the manifest",
+            &*format!("{valid}enabled: false\n"),
+            "workers",
+        ),
+        ("invalid manifest", "name: [", "overlay"),
+    ] {
+        let fx = Fixture::new();
+        let target = fx.root.path().join("external-worker");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("manifest.yaml"), manifest).unwrap();
+        fs::write(target.join("index.ts"), "export default {};\n").unwrap();
+        if reason == "link to the outside" {
+            symlink(fx.root.path().join("home"), target.join("link")).unwrap();
+        }
+        fs::create_dir_all(fx.root.path().join(root)).unwrap();
+        symlink(&target, fx.root.path().join(root).join("other")).unwrap();
+        with_child(&mut fx.command(true), |child| {
+            fx.ready(child);
+            let response = fx.request("/api/admin/workers", true).unwrap();
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            assert!(!response.contains("\"other\""), "{reason}: {response}");
+        });
+        let key = target.join("admin-key");
+        private_admin_key(&key);
+        let mut cmd = fx.command(true);
+        cmd.env("EDGER_SQLD_ADMIN_KEY_FILE", key);
+        expect_boot_rejection(
+            &fx,
+            &mut cmd,
+            "a key file lies inside a guest-readable root",
+        );
+    }
+}
+
 #[test]
 fn shared_default_protects_only_the_three_home_subpaths() {
     let _tcp_fixture_guard = tcp_fixture_test_guard();
@@ -794,7 +838,7 @@ fn relative_existing_worker_cache_resolves_symlink_before_parent() {
     let external = fx.root.path().join("external");
     fs::create_dir_all(external.join("target")).unwrap();
     // A bundled core app: a user app with a link that leaves its directory is
-    // left out of the boot (EDG-106), so its cache is never readable.
+    // left out of the boot (EDG-106), and this one has to be served.
     let core = fx.root.path().join("core/webide");
     fs::create_dir(&core).unwrap();
     fs::write(

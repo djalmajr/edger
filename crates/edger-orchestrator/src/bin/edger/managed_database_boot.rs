@@ -1,6 +1,6 @@
 use std::path::{Component, Path, PathBuf};
 
-use edger_orchestrator::ManifestIndex;
+use edger_orchestrator::{discover_worker_dirs, ManifestIndex};
 
 fn materialize(path: &Path) -> anyhow::Result<PathBuf> {
     let mut builder = std::fs::DirBuilder::new();
@@ -55,11 +55,16 @@ pub(super) fn protection_roots(
     future_roots.push(overlay.clone());
     roots.push(overlay);
 
+    // A version that the boot left out counts too: a rescan can bring it in
+    // later, and this check does not run again (EDG-117).
+    let indexed = index.worker_refs().into_iter().map(|worker| worker.dir);
     let mut workers = Vec::new();
-    for worker in index.worker_refs() {
-        let root = worker.dir.canonicalize()?;
-        workers.push(root.clone());
-        roots.push(root);
+    for dir in indexed.chain(discover_worker_dirs(&future_roots)?) {
+        let root = dir.canonicalize()?;
+        if !workers.contains(&root) {
+            workers.push(root.clone());
+            roots.push(root);
+        }
     }
 
     let deno = std::env::var("DENO_DIR").ok();

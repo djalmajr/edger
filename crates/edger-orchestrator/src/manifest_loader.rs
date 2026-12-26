@@ -1512,7 +1512,9 @@ fn scan_worker_dir(worker_dir: &Path) -> Result<Option<WorkerManifest>, CoreErro
     Ok(Some(manifest))
 }
 
-fn discover_worker_dirs(paths: &[PathBuf]) -> Result<Vec<PathBuf>, CoreError> {
+/// Every directory that a load takes as a version, before it reads any manifest:
+/// the ones it then leaves out are here too.
+pub fn discover_worker_dirs(paths: &[PathBuf]) -> Result<Vec<PathBuf>, CoreError> {
     let mut dirs = Vec::new();
 
     for path in paths {
