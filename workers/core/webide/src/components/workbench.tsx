@@ -75,6 +75,7 @@ import {
   highlightCode,
   languageFor,
   lintDocument,
+  MAX_PROBLEMS,
   type ProjectSearch,
   type SearchMatch,
   searchProjectFiles,
@@ -107,6 +108,7 @@ import {
 import {
   getPublication,
   logLine,
+  MAX_DEPLOYMENTS,
   publishProject,
   subscribeToPublication,
 } from "../lib/publish";
@@ -170,14 +172,36 @@ function ActionButton({
   );
 }
 
+/** The most commands and answers that the terminal keeps. */
+const MAX_TERMINAL_LINES = 100;
+
+/** Where the count of a tab stops. The logs have no limit. */
+const FOOTER_LIMITS: Record<FooterTab, number> = {
+  deployments: MAX_DEPLOYMENTS,
+  logs: Number.POSITIVE_INFINITY,
+  problems: MAX_PROBLEMS,
+  terminal: MAX_TERMINAL_LINES,
+};
+
 /** How many matches of one file the list shows. */
 const SHOWN_MATCHES = 20;
 
-function searchSummary({ matchCount, results, truncated }: ProjectSearch) {
-  if (matchCount === 0) return "No results.";
-  const plural = (count: number, one: string) =>
-    `${count} ${one}${count === 1 ? "" : "s"}`;
-  return `${plural(matchCount, "result")}${truncated ? " or more" : ""} in ${plural(results.length, "file")}.`;
+/** A count, and whether it stopped before the end. */
+function counted(count: number, one: string, more: boolean) {
+  return `${count} ${one}${count === 1 ? "" : "s"}${more ? " or more" : ""}`;
+}
+
+function searchSummary({
+  matchCount,
+  moreFiles,
+  results,
+  truncated,
+}: ProjectSearch) {
+  if (matchCount === 0)
+    return truncated
+      ? "No results in the part that was searched. Some lines are too long for this expression."
+      : "No results.";
+  return `${counted(matchCount, "result", truncated)} in ${counted(results.length, "file", moreFiles)}.`;
 }
 
 /** The line of a match, from a little before it, so the narrow list shows the match. */
@@ -849,7 +873,7 @@ function LoadedWorkbench({
       else output("A deployment is already in progress.", "error");
     } else if (command === "clear") history.splice(0);
     else output(`Unknown command: ${command}. Type help.`, "error");
-    setTerminalHistory(history.slice(-100));
+    setTerminalHistory(history.slice(-MAX_TERMINAL_LINES));
     setTerminalInput("");
   }
   function syncEditorScroll() {
@@ -1154,8 +1178,8 @@ function LoadedWorkbench({
                     ))}
                     {result.matches.length > SHOWN_MATCHES && (
                       <p className="px-2 py-1 text-xs">
-                        {result.matches.length - SHOWN_MATCHES} more in this
-                        file
+                        {result.matches.length - SHOWN_MATCHES}{" "}
+                        {result.truncated ? "or more" : "more"} in this file
                       </p>
                     )}
                   </div>
@@ -1292,7 +1316,11 @@ function LoadedWorkbench({
                   type="button"
                 >
                   {diagnostics.length
-                    ? `${diagnostics.length} problem${diagnostics.length === 1 ? "" : "s"}`
+                    ? counted(
+                        diagnostics.length,
+                        "problem",
+                        diagnostics.length >= MAX_PROBLEMS,
+                      )
                     : "No problems"}
                 </button>
                 <span className="ml-auto">
@@ -1413,6 +1441,7 @@ function LoadedWorkbench({
                           {footerCounts[tab] > 0 && (
                             <Badge variant="secondary">
                               {footerCounts[tab]}
+                              {footerCounts[tab] >= FOOTER_LIMITS[tab] && "+"}
                             </Badge>
                           )}
                         </Button>

@@ -57,6 +57,8 @@ export const appsUrlQuery = {
   queryFn: ({ signal }: { signal: AbortSignal }) => loadAppsUrl(signal),
   // An offline browser gives an error to show, not a wait without an end.
   networkMode: "always" as const,
+  // "always" turns this off. Only a failed read is asked again: a good one is never stale.
+  refetchOnReconnect: true,
   retry: (failures: number, reason: Error) =>
     failures < 2 && !(reason instanceof FinalError),
   staleTime: Number.POSITIVE_INFINITY,

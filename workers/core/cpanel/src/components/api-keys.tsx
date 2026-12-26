@@ -52,6 +52,7 @@ import {
   apiJson,
   canManageKeys,
   PERMISSION_CATALOG,
+  UnreadableAnswerError,
   type ApiKey,
   type CreatedKey,
   type CreateKeyRequest,
@@ -121,8 +122,12 @@ export function ApiKeys({
   const queryClient = useQueryClient();
   const manageable = canManageKeys(principal);
   const listKeys = () =>
-    apiJson<{ keys: ApiKey[] }>(apiKey, "/api/admin/keys").then(
-      (data) => data.keys ?? [],
+    apiJson<{ keys?: ApiKey[] } | null>(apiKey, "/api/admin/keys").then(
+      (data) => {
+        // An empty list would say that a key is gone.
+        if (!Array.isArray(data?.keys)) throw new UnreadableAnswerError();
+        return data.keys;
+      },
     );
   const keysQuery = useLiveQuery({
     queryKey: ["cpanel", "keys", apiKey],
@@ -145,11 +150,13 @@ export function ApiKeys({
   // revoke isolado continua existindo na API/MCP para quem quer matar a
   // credencial mantendo a linha de auditoria.
   async function remove(key: ApiKey) {
+    let known = key;
     try {
       if (!key.revokedAt) {
         await apiJson(apiKey, `/api/admin/keys/${key.id}/revoke`, {
           method: "POST",
         });
+        known = { ...key, revokedAt: Math.floor(Date.now() / 1000) };
       }
       await apiJson(apiKey, `/api/admin/keys/${key.id}`, { method: "DELETE" });
     } catch (reason) {
@@ -158,15 +165,19 @@ export function ApiKeys({
       const keys = await listKeys().catch(() => undefined);
       const left = keys?.find(({ id }) => id === key.id);
       if (keys && !left) return;
-      if (left) setConfirmDelete(left);
+      if (left) known = left;
+      setConfirmDelete(known);
       void invalidate();
       throw new Error(
         t(
-          !left
-            ? "keys.delete.unknown"
-            : left.revokedAt
-              ? "keys.delete.revoked"
-              : "keys.delete.stillWorks",
+          // Neither state goes back, so the last one known is enough.
+          keyStatus(known) !== "active"
+            ? left
+              ? "keys.delete.stopped"
+              : "keys.delete.unconfirmed"
+            : left
+              ? "keys.delete.stillWorks"
+              : "keys.delete.unknown",
         )
           .replace("{name}", () => key.name)
           .replace("{reason}", () =>

@@ -19,36 +19,56 @@ export function languageFor(path) {
   return LANGUAGE_BY_EXTENSION[path.split(".").pop()?.toLowerCase()] || "Plain text";
 }
 
+/** Where the search and Problems stop. A count at its limit can miss others. */
+const MAX_FILE_MATCHES = 200;
+const MAX_MATCHES = 2000;
+export const MAX_PROBLEMS = 100;
+// A regular expression can match nothing at each position of a line, and each
+// try can read the rest of it: a long line would take the square of its size.
+const MAX_EMPTY_MATCHES = 2000;
+
 export function searchProjectFiles(files, query, { caseSensitive = false, regex = false } = {}) {
-  if (!query) return { error: null, matchCount: 0, results: [], truncated: false };
+  if (!query) return { error: null, matchCount: 0, moreFiles: false, results: [], truncated: false };
   let pattern;
   try {
     const source = regex ? query : query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     pattern = new RegExp(source, caseSensitive ? "g" : "gi");
   } catch {
-    return { error: "Invalid regular expression", matchCount: 0, results: [], truncated: false };
+    return { error: "Invalid regular expression", matchCount: 0, moreFiles: false, results: [], truncated: false };
   }
 
   const results = [];
   let matchCount = 0;
+  let moreFiles = false;
+  let truncated = false;
   for (const [path, content] of Object.entries(files).sort(([a], [b]) => a.localeCompare(b))) {
     const matches = [];
+    let skipped = false;
     // As the editor breaks them, so a line and a column are the same there.
     const lines = content.split(/\r\n?|\n/);
-    for (let index = 0; index < lines.length && matches.length < 200 && matchCount < 2000; index += 1) {
+    for (let index = 0; index < lines.length && matches.length < MAX_FILE_MATCHES && matchCount < MAX_MATCHES; index += 1) {
       pattern.lastIndex = 0;
+      let empty = 0;
       for (const match of lines[index].matchAll(pattern)) {
-        if (!match[0]) continue;
+        if (!match[0]) {
+          empty += 1;
+          if (empty < MAX_EMPTY_MATCHES) continue;
+          skipped = true;
+          break;
+        }
         matches.push({ line: index + 1, start: match.index || 0, end: (match.index || 0) + match[0].length, text: lines[index] });
         matchCount += 1;
-        if (matches.length >= 200 || matchCount >= 2000) break;
+        if (matches.length >= MAX_FILE_MATCHES || matchCount >= MAX_MATCHES) break;
       }
     }
-    if (matches.length) results.push({ path, matches });
-    if (matchCount >= 2000) break;
+    const stopped = matchCount >= MAX_MATCHES;
+    const more = skipped || stopped || matches.length >= MAX_FILE_MATCHES;
+    if (matches.length) results.push({ path, matches, truncated: more });
+    if (more) truncated = true;
+    if (stopped || (skipped && !matches.length)) moreFiles = true;
+    if (stopped) break;
   }
-  const truncated = matchCount >= 2000 || results.some(({ matches }) => matches.length >= 200);
-  return { error: null, matchCount, results, truncated };
+  return { error: null, matchCount, moreFiles, results, truncated };
 }
 
 export function reorderItems(items, from, target, side = "after") {
@@ -70,15 +90,31 @@ export function highlightCode(path, source) {
   return escapeHtml(source);
 }
 
-/** A problem at an offset of the text. The column starts at 0. */
-function problemAt(source, offset, message) {
-  const before = source.slice(0, offset).split("\n");
-  return { line: before.length, column: before.at(-1).length, message, severity: "error" };
+/** Gives the line and the column of an offset, in the time of one reading of the text. */
+function placeFinder(source) {
+  let starts;
+  return (offset) => {
+    if (!starts) {
+      starts = [0];
+      for (let at = source.indexOf("\n"); at >= 0; at = source.indexOf("\n", at + 1)) starts.push(at + 1);
+    }
+    let low = 0;
+    let high = starts.length;
+    while (high - low > 1) {
+      const middle = (low + high) >> 1;
+      if (starts[middle] <= offset) low = middle;
+      else high = middle;
+    }
+    return { line: low + 1, column: offset - starts[low] };
+  };
 }
 
 export function lintDocument(path, source, files) {
   const diagnostics = [];
-  const report = (offset, message) => diagnostics.push(problemAt(source, offset, message));
+  const placeOf = placeFinder(source);
+  const report = (offset, message) => {
+    if (diagnostics.length < MAX_PROBLEMS) diagnostics.push({ ...placeOf(offset), message, severity: "error" });
+  };
   if (/\.json$/i.test(path)) {
     try { JSON.parse(source); } catch (error) { report(jsonErrorOffset(source, error.message), error.message.replace(/^JSON\.parse: /, "")); }
   }
@@ -102,7 +138,7 @@ export function lintDocument(path, source, files) {
   }
   if (/\.(?:js|jsx|mjs|ts|tsx|css)$/i.test(path)) lintDelimiters(source, report);
   if (/\.html?$/i.test(path)) lintHtml(source, report);
-  return diagnostics.slice(0, 100);
+  return diagnostics;
 }
 
 function escapeHtml(value) {

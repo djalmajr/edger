@@ -18,7 +18,7 @@ correta no editor.
 
 1. No entry point, **abra o projeto preparado** → o workbench abre com Explorer ativo.
 2. **clique no ícone Search da activity bar** → o painel SEARCH abre e o input recebe foco, com o texto que já tinha selecionado.
-3. **preencha `hello`** → o total aparece abaixo do campo, como `3 results in 2 files.`, e os resultados, agrupados por arquivo, mostram o número da linha e o trecho com o achado destacado. Um arquivo mostra até 20 achados e diz quantos ficaram de fora.
+3. **preencha `hello`** → o total aparece abaixo do campo, como `3 results in 2 files.`, e os resultados, agrupados por arquivo, mostram o número da linha e o trecho com o achado destacado. Um arquivo mostra até 20 achados e diz quantos ficaram de fora. A busca para em 200 achados por arquivo e em 2.000 no projeto; no limite, cada número vem com `or more`.
 4. **clique em Match case** → somente ocorrências com a mesma capitalização permanecem e `aria-pressed` reflete o estado.
 5. **altere a consulta para `Hello`** → os resultados case-sensitive correspondentes aparecem.
 6. **clique em Use regular expression e preencha `H[a-z]+o`** → a busca por regex mostra os achados compatíveis, e `aria-pressed` do botão reflete o estado.
