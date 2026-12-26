@@ -26,7 +26,9 @@ use tokio::time::Instant;
 use crate::app_secrets::SecretMarks;
 use crate::cron::{CronScheduler, CronSchedulerConfig};
 use crate::deploy;
-use crate::leadership::{HeldLock, LeaderLock, Leadership, LeadershipRole, LockAttempt};
+use crate::leadership::{
+    HeldLock, LeaderLock, Leadership, LeadershipRole, LockAttempt, StandbyAttempt,
+};
 use crate::manifest_index_stub::ManifestIndex;
 use crate::manifest_loader::load_manifests_at_takeover;
 use crate::pipeline::OrchestratorState;
@@ -57,7 +59,7 @@ const OUTSIDE_STATE_WAIT: Duration = Duration::from_secs(60);
 
 /// How long a boot waits before it looks again at a taken lock, and how many
 /// times. An instance on standby takes the lock for a moment only to look at it
-/// (`Successor::wait_for_next_try`), and must not pass for a leader.
+/// (`wait_for_next_try`), and must not pass for a leader.
 const LOOK_AGAIN: Duration = Duration::from_millis(20);
 const LOOKS_AGAIN: usize = 3;
 
@@ -418,15 +420,18 @@ impl Successor {
                 _ = stop.changed() => return Duty::default(),
                 () = tokio::time::sleep(LOCK_POLL) => {}
             }
-            let held = match lock.try_acquire() {
-                Ok(LockAttempt::Held(held)) => held,
-                Ok(LockAttempt::Busy) => {
+            let held = match lock.try_from_standby() {
+                Ok(StandbyAttempt::Held(held)) => held,
+                Ok(StandbyAttempt::Leader) => {
                     // There is a leader again.
                     unread_since = None;
                     warn_denied_at = Instant::now();
                     continue;
                 }
-                Ok(LockAttempt::Denied(error)) => {
+                // (EDG-148) It has the lock for as long as it reads the state: the
+                // leader is still away.
+                Ok(StandbyAttempt::Trying) => continue,
+                Ok(StandbyAttempt::Denied(error)) => {
                     if Instant::now() >= warn_denied_at {
                         tracing::warn!(lock = ?lock.path(), %error, "{LOCK_DENIED}");
                         warn_denied_at = Instant::now() + DENIED_WARN_EVERY;
@@ -474,12 +479,12 @@ impl Successor {
                             code = %error.code,
                             error = ?error.message,
                             waited_s = OUTSIDE_STATE_WAIT.as_secs(),
-                            "the app secrets or the database records still cannot be read; leading without them, and every app process starts again: restore the file of the vault (EDGER_APP_SECRETS_DB) or of the database registry (EDGER_SQLD_REGISTRY_DB) and restart this instance, which may not see a file put in the place of the one it opened"
+                            "the app secrets or the database records still cannot be read; leading without them, and every app process starts again: restore the file of the vault (EDGER_APP_SECRETS_DB) or of the database registry (EDGER_SQLD_REGISTRY_DB); this instance uses it from then on, and the apps that need it start with it after a recycle"
                         );
                     }
                     let duty = Duty {
                         cron: self.start_cron().await,
-                        lock: Some(held),
+                        lock: Some(held.lead()),
                     };
                     deploy::prewarm_in_background(
                         &self.state.index,
@@ -584,12 +589,12 @@ impl Successor {
 
 /// Wait for the next try of a takeover. While the minute of the outside state is
 /// counted, look at the lock every [`LOCK_POLL`]: a leader in between ends the
-/// wait and starts the count again. A look gives the lock back at once.
+/// wait and starts the count again; another instance on standby does neither. A look gives the lock back at once.
 async fn wait_for_next_try(lock: &LeaderLock, wait: Duration, unread_since: &mut Option<Instant>) {
     let until = Instant::now() + wait;
     while Instant::now() < until {
         tokio::time::sleep_until(until.min(Instant::now() + LOCK_POLL)).await;
-        if unread_since.is_some() && matches!(lock.try_acquire(), Ok(LockAttempt::Busy)) {
+        if unread_since.is_some() && matches!(lock.try_from_standby(), Ok(StandbyAttempt::Leader)) {
             *unread_since = None;
             return;
         }
@@ -1088,6 +1093,67 @@ mod tests {
             standby.at(117).await;
             assert!(!standby.leads(), "the time before that leader was counted");
             assert!((118..=120).contains(&standby.led_after().await));
+        }
+
+        /// EDG-148: another instance on standby, whose reads of the vault take 5 s
+        /// each, is not a leader.
+        #[tokio::test(start_paused = true)]
+        async fn another_instance_on_standby_does_not_start_the_minute_again() {
+            let standby = Standby::start(Standby::break_vault).await;
+            let lock = standby.lock.clone();
+            let other = tokio::spawn(async move {
+                let mut tries = 0;
+                loop {
+                    if let Ok(StandbyAttempt::Held(held)) = lock.try_from_standby() {
+                        tries += 1;
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        drop(held);
+                    }
+                    if tries > 6 {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_secs(4)).await;
+                }
+            });
+            standby.at(59).await;
+            assert!(!standby.leads(), "too early");
+            // Its last read may be in the way.
+            assert!((60..=66).contains(&standby.led_after().await));
+            other.await.unwrap();
+        }
+
+        /// [boundary]
+        #[tokio::test(start_paused = true)]
+        async fn the_minute_is_over_at_sixty_seconds_and_not_before() {
+            let root = tempfile::tempdir().unwrap();
+            let index = load_manifests_from_dirs(&[root.path().to_path_buf()]).unwrap();
+            index.set_roots(vec![root.path().to_path_buf()]);
+            let server = ServerState::new_unready();
+            server.set_app_secrets(Arc::new(vault(&root)));
+            let loaded = Arc::new(LoadedState::read(&index, &server).await);
+            let successor = Successor {
+                state: OrchestratorState {
+                    server,
+                    pool: WorkerPool::with_factory(PoolConfig::default(), Arc::new(Mock)),
+                    index,
+                    auth: ControlAuth::with_static_key("root"),
+                },
+                app: Router::new(),
+                cron: None,
+                loaded,
+            };
+            rusqlite::Connection::open(root.path().join("vault.db"))
+                .unwrap()
+                .execute_batch("DROP TABLE app_secrets")
+                .unwrap();
+            let mut since = None;
+            assert!(successor.take_over(&mut since).await.is_err());
+            assert!(since.is_some());
+            tokio::time::advance(OUTSIDE_STATE_WAIT - Duration::from_millis(1)).await;
+            assert!(successor.take_over(&mut since).await.is_err());
+            tokio::time::advance(Duration::from_millis(1)).await;
+            let unread = successor.take_over(&mut since).await.unwrap();
+            assert!(unread.is_some());
         }
 
         /// The other side: a leader that boots during the wait gets the lock,

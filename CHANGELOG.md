@@ -4,6 +4,10 @@ All notable changes to EdgeR will be documented here.
 
 ## [Unreleased]
 
+- A backup of the app secrets vault or of the managed database registry put in place with `mv` is used from the next operation on, without a restart; recycle the apps that need it. A file that cannot be used, or no file, makes the operations fail, and nothing is created at the path (EDG-147).
+
+- Two instances on standby that cannot read the app secrets vault no longer take each other for a new leader, so one of them leads after the 60 seconds (EDG-148).
+
 - WASM isolates share one process Engine and an eight-module SHA-256 LRU cache, so ephemeral (`ttl: 0`) workers reuse resident compilations while import policy, HTTP grants, secrets, env and guest state remain per execution.
 
 - Managed database backups use HTTP/1.0 with a bounded lexical completion check and aggregate SQLD fragments into byte-bounded 1 MiB messages and use `max(256 MiB, 4 × app quota)` from the ledger; size and deadline failures return static `SQLD_BACKUP_TOO_LARGE` (507) and `SQLD_BACKUP_TIMEOUT` (504). Failures before publication preserve prior copies; a deadline observed after successful `finish()` can return timeout after publishing the complete copy and running retention. Existing cancellation, deadlines, atomic publication and retention remain.

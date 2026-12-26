@@ -34,6 +34,8 @@ pub const UNATTENDED_CHANGE_LIMIT: Duration = crate::deploy::RELEASE_TIMEOUT;
 
 const LOCK_DIR: &str = ".edger";
 const LOCK_FILE: &str = "leader.lock";
+/// (EDG-148) See [`LeaderLock::try_from_standby`].
+const TRY_FILE: &str = "takeover.lock";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LeadershipRole {
@@ -281,6 +283,35 @@ impl Drop for HeldLock {
     }
 }
 
+/// Outcome of one attempt of an instance on standby.
+#[derive(Debug)]
+pub enum StandbyAttempt {
+    Held(TakeoverLock),
+    /// A leader has the lock.
+    Leader,
+    /// There is no leader: another instance on standby has the lock, to look at
+    /// it or to read the state.
+    Trying,
+    /// As in [`LockAttempt::Denied`].
+    Denied(std::io::Error),
+}
+
+/// The lock while its holder does not lead yet. The fields are dropped in this
+/// order: without the mark, the lock would pass for the one of a leader.
+#[derive(Debug)]
+pub struct TakeoverLock {
+    lock: HeldLock,
+    /// `None` when the file of the mark cannot be used.
+    _mark: Option<HeldLock>,
+}
+
+impl TakeoverLock {
+    /// From here on the holder is the leader for the others.
+    pub fn lead(self) -> HeldLock {
+        self.lock
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct LeaderLock {
     path: PathBuf,
@@ -312,7 +343,7 @@ impl LeaderLock {
         // Another turn only when the file was replaced between the open and the
         // lock: a lock on a file that is no longer there excludes nobody.
         for _ in 0..8 {
-            let file = match self.open() {
+            let file = match open_lock(&self.path) {
                 Ok(file) => file,
                 Err(error) => return self.not_opened(error),
             };
@@ -352,32 +383,83 @@ impl LeaderLock {
         Err(std::io::ErrorKind::Unsupported.into())
     }
 
+    /// (EDG-148) [`Self::try_acquire`] for an instance on standby. It tells a
+    /// leader from another instance on standby, which has the lock too while it
+    /// reads the state, for as long as that takes.
+    ///
+    /// An instance on standby takes the shared mark (`takeover.lock`) before the
+    /// lock and gives it back after it. So, when nobody has the mark and the lock
+    /// is still taken, a leader has it. A mark that fails, or an instance without
+    /// it, counts as a leader.
     #[cfg(unix)]
-    fn open(&self) -> rustix::io::Result<std::os::fd::OwnedFd> {
-        use rustix::fs::{open, Mode, OFlags};
+    pub fn try_from_standby(&self) -> std::io::Result<StandbyAttempt> {
+        use rustix::fs::{flock, FlockOperation};
         use rustix::io::Errno;
-        use std::os::unix::fs::DirBuilderExt;
 
-        if let Some(dir) = self.path.parent() {
-            // A failure shows up in the open below. The mode is the one the app
-            // secrets vault gives to the same directory.
-            let _ = std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(dir);
-        }
-        let common = OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        match open(
-            &self.path,
-            OFlags::RDWR | OFlags::CREATE | common,
-            Mode::from_raw_mode(0o600),
-        ) {
-            // `flock` needs no write access to a file that is already there.
-            Err(Errno::ACCESS | Errno::ROFS | Errno::PERM) => {
-                open(&self.path, OFlags::RDONLY | common, Mode::empty())
+        let mark = match open_lock(&self.path.with_file_name(TRY_FILE)) {
+            Ok(file) => match flock(&file, FlockOperation::NonBlockingLockShared) {
+                Ok(()) => Some(HeldLock { file }),
+                // Another one is at the check below; the next attempt tells.
+                Err(Errno::WOULDBLOCK) => return Ok(StandbyAttempt::Trying),
+                Err(_) => None,
+            },
+            Err(_) => None,
+        };
+        match self.try_acquire()? {
+            LockAttempt::Held(lock) => {
+                return Ok(StandbyAttempt::Held(TakeoverLock { lock, _mark: mark }));
             }
-            opened => opened,
+            LockAttempt::Denied(error) => return Ok(StandbyAttempt::Denied(error)),
+            LockAttempt::Busy => {}
         }
+        let Some(mark) = mark else {
+            return Ok(StandbyAttempt::Leader);
+        };
+        match flock(&mark.file, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => {}
+            Err(Errno::WOULDBLOCK) => return Ok(StandbyAttempt::Trying),
+            Err(_) => return Ok(StandbyAttempt::Leader),
+        }
+        // Nobody can start an attempt now, and the one that had the lock before
+        // may have ended.
+        match self.try_acquire()? {
+            LockAttempt::Busy => Ok(StandbyAttempt::Leader),
+            LockAttempt::Held(_) => Ok(StandbyAttempt::Trying),
+            LockAttempt::Denied(error) => Ok(StandbyAttempt::Denied(error)),
+        }
+    }
+
+    #[cfg(not(unix))]
+    pub fn try_from_standby(&self) -> std::io::Result<StandbyAttempt> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
+
+#[cfg(unix)]
+fn open_lock(path: &Path) -> rustix::io::Result<std::os::fd::OwnedFd> {
+    use rustix::fs::{open, Mode, OFlags};
+    use rustix::io::Errno;
+    use std::os::unix::fs::DirBuilderExt;
+
+    if let Some(dir) = path.parent() {
+        // A failure shows up in the open below. The mode is the one the app
+        // secrets vault gives to the same directory.
+        let _ = std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir);
+    }
+    let common = OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    match open(
+        path,
+        OFlags::RDWR | OFlags::CREATE | common,
+        Mode::from_raw_mode(0o600),
+    ) {
+        // `flock` needs no write access to a file that is already there.
+        Err(Errno::ACCESS | Errno::ROFS | Errno::PERM) => {
+            open(path, OFlags::RDONLY | common, Mode::empty())
+        }
+        opened => opened,
     }
 }
 
@@ -476,6 +558,52 @@ mod tests {
             let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode(lock.path()), 0o600);
             assert_eq!(mode(lock.path().parent().unwrap()), 0o700);
+        }
+
+        /// EDG-148: who has the lock, for an instance on standby.
+        #[test]
+        fn another_attempt_is_not_a_leader() {
+            let root = tempfile::tempdir().unwrap();
+            let lock = lock_in(root.path());
+            let attempt = || lock.try_from_standby().unwrap();
+            let StandbyAttempt::Held(trying) = attempt() else {
+                panic!("nobody holds it");
+            };
+            for _ in 0..3 {
+                assert!(matches!(attempt(), StandbyAttempt::Trying));
+            }
+            // It leads from here on, with the lock it already had.
+            let leader = trying.lead();
+            for _ in 0..3 {
+                assert!(matches!(attempt(), StandbyAttempt::Leader));
+            }
+            drop(leader);
+            // An instance that boots as the leader never had the mark.
+            let LockAttempt::Held(leader) = lock.try_acquire().unwrap() else {
+                panic!("the last leader left");
+            };
+            assert!(matches!(attempt(), StandbyAttempt::Leader));
+            drop(leader);
+            let StandbyAttempt::Held(trying) = attempt() else {
+                panic!("the last leader left");
+            };
+            drop(trying);
+            assert!(matches!(attempt(), StandbyAttempt::Held(_)));
+        }
+
+        /// Without the mark every holder counts as a leader, as before EDG-148.
+        #[test]
+        fn without_the_mark_another_attempt_counts_as_a_leader() {
+            let root = tempfile::tempdir().unwrap();
+            let lock = lock_in(root.path());
+            fs::create_dir_all(root.path().join(".edger/takeover.lock")).unwrap();
+            let StandbyAttempt::Held(_trying) = lock.try_from_standby().unwrap() else {
+                panic!("nobody holds it");
+            };
+            assert!(matches!(
+                lock.try_from_standby().unwrap(),
+                StandbyAttempt::Leader
+            ));
         }
 
         #[test]

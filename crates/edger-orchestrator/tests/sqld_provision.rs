@@ -38,7 +38,7 @@ use edger_orchestrator::sqld_provision::{
     SqldSystemClock, SQLD_TOKEN_SECRET,
 };
 use edger_orchestrator::sqld_registry::{
-    SqldProvisionRegistry, SqldRegistryOwner, SqldRegistryState, MIN_QUOTA_BYTES,
+    SqldProvisionRegistry, SqldRegistryError, SqldRegistryOwner, SqldRegistryState, MIN_QUOTA_BYTES,
 };
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1807,6 +1807,58 @@ async fn cancelling_ensure_during_the_initial_backup_releases_the_owner_lock() {
         .unwrap();
     assert_eq!(out.metadata.state, SqldRegistryState::Ready);
     assert_eq!(env.fake.count("POST", "/create"), 1);
+    env.finish().await;
+}
+
+/// EDG-147: another ledger takes the place of the one an `ensure` began with.
+/// The steps left do not run in it, and the next `ensure` goes on from what it
+/// has.
+#[tokio::test]
+async fn a_ledger_replaced_during_an_ensure_stops_it() {
+    // During the initial backup: `mark_ready` is what is left.
+    let env = Env::new().await;
+    let a = app("a");
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    env.fake.with(|s| s.dump_gate = Some(Arc::clone(&gate)));
+    let (svc, owner) = (env.svc(), a.clone());
+    let running = tokio::spawn(async move { svc.ensure(&owner, QUOTA).await });
+    env.fake
+        .wait_for("the dump", |s| {
+            s.log.iter().any(|r| r.path.contains("/dump"))
+        })
+        .await;
+    let ledger = env.dir.path().join("ledger");
+    let replace = move || {
+        std::fs::copy(ledger.join("ledger.db"), ledger.join("copy.db")).unwrap();
+        std::fs::rename(ledger.join("copy.db"), ledger.join("ledger.db")).unwrap();
+    };
+    replace();
+    gate.add_permits(10);
+    let stopped = running.await.unwrap().unwrap_err();
+    assert_eq!(
+        stopped,
+        SqldProvisionError::Registry(SqldRegistryError::Storage)
+    );
+    assert_eq!(env.state(&a), Some(SqldRegistryState::Proven));
+    let done = env.svc().ensure(&a, QUOTA).await.unwrap();
+    assert_eq!(done.metadata.state, SqldRegistryState::Ready);
+    env.finish().await;
+
+    // Between the look at the token and its signature: no token is stored.
+    let env = Env::new().await;
+    let ledger = env.dir.path().join("ledger");
+    env.clock.hook_on_call(2, move || {
+        std::fs::copy(ledger.join("ledger.db"), ledger.join("copy.db")).unwrap();
+        std::fs::rename(ledger.join("copy.db"), ledger.join("ledger.db")).unwrap();
+    });
+    let stopped = env.svc().ensure(&a, QUOTA).await.unwrap_err();
+    assert_eq!(
+        stopped,
+        SqldProvisionError::Registry(SqldRegistryError::Storage)
+    );
+    assert_eq!(env.token(&a), None);
+    let done = env.svc().ensure(&a, QUOTA).await.unwrap();
+    assert_eq!(done.metadata.state, SqldRegistryState::Ready);
     env.finish().await;
 }
 

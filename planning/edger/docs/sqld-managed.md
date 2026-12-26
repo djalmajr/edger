@@ -145,6 +145,10 @@ real, 2 + 2 + 1 GiB de quotas, um app de 1 GiB preenchido até `SQLITE_FULL`): o
 `sqld` (banco, WAL e temporários). Planeje o volume com pelo menos o dobro do que
 os apps gravam, mais os backups. Não houve teste com um PVC de 5 GiB em cluster. O ledger e a master do signer não entram em nenhum backup de app: o
 ledger selado exige backup consistente separado e a mesma master para ser lido.
+Um ledger restaurado com `mv` no caminho entra em uso na operação seguinte, sem
+reiniciar (EDG-147), se passar nas checagens da partida: `0600`, dono, schema,
+orçamento e master. Um `PUT` em curso durante a troca falha sem gravar no ledger
+novo; a repetição continua do que ele tem.
 
 ## Backup
 

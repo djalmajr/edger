@@ -8,6 +8,7 @@
 pub mod admin_api;
 pub mod api_keys;
 pub mod app_secrets;
+mod app_secrets_file;
 mod apps_origin;
 pub mod auth;
 pub mod compression;
@@ -51,6 +52,7 @@ pub mod sqld_signer;
 pub mod sse_broker;
 pub mod sse_directive;
 pub mod state_export;
+mod state_file;
 pub mod tenant_identity;
 pub mod tracing_init;
 mod version_dir;
