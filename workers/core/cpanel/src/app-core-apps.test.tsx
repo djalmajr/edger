@@ -17,6 +17,7 @@ const fetchMock = vi.fn();
 globalThis.fetch = fetchMock;
 
 type SessionBody = {
+  appsUrl: string | null;
   mustChangePassword: boolean;
   principal: Record<string, unknown>;
   tenantRoutingEnabled: boolean;
@@ -80,6 +81,7 @@ sessionStorage.clear();
 localStorage.setItem("edger.cpanel.locale", "en-US");
 sessionStorage.setItem(SESSION_KEY, "ses-restored");
 app.sessionByToken["ses-restored"] = {
+  appsUrl: "https://apps.example.com",
   mustChangePassword: false,
   principal: {
     isRoot: false,
@@ -144,6 +146,32 @@ describe("Workers list — core apps for a session that is not root", () => {
         screen.queryByRole("menuitem", { name: "Disable version" }) !== null,
       ).toBe(offered);
       await user.keyboard("{Escape}");
+    }
+  }, 30000);
+
+  it("opens a user app at the address of the apps and a core app at the console", async () => {
+    const user = userEvent.setup();
+    const open = vi.spyOn(window, "open").mockReturnValue(null);
+    try {
+      for (const [name, url] of [
+        ["hello", "https://apps.example.com/hello"],
+        ["webide", new URL("/webide", document.baseURI).href],
+      ] as const) {
+        const card = screen
+          .getByRole("button", { name: new RegExp(`${name}.*Fetch`, "i") })
+          .closest<HTMLElement>('[data-slot="card"]');
+        if (!card) throw new Error(`no card for ${name}`);
+        const row = within(card).getByText(url).closest("tr");
+        if (!row) throw new Error(`no row for ${name}`);
+        await user.click(within(row).getByRole("button", { name: "Open URL" }));
+        expect(open).toHaveBeenLastCalledWith(
+          url,
+          "_blank",
+          "noopener,noreferrer",
+        );
+      }
+    } finally {
+      open.mockRestore();
     }
   }, 30000);
 

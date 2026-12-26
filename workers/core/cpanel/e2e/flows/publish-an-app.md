@@ -24,3 +24,5 @@ Publicar um pacote, vê-lo na lista e abrir o app; saber o motivo quando o pacot
 ## Expected result
 
 Só o pacote válido vira app, e ele responde no próprio endereço. O pacote recusado mostra o motivo.
+
+Com `EDGER_APPS_URL`, Open URL abre o app nesse endereço, e o console mostra esse endereço na linha da versão.

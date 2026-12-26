@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use axum::body::Body;
-use axum::extract::State;
+use axum::extract::{MatchedPath, State};
 use axum::http::{header, HeaderMap, HeaderValue, Request, Response, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{any, get};
@@ -19,6 +19,7 @@ use tower_http::compression::predicate::Predicate;
 use tower_http::trace::TraceLayer;
 
 use crate::admin_api;
+use crate::apps_origin::HostSurface;
 use crate::auth::ControlAuth;
 use crate::compression::{
     compression_layer_with_config, compression_request_scope, count_compression_input,
@@ -33,7 +34,7 @@ use crate::metrics::{
 use crate::observability::{OperationalEventInput, OperationalEventLevel, OperationalEventSource};
 use crate::operational_log::log_operational_error;
 use crate::router::{
-    resolve_host_route_with_internal, resolve_route_with_internal,
+    absent_app, resolve_host_route_with_internal, resolve_route_with_internal,
     resolve_route_with_internal_excluding, ReservedPath, ResolvedRoute,
 };
 use crate::routing_policy::{
@@ -259,16 +260,19 @@ fn request_authority(req: &Request<Body>) -> Option<String> {
 
 /// Num Host com dono, o domínio é inteiro do app (D6): a requisição vai
 /// direto para o pipeline do worker dono, sem passar pelas rotas fixas do
-/// control plane. Hosts sem dono seguem o app normal (rotas fixas + fallback).
+/// control plane. Hosts sem dono seguem o app normal (rotas fixas + fallback),
+/// menos o endereço dos apps (EDG-118), que não tem control plane.
 async fn owned_host_middleware(
     State(state): State<OrchestratorState>,
     req: Request<Body>,
     next: axum::middleware::Next,
 ) -> Response<Body> {
     let host = request_authority(&req);
-    if host
-        .as_deref()
-        .is_some_and(|host| state.index.host_owner(host).is_some())
+    let surface = state.index.host_surface(host.as_deref());
+    if !surface.serves_control_plane()
+        || host
+            .as_deref()
+            .is_some_and(|host| state.index.host_owner(host).is_some())
     {
         pipeline_handler(State(state), req).await
     } else {
@@ -380,6 +384,16 @@ async fn route_request(
 ) -> Result<Response<Body>, DispatchError> {
     let path = req.uri().path().to_string();
     tracing::debug!(request_id = %request_id, path = %path, method = %req.method(), "http request pipeline");
+    let host = request_authority(&req);
+    let surface = state.index.host_surface(host.as_deref());
+    // (EDG-118) A path that the router matched is of the control plane, one
+    // added later too. Only `/` is also of the apps.
+    if !surface.serves_control_plane()
+        && path != "/"
+        && req.extensions().get::<MatchedPath>().is_some()
+    {
+        return Err(absent_app(&path).into());
+    }
     let allow_internal = if header_is_true(req.headers(), INTERNAL_REQUEST_HEADER) {
         state
             .auth
@@ -389,9 +403,9 @@ async fn route_request(
     } else {
         false
     };
-    let host = request_authority(&req);
     if let Some(route) =
         resolve_host_route_with_internal(&path, host.as_deref(), &state.index, allow_internal)?
+            .filter(|_| surface.serves_control_plane())
     {
         return dispatch_resolved_route(
             state,
@@ -401,12 +415,13 @@ async fn route_request(
             route,
             allow_internal,
             host.as_deref(),
+            surface,
             pending,
         )
         .await;
     }
 
-    let route = resolve_route_with_internal(&path, None, &state.index, allow_internal)?;
+    let route = resolve_route_with_internal(&path, None, &state.index, allow_internal, surface)?;
 
     dispatch_resolved_route(
         state,
@@ -416,6 +431,7 @@ async fn route_request(
         route,
         allow_internal,
         None,
+        surface,
         pending,
     )
     .await
@@ -430,6 +446,7 @@ async fn dispatch_resolved_route(
     route: ResolvedRoute,
     allow_internal: bool,
     route_host: Option<&str>,
+    surface: HostSurface,
     pending: &mut PendingRequest,
 ) -> Result<Response<Body>, DispatchError> {
     // Data plane is OPEN (Epic 17): the edger does not authenticate worker
@@ -480,6 +497,7 @@ async fn dispatch_resolved_route(
                             &state.index,
                             allow_internal,
                             &excluded_bases,
+                            surface,
                         )?;
                         continue;
                     }

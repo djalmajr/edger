@@ -248,7 +248,8 @@ no chart) define os hosts que nenhum app pode declarar. *Reserve o host do
 console* e qualquer outro em que o próprio EdgeR responda. O host reservado se
 comporta como um host sem dono: respondem as rotas do control plane e o console,
 e `/` redireciona para ele. Os apps sem `hosts` continuam respondendo ali em
-`/<nome>/` e na própria `base`.
+`/<nome>/` e na própria `base`, a não ser que eles tenham
+<<endereco-dos-apps,um endereço separado>>.
 
 * O install que declara um host reservado é recusado com `403`
   `HOST_RESERVED`, por HTTP e por MCP, também para a root key e com
@@ -275,6 +276,59 @@ rotas fixas do control plane.
 As regras moram em `claimable_host_aliases` e `claimable_base`, no
 `ManifestIndex`: todo caminho que indexa um manifesto obtém delas os hosts e a
 `base` da versão. A proteção não depende do ingress.
+
+[[endereco-dos-apps]]
+==== Endereço separado para os apps
+
+Um app sem `hosts` responde em `/<nome>/` no endereço do console, e para o
+navegador os dois são a mesma origem. `EDGER_APPS_URL` (`appsUrl` no chart, vazia
+por padrão, lida uma vez no boot) dá a esses apps um endereço próprio, por
+exemplo `https://apps.example.com`. O que responde passa a depender do host do
+pedido:
+
+[cols="2,2,2,2",options="header"]
+|===
+| Host do pedido | Control plane, `cpanel` e `webide` | Apps de usuário | `/`
+
+| está em `EDGER_RESERVED_HOSTS`
+| respondem
+| `404`
+| leva ao console
+
+| é o de `EDGER_APPS_URL`
+| `404`
+| nome, `@versão` e `base`
+| o app com `base: /`, ou `404`
+
+| qualquer outro: domínio de um app, IP do Pod, nome do Service, sem `Host`
+| como sem a opção
+| como sem a opção
+| como sem a opção
+|===
+
+* O `404` é o mesmo de um app que não existe. Nem uma credencial de root nem
+  `x-edger-internal` ou `x-forwarded-host` mudam o lado do pedido: só conta a
+  autoridade que o roteia (`:authority` no HTTP/2, senão `Host`), sem
+  maiúsculas, porta e ponto final. O proxy na frente do EdgeR precisa manter o
+  `Host`.
+* Nenhum app pode declarar o host dos apps: vale a regra dos hosts reservados,
+  com `HOST_RESERVED`, também na instância que assume a liderança.
+* Os apps ainda dividem esse endereço entre si. Por isso valem ali as regras de
+  um endereço dividido: o service worker fica no caminho do app, os cabeçalhos
+  que agem na origem inteira saem da resposta e `request.url` não traz a origem
+  real. Para separar um app dos outros, dê a ele um domínio em `hosts`.
+* Cron, `invoke`, health check, warmup e as sondas do Kubernetes não dependem da
+  opção.
+* `GET /api/admin/session` devolve a origem em `appsUrl`, ou `null`. O console e a
+  WebIDE abrem os apps nela. O projeto da WebIDE guarda só o caminho.
+* O boot para, com o nome da variável e o motivo, quando o valor não é uma origem
+  `http` ou `https` com um host comum, quando esse host também está em
+  `EDGER_RESERVED_HOSTS` ou quando essa lista está vazia.
+
+`ReservedHosts::surface` decide o lado, uma vez, para todas as rotas. No host dos
+apps, um caminho que o router do control plane reconhece vira `404` pelo
+`MatchedPath`, então uma rota nova já nasce coberta. O DNS, o certificado e a rota
+do endereço são do operador.
 
 [[hosts-de-um-app]]
 ==== Quem pode dar um host a um app
@@ -486,7 +540,8 @@ revogada.
   delete de uma key viva é recusado com `409` `KEY_NOT_REVOKED`.
 * Trate `keys:manage` como delegação ampla: o teto do portador limita só a
   criação; listar, revogar e apagar alcançam qualquer key da instância.
-* Reserve o host do console em `EDGER_RESERVED_HOSTS`.
+* Reserve o host do console em `EDGER_RESERVED_HOSTS` e dê aos apps sem domínio
+  um endereço separado em `EDGER_APPS_URL`.
 * Não injete segredos em manifests sem uma política de env allowlist.
 * Configure `allowNet` por worker ou `EDGER_DENO_ALLOW_NET` global antes de
   operar em ambiente multi-tenant; a ausência de allowlist deixa a rede aberta

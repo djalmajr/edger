@@ -406,7 +406,8 @@ In the Rancher form, write them separated by commas.
 - A reserved host is served as any host without an owner: `/api`, the health
   and metrics routes and the console (`/cpanel`, `/webide`) answer, and `/`
   redirects to the console. Apps without `hosts:` still answer there on
-  `/<name>/` and on their own `base:`; the list does not turn that off.
+  `/<name>/` and on their own `base:`; the list does not turn that off, an
+  [address for the apps](#an-address-for-the-apps) does.
 - With or without this list, a user app cannot take a console path: a `base:`
   at or below `/cpanel` or `/webide` is refused with `400 CORE_NAME_RESERVED`
   on install and on a files upload. A version already on disk is indexed
@@ -426,6 +427,43 @@ In the Rancher form, write them separated by commas.
   another host. Write an internationalized name in its punycode (`xn--`) form.
 - A malformed entry stops the boot with an error that names it. A misspelled
   but well-formed host is accepted and protects nothing: check the value.
+
+## An address for the apps
+
+An app without `hosts:` answers on `/<name>/` at the address of the console, so
+for the browser both are one origin. `appsUrl` (empty by default, mapped to
+`EDGER_APPS_URL`, read once at boot) gives those apps an address of their own:
+
+```yaml
+reservedHosts:
+  - edger.example.com
+appsUrl: https://apps.example.com
+```
+
+**The DNS name, the certificate and the route (Ingress, Gateway or proxy) of the
+new address are up to you.** The chart creates none of them. The route goes to
+the same Service and has to keep the `Host` header. Prepare them first: from the
+restart on, the apps no longer answer at the console address.
+
+| Host of the request | Control plane, health, metrics | `cpanel`, `webide` | Apps without `hosts:` | `/` |
+|---|---|---|---|---|
+| in `reservedHosts` | answers | answers | 404 | goes to the console |
+| of `appsUrl` | 404 | 404 | answers: name, `@version`, `base:` | the app with `base: /`, or 404 |
+| any other one | as without `appsUrl` | as without `appsUrl` | as without `appsUrl` | as without `appsUrl` |
+
+- The console and the WebIDE open the apps at the new address. A project that is
+  already in the WebIDE does too, with nothing to change in it.
+- An app with its own domain keeps it. Cron jobs, `invoke`, health checks and
+  the Kubernetes probes do not depend on this option.
+- No app may declare the host of `appsUrl`, as with a reserved host.
+- Links to `/<name>/` at the console address stop working, and what a browser
+  stored there for an app (cookies, `localStorage`) does not move.
+- The apps still share the new address among themselves. An app that must be
+  apart from the others needs its own `hosts:`.
+- The value is one origin: `http` or `https`, a host, maybe a port. The boot
+  stops with an error that names the variable when it has a user, a path, a
+  query or a fragment, when its host is not a plain host name or is also in
+  `reservedHosts`, or when `reservedHosts` is empty.
 
 ## SSE, WASM guests and the managed database
 

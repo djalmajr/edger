@@ -161,6 +161,13 @@ autoDisableOldVersions: true
 # Example: ["edger.example.com"]
 reservedHosts: []
 
+# Address of its own for the apps without `hosts:` (EDGER_APPS_URL), one origin
+# such as "https://apps.example.com". Empty: they answer at the console address
+# and share its origin. It needs the console host in reservedHosts, and an
+# invalid value stops the boot. The DNS name, the certificate and the route of
+# this address are up to you: the chart creates none of them.
+appsUrl: ""
+
 otel:
   enabled: false
   endpoint: ""

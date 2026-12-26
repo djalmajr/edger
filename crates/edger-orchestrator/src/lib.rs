@@ -8,6 +8,7 @@
 pub mod admin_api;
 pub mod api_keys;
 pub mod app_secrets;
+mod apps_origin;
 pub mod auth;
 pub mod compression;
 mod conditional;

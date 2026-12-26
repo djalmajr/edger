@@ -32,6 +32,10 @@
 //! - `EDGER_RESERVED_HOSTS` — comma-separated hosts no app may declare in
 //!   `hosts` (default empty), such as the console host; an invalid item
 //!   aborts the boot (EDG-103)
+//! - `EDGER_APPS_URL` — one origin, such as `https://apps.example.com`, where
+//!   the apps without `hosts` answer instead of the console address (default
+//!   empty); needs `EDGER_RESERVED_HOSTS`, and an invalid value aborts the
+//!   boot (EDG-118)
 //! - `EDGER_BUNDLE_TIMEOUT_MS` — time limit of one worker bundle, all of its
 //!   subprocesses included (default `120000`; zero is invalid) (EDG-108)
 //! - `EDGER_BUNDLE_MEMORY_MB` — memory limit of the bundler process group
@@ -915,16 +919,19 @@ fn auto_disable_old_versions_from_env() -> bool {
     }
 }
 
-/// Read `EDGER_RESERVED_HOSTS` (EDG-103). Unlike the tuning variables, an
-/// invalid value is an error: a dropped item would leave that host open.
+/// Read `EDGER_RESERVED_HOSTS` (EDG-103) and `EDGER_APPS_URL` (EDG-118).
+/// Unlike the tuning variables, an invalid value is an error: a dropped item
+/// would leave that host open, and a dropped address the apps with the console.
 fn reserved_hosts_from_env() -> anyhow::Result<ReservedHosts> {
-    match std::env::var(ReservedHosts::VAR) {
-        Ok(raw) => Ok(ReservedHosts::parse(&raw)?),
-        Err(std::env::VarError::NotPresent) => Ok(ReservedHosts::default()),
+    let read = |name: &str| match std::env::var(name) {
+        Ok(raw) => Ok(raw),
+        Err(std::env::VarError::NotPresent) => Ok(String::new()),
         Err(std::env::VarError::NotUnicode(raw)) => {
-            anyhow::bail!("{}: invalid value {raw:?}: not UTF-8", ReservedHosts::VAR)
+            anyhow::bail!("{name}: invalid value {raw:?}: not UTF-8")
         }
-    }
+    };
+    Ok(ReservedHosts::parse(&read(ReservedHosts::VAR)?)?
+        .with_apps_url(&read(ReservedHosts::APPS_URL_VAR)?)?)
 }
 
 /// (EDG-111) Without a memory limit in the container only the limit of each

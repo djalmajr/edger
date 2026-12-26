@@ -138,10 +138,10 @@ export function preview(browser: Browser) {
 }
 
 /** The iframe points at exactly this version, and what it shows is the answer of this version. */
-export async function expectPreview(browser: Browser, version: string): Promise<void> {
+export async function expectPreview(browser: Browser, version: string, origin = ""): Promise<void> {
   await expect(browser.locator(PREVIEW)).toHaveAttribute(
     "src",
-    `/${PROJECT}@${version}`,
+    `${origin}/${PROJECT}@${version}`,
   );
   await expect(preview(browser).getByRole("heading", `Page ${version}`)).toBeVisible();
 }

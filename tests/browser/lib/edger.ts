@@ -15,6 +15,11 @@ const READY_LIMIT_MS = 60_000;
 const STOP_LIMIT_MS = 40_000;
 
 export type EdgerOptions = {
+  /**
+   * Host of its own for the apps, on the same port (`EDGER_APPS_URL`). The
+   * browser takes every name below `localhost` to this machine.
+   */
+  appsHost?: string;
   /** Path of the `edger` binary. Default: `EDGER_BIN`, then `target/debug/edger`. */
   binary?: string;
   /** Directory of the core apps, each one with its `dist`. Default: `workers/core`. */
@@ -27,6 +32,8 @@ export type EdgerOptions = {
 };
 
 export type Edger = {
+  /** Origin where the apps answer: `url`, or the one of `appsHost`. */
+  readonly appsUrl: string;
   /** Directory that holds apps, overlays and state. `stop` removes it. */
   readonly dir: string;
   readonly pid: number;
@@ -174,6 +181,12 @@ export async function startEdger(options: EdgerOptions): Promise<Edger> {
       RUNTIME_WORKER_DIRS: paths.apps,
       TMPDIR: dir,
     };
+    const url = `http://127.0.0.1:${port}`;
+    const appsUrl = options.appsHost === undefined ? url : `http://${options.appsHost}:${port}`;
+    if (options.appsHost !== undefined) {
+      env.EDGER_APPS_URL = appsUrl;
+      env.EDGER_RESERVED_HOSTS = "127.0.0.1";
+    }
     if (process.env.EDGER_DENO_BIN) env.EDGER_DENO_BIN = process.env.EDGER_DENO_BIN;
     if (options.rootPassword !== undefined) {
       const file = join(paths.state, "root-password");
@@ -193,7 +206,6 @@ export async function startEdger(options: EdgerOptions): Promise<Edger> {
       await log.close();
     }
 
-    const url = `http://127.0.0.1:${port}`;
     const deadline = Date.now() + READY_LIMIT_MS;
     while (true) {
       const answered = await fetch(`${url}/ready`).then(
@@ -212,7 +224,7 @@ export async function startEdger(options: EdgerOptions): Promise<Edger> {
       await delay(50);
     }
     ready = true;
-    return { dir, pid: child.pid!, stop, url };
+    return { appsUrl, dir, pid: child.pid!, stop, url };
   } catch (error) {
     // The first error is the one to read; what the stop found goes with it.
     await stop().catch((problem: Error) => {

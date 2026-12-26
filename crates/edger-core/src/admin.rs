@@ -41,6 +41,10 @@ pub struct AdminMutationResponse {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct AdminSessionResponse {
+    /// (EDG-118) Origin of the apps without a host of their own, with no final
+    /// slash. `None` when they answer at the address of the console.
+    #[serde(default)]
+    pub apps_url: Option<String>,
     pub principal: ApiKeyPrincipal,
     pub must_change_password: bool,
     pub tenant_routing_enabled: bool,

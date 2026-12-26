@@ -84,6 +84,7 @@ import {
   updatePartialSettings,
   USER_SETTINGS_KEY,
 } from "../lib/settings";
+import { appsUrlQuery, previewAddress } from "../lib/apps-url";
 import {
   followProject,
   type LoadedProject,
@@ -327,6 +328,12 @@ function LoadedWorkbench({
     getPublication,
   );
   const publishing = publication?.outcome === null;
+  const appsUrl = useQuery(appsUrlQuery);
+  // Empty until the address of the apps is known: the path alone could open
+  // on the host of the console, where no app answers.
+  const previewUrl = appsUrl.isPending
+    ? ""
+    : previewAddress(project.previewUrl, appsUrl.data);
   const deploySteps =
     publication?.projectId === project.id ? publication.steps : [];
   const { setTheme } = useTheme();
@@ -689,10 +696,14 @@ function LoadedWorkbench({
       output(Object.keys(project.files).sort().join("\n"));
     else if (command === "status")
       output(
-        `project=${project.name}\nversion=${project.version}\npreview=${project.previewUrl || "not deployed"}`,
+        `project=${project.name}\nversion=${project.version}\npreview=${previewUrl || project.previewUrl || "not deployed"}`,
       );
     else if (command === "preview")
-      output(project.previewUrl || "No successful deployment available.");
+      output(
+        previewUrl ||
+          project.previewUrl ||
+          "No successful deployment available.",
+      );
     else if (command === "validate") {
       try {
         const value = validateProject(project);
@@ -1121,35 +1132,33 @@ function LoadedWorkbench({
                   <span className="ml-auto" />
                   <ActionButton
                     label="Refresh preview"
-                    disabled={!project.previewUrl}
+                    disabled={!previewUrl}
                     onClick={() => setRefreshKey((value) => value + 1)}
                   >
                     <RefreshCwIcon />
                   </ActionButton>
                   <ActionButton
                     label="Open preview"
-                    disabled={!project.previewUrl}
+                    disabled={!previewUrl}
                     onClick={() =>
-                      project.previewUrl &&
-                      window.open(
-                        project.previewUrl,
-                        "_blank",
-                        "noopener,noreferrer",
-                      )
+                      previewUrl &&
+                      window.open(previewUrl, "_blank", "noopener,noreferrer")
                     }
                   >
                     <ExternalLinkIcon />
                   </ActionButton>
                 </header>
-                {project.previewUrl ? (
+                {previewUrl ? (
                   <iframe
                     className="size-full border-0"
                     key={refreshKey}
                     // Isolated origin: never add allow-same-origin here.
                     sandbox="allow-forms allow-modals allow-popups allow-scripts"
-                    src={project.previewUrl}
+                    src={previewUrl}
                     title="Deployed project preview"
                   />
+                ) : project.previewUrl ? (
+                  <div />
                 ) : (
                   <div className="grid place-items-center bg-muted/30 p-8 text-center">
                     <div>

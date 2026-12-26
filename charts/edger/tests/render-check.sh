@@ -38,6 +38,12 @@ render --set 'reservedHosts={console.example,admin.example}' >"$tmp/reserved.yam
 require 'EDGER_RESERVED_HOSTS: "console.example,admin.example"' "$tmp/reserved.yaml"
 render --set-string 'reservedHosts=console.example\,admin.example' >"$tmp/reserved-text.yaml"
 require 'EDGER_RESERVED_HOSTS: "console.example,admin.example"' "$tmp/reserved-text.yaml"
+if grep -F 'EDGER_APPS_URL' "$tmp/default.yaml"; then
+  echo 'FAIL: EDGER_APPS_URL present without appsUrl' >&2
+  exit 1
+fi
+render --set 'reservedHosts={console.example}' --set-string appsUrl=https://apps.example.com >"$tmp/apps-url.yaml"
+require 'EDGER_APPS_URL: "https://apps.example.com"' "$tmp/apps-url.yaml"
 cat >"$tmp/managed.yaml" <<'YAML'
 appSecrets:
   enabled: true
