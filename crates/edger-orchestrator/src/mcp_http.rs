@@ -42,8 +42,13 @@ pub async fn handle(
     let principal = match admin_api::authenticate(&state, &headers).await {
         Ok(principal) => principal,
         Err(err) => {
+            // (EDG-157) A credential that could not be read is not a wrong one.
+            let status = match admin_api::map_error_status(&err) {
+                StatusCode::SERVICE_UNAVAILABLE => StatusCode::SERVICE_UNAVAILABLE,
+                _ => StatusCode::UNAUTHORIZED,
+            };
             return (
-                StatusCode::UNAUTHORIZED,
+                status,
                 Json(AdminErrorResponse {
                     code: err.code,
                     message: err.message,

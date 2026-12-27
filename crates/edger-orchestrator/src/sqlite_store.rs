@@ -19,6 +19,8 @@ use edger_core::CoreError;
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+use crate::boot_wait::{set_commit_wait, set_wait};
+
 /// How long an operation waits to begin, from the moment it asks for the
 /// connection. A change waits as much again, at most, for the readers of the
 /// file when it commits: far below the 30 s that the console waits for an answer.
@@ -46,20 +48,43 @@ pub(crate) struct StoreConnection {
 
 struct Side {
     conn: Mutex<Connection>,
-    turn: Arc<Semaphore>,
+    turn: Queue,
+}
+
+/// One turn at a time, in the order of arrival, without a thread for who waits.
+pub(crate) struct Queue(Arc<Semaphore>);
+
+impl Queue {
+    pub(crate) fn new() -> Self {
+        Self(Arc::new(Semaphore::new(1)))
+    }
+
+    pub(crate) async fn next(&self, wait: Duration) -> Result<Turn, CoreError> {
+        let spent = Spent::new();
+        let limits = Limits::after(spent.before(), wait);
+        let permit = Arc::clone(&self.0).acquire_owned();
+        // It looks for a free turn before it looks at the time.
+        let permit = tokio::time::timeout_at(limits.begin_by.into(), permit).await;
+        Ok(Turn {
+            permit: permit.map_err(|_| locked())?.map_err(store_error)?,
+            limits,
+            _spent: Some(spent),
+        })
+    }
 }
 
 impl Side {
     fn new(conn: Connection) -> Self {
         Self {
             conn: Mutex::new(conn),
-            turn: Arc::new(Semaphore::new(1)),
+            turn: Queue::new(),
         }
     }
 }
 
+/// Until when the operation of a turn begins, and until when it commits.
 #[derive(Clone, Copy)]
-struct Limits {
+pub(crate) struct Limits {
     begin_by: Instant,
     commit_by: Instant,
 }
@@ -70,6 +95,36 @@ impl Limits {
         Self {
             begin_by: now + wait.saturating_sub(waited),
             commit_by: now + (wait * 2).saturating_sub(waited),
+        }
+    }
+
+    /// The ones of the turn that runs in this thread, if one does.
+    pub(crate) fn of_this_turn() -> Option<Self> {
+        LIMITS.get()
+    }
+
+    pub(crate) fn to_begin(self, conn: &mut Connection) -> rusqlite::Result<()> {
+        set_wait(conn, left(self.begin_by))
+    }
+
+    pub(crate) fn to_commit(self, conn: &Connection) -> rusqlite::Result<()> {
+        set_commit_wait(conn, left(self.commit_by))
+    }
+
+    /// The time in the queue counts: when another instance keeps the file, the
+    /// operations that wait here end together, and not one after the other.
+    pub(crate) fn lock<T>(self, conn: &Mutex<T>) -> Result<MutexGuard<'_, T>, CoreError> {
+        loop {
+            match conn.try_lock() {
+                Ok(conn) => return Ok(conn),
+                Err(TryLockError::Poisoned(_)) => {
+                    return Err(store_error("sqlite connection lock poisoned"))
+                }
+                Err(TryLockError::WouldBlock) if Instant::now() >= self.begin_by => {
+                    return Err(locked())
+                }
+                Err(TryLockError::WouldBlock) => std::thread::sleep(TRY_AGAIN),
+            }
         }
     }
 }
@@ -146,25 +201,11 @@ impl StoreConnection {
         self.guard(self.reader())
     }
 
-    /// The time in the queue counts: when another instance keeps the file, the
-    /// operations that wait here end together, and not one after the other.
     fn guard<'a>(&self, side: &'a Side) -> Result<StoreGuard<'a>, CoreError> {
-        let limits = LIMITS
-            .get()
-            .unwrap_or_else(|| Limits::after(Duration::ZERO, self.wait));
-        let conn = loop {
-            match side.conn.try_lock() {
-                Ok(conn) => break conn,
-                Err(TryLockError::Poisoned(_)) => {
-                    return Err(store_error("sqlite connection lock poisoned"))
-                }
-                Err(TryLockError::WouldBlock) if Instant::now() >= limits.begin_by => {
-                    return Err(locked())
-                }
-                Err(TryLockError::WouldBlock) => std::thread::sleep(TRY_AGAIN),
-            }
-        };
-        wait_until(&conn, limits.begin_by).map_err(store_error)?;
+        let limits =
+            Limits::of_this_turn().unwrap_or_else(|| Limits::after(Duration::ZERO, self.wait));
+        let mut conn = limits.lock(&side.conn)?;
+        limits.to_begin(&mut conn).map_err(store_error)?;
         Ok(StoreGuard {
             conn,
             commit_by: limits.commit_by,
@@ -172,31 +213,18 @@ impl StoreConnection {
     }
 
     pub(crate) async fn write_turn(&self) -> Result<Turn, CoreError> {
-        self.turn(&self.writer).await
+        self.writer.turn.next(self.wait).await
     }
 
     pub(crate) async fn read_turn(&self) -> Result<Turn, CoreError> {
-        self.turn(self.reader()).await
-    }
-
-    async fn turn(&self, side: &Side) -> Result<Turn, CoreError> {
-        let spent = Spent::new();
-        let limits = Limits::after(spent.before(), self.wait);
-        let permit = Arc::clone(&side.turn).acquire_owned();
-        // It looks for a free turn before it looks at the time.
-        let permit = tokio::time::timeout_at(limits.begin_by.into(), permit).await;
-        Ok(Turn {
-            permit: permit.map_err(|_| locked())?.map_err(store_error)?,
-            limits,
-            _spent: Some(spent),
-        })
+        self.reader().turn.next(self.wait).await
     }
 
     /// The turn to write when nobody has it, for a write that may as well not
     /// happen.
     pub(crate) fn free_write_turn(&self) -> Option<Turn> {
         Some(Turn {
-            permit: Arc::clone(&self.writer.turn).try_acquire_owned().ok()?,
+            permit: Arc::clone(&self.writer.turn.0).try_acquire_owned().ok()?,
             limits: Limits::after(Duration::ZERO, self.wait),
             _spent: None,
         })
@@ -284,8 +312,8 @@ impl Turn {
 }
 
 /// With no time left there is still one attempt.
-fn wait_until(conn: &Connection, end: Instant) -> rusqlite::Result<()> {
-    conn.busy_timeout(end.saturating_duration_since(Instant::now()))
+fn left(end: Instant) -> Duration {
+    end.saturating_duration_since(Instant::now())
 }
 
 pub(crate) struct StoreGuard<'a> {
@@ -326,7 +354,7 @@ pub(crate) struct WriteTransaction<'a> {
 
 impl WriteTransaction<'_> {
     pub(crate) fn commit(self) -> rusqlite::Result<()> {
-        wait_until(&self.tx, self.commit_by)?;
+        set_commit_wait(&self.tx, left(self.commit_by))?;
         self.tx.commit()
     }
 

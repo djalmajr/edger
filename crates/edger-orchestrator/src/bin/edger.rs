@@ -83,6 +83,7 @@ use edger_isolation::{
     ConsoleLogContext, ConsoleLogSender, ConsoleStream, DenoFacade, DenoIsolate,
     DenoProcessIsolate, MemoryGuard, StreamDetachBudget,
 };
+use edger_orchestrator::boot_wait::BootWait;
 use edger_orchestrator::compression::{CompressionConfig, MIN_COMPRESSIBLE_BYTES};
 use edger_orchestrator::deploy::{
     boot_release_ended, finish_boot, prewarm_at_standby_boot, release_and_prewarm_at_boot,
@@ -457,6 +458,24 @@ fn workerd_binary_from_env() -> PathBuf {
     non_empty_env("EDGER_WORKERD_BIN").map_or_else(|| PathBuf::from("workerd"), PathBuf::from)
 }
 
+/// (EDG-160) How long the start waits, in all, for another instance that uses
+/// its databases. The apps have that much less of their time at the start.
+const BOOT_STORES_WAIT: Duration = Duration::from_secs(60);
+const VAULT: &str = "app secrets vault";
+const CONSOLE: &str = "console database";
+
+/// Without a store that is only busy this instance would run with less than it
+/// has: it ends instead, for the next start to try again.
+fn still_in_time(wait: &BootWait, store: &str) -> anyhow::Result<()> {
+    if wait.is_over() {
+        anyhow::bail!(
+            "the {store} is still in use by another instance after {} s",
+            BOOT_STORES_WAIT.as_secs()
+        );
+    }
+    Ok(())
+}
+
 /// How long the exit waits for a killed bundler to disappear (EDG-108).
 const BUNDLE_STOP_WAIT: Duration = Duration::from_secs(3);
 
@@ -572,6 +591,7 @@ async fn run() -> anyhow::Result<()> {
     // (EDG-115) Before anything is written to the volume. An error from here on
     // ends the process, and the kernel releases the lock.
     let role = BootRole::take(&worker_dirs, &server.leadership());
+    let boot_wait = BootWait::new(BOOT_STORES_WAIT);
     let mut master_evidence = None;
     let app_secrets: Option<std::sync::Arc<edger_orchestrator::app_secrets::AppSecretVault>> = {
         let db_path = std::env::var("EDGER_APP_SECRETS_DB")
@@ -630,7 +650,11 @@ async fn run() -> anyhow::Result<()> {
                                 ),
                             );
                         }
-                        match edger_orchestrator::app_secrets::AppSecretVault::open(&db_path, key) {
+                        let opened = boot_wait.on(VAULT, || {
+                            edger_orchestrator::app_secrets::AppSecretVault::open(&db_path, key)
+                        });
+                        still_in_time(&boot_wait, VAULT)?;
+                        match opened {
                             Ok(vault) => {
                                 tracing::info!(path = %db_path.display(), "app secrets vault ready");
                                 Some(std::sync::Arc::new(vault))
@@ -667,11 +691,12 @@ async fn run() -> anyhow::Result<()> {
             &core_overlay_dir,
             &index,
         )?;
-        match edger_orchestrator::sqld_managed_config::load_sqld_managed(
+        match edger_orchestrator::sqld_managed_config::load_sqld_managed_at_boot(
             managed_settings,
             Arc::clone(vault),
             evidence,
             roots,
+            Some(boot_wait.clone()),
         )
         .await?
         {
@@ -763,32 +788,7 @@ async fn run() -> anyhow::Result<()> {
         Some(lifecycle_sender),
         abandon_drain,
     );
-    let pool_index = index.clone();
-    pool.set_enabled_predicate(move |worker| {
-        pool_index.is_worker_enabled(&worker.name, &worker.version)
-    });
-    server.mark_ready(pool.clone());
-    // Run each worker's release command (migrations) once per version before
-    // serving, then prewarm. The failure of one app stays in that app (EDG-105).
-    // On standby the releases are left to the leader (EDG-115).
-    if role.is_standby() {
-        prewarm_at_standby_boot(&index, &pool, &server.operational_events()).await;
-    } else {
-        release_and_prewarm_at_boot(&index, &pool, &server.operational_events()).await;
-    }
-    let workerd = isolate_factory.workerd.clone();
-    if let Some(workerd) = &workerd {
-        let factory = Arc::clone(&isolate_factory) as Arc<dyn IsolateFactory>;
-        let keeper = Keeper::new(
-            index.clone(),
-            server.leadership(),
-            Arc::clone(workerd),
-            factory,
-            crons,
-        );
-        tokio::spawn(keeper.run());
-    }
-
+    // (EDG-160) Before the apps: their time at the start is less what these waited.
     // Console por senha (root user + sessões `ses-` persistentes): mesmo
     // arquivo de banco das api-keys. A semente vem de EDGER_ROOT_PASSWORD_FILE
     // (somente quando o usuário `root` não existe — operadores pré-existentes
@@ -823,9 +823,15 @@ async fn run() -> anyhow::Result<()> {
     let auth = if auth.is_open_without_console() {
         // Open mode (sem root key/OIDC): a senha é credencial — o wiring do
         // console decide seed/adoção/falha (nunca degrada para open).
-        wire_console_open_mode(auth, &db_path, console_seed.as_deref())?
+        boot_wait.on(CONSOLE, || {
+            wire_console_open_mode(auth, &db_path, console_seed.as_deref())
+        })?
     } else {
-        let auth = match edger_orchestrator::api_keys::ApiKeyService::open(&db_path) {
+        let opened = boot_wait.on(CONSOLE, || {
+            edger_orchestrator::api_keys::ApiKeyService::open(&db_path)
+        });
+        still_in_time(&boot_wait, CONSOLE)?;
+        let auth = match opened {
             Ok(service) => {
                 tracing::info!(path = %db_path.display(), "api key store ready");
                 auth.with_key_service(std::sync::Arc::new(service))
@@ -835,9 +841,16 @@ async fn run() -> anyhow::Result<()> {
                 auth
             }
         };
-        match edger_orchestrator::ConsoleAuthService::open(&db_path) {
+        let opened = boot_wait.on(CONSOLE, || {
+            edger_orchestrator::ConsoleAuthService::open(&db_path)
+        });
+        still_in_time(&boot_wait, CONSOLE)?;
+        match opened {
             Ok(service) => {
-                match service.seed_root_if_empty(console_seed.as_deref()) {
+                let seeded = boot_wait.on(CONSOLE, || {
+                    service.seed_root_if_empty(console_seed.as_deref())
+                });
+                match seeded {
                     Ok(true) => {
                         tracing::info!(path = %db_path.display(), "console root user seeded from EDGER_ROOT_PASSWORD_FILE");
                     }
@@ -850,7 +863,9 @@ async fn run() -> anyhow::Result<()> {
                     }
                     Err(err) => anyhow::bail!("cannot seed console root user: {err}"),
                 }
-                auth.with_console_service(std::sync::Arc::new(service))
+                boot_wait.on(CONSOLE, || {
+                    auth.with_console_service(std::sync::Arc::new(service))
+                })
             }
             Err(err) => {
                 if console_seed.is_some() {
@@ -863,6 +878,44 @@ async fn run() -> anyhow::Result<()> {
             }
         }
     };
+
+    let pool_index = index.clone();
+    pool.set_enabled_predicate(move |worker| {
+        pool_index.is_worker_enabled(&worker.name, &worker.version)
+    });
+    server.mark_ready(pool.clone());
+    // Run each worker's release command (migrations) once per version before
+    // serving, then prewarm. The failure of one app stays in that app (EDG-105).
+    // On standby the releases are left to the leader (EDG-115).
+    if role.is_standby() {
+        prewarm_at_standby_boot(
+            &index,
+            &pool,
+            &server.operational_events(),
+            boot_wait.waited(),
+        )
+        .await;
+    } else {
+        release_and_prewarm_at_boot(
+            &index,
+            &pool,
+            &server.operational_events(),
+            boot_wait.waited(),
+        )
+        .await;
+    }
+    let workerd = isolate_factory.workerd.clone();
+    if let Some(workerd) = &workerd {
+        let factory = Arc::clone(&isolate_factory) as Arc<dyn IsolateFactory>;
+        let keeper = Keeper::new(
+            index.clone(),
+            server.leadership(),
+            Arc::clone(workerd),
+            factory,
+            crons,
+        );
+        tokio::spawn(keeper.run());
+    }
 
     if auth.is_open() {
         tracing::warn!(
@@ -1635,6 +1688,7 @@ mod tests {
         assert!(auth
             .authenticate_headers(&axum::http::HeaderMap::new())
             .await
+            .unwrap()
             .is_none());
     }
 

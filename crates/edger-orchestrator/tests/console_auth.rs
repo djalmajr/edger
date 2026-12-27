@@ -1211,8 +1211,8 @@ async fn db_failure_fails_closed() {
     )
     .await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    // Sessão: lookup com erro → None → 401.
-    let (status, _h, _j, _t) = send_with_ip(
+    // Sessão: a leitura falhou, e nada diz que ela não vale (EDG-157) → 503.
+    let (status, _h, json, _t) = send_with_ip(
         app.clone(),
         IP_A,
         "GET",
@@ -1224,7 +1224,8 @@ async fn db_failure_fails_closed() {
         vec![],
     )
     .await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(json["code"], "CONSOLE_STORE_UNAVAILABLE");
     // login-options: erro de store → 503.
     let (status, _h, _j, _t) = send_with_ip(
         app,

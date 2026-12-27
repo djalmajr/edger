@@ -124,6 +124,7 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBe
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
+use crate::boot_wait::set_wait;
 use crate::sqld_signer::{
     SealedSqldSigningKey, SqldScopedToken, SqldSignerError, SqldSignerOwner, SqldSigningKey,
     MASTER_KEY_LEN, MAX_NAME_LEN, PUBLIC_KEY_LEN,
@@ -950,7 +951,7 @@ fn check_open(
     master: &[u8; MASTER_KEY_LEN],
     budget: u64,
 ) -> Result<Connection, SqldRegistryError> {
-    conn.busy_timeout(BUSY_TIMEOUT).map_err(storage)?;
+    set_wait(&mut conn, BUSY_TIMEOUT).map_err(storage)?;
     conn.pragma_update(None, "synchronous", "FULL")
         .map_err(storage)?;
     let mode: String = conn
@@ -970,6 +971,7 @@ fn check_open(
         init_or_verify(&tx, may_init, budget, master)?;
         tx.commit().map_err(storage)?;
     }
+    conn.busy_timeout(BUSY_TIMEOUT).map_err(storage)?;
     Ok(conn)
 }
 

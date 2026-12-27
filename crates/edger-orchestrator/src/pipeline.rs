@@ -408,7 +408,7 @@ async fn route_request(
         state
             .auth
             .authenticate_headers(req.headers())
-            .await
+            .await?
             .is_some_and(|principal| principal.is_root)
     } else {
         false
@@ -1186,7 +1186,7 @@ async fn dispatch_to_worker(
         // Any other visit does not depend on the store of the console, whatever
         // credential it carries for the app.
         None if !header_is_true(req.headers(), INTERNAL_REQUEST_HEADER) => None,
-        None => state.auth.authenticate_headers(req.headers()).await,
+        None => state.auth.authenticate_headers(req.headers()).await?,
     };
     sanitize_internal_headers(&mut req, internal_principal.as_ref());
     // Behind a stripping proxy (Kong route with strip_path) the public URL
@@ -1997,7 +1997,8 @@ fn map_error_status(err: &CoreError) -> StatusCode {
         "WORKER_QUEUE_TIMEOUT"
         | "TENANT_IDENTITY_UNAVAILABLE"
         | "LOCK_ERROR"
-        | "ROUTING_UNAVAILABLE" => StatusCode::SERVICE_UNAVAILABLE,
+        | "ROUTING_UNAVAILABLE"
+        | "CONSOLE_STORE_UNAVAILABLE" => StatusCode::SERVICE_UNAVAILABLE,
         "WORKER_CIRCUIT_OPEN" | WORKERD_DATA_BUSY => StatusCode::SERVICE_UNAVAILABLE,
         "VALIDATION_ERROR" | "PARSE_ERROR" | "BODY_ERROR" => StatusCode::BAD_REQUEST,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
@@ -2134,16 +2135,16 @@ fn set_header(headers: &mut Vec<(String, String)>, name: &str, value: &str) {
     }
 }
 
+/// (EDG-161) An app gets the mark only from root, and then a single `true`.
 fn sanitize_internal_headers(req: &mut Request<Body>, principal: Option<&ApiKeyPrincipal>) {
-    if !header_is_true(req.headers(), INTERNAL_REQUEST_HEADER) {
-        return;
-    }
-
-    if principal.is_some_and(|principal| principal.is_root) {
+    let marked = header_is_true(req.headers(), INTERNAL_REQUEST_HEADER);
+    // Every value of it, whatever it says.
+    req.headers_mut().remove(INTERNAL_REQUEST_HEADER);
+    if marked && principal.is_some_and(|principal| principal.is_root) {
         req.headers_mut().remove(header::AUTHORIZATION);
         req.headers_mut().remove("x-api-key");
-    } else {
-        req.headers_mut().remove(INTERNAL_REQUEST_HEADER);
+        req.headers_mut()
+            .insert(INTERNAL_REQUEST_HEADER, HeaderValue::from_static("true"));
     }
 }
 

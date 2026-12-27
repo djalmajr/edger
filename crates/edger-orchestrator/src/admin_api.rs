@@ -787,11 +787,12 @@ async fn me_password(
         return admin_error(map_error_status(&error), &error, &headers);
     }
     let principal = match console.authenticate_session_async(&credential).await {
-        Some(principal) => principal,
-        None => {
+        Ok(Some(principal)) => principal,
+        Ok(None) => {
             let error = CoreError::new("UNAUTHORIZED", "missing or invalid API key");
             return admin_error(map_error_status(&error), &error, &headers);
         }
+        Err(err) => return admin_error(map_error_status(&err), &err, &headers),
     };
     let request: ChangePasswordRequest = match serde_json::from_slice(&body) {
         Ok(request) => request,
@@ -1904,7 +1905,10 @@ async fn write_app_secret(
                 ),
             ));
         }
-        vault.set(&name, &secret, &payload.value)?;
+        let (worker, key) = (name.clone(), secret.clone());
+        vault
+            .in_turn(move |vault| vault.set(&worker, &key, &payload.value))
+            .await?;
         let request_id = request_id_from_headers(&headers);
         state
             .server
@@ -1940,7 +1944,8 @@ async fn list_app_secrets(
         validate_secret_route_worker_name(&name)?;
         require_secret_worker_scope(&principal, &name)?;
         let vault = app_secrets_vault(&state)?;
-        Ok::<_, CoreError>(json!(vault.list(&name)?))
+        let secrets = vault.in_turn(move |vault| vault.list(&name)).await?;
+        Ok::<_, CoreError>(json!(secrets))
     }
     .await;
     match result {
@@ -1962,7 +1967,11 @@ async fn delete_app_secret(
         require_secret_worker_scope(&principal, &name)?;
         let vault = app_secrets_vault(&state)?;
         validate_app_secret_name(&secret)?;
-        if !vault.delete(&name, &secret)? {
+        let (worker, key) = (name.clone(), secret.clone());
+        let removed = vault
+            .in_turn(move |vault| vault.delete(&worker, &key))
+            .await?;
+        if !removed {
             return Err(CoreError::new(
                 "NOT_FOUND",
                 format!("secret not found: {secret}"),
@@ -2173,7 +2182,7 @@ async fn sqld_require_real_root(
     let principal = state
         .auth
         .authenticate_headers(headers)
-        .await
+        .await?
         .ok_or_else(|| CoreError::new("UNAUTHORIZED", "missing or invalid API key"))?;
     state.auth.require_password_changed(headers).await?;
     if !principal.is_root {
@@ -4765,11 +4774,9 @@ async fn authenticate_invoke(
     // Authorization também pode ser a credencial opaca do próprio worker.
     // Só uma sessão real pendente aciona o gate por esse header; a
     // credencial de controle abaixo mantém sua autenticação estrita.
-    if matches!(state.auth.must_change_password(headers).await, Ok(true)) {
-        return Err(CoreError::new(
-            "PASSWORD_CHANGE_REQUIRED",
-            "password change required",
-        ));
+    match state.auth.require_password_changed(headers).await {
+        Err(err) if err.code != "UNAUTHORIZED" => return Err(err),
+        _ => {}
     }
     if state.auth.is_open() {
         return Ok(root_principal());
@@ -4815,29 +4822,10 @@ async fn authenticate_unrestricted(
         return Ok(root_principal());
     }
 
-    if let Some(credential) = extract_api_key(headers)
-        .filter(|credential| credential.starts_with(crate::api_keys::API_KEY_PREFIX))
-    {
-        if state
-            .auth
-            .root_key_for_internal_clients()
-            .is_some_and(|root_key| root_key == credential)
-        {
-            return Ok(root_principal());
-        }
-        let Some(keys) = state.auth.key_service() else {
-            return Err(CoreError::new("UNAUTHORIZED", "missing or invalid API key"));
-        };
-        return keys
-            .try_authenticate_async(&credential)
-            .await?
-            .ok_or_else(|| CoreError::new("UNAUTHORIZED", "missing or invalid API key"));
-    }
-
     state
         .auth
         .authenticate_headers(headers)
-        .await
+        .await?
         .ok_or_else(|| CoreError::new("UNAUTHORIZED", "missing or invalid API key"))
 }
 
@@ -4976,7 +4964,8 @@ async fn require_user_manager(
         .reading(move |console| {
             console.verified_actor(&by, credential.as_deref().filter(|_| !is_root_key))
         })
-        .await?;
+        .await
+        .map_err(crate::console_auth::unreadable)?;
     Ok((principal, actor))
 }
 
@@ -5238,7 +5227,7 @@ mod api_key_auth_tests {
 
         let started = Instant::now();
         let error = authenticate(&state, &headers).await.unwrap_err();
-        assert_eq!(error.code, "STORE_ERROR");
+        assert_eq!(error.code, "CONSOLE_STORE_UNAVAILABLE");
         assert_eq!(
             map_error_status(&error),
             axum::http::StatusCode::SERVICE_UNAVAILABLE

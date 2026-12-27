@@ -5,6 +5,7 @@ use crate::state_file::companion;
 use std::fs;
 use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 const KEY: u8 = 1;
 

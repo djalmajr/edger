@@ -248,12 +248,13 @@ async fn a_closed_session_is_refused_by_the_next_request() {
     for round in 0..30 {
         let token = format!("ses-{round}");
         fixture.session(&token, id, 600).unwrap();
-        assert!(service.authenticate_session_async(&token).await.is_some());
+        let found = service.authenticate_session_async(&token).await;
+        assert!(found.unwrap().is_some());
         let readers: Vec<_> = (0..4)
             .map(|_| {
                 let (service, token) = (Arc::clone(&service), token.clone());
                 tokio::spawn(async move {
-                    while service.authenticate_session_async(&token).await.is_some() {}
+                    while let Ok(Some(_)) = service.authenticate_session_async(&token).await {}
                 })
             })
             .collect();
@@ -262,7 +263,8 @@ async fn a_closed_session_is_refused_by_the_next_request() {
             .writing(move |console| console.logout(&closed))
             .await
             .unwrap();
-        assert!(service.authenticate_session_async(&token).await.is_none());
+        let found = service.authenticate_session_async(&token).await;
+        assert!(found.unwrap().is_none());
         for reader in readers {
             reader.await.unwrap();
         }
@@ -282,6 +284,7 @@ async fn an_expired_session_is_refused_without_a_wait() {
     assert!(service
         .authenticate_session_async("ses-old")
         .await
+        .unwrap()
         .is_none());
     assert!(asked.elapsed() < Duration::from_secs(1));
     other.execute_batch("COMMIT").unwrap();
@@ -313,4 +316,101 @@ async fn a_wrong_password_is_refused_and_counted_without_a_wait() {
     let limited = service.login_async(ip, "op", "wrong").await.unwrap_err();
     let expected = matches!(limited, ConsoleAuthError::RateLimited(_));
     assert!(expected, "{limited:?}");
+}
+
+/// One damage for each read that decides an access: with it, only that read
+/// fails, and the ones before it work. A lock would stop the first one.
+#[test]
+fn a_read_that_fails_is_never_a_refusal() {
+    const UNREADABLE: &str = "CONSOLE_STORE_UNAVAILABLE";
+    const STORE: &str = "STORE_ERROR";
+    type Work = fn(&Fixture, i64) -> Result<(), CoreError>;
+    fn admin(fixture: &Fixture) -> ConsoleActor {
+        let id = fixture.store.user_by_username("admin").unwrap().unwrap().0;
+        ConsoleActor {
+            principal: ApiKeyPrincipal {
+                role: "admin".into(),
+                id: id as u64,
+                ..edger_core::root_principal()
+            },
+            session_hash: Some(hash_token("ses-admin")),
+        }
+    }
+    let change: Work = |fixture, _| {
+        let (store, now) = (&fixture.store, fixture.now);
+        store.change_password_and_reissue("ses-op", HASH, "another", "ses-new", now)
+    };
+    let users = "ALTER TABLE console_users RENAME TO away";
+    let sessions = "ALTER TABLE console_sessions RENAME TO away";
+    let cases: [(&str, &str, &str, Work); 9] = [
+        ("the user of a login", users, STORE, |fixture, id| {
+            fixture.session("ses-new", id, 600)
+        }),
+        ("the session of a password change", sessions, STORE, change),
+        ("the user of a password change", users, STORE, change),
+        ("the current password", users, STORE, |fixture, _| {
+            fixture.store.session_password("ses-op").map(drop)
+        }),
+        ("a user", users, STORE, |fixture, id| {
+            fixture.store.user_by_id(id).map(drop)
+        }),
+        (
+            "the session of who manages",
+            sessions,
+            UNREADABLE,
+            |fixture, _| {
+                let admin = admin(fixture);
+                let conn = fixture.store.conn.read()?;
+                SqliteConsoleStore::revalidate_actor(&conn, &admin).map(drop)
+            },
+        ),
+        (
+            "the user who manages",
+            "UPDATE console_users SET permissions = '?' WHERE username = 'admin'",
+            UNREADABLE,
+            |fixture, _| {
+                let admin = admin(fixture);
+                let conn = fixture.store.conn.read()?;
+                SqliteConsoleStore::revalidate_actor(&conn, &admin).map(drop)
+            },
+        ),
+        ("the user to manage", users, UNREADABLE, |fixture, id| {
+            fixture.store.delete_user_tx(&root(), id).map(drop)
+        }),
+        (
+            "the user of a session to close",
+            users,
+            UNREADABLE,
+            |fixture, _| {
+                let conn = fixture.store.conn.read()?;
+                let sql = "SELECT id FROM console_sessions WHERE token_hash = ?1";
+                let id: String = conn
+                    .query_row(sql, [hash_token("ses-op")], |row| row.get(0))
+                    .unwrap();
+                drop(conn);
+                fixture.store.revoke_session_by_id(&root(), &id).map(drop)
+            },
+        ),
+    ];
+    for (what, damage, code, work) in cases {
+        let (fixture, id) = Fixture::new();
+        let admin = fixture.create_as(&root(), "admin", "admin").unwrap();
+        fixture.session("ses-admin", admin, 600).unwrap();
+        let other = Connection::open(&fixture.path).unwrap();
+        // The references of the other tables stay as they are.
+        other
+            .execute_batch("PRAGMA legacy_alter_table = ON")
+            .unwrap();
+        other.execute_batch(damage).unwrap();
+        let failed = work(&fixture, id).unwrap_err();
+        assert_eq!(failed.code, code, "{what}: {}", failed.message);
+        // Nothing changed: put back, the same credentials work.
+        if let Some(table) = damage.strip_prefix("ALTER TABLE ") {
+            let table = table.split(' ').next().unwrap();
+            let back = format!("ALTER TABLE away RENAME TO {table}");
+            other.execute_batch(&back).unwrap();
+            let password = fixture.store.session_password("ses-op").unwrap();
+            assert_eq!(password.as_deref(), Some(HASH), "{what}");
+        }
+    }
 }

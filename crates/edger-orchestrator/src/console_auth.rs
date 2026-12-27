@@ -60,6 +60,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
+use crate::boot_wait::set_wait;
 use crate::sqlite_store::{StoreConnection, WAIT};
 
 /// Prefixo discriminante da sessão: disjunto de `egk_` (api-keys) e de JWT
@@ -555,7 +556,7 @@ impl SqliteConsoleStore {
         // Dois stores escrevem no mesmo arquivo (api-keys + console): sem
         // busy timeout, uma escrita concorrente vira "database is locked".
         // Depois de aberto, quem cuida da espera é `StoreConnection`.
-        conn.busy_timeout(WAIT).map_err(store_err)?;
+        set_wait(&mut conn, WAIT).map_err(store_err)?;
         Self::init_schema(&mut conn)?;
         Self::purge_expired(&mut conn)?;
         Ok(Self {
@@ -786,7 +787,8 @@ impl SqliteConsoleStore {
                     ))
                 },
             )
-            .ok();
+            .optional()
+            .map_err(store_err)?;
         let Some((
             id,
             username,
@@ -821,6 +823,13 @@ impl SqliteConsoleStore {
         conn: &Connection,
         actor: &ConsoleActor,
     ) -> Result<ApiKeyPrincipal, CoreError> {
+        Self::current_actor(conn, actor).map_err(unreadable)
+    }
+
+    fn current_actor(
+        conn: &Connection,
+        actor: &ConsoleActor,
+    ) -> Result<ApiKeyPrincipal, CoreError> {
         let Some(hash) = &actor.session_hash else {
             return if actor.principal.is_root {
                 Ok(actor.principal.clone())
@@ -834,7 +843,9 @@ impl SqliteConsoleStore {
                 params![hash, now_epoch()? as i64],
                 |row| row.get(0),
             )
-            .map_err(|_| forbidden_err())?;
+            .optional()
+            .map_err(store_err)?
+            .ok_or_else(forbidden_err)?;
         let user = Self::user_by_id_locked(conn, id)?.ok_or_else(forbidden_err)?;
         let current = user_principal(&user);
         if !user.active
@@ -858,7 +869,9 @@ impl SqliteConsoleStore {
         actor: &ApiKeyPrincipal,
         id: i64,
     ) -> Result<UserRecord, CoreError> {
-        let target = Self::user_by_id_locked(conn, id)?.ok_or_else(|| user_not_found_err(id))?;
+        let target = Self::user_by_id_locked(conn, id)
+            .map_err(unreadable)?
+            .ok_or_else(|| user_not_found_err(id))?;
         if !console_actor_can_manage(actor, &user_principal(&target)) {
             return Err(
                 if actor.is_root && target.username.eq_ignore_ascii_case(ROOT_USERNAME) {
@@ -1194,7 +1207,9 @@ impl SqliteConsoleStore {
                 params![user_id],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
-            .map_err(|_| proof_stale_err())?;
+            .optional()
+            .map_err(store_err)?
+            .ok_or_else(proof_stale_err)?;
         if !active || hash != expected_hash {
             tx.rollback().map_err(store_err)?;
             return Err(proof_stale_err());
@@ -1401,7 +1416,9 @@ impl SqliteConsoleStore {
         if caller_token_hash.is_some_and(|caller| caller == current_hash) {
             return Ok(RevokeSessionOutcome::OwnSession);
         }
-        let target = Self::user_by_id_locked(&tx, user_id)?.ok_or_else(forbidden_err)?;
+        let target = Self::user_by_id_locked(&tx, user_id)
+            .map_err(unreadable)?
+            .ok_or_else(forbidden_err)?;
         if !current.is_root && current.id != user_id as u64 {
             Self::require_target(&tx, &current, target.id)?;
         }
@@ -1444,7 +1461,9 @@ impl SqliteConsoleStore {
                 params![hash_token(requesting_session)],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
-            .map_err(|_| proof_stale_err())?;
+            .optional()
+            .map_err(store_err)?
+            .ok_or_else(proof_stale_err)?;
         if expires_at <= now {
             // Expirada no meio do caminho: limpa e falha fechado.
             let _ = tx.execute(
@@ -1461,7 +1480,9 @@ impl SqliteConsoleStore {
                 params![user_id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
-            .map_err(|_| proof_stale_err())?;
+            .optional()
+            .map_err(store_err)?
+            .ok_or_else(proof_stale_err)?;
         if !active || hash != expected_hash {
             tx.rollback().map_err(store_err)?;
             return Err(proof_stale_err());
@@ -1797,24 +1818,26 @@ impl ConsoleAuthService {
         Some(user_principal(&user))
     }
 
-    /// [`Self::authenticate_session`] for asynchronous code. An expired session is
+    /// [`Self::authenticate_session`] for asynchronous code. Only a session that
+    /// is not there is `None`: a store that cannot be read is an error. An expired session is
     /// removed when nothing else is being written, and otherwise at the next
     /// start: it is refused either way.
     pub(crate) async fn authenticate_session_async(
         self: &Arc<Self>,
         raw_token: &str,
-    ) -> Option<ApiKeyPrincipal> {
+    ) -> Result<Option<ApiKeyPrincipal>, CoreError> {
         if !raw_token.starts_with(SESSION_PREFIX) {
-            return None;
+            return Ok(None);
         }
         let token = raw_token.to_owned();
-        match self
+        let found = self
             .reading(move |console| console.store.session_user(&token))
             .await
-        {
-            Ok(SessionUser::Live(user)) => user.active.then(|| user_principal(&user)),
-            Ok(SessionUser::None) => None,
-            Ok(SessionUser::Expired) => {
+            .map_err(unreadable)?;
+        Ok(match found {
+            SessionUser::Live(user) => user.active.then(|| user_principal(&user)),
+            SessionUser::None => None,
+            SessionUser::Expired => {
                 if let Some(turn) = self.store.conn.free_write_turn() {
                     let (console, token) = (Arc::clone(self), raw_token.to_owned());
                     turn.run_aside(move || console.store.delete_session(&token).map(drop))
@@ -1822,14 +1845,7 @@ impl ConsoleAuthService {
                 }
                 None
             }
-            Err(err) => {
-                tracing::warn!(
-                    code = %err.code,
-                    "console session lookup failed: {}", err.message
-                );
-                None
-            }
-        }
+        })
     }
 
     pub fn session_must_change_password(&self, raw_token: &str) -> Result<bool, CoreError> {
@@ -2278,6 +2294,16 @@ fn proof_stale_err() -> CoreError {
         "PROOF_STALE",
         "password proof or session is no longer valid",
     )
+}
+
+/// (EDG-157) The answer when what decides the access could not be read: neither
+/// yes nor no. Any other refusal stays as it is.
+pub(crate) fn unreadable(err: CoreError) -> CoreError {
+    if err.code == "STORE_ERROR" {
+        CoreError::new("CONSOLE_STORE_UNAVAILABLE", err.message)
+    } else {
+        err
+    }
 }
 
 fn store_err<E: std::fmt::Display>(err: E) -> CoreError {

@@ -1264,15 +1264,17 @@ async fn rescan_and_prewarm(
 /// - a version whose prewarm failed stays enabled, and the next request
 ///   spawns it through the ordinary path.
 ///
-/// The apps share [`BOOT_APPS_BUDGET`]. A release that finds no time left does
+/// The apps share [`BOOT_APPS_BUDGET`], less what the start already `waited` for
+/// its databases (EDG-160). A release that finds no time left does
 /// not start, and counts as failed. The prewarms that find no time left go on
 /// in the background, still one at a time, and the boot does not wait.
 pub async fn release_and_prewarm_at_boot(
     index: &ManifestIndex,
     pool: &WorkerPool,
     events: &OperationalStore,
+    waited: Duration,
 ) {
-    let deadline = tokio::time::Instant::now() + BOOT_APPS_BUDGET;
+    let deadline = apps_deadline(waited);
     let unreleased = run_releases_or_hold(index, events, deadline).await;
     prewarm_at_boot(index, pool, events, &unreleased, deadline).await;
 }
@@ -1284,8 +1286,9 @@ pub async fn prewarm_at_standby_boot(
     index: &ManifestIndex,
     pool: &WorkerPool,
     events: &OperationalStore,
+    waited: Duration,
 ) {
-    let deadline = tokio::time::Instant::now() + BOOT_APPS_BUDGET;
+    let deadline = apps_deadline(waited);
     let unreleased = hold_pending_releases(index);
     prewarm_at_boot(index, pool, events, &unreleased, deadline).await;
 }
@@ -1311,6 +1314,12 @@ async fn run_releases_or_hold(
         hold_unreleased_version(index, &failure.worker, &unreleased);
     }
     unreleased
+}
+
+/// Both the wait for the databases and the apps are within the time that the
+/// probe of the chart gives the start.
+fn apps_deadline(waited: Duration) -> tokio::time::Instant {
+    tokio::time::Instant::now() + BOOT_APPS_BUDGET.saturating_sub(waited)
 }
 
 const RELEASE_PENDING: &str = "RELEASE_PENDING";
@@ -2873,6 +2882,16 @@ mod release_tests {
                 .unwrap_err();
             assert_eq!(error.code, code);
         }
+    }
+
+    /// (EDG-160) The databases and the apps share the time of the start.
+    #[tokio::test(start_paused = true)]
+    async fn the_apps_have_less_time_after_a_wait_for_the_databases() {
+        let now = tokio::time::Instant::now();
+        assert_eq!(apps_deadline(Duration::ZERO), now + BOOT_APPS_BUDGET);
+        let waited = Duration::from_secs(60);
+        assert_eq!(apps_deadline(waited) + waited, now + BOOT_APPS_BUDGET);
+        assert_eq!(apps_deadline(BOOT_APPS_BUDGET * 2), now);
     }
 
     /// Dropping the future is what the time limit does to the command.

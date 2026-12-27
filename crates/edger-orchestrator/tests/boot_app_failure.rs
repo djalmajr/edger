@@ -185,7 +185,7 @@ async fn boot_index(index: ManifestIndex) -> Boot {
     pool.set_enabled_predicate(move |worker| live.is_worker_enabled(&worker.name, &worker.version));
     let server = ServerState::new_unready();
     server.mark_ready(pool.clone());
-    release_and_prewarm_at_boot(&index, &pool, &server.operational_events()).await;
+    release_and_prewarm_at_boot(&index, &pool, &server.operational_events(), Duration::ZERO).await;
     let state = OrchestratorState {
         server,
         pool,

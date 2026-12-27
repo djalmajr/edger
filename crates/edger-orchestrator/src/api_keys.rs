@@ -25,6 +25,7 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::boot_wait::set_wait;
 use crate::sqlite_store::{StoreConnection, WAIT};
 
 /// Prefixo discriminante (padrão `lwc_` do Studio): é ele que decide se um
@@ -46,7 +47,7 @@ impl SqliteApiKeyStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, CoreError> {
         let path = path.as_ref();
         let mut conn = Connection::open(path).map_err(db_err)?;
-        conn.busy_timeout(WAIT).map_err(db_err)?;
+        set_wait(&mut conn, WAIT).map_err(db_err)?;
         Self::init_schema(&mut conn)?;
         Ok(Self {
             conn: StoreConnection::with_reader(conn, path).map_err(db_err)?,
@@ -515,18 +516,7 @@ impl ApiKeyService {
     /// Principal vivo para a credencial, ou None (inexistente/revogada/
     /// expirada — indistinguíveis de propósito: 401 é 401).
     pub fn authenticate(&self, raw_key: &str) -> Option<ApiKeyPrincipal> {
-        Self::live(self.try_authenticate(raw_key))
-    }
-
-    pub(crate) async fn authenticate_async(
-        self: &Arc<Self>,
-        raw_key: &str,
-    ) -> Option<ApiKeyPrincipal> {
-        Self::live(self.try_authenticate_async(raw_key).await)
-    }
-
-    fn live(found: Result<Option<ApiKeyPrincipal>, CoreError>) -> Option<ApiKeyPrincipal> {
-        match found {
+        match self.try_authenticate(raw_key) {
             Ok(principal) => principal,
             Err(err) => {
                 tracing::warn!(code = %err.code, "api key lookup failed: {}", err.message);

@@ -9,6 +9,7 @@ use std::time::SystemTime;
 use axum::http::HeaderMap;
 use edger_core::{root_principal, ApiKeyPrincipal, CoreError};
 
+use crate::console_auth::unreadable;
 #[cfg(test)]
 use crate::oidc::JwksSource;
 use crate::oidc::{OidcConfig, OidcValidator};
@@ -163,11 +164,10 @@ impl ControlAuth {
             return Ok(false);
         }
         match self.console.as_ref() {
-            Some(console) => {
-                console
-                    .reading(move |console| console.session_must_change_password(&token))
-                    .await
-            }
+            Some(console) => console
+                .reading(move |console| console.session_must_change_password(&token))
+                .await
+                .map_err(unreadable),
             None => Ok(false),
         }
     }
@@ -205,12 +205,17 @@ impl ControlAuth {
         }
     }
 
-    pub async fn authenticate_headers(&self, headers: &HeaderMap) -> Option<ApiKeyPrincipal> {
+    /// `None` is a credential that is not valid. A store that could not be read
+    /// says nothing about it, and is an error (EDG-157).
+    pub async fn authenticate_headers(
+        &self,
+        headers: &HeaderMap,
+    ) -> Result<Option<ApiKeyPrincipal>, CoreError> {
         if let (Some(credential), Some(root_key)) =
             (extract_api_key(headers), self.current_root_key())
         {
             if credential == root_key {
-                return Some(root_principal());
+                return Ok(Some(root_principal()));
             }
         }
 
@@ -220,24 +225,33 @@ impl ControlAuth {
         // disjunto de egk_ e de JWT, e sem store a sessão é negada na hora.
         if let Some(credential) = extract_api_key(headers) {
             if credential.starts_with(crate::api_keys::API_KEY_PREFIX) {
-                let keys = self.keys.as_ref()?;
-                return keys.authenticate_async(&credential).await;
+                let Some(keys) = self.keys.as_ref() else {
+                    return Ok(None);
+                };
+                return keys
+                    .try_authenticate_async(&credential)
+                    .await
+                    .map_err(unreadable);
             }
             if credential.starts_with(crate::console_auth::SESSION_PREFIX) {
-                let console = self.console.as_ref()?;
+                let Some(console) = self.console.as_ref() else {
+                    return Ok(None);
+                };
                 return console.authenticate_session_async(&credential).await;
             }
         }
 
-        let token = extract_bearer_token(headers)?;
-        let validator = self.oidc.as_ref()?;
-        match validator.validate_token(token).await {
+        let (Some(token), Some(validator)) = (extract_bearer_token(headers), self.oidc.as_ref())
+        else {
+            return Ok(None);
+        };
+        Ok(match validator.validate_token(token).await {
             Ok(principal) => Some(principal),
             Err(err) => {
                 tracing::debug!(error = %err, "OIDC bearer token rejected");
                 None
             }
-        }
+        })
     }
 
     /// Gate de open mode: sem root key, sem OIDC e sem root user no store de
@@ -399,7 +413,7 @@ mod tests {
             "authorization",
             HeaderValue::from_static("Bearer root-secret"),
         );
-        let principal = auth.authenticate_headers(&headers).await.unwrap();
+        let principal = auth.authenticate_headers(&headers).await.unwrap().unwrap();
         assert!(principal.is_root);
         assert_eq!(principal.namespaces, vec!["*"]);
     }
@@ -407,14 +421,24 @@ mod tests {
     #[tokio::test]
     async fn static_root_key_rejects_missing_and_invalid_credentials() {
         let auth = ControlAuth::with_static_key("root-secret");
-        assert!(auth.authenticate_headers(&HeaderMap::new()).await.is_none());
+        assert!(auth
+            .authenticate_headers(&HeaderMap::new())
+            .await
+            .unwrap()
+            .is_none());
 
         let mut headers = HeaderMap::new();
         headers.insert("x-api-key", HeaderValue::from_static("wrong"));
-        assert!(auth.authenticate_headers(&headers).await.is_none());
+        assert!(auth.authenticate_headers(&headers).await.unwrap().is_none());
 
         headers.insert("x-api-key", HeaderValue::from_static("root-secret"));
-        assert!(auth.authenticate_headers(&headers).await.unwrap().is_root);
+        assert!(
+            auth.authenticate_headers(&headers)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_root
+        );
     }
 
     #[tokio::test]
@@ -424,7 +448,7 @@ mod tests {
         headers.insert("x-api-key", HeaderValue::from_static("anything"));
 
         assert!(auth.is_open());
-        assert!(auth.authenticate_headers(&headers).await.is_none());
+        assert!(auth.authenticate_headers(&headers).await.unwrap().is_none());
     }
 
     #[tokio::test]
@@ -439,15 +463,27 @@ mod tests {
 
         let mut headers = HeaderMap::new();
         headers.insert("x-api-key", HeaderValue::from_static("k1"));
-        assert!(auth.authenticate_headers(&headers).await.unwrap().is_root);
+        assert!(
+            auth.authenticate_headers(&headers)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_root
+        );
 
         std::thread::sleep(Duration::from_millis(1100));
         std::fs::write(file.path(), "k2\n").unwrap();
 
         headers.insert("x-api-key", HeaderValue::from_static("k1"));
-        assert!(auth.authenticate_headers(&headers).await.is_none());
+        assert!(auth.authenticate_headers(&headers).await.unwrap().is_none());
         headers.insert("x-api-key", HeaderValue::from_static("k2"));
-        assert!(auth.authenticate_headers(&headers).await.unwrap().is_root);
+        assert!(
+            auth.authenticate_headers(&headers)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_root
+        );
     }
 
     #[test]
@@ -493,7 +529,7 @@ mod tests {
             } else {
                 headers.insert("x-api-key", HeaderValue::from_str(&token).unwrap());
             }
-            let principal = auth.authenticate_headers(&headers).await.unwrap();
+            let principal = auth.authenticate_headers(&headers).await.unwrap().unwrap();
             assert!(principal.is_root, "via {header}");
         }
     }
@@ -513,7 +549,7 @@ mod tests {
             "authorization",
             HeaderValue::from_static("Bearer ses-nao-existe"),
         );
-        assert!(auth.authenticate_headers(&headers).await.is_none());
+        assert!(auth.authenticate_headers(&headers).await.unwrap().is_none());
     }
 
     /// Convivência OIDC: com console ligado e OIDC configurado, o JWT segue
@@ -594,7 +630,7 @@ mod tests {
             "authorization",
             HeaderValue::from_static("Bearer ses-qualquer-coisa"),
         );
-        assert!(auth.authenticate_headers(&headers).await.is_none());
+        assert!(auth.authenticate_headers(&headers).await.unwrap().is_none());
         // O OIDC não foi consultado por causa do prefixo (0 chamadas JWKS).
         assert_eq!(source.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
 
@@ -622,7 +658,7 @@ mod tests {
             "authorization",
             HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
         );
-        let principal = auth.authenticate_headers(&headers).await.unwrap();
+        let principal = auth.authenticate_headers(&headers).await.unwrap().unwrap();
         assert!(
             principal.is_root,
             "OIDC admin role must keep authenticating"

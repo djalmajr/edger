@@ -4,6 +4,14 @@ All notable changes to EdgeR will be documented here.
 
 ## [Unreleased]
 
+- When the database of the console cannot be read in time, a session, a key, a user or the current password is no longer taken for an invalid one: the answer is 503 `CONSOLE_STORE_UNAVAILABLE`, on the Admin API, on `/api/mcp`, on `invoke` and on a request marked as internal, and the same credential works again afterwards. For an API key the code was `STORE_ERROR` (EDG-157).
+
+- An instance that starts while another one uses the database of the console, the app secrets vault or the managed database registry waits for them, for up to 60 seconds in all, and one `warn` for each says which one it waits for. After that the start fails, also for the vault and the keys, which were left out before. What it waited is taken from the 240 seconds of the apps at the start (EDG-160).
+
+- Writing, listing or removing an app secret while another instance uses the vault no longer holds the visits to the apps (EDG-160).
+
+- An app receives `x-edger-internal` only in a request with the root credential, and then once and as `true`. Before, any other value, and a repeated header, went from a visitor to the app (EDG-161).
+
 - With two instances on one volume, a login, a password change or a change of keys, users or sessions waits up to 5 seconds for the other instance to finish writing, instead of failing at once with 503 `database is locked`. With a long reader of the file, such as a copy, the whole wait is of at most 10 seconds, the queue of changes included. Meanwhile the console still reads, and a visit to an app never waits for that file (EDG-156).
 - A `PUT` of the managed database of an app that reads the namespace while sqld still creates it waits up to 5 seconds for its key, instead of recording a `conflict` that had no way back; if the key does not come the answer is 503 `SQLD_UNAVAILABLE` and nothing is recorded. The reason of a failure of the database, and the version of the app that does not allow one, are now in the log, also when the client of the `PUT` left (EDG-159).
 
