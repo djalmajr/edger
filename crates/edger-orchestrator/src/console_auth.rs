@@ -431,10 +431,6 @@ enum SessionUser {
     None,
 }
 
-struct SessionRecord {
-    user_id: i64,
-}
-
 struct UserRecord {
     id: i64,
     username: String,
@@ -760,6 +756,7 @@ impl SqliteConsoleStore {
     /// Registro completo do usuário (estado ATUAL — sem cache): é dele que o
     /// principal da sessão é resolvido em cada request. Erro de parse do
     /// JSON de escopos é STORE_ERROR (falha fechada), nunca `Ok` parcial.
+    #[cfg(test)]
     fn user_by_id(&self, id: i64) -> Result<Option<UserRecord>, CoreError> {
         let conn = self.conn.read()?;
         Self::user_by_id_locked(&conn, id)
@@ -1228,37 +1225,6 @@ impl SqliteConsoleStore {
         .map_err(store_err)?;
         tx.commit().map_err(store_err)?;
         Ok(must_change_password)
-    }
-
-    /// Sessão viva para o token (expirada vira DELETE — não ressuscita em
-    /// restart). Erro de DB é `Err`, nunca `Ok(None)` silencioso disfarçado
-    /// de "não existe": o caller falha fechado.
-    fn lookup_session(&self, raw_token: &str) -> Result<Option<SessionRecord>, CoreError> {
-        let hash = hash_token(raw_token);
-        let conn = self.conn.write()?;
-        // The read ends here: with it open, the DELETE below would not wait for
-        // another writer.
-        let row = conn
-            .query_row(
-                "SELECT user_id, expires_at FROM console_sessions WHERE token_hash = ?1",
-                params![hash],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
-            )
-            .optional()
-            .map_err(store_err)?;
-        let Some((user_id, expires_at)) = row else {
-            return Ok(None);
-        };
-        let now = now_epoch()?;
-        if (expires_at as u64) <= now {
-            conn.execute(
-                "DELETE FROM console_sessions WHERE token_hash = ?1",
-                params![hash],
-            )
-            .map_err(store_err)?;
-            return Ok(None);
-        }
-        Ok(Some(SessionRecord { user_id }))
     }
 
     /// The session and its user as they are now, in one read.
@@ -1788,40 +1754,10 @@ impl ConsoleAuthService {
     /// resolve sempre para `root_principal()` (contrato da fatia root);
     /// usuários adicionais carregam exatamente as permissões/escopos
     /// gravados, com `is_root=false`.
-    pub fn authenticate_session(&self, raw_token: &str) -> Option<ApiKeyPrincipal> {
-        if !raw_token.starts_with(SESSION_PREFIX) {
-            return None;
-        }
-        let record = match self.store.lookup_session(raw_token) {
-            Ok(record) => record?,
-            Err(err) => {
-                tracing::warn!(
-                    code = %err.code,
-                    "console session lookup failed: {}", err.message
-                );
-                return None;
-            }
-        };
-        let user = match self.store.user_by_id(record.user_id) {
-            Ok(user) => user?,
-            Err(err) => {
-                tracing::warn!(
-                    code = %err.code,
-                    "console user lookup failed: {}", err.message
-                );
-                return None;
-            }
-        };
-        if !user.active {
-            return None;
-        }
-        Some(user_principal(&user))
-    }
-
-    /// [`Self::authenticate_session`] for asynchronous code. Only a session that
-    /// is not there is `None`: a store that cannot be read is an error. An expired session is
-    /// removed when nothing else is being written, and otherwise at the next
-    /// start: it is refused either way.
+    ///
+    /// Only a session that is not there is `None`: a store that cannot be read is
+    /// an error. An expired session is removed when nothing else is being written,
+    /// and otherwise at the next start: it is refused either way.
     pub(crate) async fn authenticate_session_async(
         self: &Arc<Self>,
         raw_token: &str,
@@ -1846,6 +1782,23 @@ impl ConsoleAuthService {
                 None
             }
         })
+    }
+
+    /// The same read as [`Self::authenticate_session_async`], for the tests that
+    /// are not asynchronous.
+    #[cfg(test)]
+    pub fn authenticate_session(&self, raw_token: &str) -> Option<ApiKeyPrincipal> {
+        if !raw_token.starts_with(SESSION_PREFIX) {
+            return None;
+        }
+        match self.store.session_user(raw_token).unwrap() {
+            SessionUser::Live(user) => user.active.then(|| user_principal(&user)),
+            SessionUser::None => None,
+            SessionUser::Expired => {
+                self.store.delete_session(raw_token).unwrap();
+                None
+            }
+        }
     }
 
     pub fn session_must_change_password(&self, raw_token: &str) -> Result<bool, CoreError> {

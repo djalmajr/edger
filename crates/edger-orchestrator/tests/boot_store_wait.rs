@@ -185,3 +185,39 @@ fn the_wait_of_the_start_has_an_end() {
     let reason = "the console database is still in use by another instance";
     assert!(edger.log().contains(reason), "{}", edger.log());
 }
+
+/// (EDG-181) Also for the registry, and for the console without a root key,
+/// where the password is the only credential.
+#[test]
+fn the_end_of_the_wait_names_the_database_in_use() {
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let dir = used();
+            let settings = managed_database(&dir);
+            // It writes the registry for the first time.
+            let mut before = Edger::spawn(dir.clone(), "first", 2, &settings);
+            before.ready();
+            drop(before);
+            ends_in_use(
+                dir,
+                "registry/registry.db",
+                "managed database registry",
+                &settings,
+            );
+        });
+        scope.spawn(|| {
+            let no_root_key = [("ROOT_API_KEY", String::new())];
+            ends_in_use(used(), "keys.db", "console database", &no_root_key);
+        });
+    });
+}
+
+#[track_caller]
+fn ends_in_use(dir: Arc<tempfile::TempDir>, file: &str, store: &str, settings: &[(&str, String)]) {
+    let _keeper = kept(&dir.path().join(file), "BEGIN EXCLUSIVE");
+    let mut edger = Edger::spawn(dir, "second", 2, settings);
+    let status = ended(&mut edger, Duration::from_secs(90));
+    assert_eq!(status.code(), Some(1), "{}", edger.log());
+    let reason = format!("the {store} is still in use by another instance");
+    assert!(edger.log().contains(&reason), "{}", edger.log());
+}
