@@ -12,6 +12,7 @@ use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -19,6 +20,7 @@ use serde_json::{json, Value};
 
 const ROOT_KEY: &str = "handover-root";
 const PASSWORD: &str = "Str0ng!Passw0rd";
+const NEW_PASSWORD: &str = "An0ther!Passw0rd";
 /// Generous: the machine may be running other suites.
 const PATIENCE: Duration = Duration::from_secs(30);
 
@@ -1422,6 +1424,104 @@ fn keys_and_sessions_are_shared_by_two_live_processes() {
     assert!(revoked.status < 300, "{revoked:?}");
     assert_eq!(status(&first, token), 401);
     assert_eq!(status(&second, token), 401);
+}
+
+/// Neither instance stops writing to the file of the console, and another
+/// connection holds a change most of the time: nothing is refused for that.
+#[test]
+fn console_changes_work_while_two_live_processes_write() {
+    let volume = Volume::new();
+    let first = Edger::start(&volume);
+    let second = Edger::start(&volume);
+    let ends = Instant::now() + Duration::from_secs(12);
+    let done = AtomicBool::new(false);
+    let ok = |reply: Reply| {
+        assert!(reply.status < 300, "{reply:?}");
+        reply.json()
+    };
+    let login = |edger: &Edger, name: &str, password: &str| {
+        let body = json!({ "username": name, "password": password }).to_string();
+        let reply = ok(edger.call("POST", "/api/admin/login", body.as_bytes()));
+        reply["token"].as_str().unwrap().to_string()
+    };
+    std::thread::scope(|scope| {
+        // Only the leader changes keys and users; on standby there are logins.
+        let keys = scope.spawn(|| {
+            for number in 0.. {
+                if done.load(Ordering::Relaxed) {
+                    return number;
+                }
+                let name = format!("key-{number}");
+                let body =
+                    json!({ "name": name, "role": "operator", "permissions": ["workers:read"] });
+                let key = ok(first.call("POST", "/api/admin/keys", body.to_string().as_bytes()));
+                let path = format!("/api/admin/keys/{}", key["key"]["id"]);
+                ok(first.call("POST", &format!("{path}/revoke"), &[]));
+                ok(first.call("DELETE", &path, &[]));
+            }
+            unreachable!()
+        });
+        let logins = scope.spawn(|| {
+            for number in 0.. {
+                if done.load(Ordering::Relaxed) {
+                    return number;
+                }
+                let token = login(&second, "root", PASSWORD);
+                let reply = second.try_call_as(&token, "POST", "/api/admin/logout", &[]);
+                assert!(
+                    reply.as_ref().is_some_and(|it| it.status < 300),
+                    "{reply:?}"
+                );
+            }
+            unreachable!()
+        });
+        scope.spawn(|| {
+            let other = rusqlite::Connection::open(volume.path("keys.db")).unwrap();
+            while !done.load(Ordering::Relaxed) {
+                other.execute_batch("BEGIN IMMEDIATE").unwrap();
+                std::thread::sleep(Duration::from_millis(60));
+                other.execute_batch("COMMIT").unwrap();
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        });
+        let changes = scope.spawn(|| {
+            let mut round = 0;
+            while Instant::now() < ends || round < 3 {
+                let name = format!("user-{round}");
+                let body = json!({
+                    "username": name, "password": PASSWORD,
+                    "permissions": ["workers:read"], "namespaces": ["*"], "workers": ["*"],
+                });
+                let user = ok(first.call("POST", "/api/admin/users", body.to_string().as_bytes()));
+                let temporary = login(&second, &name, PASSWORD);
+                let body = json!({ "current": PASSWORD, "new": NEW_PASSWORD }).to_string();
+                let path = "/api/admin/me/password";
+                let reply = first.try_call_as(&temporary, "POST", path, body.as_bytes());
+                ok(reply.unwrap());
+                login(&second, &name, NEW_PASSWORD);
+                let sessions = ok(first.call("GET", "/api/admin/sessions", &[]));
+                for session in sessions["sessions"].as_array().unwrap() {
+                    if session["username"] == name.as_str() {
+                        let id = session["id"].as_str().unwrap();
+                        ok(first.call("DELETE", &format!("/api/admin/sessions/{id}"), &[]));
+                    }
+                }
+                ok(first.call(
+                    "DELETE",
+                    &format!("/api/admin/users/{}", user["user"]["id"]),
+                    &[],
+                ));
+                round += 1;
+            }
+            round
+        });
+        let changes = changes.join();
+        done.store(true, Ordering::Relaxed);
+        let (keys, logins) = (keys.join().unwrap(), logins.join().unwrap());
+        let changes = changes.unwrap();
+        eprintln!("{keys} keys, {logins} logins, {changes} users");
+        assert!(keys > 0 && logins > 0);
+    });
 }
 
 /// E6: a revoked key that the instance on standby had in its cache is refused
