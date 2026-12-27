@@ -2,28 +2,65 @@
 // read from the code of its router, and the uses that the measured server wrote.
 //
 //   node tools/coverage/operations.mjs     prints the list, as JSON
-import { readFileSync } from "node:fs"
+import { readFileSync, readdirSync } from "node:fs"
 import { join } from "node:path"
 import { pathToFileURL } from "node:url"
 
-const SOURCE = "crates/edger-orchestrator/src"
 const METHODS = { get: "GET", post: "POST", put: "PUT", patch: "PATCH", delete: "DELETE", any: "ANY" }
 // The other calls of the router. None of them declares a route.
 const OTHER_CALLS = ["new", "layer", "route_layer", "max", "map_response", "from_fn", "from_fn_with_state", "clone"]
 
-// What decides the answer of each group of routes, besides admin_api.rs. The
-// first pattern that takes a route wins, and a route that none takes is an error.
-const AREAS = [
-  [/\/workers\/\{name\}\/secrets/, ["app_secrets.rs", "app_secrets_file.rs"]],
-  [/\/workers\/\{name\}\/database/, ["sqld_provision.rs", "sqld_registry.rs", "sqld_backup.rs", "sqld_admin.rs"]],
-  [/\/workers\/\{name\}\/files/, ["version_dir.rs", "deploy.rs", "manifest_loader.rs"]],
-  [/\/workers\/\{name\}\/(?:invoke|health-check)/, ["pipeline.rs"]],
-  [/\/workers(?:\/|$)|\/catalog$|\/routing-policy$/, ["deploy.rs", "manifest_loader.rs", "manifest_index_stub.rs", "routing_policy.rs"]],
-  [/\/observability\//, ["observability.rs"]],
-  [/\/cron\//, ["cron.rs"]],
-  [/\/state\/export$/, ["app_secrets.rs", "leadership.rs"]],
-  [/\/(?:keys|users|sessions?|login|login-options|logout|me|settings)(?:\/|$)/, ["auth.rs", "console_auth.rs", "sqlite_store.rs"]],
+// What decides the answers, from the folder `crates`. A name that ends in `/` is a
+// folder, with all its sources. When in doubt a file is in the list: a use that
+// expires too soon costs one more measurement, and one that stays is a wrong number.
+const server = (...names) => names.map((name) => `edger-orchestrator/src/${name}`)
+
+// Every operation: who calls, with which permission, on which app, on the leader
+// or not, and how an error becomes an answer (`map_error_status`, `admin_error`).
+const EVERY = [
+  "edger-core/src/",
+  ...server("admin_api.rs", "api_keys.rs", "auth.rs", "console_auth.rs", "leadership.rs", "manifest_index_stub.rs", "oidc.rs", "operational_log.rs", "pipeline.rs", "security.rs", "server.rs", "sqlite_store.rs", "workerd_data.rs"),
 ]
+// Which apps and versions there are, and which one answers.
+const VERSIONS = server("apps_origin.rs", "deploy.rs", "js_engine.rs", "manifest_loader.rs", "router.rs", "routing_policy.rs", "version_dir.rs")
+// The process of an app: its start, its stop and the visit to it.
+const PROCESSES = ["edger-isolation/src/", "edger-worker/src/", ...server("bin/", "egress_database.rs", "egress_guard.rs", "egress_wasm_bridge.rs", "managed_database_config.rs", "managed_database_egress.rs", "managed_database_isolate.rs", "observability.rs")]
+const SECRETS = server("app_secrets.rs", "app_secrets_file.rs", "state_file.rs")
+const WORKERD_DATA = ["edger-isolation/src/workerd/", "edger-worker/src/", ...server("workerd_backup.rs", "workerd_backup/check.rs")]
+// The whole path of a request to an app.
+const VISIT = server("compression.rs", "conditional.rs", "isolated_origin.rs", "metrics.rs", "rate_limit.rs", "request_host.rs", "service_worker.rs", "shared_origin.rs", "sse_broker.rs", "sse_directive.rs", "tenant_identity.rs", "wire.rs")
+
+// One line for each group of routes, by the path below /api/admin. Each pattern
+// says whole paths: a new route is in no line until somebody follows its handler,
+// and it is an error until then. So is a route in two lines.
+export const AREAS = [
+  [/^\/(?:session|login|login-options|logout|me\/password|settings)$/, server("apps_origin.rs", "tenant_identity.rs")],
+  [/^\/(?:keys(?:\/\{id\}(?:\/revoke)?)?|users(?:\/\{id\}(?:\/reset-password)?)?|sessions(?:\/\{id\})?)$/, []],
+  [/^\/(?:catalog|workers|routing-policy)$/, VERSIONS],
+  [/^\/workers\/(?:install|rescan|\{name\}\/(?:enable|disable|promote|recycle))$/, [...VERSIONS, ...PROCESSES, ...SECRETS]],
+  // It takes the data and the errors of the app with it.
+  [/^\/workers\/\{name\}$/, [...VERSIONS, ...PROCESSES, ...WORKERD_DATA, ...server("worker_errors.rs")]],
+  [/^\/workers\/(?:error-summary|\{name\}\/errors)$/, [...VERSIONS, ...server("worker_errors.rs")]],
+  [/^\/workers\/\{name\}\/(?:invoke(?:\/\{\*path\})?|health-check)$/, [...VERSIONS, ...PROCESSES, ...SECRETS, ...VISIT]],
+  [/^\/workers\/\{name\}\/secrets(?:\/\{secret\})?$/, [...SECRETS, ...server("observability.rs")]],
+  [/^\/workers\/\{name\}\/database(?:\/backup)?$/, [...SECRETS, ...server("managed_database_config.rs", "sqld_admin.rs", "sqld_backup.rs", "sqld_managed_config.rs", "sqld_provision.rs", "sqld_registry.rs", "sqld_signer.rs")]],
+  [/^\/workers\/\{name\}\/data(?:\/backup)?$/, [...WORKERD_DATA, ...server("observability.rs")]],
+  [/^\/workers\/\{name\}\/files(?:\/(?:delete|download))?$/, [...VERSIONS, ...PROCESSES]],
+  [/^\/observability\/(?:events(?:\/stream)?|series)$/, server("observability.rs")],
+  [/^\/cron\/jobs$/, [...VERSIONS, ...server("cron.rs", "cron_expression.rs")]],
+  [/^\/state\/export$/, [...VERSIONS, ...SECRETS, ...server("state_export.rs")]],
+]
+
+/** The files of a list, with each folder turned into its sources. A file that is only tests decides nothing. */
+export function sourcesOf(names, root = ".") {
+  const files = names.flatMap((name) => {
+    const path = `crates/${name}`
+    if (!name.endsWith("/")) return [path]
+    const inside = readdirSync(join(root, path), { recursive: true }).map((file) => `${path}${file.replaceAll("\\", "/")}`)
+    return inside.filter((file) => /\.(?:rs|js|mjs)$/.test(file) && !/_tests\.rs$/.test(file))
+  })
+  return [...new Set(files)].sort()
+}
 
 const callsIn = (code) => [...code.matchAll(/(\w+)\s*\(/g)].map(([, name]) => name)
 
@@ -52,11 +89,12 @@ export function operationsOf(source) {
 }
 
 /** The items of the surface, with the files that decide what each one does. */
-export function itemsOf(source) {
+export function itemsOf(source, areas = AREAS) {
   return operationsOf(source).map((id) => {
-    const area = AREAS.find(([pattern]) => pattern.test(id.split(" ")[1]))
-    if (area === undefined) throw new Error(`${id} is in no area of operations.mjs`)
-    return { id, files: ["admin_api.rs", ...area[1]].map((file) => `${SOURCE}/${file}`) }
+    const path = id.split(" ")[1].replace(/^\/api\/admin/, "")
+    const found = areas.filter(([pattern]) => pattern.test(path))
+    if (found.length !== 1) throw new Error(`${id} is in ${found.length === 0 ? "no area" : `${found.length} areas`} of operations.mjs: follow its handler, and put it in one, with the files that decide its answer`)
+    return { id, files: sourcesOf([...EVERY, ...found[0][1]]) }
   })
 }
 
@@ -80,6 +118,6 @@ export function usesOf(lines, operations) {
   return [...uses].sort()
 }
 
-export const readOperations = (root = ".") => readFileSync(join(root, SOURCE, "admin_api.rs"), "utf8")
+export const readOperations = (root = ".") => readFileSync(join(root, "crates/edger-orchestrator/src/admin_api.rs"), "utf8")
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) console.log(JSON.stringify(itemsOf(readOperations()), null, 2))

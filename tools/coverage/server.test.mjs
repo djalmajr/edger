@@ -5,12 +5,13 @@
 // The last tests build a small Rust program with counters. They need rustc and
 // the component llvm-tools, and are skipped without them.
 import assert from "node:assert/strict"
-import { execFileSync, spawn } from "node:child_process"
+import { execFileSync, spawn, spawnSync } from "node:child_process"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { basename, dirname, join } from "node:path"
 import { test } from "node:test"
 import { loadConfig } from "./config.mjs"
+import { notMeasured } from "./all-measured.mjs"
 import { linkTools, linkedTools } from "./external-tools.mjs"
 import { platformFiles, readDisk, readSurfaces } from "./measure.mjs"
 import { runSource } from "./run.mjs"
@@ -95,6 +96,20 @@ test("a file that only the tests build is in no total, and every other one is", 
   for (const path of sources) assert.equal(product.has(`app:${path}`), !onlyTests.has(path), path)
 })
 
+test("the hooks of the tests and the record of this measurement are in no total", () => {
+  const taken = (path) => {
+    const lines = readFileSync(path, "utf8").split("\n")
+    return testLines(lines.join("\n")).flatMap(([first, last]) => lines.slice(first - 1, last)).join("\n")
+  }
+  const pool = taken("crates/edger-worker/src/pool.rs")
+  assert.match(pool, /fn hold_section_if_armed/)
+  assert.doesNotMatch(pool, /pub fn recycle_worker\b/)
+  const admin = taken("crates/edger-orchestrator/src/admin_api.rs")
+  assert.match(admin, /fn record\(operation/)
+  assert.match(admin, /measured::operation\(&request\)/)
+  assert.doesNotMatch(admin, /one_request\(next\.run/)
+})
+
 test("each outcome has its own name", () => {
   const { outcomes } = config.surfaces.get("operation")
   const nameOf = (status) => outcomes.filter((outcome) => outcome.test(status)).map((outcome) => outcome.name)
@@ -126,6 +141,30 @@ test("a group without its program is absent, and not a failure", async () => {
   const source = { ...config.sources.get("sqld"), requires: ["target/coverage-tools/NOT_THERE"] }
   assert.equal(source.optional, true)
   await assert.rejects(runSource(config, source, { quiet: true }), { constructor: (await import("./run.mjs")).AbsentError })
+})
+
+test("the weekly job refuses a source that was skipped, and only it does", () => {
+  const measured = (source) => ({ source, state: "measured", problems: [], warnings: ["a page was lost"] })
+  const skipped = { source: "sqld", state: "absent", problems: [], warnings: ["EDGER_SQLD_BIN is not here"] }
+  assert.deepEqual(notMeasured({ sources: [measured("rust"), measured("sqld")] }, ["rust", "sqld"]), [])
+  assert.deepEqual(notMeasured({ sources: [measured("rust"), skipped] }, ["rust", "sqld"]), ["sqld: absent: EDGER_SQLD_BIN is not here"])
+  assert.deepEqual(notMeasured({ sources: [measured("rust")] }, ["rust", "sqld"]), ["sqld: it is not in the result of the run"])
+
+  // The same check as the job runs it, over every source of the configuration.
+  inFolder((dir) => {
+    const file = join(dir, "run.json")
+    const check = (sources) => {
+      writeFileSync(file, JSON.stringify({ sources }))
+      return spawnSync("node", ["tools/coverage/all-measured.mjs", file], { encoding: "utf8" })
+    }
+    const all = [...config.sources.keys()].map(measured)
+    assert.equal(check(all).status, 0)
+    const refused = check(all.map((source) => (source.source === "sqld" ? skipped : source)))
+    assert.equal(refused.status, 1)
+    assert.match(refused.stderr, /^FAIL sqld: absent/)
+  })
+  const steps = readFileSync(".github/workflows/coverage.yml", "utf8")
+  assert.match(steps, /run: node tools\/coverage\/coverage\.mjs run --json >"\$RUNNER_TEMP\/run\.json"\n[\s\S]*run: node tools\/coverage\/all-measured\.mjs "\$RUNNER_TEMP\/run\.json"\n/)
 })
 
 test("each group asks for the programs that scripts/real-tests.sh asks for", () => {
