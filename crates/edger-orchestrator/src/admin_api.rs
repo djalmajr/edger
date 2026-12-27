@@ -186,11 +186,11 @@ pub fn router(state: OrchestratorState) -> Router<OrchestratorState> {
             state.clone(),
             guard_core_apps,
         ))
-        // The last one added runs first.
         .route_layer(axum::middleware::from_fn_with_state(
             state,
             guard_leadership,
         ))
+        // The last one added runs first.
         .route_layer(axum::middleware::from_fn(share_store_time))
 }
 
@@ -675,15 +675,7 @@ async fn login_route(
         .login_async(client_ip, &username, &request.password)
         .await
     {
-        Ok(token) => {
-            let issued = token.clone();
-            let pending = match console
-                .reading(move |console| console.session_must_change_password(&issued))
-                .await
-            {
-                Ok(pending) => pending,
-                Err(err) => return admin_error(map_error_status(&err), &err, &headers),
-            };
+        Ok((token, pending)) => {
             tracing::info!(username, "console login issued a session");
             (
                 StatusCode::OK,

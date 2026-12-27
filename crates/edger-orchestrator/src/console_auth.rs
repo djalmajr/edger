@@ -1175,6 +1175,9 @@ impl SqliteConsoleStore {
     /// usuário ainda ativo e hash da senha IGUAL ao que foi provado. Se mudou
     /// (troca de senha concorrente entre provar e emitir), rollback e
     /// `PROOF_STALE` — a sessão nunca nasce com senha antiga.
+    ///
+    /// Answers whether the user still has to choose a password. It is read here
+    /// because a read after the commit could fail with the session already open.
     fn issue_session_if_proof_still_valid(
         &self,
         user_id: i64,
@@ -1182,14 +1185,14 @@ impl SqliteConsoleStore {
         raw_token: &str,
         created_at: u64,
         expires_at: u64,
-    ) -> Result<(), CoreError> {
+    ) -> Result<bool, CoreError> {
         let mut conn = self.conn.write()?;
         let tx = conn.write().map_err(store_err)?;
-        let (hash, active): (String, bool) = tx
+        let (hash, active, must_change_password): (String, bool, bool) = tx
             .query_row(
-                "SELECT password_hash, active FROM console_users WHERE id = ?1",
+                "SELECT password_hash, active, must_change_password FROM console_users WHERE id = ?1",
                 params![user_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .map_err(|_| proof_stale_err())?;
         if !active || hash != expected_hash {
@@ -1209,7 +1212,7 @@ impl SqliteConsoleStore {
         )
         .map_err(store_err)?;
         tx.commit().map_err(store_err)?;
-        Ok(())
+        Ok(must_change_password)
     }
 
     /// Sessão viva para o token (expirada vira DELETE — não ressuscita em
@@ -1677,6 +1680,7 @@ impl ConsoleAuthService {
         }
         // Fase 1: provar a senha FORA da transação de escrita.
         self.finish_login(client_ip, self.store.prove_password(username, password))
+            .map(|(token, _)| token)
     }
 
     /// Login via HTTP: a prova Argon2 roda na pool de blocking (`spawn_blocking`)
@@ -1688,7 +1692,7 @@ impl ConsoleAuthService {
         client_ip: IpAddr,
         username: &str,
         password: &str,
-    ) -> Result<String, ConsoleAuthError> {
+    ) -> Result<(String, bool), ConsoleAuthError> {
         if let Some(retry) = self.limiter.check(client_ip) {
             return Err(ConsoleAuthError::RateLimited(retry));
         }
@@ -1730,7 +1734,7 @@ impl ConsoleAuthService {
         &self,
         client_ip: IpAddr,
         proof: Result<Option<(i64, String)>, CoreError>,
-    ) -> Result<String, ConsoleAuthError> {
+    ) -> Result<(String, bool), ConsoleAuthError> {
         let (user_id, expected_hash) = match proof {
             Ok(Some(proof)) => proof,
             Ok(None) => {
@@ -1748,7 +1752,7 @@ impl ConsoleAuthService {
             now,
             now + SESSION_TTL.as_secs(),
         ) {
-            Ok(()) => Ok(token),
+            Ok(must_change_password) => Ok((token, must_change_password)),
             Err(err) if err.code == "PROOF_STALE" => {
                 self.limiter.record_failure(client_ip);
                 Err(ConsoleAuthError::InvalidCredentials)
