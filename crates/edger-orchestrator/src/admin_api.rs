@@ -2105,7 +2105,7 @@ fn sqld_service_error(error: crate::sqld_provision::SqldProvisionError) -> SqldA
         E::KeyNotVisible => SqldApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "SQLD_UNAVAILABLE",
-            "the namespace exists on the database server without a key: try again; if it goes on, nobody is creating it and the namespace has to be removed there first",
+            "the namespace exists on the database server without a key: try again; if it goes on, it may belong to somebody else: read the guide of the managed database before removing it there",
         ),
         E::Unavailable
         | E::InvalidConfig
@@ -2363,13 +2363,25 @@ async fn put_worker_database(
             .ok_or_else(SqldApiError::unavailable)?;
         for version in &target.versions {
             crate::managed_database_config::apply_managed_database_config(version, origin)
-                .map_err(|_| SqldApiError::conflict())?;
+                .map_err(|error| {
+                    let answer = SqldApiError::conflict();
+                    tracing::warn!(
+                        worker = name,
+                        version = version.version,
+                        operation = "provision",
+                        reason = ?error,
+                        code = %answer.err.code,
+                        "managed database request failed"
+                    );
+                    answer
+                })?;
         }
         let outcome = target
             .service
-            .ensure_to_the_end(&target.owner, payload.quota_bytes)
-            .await
-            .map_err(|error| sqld_failure(&name, "provision", error))?;
+            .ensure_to_the_end(&target.owner, payload.quota_bytes, move |error| {
+                sqld_failure(&name, "provision", error)
+            })
+            .await?;
         Ok(json!({
             "database": sqld_database_json(&outcome.metadata),
             "activation": "nextSpawn",

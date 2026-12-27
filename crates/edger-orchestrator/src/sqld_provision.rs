@@ -723,16 +723,22 @@ impl SqldProvisionService {
     }
 
     /// (EDG-142) O `ensure` da rota: quem desiste na fila do dono sai dela; daí
-    /// em diante são vários passos, que vão até o fim sem o cliente.
-    pub(crate) async fn ensure_to_the_end(
+    /// em diante são vários passos, que vão até o fim sem o cliente. `failed`
+    /// também: é quem registra a falha, e o cliente pode já ter saído (EDG-159).
+    pub(crate) async fn ensure_to_the_end<E: Send + 'static>(
         &self,
         owner: &SqldOwner,
         quota_bytes: u64,
-    ) -> Result<SqldEnsureOutcome, SqldProvisionError> {
-        let turn = self.ensure_turn(owner, quota_bytes).await?;
+        failed: impl FnOnce(SqldProvisionError) -> E + Send + 'static,
+    ) -> Result<SqldEnsureOutcome, E> {
+        let turn = match self.ensure_turn(owner, quota_bytes).await {
+            Ok(turn) => turn,
+            Err(error) => return Err(failed(error)),
+        };
         let (service, owner) = (self.clone(), owner.clone());
         crate::leadership::to_the_end(async move {
-            service.ensure_in_turn(&owner, quota_bytes, turn).await
+            let done = service.ensure_in_turn(&owner, quota_bytes, turn).await;
+            done.map_err(failed)
         })
         .await
     }

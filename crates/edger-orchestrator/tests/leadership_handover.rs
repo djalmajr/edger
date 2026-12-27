@@ -2066,3 +2066,27 @@ fn the_boot_is_read_from_the_log_of_the_process() {
         assert!(failed.is_err(), "{log}");
     }
 }
+
+/// The rule of `CLAUDE.md`: who starts the binary takes the port from there, or
+/// lets the kernel choose and asks nothing.
+#[test]
+fn every_test_of_the_binary_takes_its_port_from_the_helper() {
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let mut seen = 0;
+    for entry in fs::read_dir(tests).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|kind| kind != "rs") {
+            continue;
+        }
+        let text = fs::read_to_string(&path).unwrap();
+        if text.contains("env!(\"CARGO_BIN_EXE_edger\")") {
+            seen += 1;
+            assert!(
+                text.contains("mod edger_port;") || text.contains(".env(\"PORT\", \"0\")"),
+                "{} starts the binary on a port of its own",
+                path.display()
+            );
+        }
+    }
+    assert!(seen > 10, "{seen}");
+}
