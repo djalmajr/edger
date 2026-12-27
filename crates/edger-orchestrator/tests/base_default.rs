@@ -4,10 +4,13 @@
 //! EDG-116: the hosts of a manifest changed by a files upload or delete belong
 //! to the app at once; the routes change with the next load.
 
+#[path = "support/edger_port.rs"]
+mod edger_port;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -24,6 +27,7 @@ use edger_orchestrator::{
     build_pipeline, load_manifests_at_boot, ControlAuth, ManifestIndex, OrchestratorState,
     ReservedHosts, ServerState,
 };
+use edger_port::Port;
 use edger_worker::{IsolateFactory, PoolConfig, WorkerPool};
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -955,7 +959,7 @@ async fn an_incomplete_version_on_disk_loads_and_gives_way_to_a_full_one() {
 
 struct Edger {
     child: Child,
-    port: u16,
+    port: Port,
 }
 
 impl Drop for Edger {
@@ -967,21 +971,17 @@ impl Drop for Edger {
 
 impl Edger {
     fn start(dir: &Path) -> Self {
-        let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let mut port = Port::free();
         for name in ["workers", "core", "home"] {
             fs::create_dir_all(dir.join(name)).unwrap();
         }
-        let child = Command::new(env!("CARGO_BIN_EXE_edger"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_edger"));
+        command
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", dir.join("home"))
             .env("TMPDIR", dir)
             .env("EDGER_BIND", "127.0.0.1")
-            .env("PORT", port.to_string())
             .env("RUNTIME_WORKER_DIRS", dir.join("workers"))
             .env("EDGER_CORE_WORKER_DIR", dir.join("core"))
             .env("EDGER_CORE_WORKER_OVERLAY_DIR", dir.join("overlay"))
@@ -989,13 +989,11 @@ impl Edger {
             .env("EDGER_APP_SECRETS_DB", dir.join("app-secrets.db"))
             .env("ROOT_API_KEY", ROOT_KEY)
             .current_dir(dir)
-            .stdin(Stdio::null())
-            .stdout(fs::File::create(dir.join("edger.log")).unwrap())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+            .stdin(Stdio::null());
+        let limit = Duration::from_secs(30);
+        let deadline = Instant::now() + limit;
+        let child = edger_port::launch(&mut command, &mut port, &dir.join("edger.log"), limit);
         let mut edger = Self { child, port };
-        let deadline = Instant::now() + Duration::from_secs(30);
         while !edger
             .request("GET", "/ready")
             .is_ok_and(|text| text.starts_with("HTTP/1.1 200"))
@@ -1010,7 +1008,7 @@ impl Edger {
     }
 
     fn request(&self, method: &str, path: &str) -> std::io::Result<String> {
-        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port))?;
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port.number()))?;
         stream.set_read_timeout(Some(Duration::from_secs(10)))?;
         write!(
             stream,

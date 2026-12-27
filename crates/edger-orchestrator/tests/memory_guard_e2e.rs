@@ -3,9 +3,12 @@
 
 #![cfg(target_os = "linux")]
 
+#[path = "support/edger_port.rs"]
+mod edger_port;
+
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, TcpStream};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -398,40 +401,32 @@ fn the_binary_watches_its_apps_and_reports_the_kill() {
     for name in ["core", "home"] {
         fs::create_dir(dir.path().join(name)).unwrap();
     }
-    let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let mut port = edger_port::Port::free();
     let log = dir.path().join("edger.log");
-    let output = fs::File::create(&log).unwrap();
     let deno = std::env::var("EDGER_DENO_BIN").unwrap_or_else(|_| "deno".into());
-    let _edger = Edger(
-        Command::new(env!("CARGO_BIN_EXE_edger"))
-            .env_clear()
-            .env("PATH", std::env::var("PATH").unwrap())
-            .env("HOME", dir.path().join("home"))
-            .env("TMPDIR", dir.path())
-            .env("NO_COLOR", "1")
-            .env("ROOT_API_KEY", "root-key")
-            .env("EDGER_BIND", "127.0.0.1")
-            .env("PORT", port.to_string())
-            .env("RUNTIME_WORKER_DIRS", dir.path().join("workers"))
-            .env("EDGER_CORE_WORKER_DIR", dir.path().join("core"))
-            .env("EDGER_CORE_WORKER_OVERLAY_DIR", dir.path().join("overlay"))
-            .env("EDGER_API_KEYS_DB", dir.path().join("keys.db"))
-            .env("EDGER_DENO_BIN", deno)
-            .current_dir(dir.path())
-            .stdin(Stdio::null())
-            .stdout(output.try_clone().unwrap())
-            .stderr(output)
-            .spawn()
-            .unwrap(),
-    );
-    let log = || fs::read_to_string(&log).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_edger"));
+    command
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap())
+        .env("HOME", dir.path().join("home"))
+        .env("TMPDIR", dir.path())
+        .env("NO_COLOR", "1")
+        .env("ROOT_API_KEY", "root-key")
+        .env("EDGER_BIND", "127.0.0.1")
+        .env("RUNTIME_WORKER_DIRS", dir.path().join("workers"))
+        .env("EDGER_CORE_WORKER_DIR", dir.path().join("core"))
+        .env("EDGER_CORE_WORKER_OVERLAY_DIR", dir.path().join("overlay"))
+        .env("EDGER_API_KEYS_DB", dir.path().join("keys.db"))
+        .env("EDGER_DENO_BIN", deno)
+        .current_dir(dir.path())
+        .stdin(Stdio::null());
     let started = Instant::now();
+    let limit = Duration::from_secs(60);
+    let _edger = Edger(edger_port::launch(&mut command, &mut port, &log, limit));
+    let port = port.number();
+    let log = || fs::read_to_string(&log).unwrap();
     while !http(port, "/health").is_some_and(|answer| answer.starts_with("HTTP/1.1 200")) {
-        assert!(started.elapsed() < Duration::from_secs(60), "{}", log());
+        assert!(started.elapsed() < limit, "{}", log());
         std::thread::sleep(Duration::from_millis(50));
     }
 

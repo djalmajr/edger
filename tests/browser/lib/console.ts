@@ -1,4 +1,4 @@
-import type { TestFixtures } from "e2e";
+import { expect, type TestFixtures } from "e2e";
 
 import type { Runtime } from "./journey.ts";
 
@@ -52,6 +52,8 @@ export function versionRow(screen: Screen, version: string) {
 
 /** Chooses an item of the "…" menu of one version. */
 export async function chooseAction(screen: Screen, version: string, action: string): Promise<void> {
+  // The menu of another row stays in the page while it fades out.
+  await expect(screen.getByRole("menu")).toHaveCount(0);
   await versionRow(screen, version).getByRole("button", "Worker actions").tap();
   await screen.getByRole("menu").getByRole("menuitem", action).tap();
 }

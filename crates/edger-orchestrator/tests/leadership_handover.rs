@@ -5,6 +5,9 @@
 //! `EDGER_DENO_BIN=... cargo test -p edger-orchestrator --test leadership_handover -- --include-ignored`
 #![cfg(target_os = "linux")]
 
+#[path = "support/edger_port.rs"]
+mod edger_port;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
@@ -16,6 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use edger_port::{Boot, Port};
 use serde_json::{json, Value};
 
 const ROOT_KEY: &str = "handover-root";
@@ -65,6 +69,7 @@ struct Edger {
     child: Child,
     port: u16,
     log: PathBuf,
+    _held: Port,
     _state: tempfile::TempDir,
 }
 
@@ -102,20 +107,27 @@ impl Edger {
     }
 
     fn start_with(volume: &Volume, env: &[(&str, &str)]) -> Self {
-        let mut edger = Self::spawn(volume, env);
+        let mut edger = edger_port::start(
+            &mut Port::free(),
+            PATIENCE,
+            |port| Self::spawn_on(port, volume, env),
+            Self::ended,
+            Self::log,
+        );
         edger.wait_ready();
         edger
     }
 
+    /// Without the wait: for a test that looks at the boot.
     fn spawn(volume: &Volume, env: &[(&str, &str)]) -> Self {
+        Self::spawn_on(&Port::free(), volume, env)
+    }
+
+    fn spawn_on(held: &Port, volume: &Volume, env: &[(&str, &str)]) -> Self {
         let state = tempfile::tempdir().unwrap();
         let log = state.path().join("edger.log");
         let output = fs::File::create(&log).unwrap();
-        let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let port = held.number();
         let child = Command::new(env!("CARGO_BIN_EXE_edger"))
             .env_clear()
             .env("PATH", std::env::var("PATH").unwrap())
@@ -146,6 +158,7 @@ impl Edger {
             child,
             port,
             log,
+            _held: held.clone(),
             _state: state,
         }
     }
@@ -153,12 +166,20 @@ impl Edger {
     #[track_caller]
     fn wait_ready(&mut self) {
         let deadline = Instant::now() + PATIENCE;
-        while !self
-            .try_call("GET", "/ready", &[])
-            .is_some_and(|reply| reply.status == 200)
-        {
-            if let Some(status) = self.child.try_wait().unwrap() {
-                panic!("edger exited at boot ({status}):\n{}", self.log());
+        loop {
+            // Its own log first: an answer before that line is of another one.
+            let ended = self.ended();
+            match edger_port::boot(ended, &self.log()) {
+                Boot::Waiting => {}
+                Boot::PortTaken => panic!("another program has the port:\n{}", self.log()),
+                Boot::Listening => {
+                    if self
+                        .try_call("GET", "/ready", &[])
+                        .is_some_and(|reply| reply.status == 200)
+                    {
+                        return;
+                    }
+                }
             }
             assert!(Instant::now() < deadline, "not ready:\n{}", self.log());
             std::thread::sleep(Duration::from_millis(20));
@@ -167,6 +188,10 @@ impl Edger {
 
     fn log(&self) -> String {
         fs::read_to_string(&self.log).unwrap()
+    }
+
+    fn ended(&mut self) -> Option<String> {
+        Some(self.child.try_wait().unwrap()?.to_string())
     }
 
     fn try_call(&self, method: &str, path: &str, body: &[u8]) -> Option<Reply> {
@@ -1626,10 +1651,16 @@ fn secrets_written_by_the_leader_are_seen_on_standby() {
     second
         .call("PUT", &format!("{path}/TOKEN"), body)
         .is_standby();
-    assert!(!second.get(path).body.contains("TOKEN"));
+    let before = second.get(path);
+    assert!(!before.body.contains("TOKEN"), "{before:?}");
     let written = first.call("PUT", &format!("{path}/TOKEN"), body);
     assert!(written.status < 300, "{written:?}");
-    assert!(second.get(path).body.contains("TOKEN"));
+    let after = second.get(path);
+    assert!(
+        after.body.contains("TOKEN"),
+        "{after:?}, after {written:?}\n{}",
+        second.log()
+    );
 }
 
 const SQLITE_CHILD: &str = "EDGER_TEST_SQLITE_CHILD";
@@ -1970,4 +2001,68 @@ fn two_on_standby_with_a_locked_vault_do_not_wait_for_each_other() {
     assert!((60..80).contains(&took), "{took}\n{}", log());
     std::thread::sleep(Duration::from_secs(6));
     assert_eq!(waiting.iter().filter(|edger| edger.is_leader()).count(), 1);
+}
+
+// --- the port of the binary (tests/support/edger_port.rs) -------------------
+
+/// While a test holds a port, only a program that asks for that number with
+/// `SO_REUSEADDR`, as EdgeR does, gets it. The kernel refuses it to the others,
+/// and by the same rule it does not choose it for one that asks for any port.
+#[test]
+fn a_held_port_is_only_for_the_binary() {
+    let held = Port::free();
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, held.number()));
+    let bind = |reuse: bool| {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_reuseaddr(reuse).unwrap();
+        socket.bind(address)
+    };
+    assert!(TcpStream::connect(address).is_err(), "nobody listens yet");
+    assert_eq!(
+        bind(false).unwrap_err().kind(),
+        std::io::ErrorKind::AddrInUse
+    );
+    drop(TcpListener::bind(address).unwrap());
+    let clone = held.clone();
+    drop(held);
+    assert!(bind(false).is_err(), "a clone holds it as well");
+    drop(clone);
+    bind(false).unwrap();
+}
+
+/// Another EdgeR, ready, has the port: its answers are not taken for the ones of
+/// the process that the test started, which then gets another port.
+#[test]
+fn an_edger_that_finds_its_port_taken_starts_on_another_one() {
+    let (volume, neighbour) = (Volume::new(), Edger::start(&Volume::new()));
+    let mut taken = neighbour._held.clone();
+    let mut tried = Vec::new();
+    let edger = edger_port::start(
+        &mut taken,
+        PATIENCE,
+        |port| {
+            tried.push(port.number());
+            Edger::spawn_on(port, &volume, &[])
+        },
+        Edger::ended,
+        Edger::log,
+    );
+    assert_eq!(tried, [neighbour.port, edger.port]);
+    assert_ne!(edger.port, neighbour.port);
+    assert_eq!(taken.number(), edger.port);
+    assert_eq!(edger.get("/ready").status, 200);
+}
+
+#[test]
+fn the_boot_is_read_from_the_log_of_the_process() {
+    let listening = "INFO edger listening config.addr=127.0.0.1:4000";
+    let taken = "Error: Address already in use (os error 98)";
+    assert_eq!(edger_port::boot(None, "INFO index loaded"), Boot::Waiting);
+    assert_eq!(edger_port::boot(None, listening), Boot::Listening);
+    let ended = || Some("exit status: 1".to_owned());
+    assert_eq!(edger_port::boot(ended(), taken), Boot::PortTaken);
+    for log in ["Error: no engine", listening] {
+        let failed = std::panic::catch_unwind(|| edger_port::boot(ended(), log));
+        assert!(failed.is_err(), "{log}");
+    }
 }

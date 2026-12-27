@@ -6,12 +6,13 @@
 
 #![cfg(unix)]
 
+#[path = "support/edger_port.rs"]
+mod edger_port;
 #[path = "support/deep_tree.rs"]
 mod support;
 
 use std::fs;
 use std::io::Write;
-use std::net::{Ipv4Addr, TcpListener};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
@@ -439,36 +440,29 @@ async fn a_deep_tree_in_one_app_does_not_stop_the_others() {
         fs::write(dir.join("index.html"), app).unwrap();
     }
     fs::create_dir(path("core")).unwrap();
-    let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let mut edger = Edger(
-        Command::new(env!("CARGO_BIN_EXE_edger"))
-            .env_clear()
-            .env("PATH", std::env::var("PATH").unwrap())
-            .env("HOME", path("home"))
-            .env("TMPDIR", tmp.path())
-            .env("ROOT_API_KEY", "test-root")
-            .env("EDGER_BIND", "127.0.0.1")
-            .env("PORT", port.to_string())
-            .env("RUNTIME_WORKER_DIRS", path("apps"))
-            .env("EDGER_CORE_WORKER_DIR", path("core"))
-            .env("EDGER_CORE_WORKER_OVERLAY_DIR", path("overlay"))
-            .env("EDGER_API_KEYS_DB", path("keys.db"))
-            .current_dir(tmp.path())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
+    let mut port = edger_port::Port::free();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_edger"));
+    command
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap())
+        .env("HOME", path("home"))
+        .env("TMPDIR", tmp.path())
+        .env("ROOT_API_KEY", "test-root")
+        .env("EDGER_BIND", "127.0.0.1")
+        .env("RUNTIME_WORKER_DIRS", path("apps"))
+        .env("EDGER_CORE_WORKER_DIR", path("core"))
+        .env("EDGER_CORE_WORKER_OVERLAY_DIR", path("overlay"))
+        .env("EDGER_API_KEYS_DB", path("keys.db"))
+        .current_dir(tmp.path())
+        .stdin(Stdio::null());
+    let limit = Duration::from_secs(30);
+    let log = path("edger.log");
+    let mut edger = Edger(edger_port::launch(&mut command, &mut port, &log, limit));
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(60))
         .build()
         .unwrap();
-    let at = |uri: &str| format!("http://127.0.0.1:{port}{uri}");
+    let at = |uri: &str| format!("http://127.0.0.1:{}{uri}", port.number());
     let status = |uri: &str| client.get(at(uri)).bearer_auth("test-root").send();
     let mut tries = 0;
     while !status("/ready")

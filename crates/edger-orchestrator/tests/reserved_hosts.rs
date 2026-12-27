@@ -5,10 +5,13 @@
 //! disk is indexed without the host, so a request to it is served as on any
 //! host without an owner (the control plane answers, the app sees nothing).
 
+#[path = "support/edger_port.rs"]
+mod edger_port;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -26,6 +29,7 @@ use edger_orchestrator::{
     build_pipeline, load_manifests_at_boot, ApiKeyService, ConsoleAuthService, ControlAuth,
     OrchestratorState, ReservedHosts, ServerState,
 };
+use edger_port::{Boot, Port};
 use edger_worker::{IsolateFactory, PoolConfig, WorkerPool};
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -1105,7 +1109,7 @@ async fn the_root_path_redirects_to_the_console_with_a_homepage_app() {
 
 struct Edger {
     child: Child,
-    port: u16,
+    port: Port,
     log: PathBuf,
 }
 
@@ -1117,12 +1121,9 @@ impl Drop for Edger {
 }
 
 impl Edger {
+    /// Does not wait: a boot that fails is one of the tests.
     fn launch(dir: &Path, reserved: &std::ffi::OsStr) -> Self {
-        let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let port = Port::free();
         let log = dir.join("edger.log");
         let output = fs::File::create(&log).unwrap();
         for name in ["workers", "core", "home"] {
@@ -1134,7 +1135,7 @@ impl Edger {
             .env("HOME", dir.join("home"))
             .env("TMPDIR", dir)
             .env("EDGER_BIND", "127.0.0.1")
-            .env("PORT", port.to_string())
+            .env("PORT", port.number().to_string())
             .env("RUNTIME_WORKER_DIRS", dir.join("workers"))
             .env("EDGER_CORE_WORKER_DIR", dir.join("core"))
             .env("EDGER_CORE_WORKER_OVERLAY_DIR", dir.join("overlay"))
@@ -1156,7 +1157,7 @@ impl Edger {
     }
 
     fn get(&self, host: &str, path: &str) -> std::io::Result<String> {
-        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port))?;
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port.number()))?;
         stream.set_read_timeout(Some(Duration::from_secs(10)))?;
         write!(
             stream,
@@ -1186,15 +1187,16 @@ fn the_binary_reads_the_variable_and_warns_once_per_version() {
     }
     let mut edger = Edger::launch(dir.path(), "Console.Example.:443".as_ref());
     let deadline = Instant::now() + Duration::from_secs(30);
-    while !edger
-        .get("edger.example", "/ready")
-        .is_ok_and(|text| text.starts_with("HTTP/1.1 200"))
-    {
-        assert!(
-            edger.child.try_wait().unwrap().is_none() && Instant::now() < deadline,
-            "not ready: {}",
-            edger.log()
-        );
+    loop {
+        let ended = edger.child.try_wait().unwrap().map(|end| end.to_string());
+        if edger_port::boot(ended, &edger.log()) == Boot::Listening
+            && edger
+                .get("edger.example", "/ready")
+                .is_ok_and(|text| text.starts_with("HTTP/1.1 200"))
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "not ready: {}", edger.log());
         std::thread::sleep(Duration::from_millis(50));
     }
     let reserved = edger.get(CONSOLE, "/api/admin/login-options").unwrap();

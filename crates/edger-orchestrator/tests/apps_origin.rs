@@ -5,9 +5,12 @@
 //! must refuse is compared with the answer of an EdgeR that has no user app,
 //! and what must not change with an EdgeR without the option.
 
+#[path = "support/edger_port.rs"]
+mod edger_port;
+
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
@@ -25,6 +28,7 @@ use edger_orchestrator::{
     CronMetrics, CronScheduler, CronSchedulerConfig, ManifestIndex, OrchestratorState,
     ReservedHosts, ServerState,
 };
+use edger_port::{Boot, Port};
 use edger_worker::{IsolateFactory, PoolConfig, WorkerPool};
 use serde_json::Value;
 use tower::ServiceExt;
@@ -1070,6 +1074,7 @@ struct Edger {
     child: Child,
     port: u16,
     log: PathBuf,
+    _held: Port,
 }
 
 impl Drop for Edger {
@@ -1081,11 +1086,8 @@ impl Drop for Edger {
 
 impl Edger {
     fn launch(dir: &Path, name: &str, env: &[(&str, &str)]) -> Self {
-        let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let held = Port::free();
+        let port = held.number();
         let log = dir.join(format!("{name}.log"));
         let output = fs::File::create(&log).unwrap();
         for name in ["workers", "core", "home"] {
@@ -1110,7 +1112,12 @@ impl Edger {
             .stderr(output)
             .spawn()
             .unwrap();
-        Self { child, port, log }
+        Self {
+            child,
+            port,
+            log,
+            _held: held,
+        }
     }
 
     fn log(&self) -> String {
@@ -1145,9 +1152,12 @@ impl Edger {
     #[track_caller]
     fn wait_ready(&mut self) {
         self.wait("not ready", |edger| {
-            edger
-                .get("10.0.0.9", "/ready")
-                .is_ok_and(|text| text.starts_with("HTTP/1.1 200"))
+            let ended = edger.child.try_wait().unwrap().map(|end| end.to_string());
+            let listening = edger_port::boot(ended, &edger.log()) == Boot::Listening;
+            listening
+                && edger
+                    .get("10.0.0.9", "/ready")
+                    .is_ok_and(|text| text.starts_with("HTTP/1.1 200"))
         });
     }
 }

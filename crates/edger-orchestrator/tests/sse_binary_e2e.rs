@@ -34,8 +34,11 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+#[path = "support/edger_port.rs"]
+mod edger_port;
 #[path = "support/provenance.rs"]
 mod provenance;
+use edger_port::Port;
 use provenance::{sha256_hex, SSE_GO_WASM};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -738,6 +741,13 @@ impl SubreaperTree {
         }
     }
 
+    /// What EdgeR wrote so far, on both outputs.
+    fn edger_log(&self) -> String {
+        [&self.edger_stdout, &self.edger_stderr]
+            .map(|path| String::from_utf8_lossy(&fs::read(path).unwrap_or_default()).into_owned())
+            .concat()
+    }
+
     /// `Some(reason)` once EdgeR itself has exited, with its stderr.
     fn exited(&mut self) -> Option<String> {
         let answer = self.request("status").expect("helper status");
@@ -871,11 +881,6 @@ fn require_file(var: &str) -> PathBuf {
 /// sources of this checkout by its provenance manifest.
 fn go_module() -> Vec<u8> {
     SSE_GO_WASM.required_module().1
-}
-
-fn free_port() -> u16 {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    listener.local_addr().unwrap().port()
 }
 
 fn wait_until(what: &str, timeout: Duration, mut done: impl FnMut() -> bool) {
@@ -1491,6 +1496,7 @@ struct Stack {
     edger: Option<SubreaperTree>,
     env: Vec<(String, String)>,
     port: u16,
+    held: Port,
     reports: Vec<CleanupReport>,
     root: tempfile::TempDir,
     runs: u32,
@@ -1518,6 +1524,7 @@ impl Stack {
         let key = root.path().join("keys/vault");
         fs::write(&key, vault_key()).unwrap();
         fs::set_permissions(key, fs::Permissions::from_mode(0o600)).unwrap();
+        let held = Port::free();
         Self {
             backend,
             deno,
@@ -1526,7 +1533,8 @@ impl Stack {
                 .iter()
                 .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
                 .collect(),
-            port: free_port(),
+            port: held.number(),
+            held,
             reports: Vec::new(),
             root,
             runs: 0,
@@ -1567,9 +1575,21 @@ impl Stack {
         assert!(self.edger.is_none(), "an EdgeR run is already live");
         self.runs += 1;
         let label = format!("edger-{}", self.runs);
-        let mut tree = SubreaperTree::start(&self.edger_command(), self.root.path(), &label)
-            .expect("start EdgeR under a subreaper");
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let limit = Duration::from_secs(30);
+        let deadline = Instant::now() + limit;
+        let mut held = self.held.clone();
+        let mut tree = edger_port::start(
+            &mut held,
+            limit,
+            |port| {
+                self.port = port.number();
+                SubreaperTree::start(&self.edger_command(), self.root.path(), &label)
+                    .expect("start EdgeR under a subreaper")
+            },
+            SubreaperTree::exited,
+            SubreaperTree::edger_log,
+        );
+        self.held = held;
         loop {
             if let Some(reason) = tree.exited() {
                 panic!("edger exited before ready: {reason}");

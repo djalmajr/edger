@@ -84,7 +84,7 @@ ledger. Valores inaceitáveis dão 400.
 | `intent` | Linha, chave selada e reserva gravadas; sem prova remota. |
 | `proven` | A chave pública remota do namespace é a gravada. |
 | `ready` | Token emitido, quota provada e backup inicial feito. |
-| `conflict` | Terminal, sem caminho de volta: chave remota ausente, inválida ou diferente. |
+| `conflict` | Terminal, sem caminho de volta: chave remota inválida ou diferente, ou ausente depois da prova (`proven` ou `ready`). |
 
 ### Sequência do `PUT`
 
@@ -99,6 +99,10 @@ ledger. Valores inaceitáveis dão 400.
    (sempre com `jwt_key`, `max_db_size` e `allow_attach:false`) e novo `GET`. Um
    `CREATE` que devolve 200 ou 400 não prova nada: só o `GET` seguinte conta.
    Namespace ausente em `proven` ou `ready` dá 409 e **nunca recria** um banco vazio.
+   O `sqld` responde pelo namespace antes de gravar a chave dele. Por isso, em
+   `intent`, um namespace sem chave é relido a cada 50 ms por até 5 s; se a chave
+   não aparecer, a resposta é 503 `SQLD_UNAVAILABLE`, nada é gravado e o próximo
+   `PUT` recomeça daí (EDG-159). Veja "Namespace que continua sem chave".
 6. Semeia ou renova o token. 7. `PRAGMA max_page_count` precisa ser `quota/4096`
    (senão 409 `QuotaMismatch`). 8. Em `proven`, faz o backup inicial e marca `ready`.
 
@@ -117,7 +121,8 @@ spawn**: `activation: "nextSpawn"`; processos vivos não são tocados (use o
   `QuotaMismatch`, colisão de namespace e as demais transições inválidas do ledger.
 - `503 SQLD_UNAVAILABLE`: serviço não configurado, cofre indisponível, qualquer
   falha remota (admin, dados, backup), falha de integridade ou armazenamento do
-  ledger, e esgotamento de admissão (15 s).
+  ledger, namespace ainda sem chave (com mensagem própria) e esgotamento de
+  admissão (15 s).
 - `507 SQLD_BACKUP_TOO_LARGE`: dump acima de `max(256 MiB, 4 × quotaBytes)`.
 - `504 SQLD_BACKUP_TIMEOUT`: prazo de backup esgotado, inclusive durante a
   admissão pelo slot global. As duas mensagens são estáticas. Erros anteriores
@@ -125,6 +130,29 @@ spawn**: `activation: "nextSpawn"`; processos vivos não são tocados (use o
   vencer após `finish()` ter sucesso, a resposta ainda pode ser timeout com a
   cópia completa já publicada e a retenção já executada.
 - `404 NOT_FOUND`, `403 FORBIDDEN`, `400 INVALID_SQLD_REQUEST`, `401`, `413`.
+
+Cada falha do serviço deixa um `warn` no log, `managed database request failed`, com
+`worker`, `operation`, `reason` (o nome do erro, por exemplo `KeyNotVisible`,
+`TokenConflict` ou `DataStatus`) e `code`. Nunca há token, chave nem URL.
+
+### Namespace que continua sem chave
+
+Uma criação interrompida não deixa isso: em 833 quedas do `sqld` 0.24.32 com
+`SIGKILL` durante o `CREATE`, 74 delas com o namespace já criado, a chave estava lá
+depois da partida. Resta um namespace que alguém criou sem `jwt_key`. O EdgeR não o
+completa: o nome só depende do app, então o namespace pode ser de outra instalação
+que usa o mesmo `sqld`. Um novo `CREATE` dá 400. Para sair, confirme que ninguém usa
+o namespace (`sqlNamespace` no `GET`), apague-o no `sqld` com
+`DELETE /v1/namespaces/{ns}` na porta de admin, o que apaga os dados dele, e repita o
+`PUT`.
+
+### Limite de namespaces ativos do `sqld`
+
+O `sqld` mantém em memória até `--max-active-namespaces` (100 por padrão). Acima
+disso, um namespace que existe pode responder `404` por um instante na porta de
+dados, e um `PUT` que cai aí dá 503 com `reason=DataStatus` ou
+`Backup(UnexpectedStatus)`. Repetir resolve. Com mais apps do que o limite,
+aumente-o.
 
 ## Quotas e limites
 
@@ -290,15 +318,15 @@ Limites da prova da renovação:
 
 O código não bloqueia nenhuma: o ledger serializa as duas em `BEGIN IMMEDIATE`
 (uma linha, uma chave, uma reserva), as duas podem tentar o `CREATE` (um dá 200 e
-o outro 400) e as duas leem a mesma chave pública no `GET` seguinte. Quem perde o
+o outro 200 ou 400) e as duas leem a mesma chave pública. Quem recebe o 400 pode ler
+antes de o `sqld` gravar a chave, e então relê (EDG-159). Quem perde o
 compare-and-set na semeadura do token recebe `409 SQLD_CONFLICT` e, ao repetir,
 lê o token válido do outro como `Fresh` e recebe 200. Portanto o `PUT` concorrente
 pode devolver 200 ou um 409 transitório; repetir converge para 200.
 
 Limite da prova: o teste de binário com dois processos
 (`two_edger_processes_race_to_provision_the_same_app`) aceita 200 ou 409 e só roda
-a asserção "409 estável e depois 200" quando um 409 de fato ocorre. **Nas rodadas
-executadas, ambos deram 200: esse ramo não foi exercitado no binário.** O ramo
+a asserção "409 estável e depois 200" quando um 409 de fato ocorre. O ramo
 "perdeu o compare-and-set" é coberto de forma determinística só no nível do serviço
 (`concurrent_manual_put_inside_the_seed_window_wins_over_ensure`). A disputa pelo
 último espaço do orçamento (`...race_for_the_last_budget_slot`) espera exatamente

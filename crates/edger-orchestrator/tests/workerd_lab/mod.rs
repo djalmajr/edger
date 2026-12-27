@@ -2,15 +2,18 @@
 //! apps and the real `edger` binary on it.
 #![allow(dead_code)] // Each target uses a part of it.
 
+#[path = "../support/edger_port.rs"]
+mod edger_port;
+
 use std::fs;
 use std::io::Write;
-use std::net::{Ipv4Addr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use edger_port::Port;
 use reqwest::{Client, Method, RequestBuilder, Response};
 use serde_json::{json, Value};
 
@@ -142,6 +145,7 @@ impl Volume {
 pub struct Edger {
     pub child: Child,
     pub port: u16,
+    _held: Port,
     pub client: Client,
 }
 
@@ -159,13 +163,9 @@ impl Edger {
 
     pub async fn start_with(volume: &Volume, env: &[(&str, String)]) -> Self {
         let binary = std::env::var("EDGER_WORKERD_BIN").expect("EDGER_WORKERD_BIN");
-        let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let log = fs::File::create(volume.path("edger.log")).unwrap();
-        let child = Command::new(env!("CARGO_BIN_EXE_edger"))
+        let mut held = Port::free();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_edger"));
+        command
             .env_clear()
             .env("PATH", std::env::var("PATH").unwrap())
             .env("HOME", volume.path("home"))
@@ -176,28 +176,26 @@ impl Edger {
             .env("EDGER_WORKERD_BIN", binary)
             .env("EDGER_SECRETS_KEY_FILE", volume.path("vault.key"))
             .env("EDGER_BIND", "127.0.0.1")
-            .env("PORT", port.to_string())
             .env("RUNTIME_WORKER_DIRS", volume.path("apps"))
             .env("EDGER_CORE_WORKER_DIR", volume.path("core"))
             .env("EDGER_CORE_WORKER_OVERLAY_DIR", volume.path("overlay"))
             .env("EDGER_API_KEYS_DB", volume.path("keys.db"))
             .envs(env.iter().map(|(name, value)| (*name, value)))
             .current_dir(volume.0.path())
-            .stdin(Stdio::null())
-            .stdout(log.try_clone().unwrap())
-            .stderr(log)
-            .spawn()
-            .unwrap();
+            .stdin(Stdio::null());
+        let deadline = Instant::now() + PATIENCE;
+        let log = volume.path("edger.log");
+        let child = edger_port::launch(&mut command, &mut held, &log, PATIENCE);
         let mut edger = Self {
             child,
-            port,
+            port: held.number(),
+            _held: held,
             client: Client::builder()
                 .no_proxy()
                 .timeout(PATIENCE)
                 .build()
                 .unwrap(),
         };
-        let deadline = Instant::now() + PATIENCE;
         loop {
             if let Some(status) = edger.child.try_wait().unwrap() {
                 let log = fs::read_to_string(volume.path("edger.log")).unwrap();
