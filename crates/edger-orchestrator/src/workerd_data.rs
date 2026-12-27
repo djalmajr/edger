@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -18,7 +19,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::leadership::{Leadership, LeadershipRole};
-use crate::manifest_index_stub::ManifestIndex;
+use crate::manifest_index_stub::{Installation, ManifestIndex};
 use crate::observability::{
     OperationalEventInput, OperationalEventLevel, OperationalEventSource, OperationalStore,
 };
@@ -172,10 +173,31 @@ impl DataFolders {
             .clone()
     }
 
+    /// (EDG-163) Delete what a copy and a deletion that were cut left behind, once
+    /// this instance leads. On standby they may be in progress in the leader.
+    pub async fn clear_leftovers(self, leadership: Leadership) {
+        while !leadership.is_leader() {
+            tokio::time::sleep(TICK).await;
+        }
+        let turn = Arc::clone(&self.turn).lock_owned().await;
+        let cleared = tokio::task::spawn_blocking(move || {
+            let _turn = turn;
+            clear_removed_workerd_data(&self.state_root);
+            Copies::clear_unfinished(&self.state_root)
+        });
+        match cleared.await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "an unfinished copy of the data of an app was not deleted");
+            }
+            Err(error) => {
+                tracing::warn!(%error, "the unfinished copies of data were not deleted");
+            }
+        }
+    }
+
     /// Look at the folders now and then, away from the threads of the visits.
     pub async fn measure(self) {
-        let root = self.state_root.clone();
-        let _ = tokio::task::spawn_blocking(move || clear_removed_workerd_data(&root)).await;
         loop {
             let root = self.state_root.clone();
             match tokio::task::spawn_blocking(move || workerd_data_sizes(&root)).await {
@@ -294,8 +316,23 @@ impl DataFolders {
         const OPERATION: &str = "delete";
         let _turn = self.begin()?;
         let (namespace, _) = edger_core::parse_namespaced_name(name);
+        let unknown = AtomicBool::new(false);
+        let unused = || match index.installation(name) {
+            Installation::No => true,
+            Installation::Installed => false,
+            Installation::Unknown(directory, reason) => {
+                tracing::warn!(
+                    worker = name,
+                    ?directory,
+                    ?reason,
+                    "the data of an app are not deleted: this directory may have a version of it and cannot be read; repair or remove it"
+                );
+                unknown.store(true, Ordering::Relaxed);
+                false
+            }
+        };
         let removed = runtime
-            .remove_data(namespace.as_deref(), name, || !index.has_installed(name))
+            .remove_data(namespace.as_deref(), name, unused)
             .await
             .map_err(|err| isolation(name, OPERATION, &err))?;
         match removed {
@@ -306,6 +343,10 @@ impl DataFolders {
                     .len(),
             }),
             DataRemoval::Nothing => Err(no_data()),
+            DataRemoval::InUse if unknown.load(Ordering::Relaxed) => Err(CoreError::new(
+                DATA_IN_USE,
+                "a version of this app may be installed in a directory that cannot be read; the log of EdgeR says which one",
+            )),
             DataRemoval::InUse => Err(CoreError::new(
                 DATA_IN_USE,
                 "a version of this app is installed; delete the app before its data",
@@ -636,5 +677,36 @@ mod tests {
         // Nor does it end the search for a loop that was already seen.
         failures.next_wait_after(busy, true);
         assert_eq!(failures.ask_every(), ASK_HUNG_EVERY);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn what_a_cut_copy_left_goes_away_when_the_instance_leads() {
+        let root = tempfile::tempdir().unwrap();
+        let backups = root.path().join(".edger/workerd-backups");
+        let left = [
+            backups.join("a/.new-1/links"),
+            backups.join("b/.new-2/copy"),
+            root.path().join(".edger/workerd-removed/a"),
+        ];
+        let stays = backups.join("a/20261227T133038100Z/r2");
+        for path in left.iter().chain([&stays]) {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let there = || left.iter().filter(|path| path.exists()).count();
+        let leadership = Leadership::default();
+        leadership.set_role(LeadershipRole::Standby);
+        let folders = DataFolders::new(root.path().to_owned());
+        let clearing = tokio::spawn(folders.clone().clear_leftovers(leadership.clone()));
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(there(), 3);
+        // A copy of this instance is not a leftover.
+        let turn = folders.begin().unwrap();
+        leadership.set_role(LeadershipRole::Leader);
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(there(), 3);
+        drop(turn);
+        clearing.await.unwrap();
+        assert_eq!(there(), 0);
+        assert!(stays.exists());
     }
 }

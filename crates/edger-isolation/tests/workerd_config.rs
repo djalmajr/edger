@@ -261,6 +261,35 @@ fn the_public_folder_has_nothing_of_the_app() {
         fs::create_dir(version.dir().join("other")).unwrap();
         version.check_config(&assets("public")).unwrap();
     }
+    // The text of the migrations, by the folder or by one of the files.
+    let migrating = |directory: &str| {
+        let mut config = assets("public");
+        config["d1_databases"] =
+            json!([{ "binding": "DB", "database_id": "one", "migrations_dir": directory }]);
+        config
+    };
+    for (directory, from, to) in [
+        ("public/deep", "unused", "public"),
+        ("public", "unused", "public"),
+        ("linked", "linked", "public/deep"),
+        ("migrations", "public/sql", "../migrations"),
+        ("migrations", "public/one", "../migrations/0001.sql"),
+        ("migrations", "migrations/0002.sql", "../public/deep/a.txt"),
+    ] {
+        let version = with_link("other", "public");
+        fs::write(version.dir().join("public/deep/a.txt"), "SELECT 1").unwrap();
+        fs::write(version.dir().join("migrations/0001.sql"), "SELECT 1").unwrap();
+        version.check_config(&migrating("migrations")).unwrap();
+        symlink(to, version.dir().join(from)).unwrap();
+        refused(&version, &migrating(directory), "contains a migration");
+    }
+    // One that the release still has to write.
+    let version = with_link("unused", "public");
+    let config = migrating("public/later").to_string();
+    fs::write(version.dir().join("wrangler.json"), config).unwrap();
+    let before = version.check(manifest(), WorkerdFiles::BeforeRelease);
+    assert!(before.unwrap_err().contains("contains a migration"));
+
     // A name that only starts the same is another folder.
     let version = with_link("dist-public", "public");
     version.check_config(&assets("dist-public")).unwrap();

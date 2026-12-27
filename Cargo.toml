@@ -40,6 +40,8 @@ hyper = { version = "1", features = ["full"] }
 semver = "1"
 rusqlite = { version = "0.41.1", features = ["bundled", "fallible_uint"] }
 sha2 = "0.10"
+# What the index of R2 has about each file, to check a copy (EDG-163).
+md-5 = "0.10"
 # App secrets vault (EDG-38): ChaCha20-Poly1305 at rest + zeroize for the
 # master key and the decrypted value. Both already permitted by deny.toml
 # (Apache-2.0 OR MIT); zeroize is a transitive dep (rustls) promoted to

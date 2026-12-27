@@ -471,11 +471,9 @@ fn resolve(
             "the manifest declares a healthCheck on deploy, and a version with data only runs after it is the default; use mode: manual",
         ));
     }
-    if let Some((Some(directory), _)) = &assets {
-        // One that the release still has to write is judged by its name.
-        let main = main.clone().unwrap_or_else(|| root.join(&declared_main));
-        refuse_public_sources(root, directory, main)?;
-    }
+    // One that the release still has to write is judged by its name.
+    let of_app = main.clone().unwrap_or_else(|| root.join(&declared_main));
+    let mut private = vec![("the main file", of_app)];
     let mut migrations = Vec::new();
     let mut complete = true;
     for of in std::mem::take(&mut data.d1_migrations) {
@@ -487,14 +485,26 @@ fn resolve(
             Path::is_dir,
             "a folder",
         )?;
+        const PRIVATE: &str = "a migration";
         match directory {
-            Some(directory) => migrations.push(Migrations {
-                database_id: of.database_id,
-                table: of.table,
-                files: migration_files(root, &directory)?,
-            }),
-            None => complete = false,
+            Some(directory) => {
+                let files = migration_files(root, &directory)?;
+                private.extend(files.iter().map(|file| (PRIVATE, file.path.clone())));
+                private.push((PRIVATE, directory));
+                migrations.push(Migrations {
+                    database_id: of.database_id,
+                    table: of.table,
+                    files,
+                });
+            }
+            None => {
+                private.push((PRIVATE, root.join(&of.directory)));
+                complete = false;
+            }
         }
+    }
+    if let Some((Some(directory), _)) = &assets {
+        refuse_public_sources(root, directory, private)?;
     }
     let assets = match assets {
         Some((Some(directory), options)) => Some(Assets { directory, options }),
@@ -562,13 +572,13 @@ fn resolve_assets(
 }
 
 /// Everything below the folder of the assets is served to anyone, links
-/// followed: refuse one that has the code or the configuration of the app.
+/// followed: refuse one that has the code, the migrations (`private`) or the
+/// configuration of the app.
 fn refuse_public_sources(
     root: &Path,
     directory: &Path,
-    main: PathBuf,
+    mut private: Vec<(&'static str, PathBuf)>,
 ) -> Result<(), IsolationError> {
-    let mut private = vec![("the main file", main)];
     for name in CONFIG_FILES.into_iter().chain(MANIFEST_FILES) {
         if let Ok(path) = root.join(name).canonicalize() {
             private.push((name, path));

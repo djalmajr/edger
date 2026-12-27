@@ -46,8 +46,9 @@ const COMPATIBILITY_DATE: &str = "2025-01-01";
 const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
 /// SQLite refuses a longer text in workerd (100,000 bytes, as on Cloudflare).
 const MAX_TEXT_BYTES: usize = 100_000;
-/// A text with only comments is an error, and this makes it a statement.
-const STATEMENT: &str = "SELECT 1;\n";
+/// Each statement has a result of about 225 bytes, also without rows, and workerd
+/// passes all of them in one message of at most 32 MiB.
+const MAX_RESULTS: usize = 50_000;
 
 /// All the files of one start together.
 const TIME_LIMIT: Duration = Duration::from_secs(10 * 60);
@@ -72,7 +73,7 @@ pub(super) struct Migrations {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct MigrationFile {
     pub name: String,
-    path: PathBuf,
+    pub(super) path: PathBuf,
 }
 
 /// The names in the control tables, by the id of the database and by table.
@@ -192,35 +193,50 @@ fn read_sql(path: &Path) -> Result<String, String> {
     Ok(text)
 }
 
-/// `sql` in texts that SQLite accepts, cut only between two statements. One that
-/// is too long by itself stays whole, and SQLite says so.
+/// `sql` in the texts of a batch: one for each statement, because workerd does not
+/// take, in a longer text, one that gives rows and is not the last. SQLite says so
+/// itself when one is too long.
+///
+/// A file with too many of them has the ones that give no rows joined. The number
+/// makes each of these texts another one: workerd does not run the same text of
+/// many statements twice in a batch.
 fn pieces(sql: &str) -> Vec<String> {
-    let sql = sql.trim_start_matches('\u{feff}');
-    let room = MAX_TEXT_BYTES - STATEMENT.len();
-    let mut pieces = Vec::new();
-    let mut start = 0;
-    if sql.len() > room {
-        let mut last = 0;
-        for end in statement_ends(sql) {
-            if end - start > room && last > start {
-                pieces.push(&sql[start..last]);
-                start = last;
-            }
-            last = end;
-        }
-        if sql.len() - start > room && last > start {
-            pieces.push(&sql[start..last]);
-            start = last;
-        }
+    let all = statements(sql.trim_start_matches('\u{feff}'));
+    if all.len() <= MAX_RESULTS {
+        return all.into_iter().map(str::to_owned).collect();
     }
-    pieces.push(&sql[start..]);
-    let with_statement = |piece: &str| format!("{STATEMENT}{piece}");
-    pieces.into_iter().map(with_statement).collect()
+    let mut pieces: Vec<String> = Vec::new();
+    let mut joining = false;
+    for statement in all {
+        let joins = gives_no_rows(statement);
+        match pieces.last_mut() {
+            Some(last) if joining && joins && last.len() + statement.len() <= MAX_TEXT_BYTES => {
+                last.push_str(statement);
+            }
+            _ if joins && statement.len() + 32 <= MAX_TEXT_BYTES => {
+                pieces.push(format!("/* {} */ {statement}", pieces.len()));
+            }
+            _ => pieces.push(statement.to_owned()),
+        }
+        joining = joins;
+    }
+    pieces
 }
 
-/// Where each statement ends, after its `;`: the rules of `sqlite3_complete`,
-/// for which the body of a trigger ends only at `; END ;`.
-fn statement_ends(sql: &str) -> Vec<usize> {
+/// Only what is sure: a comment or a text with the word counts as well.
+fn gives_no_rows(statement: &str) -> bool {
+    let statement = statement.trim_start().to_ascii_lowercase();
+    ["insert", "replace", "update", "delete"]
+        .iter()
+        .any(|word| statement.starts_with(word))
+        && !statement.contains("returning")
+}
+
+/// Each statement with its `;` and what comes before it, by the rules of
+/// `sqlite3_complete`, for which the body of a trigger ends only at `; END ;`.
+/// Comments and `;` alone are no statement, and what follows the last `;` is one
+/// that may not be complete: SQLite says so.
+fn statements(sql: &str) -> Vec<&str> {
     #[derive(Clone, Copy, PartialEq)]
     enum State {
         Start,
@@ -241,7 +257,8 @@ fn statement_ends(sql: &str) -> Vec<usize> {
             .map_or(bytes.len(), |at| from + at + what.len())
     };
     let in_word = |byte: u8| byte.is_ascii_alphanumeric() || b"_$".contains(&byte) || byte >= 0x80;
-    let mut ends = Vec::new();
+    let mut found = Vec::new();
+    let mut start = 0;
     let mut state = Start;
     let mut at = 0;
     while at < bytes.len() {
@@ -252,8 +269,12 @@ fn statement_ends(sql: &str) -> Vec<usize> {
                 at += 1;
                 state = match state {
                     Trigger | Semicolon => Semicolon,
+                    Start => {
+                        start = at;
+                        Start
+                    }
                     _ => {
-                        ends.push(at);
+                        found.push(&sql[std::mem::replace(&mut start, at)..at]);
                         Start
                     }
                 };
@@ -297,7 +318,10 @@ fn statement_ends(sql: &str) -> Vec<usize> {
             _ => Normal,
         };
     }
-    ends
+    if state != Start {
+        found.push(&sql[start..]);
+    }
+    found
 }
 
 /// What the runtime knows about the migrations of one version.
@@ -641,11 +665,8 @@ impl Drop for AbortOnDrop {
 mod tests {
     use super::*;
 
-    fn statements(sql: &str) -> Vec<&str> {
-        let mut start = 0;
-        let ends = statement_ends(sql).into_iter();
-        ends.map(|end| sql[std::mem::replace(&mut start, end)..end].trim())
-            .collect()
+    fn trimmed(sql: &str) -> Vec<&str> {
+        statements(sql).into_iter().map(str::trim).collect()
     }
 
     #[test]
@@ -660,40 +681,50 @@ mod tests {
             "CREATE TABLE trigger_like (x);",
             "SELECT 'é;', ação FROM ç;",
         ];
-        assert_eq!(statements(&whole.join("\n")), whole);
-        assert_eq!(statements("SELECT 1; SELECT 2 -- no end"), ["SELECT 1;"]);
+        assert_eq!(trimmed(&whole.join("\n")), whole);
+        // What has no end is one, and SQLite has its say.
         for open in [
+            "SELECT 2 -- no end",
             "SELECT 'a;",
-            "/* ;",
-            "-- ;",
             "CREATE TRIGGER t BEGIN SELECT 1;",
         ] {
-            assert_eq!(statements(open), [""; 0], "{open}");
+            assert_eq!(trimmed(&format!("SELECT 1; {open}")), ["SELECT 1;", open]);
         }
+        // Nothing to run, wherever it is.
+        for nothing in ["", " \n", "/* ;", "-- ;", ";;", "/* a */;", "-- a\n ; -- b"] {
+            assert_eq!(trimmed(nothing), [""; 0], "{nothing}");
+            let around = format!("SELECT 1;{nothing}");
+            assert_eq!(trimmed(&around), ["SELECT 1;"], "{nothing}");
+        }
+        assert_eq!(trimmed(";-- a\n;SELECT 1"), ["SELECT 1"]);
     }
 
     #[test]
-    fn only_a_long_file_is_cut_and_nothing_of_it_is_lost() {
-        assert_eq!(pieces("\u{feff}-- nothing"), ["SELECT 1;\n-- nothing"]);
-        assert_eq!(pieces(""), [STATEMENT]);
+    fn each_statement_goes_alone_and_only_too_many_are_joined() {
+        assert_eq!(pieces("\u{feff}-- nothing"), [""; 0]);
+        let sql = "INSERT INTO a VALUES (1);\nINSERT INTO a VALUES (1) RETURNING x;\nSELECT 1";
+        assert_eq!(pieces(sql).concat(), sql);
+        assert_eq!(pieces(sql).len(), 3);
+
         let line = "INSERT INTO a VALUES ('one; two');\n";
-        for lines in [2_900, 2_950, 9_000] {
-            let sql = line.repeat(lines) + "-- the end";
-            let cut = pieces(&sql);
-            assert_eq!(cut.len() > 1, sql.len() + STATEMENT.len() > MAX_TEXT_BYTES);
-            assert!(cut.iter().all(|piece| piece.len() <= MAX_TEXT_BYTES));
-            let joined: String = cut
-                .iter()
-                .map(|piece| piece.strip_prefix(STATEMENT).unwrap())
-                .collect();
-            assert_eq!(joined, sql);
-            assert!(cut[1..]
-                .iter()
-                .all(|piece| piece.starts_with("SELECT 1;\n\nINSERT")
-                    || piece.starts_with("SELECT 1;\n\n-- the end")));
-        }
-        let long = format!("SELECT '{}';", "x".repeat(MAX_TEXT_BYTES));
-        assert_eq!(pieces(&format!("SELECT 2;{long}SELECT 3;")).len(), 3);
+        assert_eq!(pieces(&line.repeat(MAX_RESULTS)).len(), MAX_RESULTS);
+        // The ones with rows stay alone, in their place.
+        let rows = "/* a */ SELECT 1;\nDELETE FROM a RETURNING x;\n";
+        let half = line.repeat(MAX_RESULTS);
+        let sql = format!("{half}{rows}{half}");
+        let cut = pieces(&sql);
+        assert!(cut.len() < 100, "{}", cut.len());
+        assert!(cut.iter().all(|piece| piece.len() <= MAX_TEXT_BYTES));
+        assert!(cut.contains(&"\n/* a */ SELECT 1;".to_owned()));
+        assert!(cut.contains(&"\nDELETE FROM a RETURNING x;".to_owned()));
+        let different: BTreeSet<_> = cut.iter().collect();
+        assert_eq!(different.len(), cut.len());
+        // Without the numbers, nothing is lost and nothing moves.
+        let text = |piece: &String| match piece.strip_prefix("/* ") {
+            Some(rest) => rest.split_once(" */ ").unwrap().1.to_owned(),
+            None => piece.clone(),
+        };
+        assert_eq!(cut.iter().map(text).collect::<String>(), sql.trim_end());
     }
 
     #[test]

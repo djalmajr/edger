@@ -209,10 +209,11 @@ O EdgeR aplica os arquivos `*.sql` da pasta que ainda não estão na tabela de c
 - **Ordem.** Pelo nome. O Wrangler usa o número do começo; quando as duas ordens não são
   a mesma, como em `10_b.sql` e `9_a.sql`, o pacote é recusado. Use `0009` e `0010`.
 - **Cada arquivo é uma transação,** com a linha dele na tabela de controle: valem os dois
-  ou nenhum, também se o processo ou o EdgeR for morto no meio. `BEGIN`, `COMMIT` e
+  ou nenhum, qualquer que seja o número de instruções, também se o processo ou o EdgeR for morto no meio. `BEGIN`, `COMMIT` e
   `VACUUM` são recusados pelo próprio D1. Dentro de uma transação,
   `PRAGMA foreign_keys = OFF` não tem efeito; use `PRAGMA defer_foreign_keys = ON`.
-- **O que é recusado no install:** uma pasta fora da versão, um arquivo que não é UTF-8,
+- **O que é recusado no install:** uma pasta fora da versão ou dentro de
+  `assets.directory`, que é público, também por link, um arquivo que não é UTF-8,
   tem um caractere NUL ou passa de 10 MiB. Um comando SQL sozinho pode ter até 100 KB,
   como na Cloudflare; o arquivo pode ter mais. `migrations_pattern` não é aceito.
 - **Mudar um arquivo já aplicado não faz nada.** Crie outro.
@@ -226,7 +227,8 @@ dobra a cada falha, até 1 min (ou 20 vezes o que a tentativa demorou). Para sai
 - corrija o arquivo pela rota `files`. A espera acaba, e a aplicação continua dali.
 
 **Uma migração longa** não depende do `timeout` do app. O limite é de 10 min para todos os
-arquivos de um início. Uma visita espera por ela até 5 s, ou o `timeout`, e recebe 503
+arquivos de um início. Uma visita espera por ela até 5 s, contados depois que a versão
+anterior solta os dados, ou o `timeout`, e recebe 503
 `WORKERD_DATA_BUSY` com `Retry-After: 5`. Um promote de outra versão, ou o fim do EdgeR,
 a interrompe: o arquivo em curso é desfeito e começa de novo na próxima vez.
 
@@ -251,9 +253,21 @@ mesma árvore da pasta dos dados. No nome da pasta, um caractere que não é let
 minúscula, dígito ou `-` vira `_xx`: `@time/app` fica em `_40time._40time_2fapp`. São mantidas as 3 últimas de cada app. **Elas estão no
 mesmo volume dos dados:** leve-as para outro lugar.
 
-- O app para só enquanto o EdgeR anota o que existe, alguns milissegundos. D1, KV, R2 e
-  alarmes são copiados como estavam nesse instante. Cada Durable Object é copiado depois,
-  inteiro, num instante só dele.
+- O app para só enquanto o EdgeR anota o que existe, e as visitas esperam. O tempo depende
+  do número de arquivos do R2 e do KV, não do tamanho deles: num build de debug,
+  27 ms com 10 mil objetos do R2, 0,15 s com 50 mil e 0,5 s com 150 mil. O limite é de
+  3 s; acima dele o EdgeR tenta de novo, até cinco vezes, e responde 503
+  `WORKERD_DATA_BUSY`. D1, KV, R2 e
+  filas são copiados como estavam nesse instante. Cada Durable Object é copiado depois,
+  inteiro e com o seu alarme, num instante só dele. Um alarme pode tocar de novo depois de
+  restaurado.
+- Antes de valer, a cópia é conferida com o próprio índice: cada arquivo do R2 tem de ter o
+  tamanho e o MD5 que o índice diz; cada valor grande do KV, o tamanho que tinha no
+  instante da cópia (o índice do KV não guarda tamanho nem hash). Se algo não bater, ela é
+  refeita uma vez. Se ainda não bater, nada é guardado, as cópias anteriores ficam, a
+  resposta é 503 `WORKERD_DATA_UNAVAILABLE`, e o log diz o arquivo e o motivo. Isso também
+  acontece quando o arquivo já está danificado nos dados do app: regrave ou apague esse
+  objeto.
 - Durante uma cópia grande, o disco é dividido com o app, e as escritas ficam mais lentas.
 - Sem espaço para mais uma cópia inteira, a resposta é 507 `WORKERD_BACKUP_NO_SPACE`, e
   nada começa. O volume precisa aceitar hard links.
@@ -281,7 +295,10 @@ curl -X DELETE -H "Authorization: Bearer $ROOT_API_KEY" \
 ```
 
 Com alguma versão instalada, ligada ou não, a resposta é 409 `WORKERD_DATA_IN_USE`: apague
-o app antes. `confirm` tem de ser o nome do app. As cópias continuam, e `backups` diz
+o app antes. Uma versão que está no disco e não carregou também conta, seja qual for o
+nome da pasta: vale o `name` do manifesto. Se o EdgeR não consegue ler uma pasta das raízes
+de workers, a resposta também é 409, porque ela pode ser do app, e o log diz qual é:
+conserte-a ou remova-a. A pasta `lost+found` do sistema de arquivos não conta. `confirm` tem de ser o nome do app. As cópias continuam, e `backups` diz
 quantas são; para apagá-las, remova a pasta delas.
 
 ### Sem visitas
