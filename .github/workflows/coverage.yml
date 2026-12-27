@@ -87,7 +87,11 @@ jobs:
           EDGER_DENO_BIN="$(command -v deno)" node tools/coverage/external-tools.mjs
       # A source that fails does not hide the others: the report says which one.
       - name: Measure
-        run: node tools/coverage/coverage.mjs run
+        run: node tools/coverage/coverage.mjs run --json >"$RUNNER_TEMP/run.json"
+      # Every program is installed above, so a source that was skipped lost its own.
+      - name: Refuse a source that was not measured
+        if: ${{ !cancelled() }}
+        run: node tools/coverage/all-measured.mjs "$RUNNER_TEMP/run.json"
       - name: Report
         if: ${{ !cancelled() }}
         run: |

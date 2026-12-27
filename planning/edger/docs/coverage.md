@@ -38,7 +38,8 @@ As rodadas ficam em `.coverage-runs/`, fora do Git, e se somam. Quando um arquiv
 muda, o que foi medido nele deixa de contar. Para começar de novo, apague a pasta.
 
 No CI, o job `Coverage` roda uma vez por semana e à mão, e publica o relatório como
-artefato. No PR só rodam os testes dos coletores e a validação da configuração.
+artefato. Lá todos os programas são instalados, então uma fonte com `SKIP` deixa o
+job vermelho (`all-measured.mjs`). No PR só rodam os testes dos coletores e a validação da configuração.
 
 ## Fontes
 
@@ -54,16 +55,18 @@ Todas usam a mesma compilação. A coluna `only` diz o que se perderia sem a fon
 
 - `tools/coverage/` tem os scripts da skill `qa-workflow`, sem edição
   (`SKILL_VERSION` é o commit), e os coletores do EdgeR: `server.mjs`,
-  `rust-lcov.mjs`, `operations.mjs`, `external-tools.mjs`, `start.mjs` e `summary.mjs`.
+  `rust-lcov.mjs`, `operations.mjs`, `external-tools.mjs`, `all-measured.mjs`, `start.mjs` e `summary.mjs`.
 - O `edger` que um teste inicia também conta, mesmo morto com `kill -9`: os
   contadores ficam no arquivo, e não na memória do processo. Cada processo tem o seu arquivo.
 - Um teste que inicia um programa com ambiente limpo usa `clean_env()`, de
   `crates/edger-orchestrator/tests/support/clean_env.rs`, no lugar de `env_clear()`.
   Ele repassa só `LLVM_PROFILE_FILE` e `COVERAGE_DIR`. O EdgeR não os entrega aos apps.
-- O código que só existe nos testes não entra em total nenhum.
+- O código que nenhum usuário recebe não entra em total nenhum: o que está sob
+  `cfg(test)`, `cfg(feature = "test-hooks")` ou `cfg(coverage)`, sozinho ou dentro de
+  `all(...)`. Outra feature só de testes entra em `notProduct`, de `rust-lcov.mjs`.
 - As operações vêm do código do roteador (`admin_api.rs`). Uma rota declarada de um
-  jeito que `operations.mjs` não conhece é um erro. Rota nova de um assunto novo
-  entra em `AREAS`, com os arquivos que decidem a resposta.
+  jeito que `operations.mjs` não conhece é um erro. Rota nova também, até entrar em
+  uma linha de `AREAS`: siga o handler dela e liste os módulos que ele chama. Na dúvida, liste.
 - O servidor só registra as operações na compilação medida (`cfg(coverage)`, que
   o `cargo llvm-cov` liga). O binário de release não tem esse código.
 - `ok` é 2xx e 3xx, `refused` é 4xx e `failed` é 5xx. Um método que a rota não tem não é uso.
@@ -74,7 +77,9 @@ Todas usam a mesma compilação. A coluna `only` diz o que se perderia sem a fon
 - `ok` diz que a operação respondeu, e não que a resposta estava certa.
 - Vários testes chamam o roteador dentro do próprio processo, sem rede. Eles contam como uso.
 - O MCP passa pelas mesmas rotas, e a chamada dele conta como uso da operação.
-- Uma operação só expira quando muda um dos arquivos dela em `AREAS`.
+- Uma operação só expira quando muda um dos arquivos dela em `AREAS`, que é escrita à
+  mão. Um teste confere os módulos principais de cada grupo, e não os que um handler
+  passar a chamar depois.
 - Um teste que percorre todas as rotas de escrita numa instância em espera recebe 503
   de cada uma, e isso conta como `failed`. Um uso só com `refused` ou `failed` não prova
   que a operação funciona: olhe a coluna `outcomes`.

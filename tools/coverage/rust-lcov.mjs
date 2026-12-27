@@ -1,9 +1,9 @@
 // The product inside an LCOV file of `llvm-cov`. In Rust the tests live in the files
 // of the product, and the compiler counts them too: a test always runs, so the
-// numbers would grow with each new test. This takes out what the compiler builds
-// only for the tests: every item below an attribute `#[cfg(test)]` or
-// `#[cfg(all(test, ...))]`. The files that have only tests are in `ignore` of the
-// platform `server`, in coverage.config.json.
+// numbers would grow with each new test. This takes out what no user gets: every
+// item below `#[cfg(test)]`, `#[cfg(feature = "test-hooks")]` or `#[cfg(coverage)]`,
+// alone or inside `all(...)`. The files that have only tests are in `ignore` of
+// the platform `server`, in coverage.config.json.
 
 /** The source with the text of comments, strings and characters turned into spaces. No place moves. */
 export function bareRust(text) {
@@ -71,21 +71,25 @@ function closing(bare, from) {
   return bare.length
 }
 
-/** Whether a condition of `cfg` is true only in a build of the tests. */
-function onlyTests(condition) {
-  const text = condition.trim()
-  if (text === "test") return true
-  const inner = /^all\s*\(([\s\S]*)\)$/.exec(text)?.[1]
-  if (inner === undefined) return false
-  let from = 0
+/**
+ * Whether a condition of `cfg` is true only in a build that no user gets: of the
+ * tests, of the hooks that only tests turn on, or of this measurement. `text` is
+ * the source of `bare`, which has no text of strings.
+ */
+function notProduct(bare, text) {
+  if (/^\s*(?:test|coverage)\s*$/.test(bare)) return true
+  if (/^\s*feature\s*=\s*$/.test(bare)) return /^\s*feature\s*=\s*"test-hooks"\s*$/.test(text)
+  const all = /^\s*all\s*\(/.exec(bare)
+  if (all === null) return false
+  const last = bare.lastIndexOf(")")
+  let from = all[0].length
   let depth = 0
-  for (let at = 0; at <= inner.length; at += 1) {
-    if (inner[at] === "(") depth += 1
-    else if (inner[at] === ")") depth -= 1
-    else if (at === inner.length || (inner[at] === "," && depth === 0)) {
-      if (onlyTests(inner.slice(from, at))) return true
+  for (let at = from; at <= last; at += 1) {
+    if (at === last || (bare[at] === "," && depth === 0)) {
+      if (notProduct(bare.slice(from, at), text.slice(from, at))) return true
       from = at + 1
-    }
+    } else if (bare[at] === "(") depth += 1
+    else if (bare[at] === ")") depth -= 1
   }
   return false
 }
@@ -136,7 +140,7 @@ function blockAround(bare, at) {
   return -1
 }
 
-/** The lines, as `[first, last]`, of what only a build of the tests has. */
+/** The lines, as `[first, last]`, of what the product does not have: see `notProduct`. */
 export function testLines(text) {
   const bare = bareRust(text)
   const lineAt = (place) => bare.slice(0, place).split("\n").length
@@ -146,7 +150,7 @@ export function testLines(text) {
     if (m.index < done) continue
     const open = m.index + m[0].length - 1
     const close = closing(bare, open)
-    if (!onlyTests(bare.slice(open + 1, close - 1))) continue
+    if (!notProduct(bare.slice(open + 1, close - 1), text.slice(open + 1, close - 1))) continue
     if (m[1] === "!") {
       // `#![cfg(test)]` is about the block it is in, or the whole file.
       const block = blockAround(bare, m.index)
