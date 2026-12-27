@@ -216,6 +216,7 @@ pub fn sockets(pid: u32) -> BTreeSet<PathBuf> {
 
 mod sys {
     extern "C" {
+        pub fn syscall(number: i64, ...) -> i64;
         pub fn ptrace(request: i32, ...) -> i64;
         pub fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
     }
@@ -223,6 +224,9 @@ mod sys {
     pub const INTERRUPT: i32 = 0x4207;
     pub const WALL: i32 = 0x4000_0000;
     pub const NOHANG: i32 = 1;
+    // The same numbers on every architecture.
+    pub const PIDFD_OPEN: i64 = 434;
+    pub const PIDFD_GETFD: i64 = 438;
 }
 
 /// The threads of another process with one name, held still while the others
@@ -509,6 +513,32 @@ impl Edger {
         let killed = self.active();
         signal(killed, "KILL");
         killed
+    }
+
+    /// Say `line` to the guardian as the active instance does: over its own
+    /// channel, which only who may trace it can reach.
+    pub fn say_as_active(&self, line: &str) {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        let taken = |fd: i64| {
+            assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+            // SAFETY: the kernel just gave it to this process.
+            unsafe { OwnedFd::from_raw_fd(fd as i32) }
+        };
+        const CHANNEL: usize = 3;
+        let pid = self.active() as usize;
+        // SAFETY: plain numbers.
+        let process = taken(unsafe { sys::syscall(sys::PIDFD_OPEN, pid, 0usize) });
+        // SAFETY: as above.
+        let channel = taken(unsafe {
+            sys::syscall(
+                sys::PIDFD_GETFD,
+                process.as_raw_fd() as usize,
+                CHANNEL,
+                0usize,
+            )
+        });
+        let mut channel = std::os::unix::net::UnixStream::from(channel);
+        channel.write_all(line.as_bytes()).unwrap();
     }
 
     #[track_caller]

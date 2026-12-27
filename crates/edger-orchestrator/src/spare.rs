@@ -52,7 +52,7 @@ pub use linux::guard;
 mod linux {
     use std::io;
     use std::mem::ManuallyDrop;
-    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::os::unix::process::CommandExt;
     use std::process::Command;
@@ -61,6 +61,7 @@ mod linux {
     use rustix::process::{Pid, Signal, WaitOptions, WaitStatus};
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::unix::OwnedWriteHalf;
+    use tokio::net::TcpStream;
     use tokio::signal::unix::{signal, SignalKind};
     use tokio::sync::mpsc;
 
@@ -77,6 +78,7 @@ mod linux {
     /// whether it lives.
     const LOOK_EVERY: Duration = Duration::from_millis(500);
     const ASK_EVERY: Duration = Duration::from_secs(1);
+    const CONNECT_LIMIT: Duration = Duration::from_secs(2);
     /// Without an answer for this long, the active one hangs.
     const HUNG_AFTER: Duration = Duration::from_secs(10);
     /// A machine that is only slow must not end one instance after the other.
@@ -88,6 +90,9 @@ mod linux {
     /// after the second limit it starts again.
     const SPARE_MUTE: Duration = Duration::from_secs(3);
     const SPARE_LOST: Duration = Duration::from_secs(60);
+
+    /// The shortest wait before an instance starts again.
+    const FIRST_WAIT: Duration = Duration::from_secs(1);
 
     /// How long the processes of a dead instance may take to disappear.
     const SWEEP_LIMIT: Duration = Duration::from_secs(1);
@@ -157,7 +162,7 @@ mod linux {
         messages: mpsc::UnboundedSender<(u32, ToGuardian)>,
         answers: mpsc::UnboundedSender<u32>,
         /// Where the active one is asked whether it lives.
-        address: SocketAddr,
+        addresses: Vec<SocketAddr>,
         active: Option<Process>,
         spare: Option<Process>,
         /// What the active one was last told about the spare.
@@ -178,16 +183,13 @@ mod linux {
     }
 
     impl Guardian {
-        async fn run(address: SocketAddr) -> anyhow::Result<u8> {
-            let mut terminate = signal(SignalKind::terminate())?;
-            let mut interrupt = signal(SignalKind::interrupt())?;
-            let mut child = signal(SignalKind::child())?;
-            rustix::process::set_child_subreaper(Some(rustix::process::getpid()))?;
-            let listener = open_port(address)?;
-            let (messages, mut heard) = mpsc::unbounded_channel();
-            let (answers, mut answered) = mpsc::unbounded_channel();
-            let mut guardian = Self {
-                address: reachable(listener.local_addr()?),
+        fn new(
+            listener: TcpListener,
+            messages: mpsc::UnboundedSender<(u32, ToGuardian)>,
+            answers: mpsc::UnboundedSender<u32>,
+        ) -> io::Result<Self> {
+            Ok(Self {
+                addresses: reachable(listener.local_addr()?),
                 listener,
                 messages,
                 answers,
@@ -204,7 +206,18 @@ mod linux {
                 asked_at: None,
                 hung: None,
                 stopping: None,
-            };
+            })
+        }
+
+        async fn run(address: SocketAddr) -> anyhow::Result<u8> {
+            let mut terminate = signal(SignalKind::terminate())?;
+            let mut interrupt = signal(SignalKind::interrupt())?;
+            let mut child = signal(SignalKind::child())?;
+            rustix::process::set_child_subreaper(Some(rustix::process::getpid()))?;
+            let listener = open_port(address)?;
+            let (messages, mut heard) = mpsc::unbounded_channel();
+            let (answers, mut answered) = mpsc::unbounded_channel();
+            let mut guardian = Self::new(listener, messages, answers)?;
             tracing::info!(
                 config.addr = %address,
                 "keeping the port open for two instances of edger"
@@ -323,6 +336,17 @@ mod linux {
             self.start_at = Some(Instant::now() + wait);
         }
 
+        /// Nobody serves: what the spare was waiting for does not count.
+        fn start_active_soon(&mut self) {
+            let now = Instant::now();
+            let at = start_without_an_active(self.start_at, now);
+            tracing::info!(
+                wait_ms = at.saturating_duration_since(now).as_millis() as u64,
+                "nothing is loaded; another active instance starts"
+            );
+            self.start_at = Some(at);
+        }
+
         fn hear(&mut self, number: u32, message: ToGuardian) {
             let now = Instant::now();
             if self.active.as_ref().is_some_and(|it| it.number == number) {
@@ -330,12 +354,12 @@ mod linux {
                     ToGuardian::Ready => {
                         self.active.as_mut().expect("just seen").ready = true;
                         self.failures.reset();
-                        self.hang.restart(now);
+                        self.first_question(now);
                         if self.stopping.is_none() {
                             self.start_at = Some(now);
                         }
                     }
-                    ToGuardian::Accepting => self.hang.restart(now),
+                    ToGuardian::Accepting => self.first_question(now),
                     ToGuardian::Memory => {
                         if let Some(spare) = &self.spare {
                             self.evicted = true;
@@ -377,8 +401,29 @@ mod linux {
                 "the spare instance takes the place of the active one"
             );
             self.active = Some(spare);
-            self.hang.restart(Instant::now());
+            // It has to say that it accepts connections, and that does not come
+            // through the port.
+            self.hang.restart(Instant::now(), true);
             self.start_later(false);
+        }
+
+        /// The active instance takes connections from now on. It is asked at once:
+        /// until its first answer it cannot be told from one out of reach.
+        fn first_question(&mut self, now: Instant) {
+            self.hang.restart(now, false);
+            if let Some(number) = self.active.as_ref().map(|active| active.number) {
+                self.ask(number, now);
+            }
+        }
+
+        fn ask(&mut self, number: u32, now: Instant) {
+            self.asked_at = Some(now);
+            let (addresses, answers) = (self.addresses.clone(), self.answers.clone());
+            tokio::spawn(async move {
+                if lives(&addresses).await {
+                    let _ = answers.send(number);
+                }
+            });
         }
 
         /// The periodic look at both.
@@ -402,33 +447,34 @@ mod linux {
             if self.stopping.is_some() || self.hung.is_some() {
                 return;
             }
+            let number = active.number;
             if self
                 .asked_at
                 .is_none_or(|asked| now.duration_since(asked) >= ASK_EVERY)
             {
-                self.asked_at = Some(now);
-                let (address, number) = (self.address, active.number);
-                let answers = self.answers.clone();
-                tokio::spawn(async move {
-                    if lives(address).await {
-                        let _ = answers.send(number);
-                    }
-                });
+                self.ask(number, now);
             }
             match self.hang.look(now, spare_answers) {
                 Verdict::Lives => {}
                 Verdict::Alone => tracing::warn!(
-                    number = active.number,
+                    number,
                     "the active instance does not answer, and nothing can take its place now"
+                ),
+                Verdict::Unreached => tracing::warn!(
+                    number,
+                    addresses = ?self.addresses,
+                    "the guardian cannot reach the active instance, and will not see it hang; check EDGER_BIND"
                 ),
                 Verdict::Replace => {
                     tracing::warn!(
-                        number = active.number,
+                        number,
                         silent_s = HUNG_AFTER.as_secs(),
                         "the active instance does not answer; it is stopped"
                     );
-                    self.hung = Some(active.number);
-                    active.signal(Signal::KILL);
+                    self.hung = Some(number);
+                    if let Some(active) = &self.active {
+                        active.signal(Signal::KILL);
+                    }
                 }
             }
         }
@@ -514,8 +560,8 @@ mod linux {
                 return Some(code);
             }
             self.vacant = Some((reason, since));
-            if self.spare.is_none() && self.start_at.is_none() {
-                self.start_later(false);
+            if self.spare.is_none() {
+                self.start_active_soon();
             }
             self.fill_the_vacancy();
             None
@@ -536,6 +582,11 @@ mod linux {
                 memory,
                 "the spare instance ended"
             );
+            if self.active.is_none() && memory {
+                // It gave way as a spare does, and did not fail.
+                self.start_active_soon();
+                return None;
+            }
             if self.active.is_none() {
                 tracing::error!("both instances ended and none was ready");
                 return Some(code.max(1));
@@ -581,21 +632,38 @@ mod linux {
         }
     }
 
-    fn reachable(bound: SocketAddr) -> SocketAddr {
-        let mut address = bound;
-        if bound.ip().is_unspecified() {
-            address.set_ip(match bound {
-                SocketAddr::V4(_) => Ipv4Addr::LOCALHOST.into(),
-                SocketAddr::V6(_) => Ipv6Addr::LOCALHOST.into(),
-            });
+    /// Where a port opened at `bound` can be reached from here, the best first.
+    /// `::` takes IPv4 too, and a machine may have no IPv6 loopback.
+    fn reachable(bound: SocketAddr) -> Vec<SocketAddr> {
+        let at = |ip| SocketAddr::new(ip, bound.port());
+        match bound.ip() {
+            IpAddr::V4(ip) if ip.is_unspecified() => vec![at(Ipv4Addr::LOCALHOST.into())],
+            IpAddr::V6(ip) if ip.is_unspecified() => vec![
+                at(Ipv6Addr::LOCALHOST.into()),
+                at(Ipv4Addr::LOCALHOST.into()),
+            ],
+            _ => vec![bound],
         }
-        address
+    }
+
+    /// A connection to the first of `addresses` that takes one. The kernel does
+    /// it by itself, however busy the instance is.
+    async fn connect(addresses: &[SocketAddr]) -> io::Result<TcpStream> {
+        let mut last = io::ErrorKind::AddrNotAvailable.into();
+        for address in addresses {
+            match tokio::time::timeout(CONNECT_LIMIT, TcpStream::connect(address)).await {
+                Ok(Ok(stream)) => return Ok(stream),
+                Ok(Err(error)) => last = error,
+                Err(_) => last = io::ErrorKind::TimedOut.into(),
+            }
+        }
+        Err(last)
     }
 
     /// Whether anything answers `GET /livez`. A slow answer is one too.
-    async fn lives(address: SocketAddr) -> bool {
+    async fn lives(addresses: &[SocketAddr]) -> bool {
         let ask = async {
-            let mut stream = tokio::net::TcpStream::connect(address).await?;
+            let mut stream = connect(addresses).await?;
             stream
                 .write_all(b"GET /livez HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n")
                 .await?;
@@ -608,6 +676,13 @@ mod linux {
         let signal = status.terminating_signal().map(|signal| 128 + signal);
         let code = status.exit_status().or(signal);
         code.and_then(|code| u8::try_from(code).ok()).unwrap_or(1)
+    }
+
+    /// When to start another active instance, with nothing loaded to take the
+    /// place of the one that ended. `marked` is when the next spare would start.
+    fn start_without_an_active(marked: Option<Instant>, now: Instant) -> Instant {
+        let soon = now + FIRST_WAIT;
+        marked.map_or(soon, |marked| marked.min(soon))
     }
 
     /// The memory of a machine does not come back in seconds.
@@ -631,7 +706,7 @@ mod linux {
         }
 
         fn after_failure() -> Self {
-            Self::new(Duration::from_secs(1), Duration::from_secs(30))
+            Self::new(FIRST_WAIT, Duration::from_secs(30))
         }
 
         fn after_memory() -> Self {
@@ -654,6 +729,8 @@ mod linux {
         Lives,
         /// It hangs and nothing is done about it. Said once.
         Alone,
+        /// It never answered: who asks may not reach it. Said once.
+        Unreached,
         Replace,
     }
 
@@ -661,6 +738,8 @@ mod linux {
     #[derive(Debug)]
     struct HangWatch {
         answered: Instant,
+        /// This instance answered at least once, so its silence means something.
+        reached: bool,
         looked: Instant,
         replaced: Option<Instant>,
         said: bool,
@@ -670,20 +749,24 @@ mod linux {
         fn new(now: Instant) -> Self {
             Self {
                 answered: now,
+                reached: false,
                 looked: now,
                 replaced: None,
                 said: false,
             }
         }
 
-        /// Another instance, or the first time that it can answer.
-        fn restart(&mut self, now: Instant) {
+        /// Another instance, or the first time that it can answer. `reached` when
+        /// its silence counts from now on.
+        fn restart(&mut self, now: Instant, reached: bool) {
             self.answered(now);
+            self.reached = reached;
             self.looked = now;
         }
 
         fn answered(&mut self, now: Instant) {
             self.answered = now;
+            self.reached = true;
             self.said = false;
         }
 
@@ -694,6 +777,9 @@ mod linux {
             if now.duration_since(self.answered) < HUNG_AFTER {
                 return Verdict::Lives;
             }
+            if !self.reached {
+                return self.once(Verdict::Unreached);
+            }
             let recent = self
                 .replaced
                 .is_some_and(|replaced| now.duration_since(replaced) < ONE_HANG_EACH);
@@ -701,10 +787,14 @@ mod linux {
                 self.replaced = Some(now);
                 return Verdict::Replace;
             }
+            self.once(Verdict::Alone)
+        }
+
+        fn once(&mut self, verdict: Verdict) -> Verdict {
             if std::mem::replace(&mut self.said, true) {
                 Verdict::Lives
             } else {
-                Verdict::Alone
+                verdict
             }
         }
     }
@@ -812,6 +902,7 @@ mod linux {
         fn a_hang_is_ten_seconds_without_an_answer() {
             let mut now = Instant::now();
             let mut watch = HangWatch::new(now);
+            watch.answered(now);
             assert_eq!(verdicts(&mut watch, &mut now, 60, |s| s % 9 == 0, true), []);
             watch.answered(now);
             assert_eq!(
@@ -824,8 +915,9 @@ mod linux {
         fn one_replacement_in_five_minutes() {
             let mut now = Instant::now();
             let mut watch = HangWatch::new(now);
+            watch.answered(now);
             verdicts(&mut watch, &mut now, 10, |_| false, true);
-            watch.restart(now);
+            watch.restart(now, true);
             // The next one hangs too. It is said once, and it is replaced when the
             // five minutes end.
             assert_eq!(
@@ -838,6 +930,7 @@ mod linux {
         fn nothing_is_stopped_without_a_spare() {
             let mut now = Instant::now();
             let mut watch = HangWatch::new(now);
+            watch.answered(now);
             assert_eq!(
                 verdicts(&mut watch, &mut now, 100, |_| false, false),
                 [(10, Verdict::Alone)]
@@ -851,6 +944,7 @@ mod linux {
         fn a_machine_that_slept_starts_the_count_again() {
             let mut now = Instant::now();
             let mut watch = HangWatch::new(now);
+            watch.answered(now);
             verdicts(&mut watch, &mut now, 9, |_| false, true);
             now += Duration::from_secs(3600);
             assert_eq!(watch.look(now, true), Verdict::Lives);
@@ -883,11 +977,106 @@ mod linux {
         }
 
         #[test]
+        fn an_instance_that_never_answered_is_not_a_hang() {
+            let mut now = Instant::now();
+            let mut watch = HangWatch::new(now);
+            watch.restart(now, false);
+            assert_eq!(
+                verdicts(&mut watch, &mut now, 1000, |_| false, true),
+                [(10, Verdict::Unreached)]
+            );
+            // Its first answer, late, makes it one that can hang.
+            watch.answered(now);
+            assert_eq!(
+                verdicts(&mut watch, &mut now, 10, |_| false, true),
+                [(10, Verdict::Replace)]
+            );
+            // What the one before answered says nothing about the next one.
+            watch.restart(now, false);
+            assert_eq!(
+                verdicts(&mut watch, &mut now, 1000, |_| false, true),
+                [(10, Verdict::Unreached)]
+            );
+        }
+
+        /// The active one ended while the spare was loading, and then the spare
+        /// ended too: only a spare that gave its memory back is not a failure.
+        #[tokio::test]
+        async fn a_spare_that_gives_way_without_an_active_one_leaves_its_place() {
+            for memory in [true, false] {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let (messages, answers) =
+                    (mpsc::unbounded_channel().0, mpsc::unbounded_channel().0);
+                let mut guardian = Guardian::new(listener, messages, answers).unwrap();
+                guardian.vacant = Some((Reason::Crash, Instant::now()));
+                guardian.evicted = memory;
+                let mut child = Command::new("false").spawn().unwrap();
+                let pid = Pid::from_child(&child);
+                let (_, status) = rustix::process::waitpid(Some(pid), WaitOptions::empty())
+                    .unwrap()
+                    .unwrap();
+                // The line above already reaped it.
+                let _ = child.wait();
+                let (ours, _theirs) = tokio::net::UnixStream::pair().unwrap();
+                let now = Instant::now();
+                let ended = Process {
+                    number: 2,
+                    pid,
+                    channel: ours.into_split().1,
+                    ready: false,
+                    born: now,
+                    ponged: now,
+                };
+                let code = guardian.spare_ended(&ended, status);
+                if memory {
+                    assert_eq!(code, None);
+                    let at = guardian.start_at.expect("another one starts");
+                    assert!(at <= Instant::now() + SECOND, "{:?}", at - now);
+                } else {
+                    assert_eq!(code, Some(1));
+                }
+            }
+        }
+
+        #[test]
+        fn an_active_instance_does_not_wait_as_a_spare() {
+            let now = Instant::now();
+            let after = |marked: Option<Duration>| {
+                start_without_an_active(marked.map(|marked| now + marked), now) - now
+            };
+            assert_eq!(after(None), SECOND);
+            assert_eq!(after(Some(SECOND * 300)), SECOND);
+            assert_eq!(after(Some(SECOND / 4)), SECOND / 4);
+            // The wait ended just now, and the spare did not start yet.
+            assert_eq!(start_without_an_active(Some(now), now + SECOND), now);
+        }
+
+        #[test]
         fn a_port_on_every_address_is_asked_at_the_loopback() {
-            let at = |text: &str| reachable(text.parse().unwrap()).to_string();
-            assert_eq!(at("0.0.0.0:80"), "127.0.0.1:80");
-            assert_eq!(at("[::]:80"), "[::1]:80");
-            assert_eq!(at("10.0.0.7:80"), "10.0.0.7:80");
+            let at = |text: &str| {
+                let found = reachable(text.parse().unwrap());
+                found.iter().map(ToString::to_string).collect::<Vec<_>>()
+            };
+            assert_eq!(at("0.0.0.0:80"), ["127.0.0.1:80"]);
+            assert_eq!(at("[::]:80"), ["[::1]:80", "127.0.0.1:80"]);
+            assert_eq!(at("10.0.0.7:80"), ["10.0.0.7:80"]);
+            assert_eq!(at("[::1]:80"), ["[::1]:80"]);
+        }
+
+        #[tokio::test]
+        async fn the_next_address_is_asked_when_the_first_takes_no_connection() {
+            let closed = {
+                let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+                taken.local_addr().unwrap()
+            };
+            let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let open = server.local_addr().unwrap();
+            tokio::spawn(async move {
+                let (mut stream, _) = server.accept().await.unwrap();
+                stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+            });
+            assert!(!lives(&[closed]).await);
+            assert!(lives(&[closed, open]).await);
         }
     }
 }

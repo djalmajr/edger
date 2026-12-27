@@ -24,8 +24,8 @@ instância.
 
 1. O guardião vê na hora e encerra o que ele deixou rodando: apps, bundle e `release`.
 2. A reserva recebe a ordem de assumir. Ela pega a trava de líder, lê de novo o estado do volume,
-   como a espera de uma atualização já faz, e só então aceita conexões. Nenhuma visita recebe o que
-   valia antes da última alteração.
+   como a espera de uma atualização já faz, e só então aceita conexões. Assim, nenhuma visita recebe
+   o que valia antes da última alteração, dentro do limite de 5 s descrito abaixo.
 3. Outro processo começa como a nova reserva depois de 1 s. A espera dobra, até 30 s, enquanto a
    nova reserva não ficar pronta.
 
@@ -39,7 +39,9 @@ Limites da tomada:
 - Ela segura as conexões por no máximo 5 s, contados da queda. Depois disso a reserva atende com o
   que tinha carregado e registra um `warn`; as alterações da administração respondem 503
   `EDGER_STANDBY` até o estado ser lido.
-- Se outra instância tem a trava (dois Pods numa atualização), a reserva atende logo, em espera.
+- Se outra instância tem a trava (dois Pods numa atualização), a reserva também relê o estado antes
+  de atender, com o mesmo limite, e fica em espera: não executa `release` nem cron. O que o líder
+  mudar depois disso ela só vê quando liderar, como qualquer instância em espera.
 - Um app alterado depois do início da reserva começa de novo na tomada: a primeira visita paga o
   início a frio.
 - Um `release` em curso é encerrado e roda de novo na tomada. Escreva o comando de modo que possa
@@ -47,7 +49,8 @@ Limites da tomada:
 - Os contadores de `/metrics`, os eventos e o log ao vivo ficam na memória de cada processo, e
   recomeçam no que assume.
 
-Se os dois caem e nenhum está pronto, o guardião sai com erro e o Kubernetes reinicia o contêiner.
+Se os dois caem e nenhum está pronto, o guardião sai com erro e o Kubernetes reinicia o contêiner. Uma
+reserva que saiu para devolver memória não conta como falha: outro ativo começa em no máximo 1 s.
 
 ## Travamento
 
@@ -55,6 +58,10 @@ O guardião pergunta `GET /livez` pela porta a cada segundo. Depois de 10 s sem 
 encerra o ativo e a reserva assume. Isso acontece **só com a reserva pronta**, e no máximo uma vez a
 cada 5 minutos, para que uma máquina lenta não vire troca atrás de troca. Sem reserva, ele só
 registra um `warn` e deixa a decisão para as probes do Kubernetes.
+
+A contagem só vale depois da primeira resposta de cada instância. Uma que o guardião nunca alcançou
+gera um único `warn` e nunca é encerrada por isso. Com `EDGER_BIND=::`, ele tenta `::1` e depois
+`127.0.0.1`.
 
 Essas perguntas contam em `edger_http_requests_total`.
 
@@ -95,8 +102,11 @@ processos.
 
 ## Limites
 
-- Se o ativo cai sem reserva pronta, a porta continua aberta e sem resposta até a próxima ficar
-  pronta: pelo menos 1 s mais o tempo de um início.
+- Se o ativo cai sem nenhuma reserva iniciada, outro começa em no máximo 1 s, mesmo que a reserva
+  estivesse esperando para voltar. Se a reserva ainda estava carregando, ela assume quando ficar
+  pronta. Nos dois casos a porta continua aberta, e as visitas esperam o tempo de um início.
+- O código de um app com `minProcesses` roda nos dois processos o tempo todo. Um temporizador do
+  próprio app (`setInterval`, por exemplo) roda em dobro; o cron do manifesto, não.
 - Um processo que o kernel não consegue encerrar em 1 s não segura a tomada: um `warn` diz quantos
   ficaram.
 - Fora de um contêiner, um `release` em curso sobrevive à morte do próprio guardião. No contêiner, o
