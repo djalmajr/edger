@@ -173,6 +173,9 @@ mod linux {
         start_at: Option<Instant>,
         failures: Wait,
         memory: Wait,
+        /// No spare before this: the last one ended for memory. It holds no
+        /// active one, and stays while one starts.
+        spare_after: Option<Instant>,
         /// The spare was stopped to give its memory back.
         evicted: bool,
         hang: HangWatch,
@@ -201,6 +204,7 @@ mod linux {
                 start_at: None,
                 failures: Wait::after_failure(),
                 memory: Wait::after_memory(),
+                spare_after: None,
                 evicted: false,
                 hang: HangWatch::new(Instant::now()),
                 asked_at: None,
@@ -317,22 +321,24 @@ mod linux {
                 Ok(spare) => self.spare = Some(spare),
                 Err(error) => {
                     tracing::warn!(%error, "the spare instance could not be started");
-                    self.start_later(false);
+                    self.start_later();
                 }
             }
             Ok(())
         }
 
-        fn start_later(&mut self, memory: bool) {
-            let wait = if memory {
-                self.memory.next()
-            } else {
-                self.failures.next()
-            };
-            tracing::info!(
-                wait_ms = wait.as_millis() as u64,
-                "the next instance starts after a wait"
-            );
+        fn start_later(&mut self) {
+            let wait = self.failures.next();
+            self.start_spare_after(wait);
+        }
+
+        fn start_spare_after(&mut self, wait: Duration) {
+            if !wait.is_zero() {
+                tracing::info!(
+                    wait_ms = wait.as_millis() as u64,
+                    "the next instance starts after a wait"
+                );
+            }
             self.start_at = Some(Instant::now() + wait);
         }
 
@@ -356,7 +362,10 @@ mod linux {
                         self.failures.reset();
                         self.first_question(now);
                         if self.stopping.is_none() {
-                            self.start_at = Some(now);
+                            let left = self
+                                .spare_after
+                                .map_or(Duration::ZERO, |at| at.saturating_duration_since(now));
+                            self.start_spare_after(left);
                         }
                     }
                     ToGuardian::Accepting => self.first_question(now),
@@ -404,7 +413,7 @@ mod linux {
             // It has to say that it accepts connections, and that does not come
             // through the port.
             self.hang.restart(Instant::now(), true);
-            self.start_later(false);
+            self.start_later();
         }
 
         /// The active instance takes connections from now on. It is asked at once:
@@ -582,19 +591,25 @@ mod linux {
                 memory,
                 "the spare instance ended"
             );
-            if self.active.is_none() && memory {
-                // It gave way as a spare does, and did not fail.
-                self.start_active_soon();
+            if !memory {
+                if self.active.is_none() {
+                    tracing::error!("both instances ended and none was ready");
+                    return Some(code.max(1));
+                }
+                self.start_later();
                 return None;
             }
-            if self.active.is_none() {
-                tracing::error!("both instances ended and none was ready");
-                return Some(code.max(1));
-            }
-            if memory && ended.born.elapsed() >= MEMORY_WAIT_FORGET {
+            if ended.born.elapsed() >= MEMORY_WAIT_FORGET {
                 self.memory.reset();
             }
-            self.start_later(memory);
+            let wait = self.memory.next();
+            self.spare_after = Some(Instant::now() + wait);
+            if self.active.is_none() {
+                // It gave way as a spare does, and did not fail.
+                self.start_active_soon();
+            } else {
+                self.start_spare_after(wait);
+            }
             None
         }
 
@@ -1032,6 +1047,15 @@ mod linux {
                     assert_eq!(code, None);
                     let at = guardian.start_at.expect("another one starts");
                     assert!(at <= Instant::now() + SECOND, "{:?}", at - now);
+                    // The next spare still waits, longer each time.
+                    let wait = |guardian: &Guardian| {
+                        let at = guardian.spare_after.expect("a wait");
+                        (at - Instant::now()).as_secs_f64().round() as u64
+                    };
+                    assert_eq!(wait(&guardian), 30);
+                    guardian.evicted = true;
+                    assert_eq!(guardian.spare_ended(&ended, status), None);
+                    assert_eq!(wait(&guardian), 60);
                 } else {
                     assert_eq!(code, Some(1));
                 }

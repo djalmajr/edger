@@ -629,8 +629,17 @@ fn the_wait_of_the_spare_does_not_hold_an_active_one() {
                 println!("{case}: the next one answered after {took:?}");
                 assert!(took < Duration::from_secs(5), "{case}: {took:?}");
                 edger.wait_metric("edger_leader 1");
-                // And then the spare, without the rest of that wait.
-                edger.wait_metric("edger_spare_ready 1");
+                if case == "failures" {
+                    // And then the spare, without the rest of that wait.
+                    edger.wait_metric("edger_spare_ready 1");
+                    return;
+                }
+                // The memory did not come back with it: the spare still waits.
+                let left = || waits().last().copied().unwrap_or(30_000);
+                wait_until("the rest", || left() < 30_000, || edger.log());
+                assert!(left() > 20_000, "{case}: {}", left());
+                std::thread::sleep(Duration::from_secs(2));
+                assert_eq!(edger.spare(), None, "{case}");
             });
         }
     });

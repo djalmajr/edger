@@ -80,7 +80,8 @@ duas vezes. Sob pressão, a reserva cede primeiro:
 - acima de 90%, o ativo pede ao guardião que encerre a reserva, se ela ainda estiver lá, antes de
   encerrar um app seu.
 
-Ela volta depois de 30 s, e cada vez mais tarde, até 5 minutos. Até lá não há reserva: acompanhe
+Ela volta depois de 30 s, e cada vez mais tarde, até 5 minutos. Se o ativo cair nesse tempo, outro
+ativo começa em 1 s, e a reserva continua esperando a vez dela. Até lá não há reserva: acompanhe
 `edger_spare_ready`. Um app acima do próprio `memoryMb` continua sendo encerrado, nos dois
 processos.
 
