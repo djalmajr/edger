@@ -207,11 +207,52 @@ pub fn router(state: OrchestratorState) -> Router<OrchestratorState> {
 }
 
 /// The operations of one request on the console store share one deadline.
+///
+/// It is the outermost layer of the router, so the measured build also sees here
+/// the refusals of the ones below.
+#[allow(unexpected_cfgs)]
 async fn share_store_time(
     request: Request<axum::body::Body>,
     next: axum::middleware::Next,
 ) -> Response {
-    crate::sqlite_store::one_request(next.run(request)).await
+    #[cfg(coverage)]
+    let operation = measured::operation(&request);
+    let response = crate::sqlite_store::one_request(next.run(request)).await;
+    #[cfg(coverage)]
+    measured::record(&operation, response.status());
+    response
+}
+
+/// Tells `tools/coverage` which operation ran and how it ended. Only the measured
+/// build has it: `cargo llvm-cov` sets the condition `coverage`, and no profile
+/// and no feature of this workspace does.
+#[allow(unexpected_cfgs)]
+mod measured {
+    /// The method and the route, never the path.
+    #[cfg(coverage)]
+    pub(super) fn operation(request: &super::Request<axum::body::Body>) -> String {
+        let route = request.extensions().get::<super::MatchedPath>();
+        let route = route.expect("a layer of the routes has the route").as_str();
+        format!("{} {route}", request.method())
+    }
+
+    #[cfg(coverage)]
+    pub(super) fn record(operation: &str, status: super::StatusCode) {
+        use std::io::Write;
+        let Some(dir) = std::env::var_os("COVERAGE_DIR") else {
+            return;
+        };
+        let file = format!("operations-{}.log", std::process::id());
+        // A use that cannot be written fails the test, instead of a lower number.
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(std::path::Path::new(&dir).join(file))
+            .and_then(|mut file| {
+                file.write_all(format!("{operation} {}\n", status.as_u16()).as_bytes())
+            })
+            .expect("the use of an operation is written in COVERAGE_DIR");
+    }
 }
 
 /// Routes with a write method that an instance on standby answers, besides

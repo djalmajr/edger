@@ -2,9 +2,12 @@
 //! apps and the real `edger` binary on it.
 #![allow(dead_code)] // Each target uses a part of it.
 
+#[path = "../support/clean_env.rs"]
+mod clean_env;
 #[path = "../support/edger_port.rs"]
 mod edger_port;
 
+use clean_env::CleanEnv;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -166,7 +169,7 @@ impl Edger {
         let mut held = Port::free();
         let mut command = Command::new(env!("CARGO_BIN_EXE_edger"));
         command
-            .env_clear()
+            .clean_env()
             .env("PATH", std::env::var("PATH").unwrap())
             .env("HOME", volume.path("home"))
             .env("TMPDIR", volume.path("tmp"))

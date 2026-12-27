@@ -115,6 +115,18 @@ jobs:
         working-directory: workers
         run: bun install --frozen-lockfile
       - run: planning/edger/scripts/cpanel-ui-gate.sh
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      # It measures nothing: coverage.yml does, once a week.
+      - name: Check the configuration of the coverage
+        shell: bash
+        run: |
+          node --test tools/coverage/*.test.mjs
+          status=0
+          node tools/coverage/coverage.mjs report || status=$?
+          # 3: valid, and nothing measured here. 1: the configuration or a journey is wrong.
+          test "$status" -eq 3 || test "$status" -eq 0
       - name: Run planning gates
         shell: bash
         run: |

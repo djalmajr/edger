@@ -6,6 +6,17 @@ preconditions:
   - EdgeR em execução no entry point
   - A senha do usuário `root` foi semeada e a chave root é conhecida
   - Nenhuma sessão aberta na aba
+goal: "Entrar no console só com a credencial certa e ter certeza de que sair encerra a sessão."
+start: "Nenhuma sessão aberta na aba."
+result: "Credencial errada nunca abre o console, e sair encerra a sessão no navegador e no servidor."
+files:
+  - workers/core/cpanel/src/components/login.tsx
+  - workers/core/cpanel/src/lib/api.ts
+surfaces:
+  - "operation:GET /api/admin/session"
+  - "operation:GET /api/admin/login-options"
+  - "operation:POST /api/admin/login"
+  - "operation:POST /api/admin/logout"
 ---
 
 ## User goal

@@ -17,5 +17,5 @@ Mudou a jornada, mude o teste. Como rodar: `tests/browser/README.md`.
 | `read-logs-and-metrics` | Achar as visitas de um app nos logs e nas métricas | 12 |
 | `permissions-by-profile` | Ver e fazer só o que o perfil permite | 13 |
 
-`persona` só aparece quando o perfil muda o que se vê, como em
+`profiles` só aparece quando o perfil muda o que se vê, como em
 `permissions-by-profile`.

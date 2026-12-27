@@ -4,6 +4,9 @@
 //! um lookup. O que depende de owner/chown roda só como root (WSL); o
 //! subprocesso UID/fsGroup roda sob `setpriv` sem capabilities.
 
+#[path = "support/clean_env.rs"]
+mod clean_env;
+use clean_env::CleanEnv;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -1178,7 +1181,7 @@ fn fsgroup_projection_works_for_a_non_root_uid_under_setpriv() {
             "--nocapture",
             "--test-threads=1",
         ])
-        .env_clear()
+        .clean_env()
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", &base)
         .env(CHILD_ENV, &base)

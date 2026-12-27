@@ -7,6 +7,8 @@
 //!
 //! `EDGER_DENO_BIN=... cargo test -p edger-orchestrator --test boot_app_failure -- --ignored`
 
+#[path = "support/clean_env.rs"]
+mod clean_env;
 #[path = "support/edger_port.rs"]
 mod edger_port;
 
@@ -996,6 +998,7 @@ async fn a_boot_that_got_the_signal_goes_no_further() {
 
 #[cfg(target_os = "linux")]
 mod binary {
+    use super::clean_env::CleanEnv;
     use super::edger_port::{self, Port};
     use super::*;
     use std::io::{Read, Write};
@@ -1050,7 +1053,7 @@ mod binary {
             let output = fs::File::create(&log).unwrap();
             let port = held.number();
             let child = Command::new(env!("CARGO_BIN_EXE_edger"))
-                .env_clear()
+                .clean_env()
                 .env("PATH", std::env::var("PATH").unwrap())
                 .env("HOME", state.path())
                 .env("TMPDIR", state.path())

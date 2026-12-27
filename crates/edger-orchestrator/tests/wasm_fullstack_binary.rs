@@ -11,6 +11,9 @@
 //! succeed: the API answers prove no Deno was involved.
 #![cfg(unix)]
 
+#[path = "support/clean_env.rs"]
+mod clean_env;
+use clean_env::CleanEnv;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{Read, Write};
@@ -262,7 +265,7 @@ impl Edger {
 
         let mut command = Command::new(env!("CARGO_BIN_EXE_edger"));
         command
-            .env_clear()
+            .clean_env()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &home)
             .env("USERPROFILE", &home)

@@ -10,6 +10,8 @@ import { descendantsOf, end, identify, isAlive, type ProcessId, startedWith } fr
 
 const REPO = resolve(import.meta.dirname, "../../..");
 const CORE_APPS = ["cpanel", "webide"];
+/** What a measured EdgeR needs (tools/coverage). It never gives them to an app. */
+const MEASUREMENT = ["LLVM_PROFILE_FILE", "COVERAGE_DIR"];
 const READY_LIMIT_MS = 60_000;
 // Above the 36 s that EdgeR itself takes at most to stop.
 const STOP_LIMIT_MS = 40_000;
@@ -22,7 +24,7 @@ export type EdgerOptions = {
   appsHost?: string;
   /** Path of the `edger` binary. Default: `EDGER_BIN`, then `target/debug/edger`. */
   binary?: string;
-  /** Directory of the core apps, each one with its `dist`. Default: `workers/core`. */
+  /** Directory of the core apps, each one with its `dist`. Default: `EDGER_CORE_DIR`, then `workers/core`. */
   coreDir?: string;
   /** Port of an EdgeR that stopped, to start another one at its address. Default: a free one. */
   port?: number;
@@ -111,7 +113,7 @@ function discard(dir: string): void {
 /** Starts the real binary on a free port of 127.0.0.1, with everything it writes in one temporary directory. */
 export async function startEdger(options: EdgerOptions): Promise<Edger> {
   const binary = resolve(REPO, options.binary ?? process.env.EDGER_BIN ?? "target/debug/edger");
-  const coreDir = resolve(REPO, options.coreDir ?? "workers/core");
+  const coreDir = resolve(REPO, options.coreDir ?? process.env.EDGER_CORE_DIR ?? "workers/core");
   requireBuild(binary, coreDir);
 
   // No `await` until the exit handler is on: an interruption finds the directory or finds nothing.
@@ -189,6 +191,7 @@ export async function startEdger(options: EdgerOptions): Promise<Edger> {
       env.EDGER_APPS_URL = appsUrl;
       env.EDGER_RESERVED_HOSTS = "127.0.0.1";
     }
+    for (const name of MEASUREMENT) if (process.env[name]) env[name] = process.env[name];
     if (process.env.EDGER_DENO_BIN) env.EDGER_DENO_BIN = process.env.EDGER_DENO_BIN;
     if (options.rootPassword !== undefined) {
       const file = join(paths.state, "root-password");

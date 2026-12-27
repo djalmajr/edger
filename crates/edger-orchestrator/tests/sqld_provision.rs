@@ -20,6 +20,9 @@
 //!
 //! There is no HTTP/CLI/runtime binding here (slice 15).
 
+#[path = "support/clean_env.rs"]
+mod clean_env;
+use clean_env::CleanEnv;
 use std::collections::{HashMap, VecDeque};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -2210,7 +2213,7 @@ impl Sqld {
             .arg("--disable-default-namespace")
             .arg("--auth-jwt-key-file")
             .arg(&pub_path)
-            .env_clear()
+            .clean_env()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", dir)
             .env("RUST_LOG", "error")

@@ -151,6 +151,9 @@
 //! every execution is 120 s (the COLD Go module of ~12 MiB measured
 //! ~16 s). The future external watchdog is 300 s `--kill-after 5`.
 
+#[path = "support/clean_env.rs"]
+mod clean_env;
+use clean_env::CleanEnv;
 use std::future::Future;
 use std::io::Read;
 use std::path::Path;
@@ -951,7 +954,7 @@ impl SqldRuntime {
             .arg("--disable-default-namespace")
             .arg("--auth-jwt-key-file")
             .arg(&pub_path)
-            .env_clear()
+            .clean_env()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", temp)
             .env("RUST_LOG", "error")

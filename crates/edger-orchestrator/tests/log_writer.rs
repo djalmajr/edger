@@ -3,9 +3,12 @@
 //! until the test says so. One test needs `deno` (`EDGER_DENO_BIN` or PATH).
 #![cfg(target_os = "linux")]
 
+#[path = "support/clean_env.rs"]
+mod clean_env;
 #[path = "support/edger_port.rs"]
 mod edger_port;
 
+use clean_env::CleanEnv;
 use std::fs;
 use std::io::{pipe, BufRead, BufReader, ErrorKind, PipeReader, PipeWriter, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
@@ -112,7 +115,7 @@ impl Edger {
     ) -> Self {
         let port = Port::free();
         let child = Command::new(env!("CARGO_BIN_EXE_edger"))
-            .env_clear()
+            .clean_env()
             .env("PATH", std::env::var("PATH").unwrap())
             .env("HOME", volume.path("home"))
             .env("TMPDIR", volume.0.path())

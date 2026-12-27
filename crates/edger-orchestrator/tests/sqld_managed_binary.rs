@@ -1,8 +1,11 @@
 #![cfg(target_os = "linux")]
 
+#[path = "support/clean_env.rs"]
+mod clean_env;
 #[path = "support/edger_port.rs"]
 mod edger_port;
 
+use clean_env::CleanEnv;
 use std::fs;
 use std::io::{self, BufRead, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
@@ -269,7 +272,7 @@ fn rejects_before_vault(settings: &[(&str, &str)], expected: &str) {
     let port = edger_port::Port::free();
     let mut command = Command::new(env!("CARGO_BIN_EXE_edger"));
     command
-        .env_clear()
+        .clean_env()
         .current_dir(root.path())
         .env("HOME", root.path())
         .env("USERPROFILE", root.path())
@@ -378,7 +381,7 @@ impl Fixture {
     fn command(&self, configured: bool) -> Command {
         let root = self.root.path();
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_edger"));
-        cmd.env_clear()
+        cmd.clean_env()
             .current_dir(root)
             .env("HOME", root.join("home"))
             .env("USERPROFILE", root.join("home"))
@@ -1443,7 +1446,7 @@ fn helper_main(token: &str, spec_path: &std::path::Path) -> io::Result<()> {
     let me = rustix::process::getpid();
     rustix::process::set_child_subreaper(Some(me)).map_err(io::Error::from)?;
     let mut command = Command::new(program);
-    command.env_clear();
+    command.clean_env();
     for arg in spec["args"].as_array().ok_or_else(|| bad("args"))? {
         command.arg(arg.as_str().ok_or_else(|| bad("arg"))?);
     }
@@ -1652,7 +1655,7 @@ impl SubreaperTree {
                 "--nocapture",
                 "--test-threads=1",
             ])
-            .env_clear()
+            .clean_env()
             .env(SENTINEL_ENV, &token)
             .env(SPEC_ENV, &spec_path)
             .stdin(Stdio::piped())
@@ -2330,7 +2333,7 @@ fn invalid_boot_never_prewarms_or_imports_the_canary() {
     // module, without starting an extra server or a persistent Deno worker.
     let mut direct = Command::new(&deno);
     direct
-        .env_clear()
+        .clean_env()
         .current_dir(fx.root.path())
         .env("HOME", fx.root.path().join("home"))
         .env("USERPROFILE", fx.root.path().join("home"))

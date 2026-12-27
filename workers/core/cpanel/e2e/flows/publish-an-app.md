@@ -6,6 +6,16 @@ preconditions:
   - EdgeR em execução no entry point
   - Sessão aberta com a chave root
   - Um zip válido, um zip sem entrypoint e um zip com um campo inválido no `manifest.yaml`
+goal: "Publicar um pacote, vê-lo na lista e abrir o app; saber o motivo quando o pacote é recusado."
+start: "Sessão aberta com a chave root e três pacotes, um deles válido."
+result: "Só o pacote válido vira app, e ele responde no próprio endereço."
+files:
+  - workers/core/cpanel/src/main.tsx
+  - workers/core/cpanel/src/lib/api.ts
+  - workers/core/cpanel/src/lib/versions.ts
+surfaces:
+  - "operation:GET /api/admin/workers"
+  - "operation:POST /api/admin/workers/install"
 ---
 
 ## User goal

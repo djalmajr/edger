@@ -5,9 +5,12 @@
 //! disk is indexed without the host, so a request to it is served as on any
 //! host without an owner (the control plane answers, the app sees nothing).
 
+#[path = "support/clean_env.rs"]
+mod clean_env;
 #[path = "support/edger_port.rs"]
 mod edger_port;
 
+use clean_env::CleanEnv;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
@@ -1130,7 +1133,7 @@ impl Edger {
             fs::create_dir_all(dir.join(name)).unwrap();
         }
         let child = Command::new(env!("CARGO_BIN_EXE_edger"))
-            .env_clear()
+            .clean_env()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", dir.join("home"))
             .env("TMPDIR", dir)

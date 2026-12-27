@@ -1,7 +1,7 @@
 ---
 id: permissions-by-profile
 name: Ver e fazer só o que o perfil permite
-persona:
+profiles:
   - root
   - usuário operador
   - chave restrita a um app
@@ -10,6 +10,34 @@ preconditions:
   - EdgeR em execução no entry point
   - Um app `shop` com as versões 1.0.0 e 1.1.0 e um app `blog`
   - Uma chave de API com `workers:read`, `workers:toggle` e `workers:install`, restrita ao app `shop`
+goal: "Dar a cada pessoa ou automação só o acesso necessário, sem depender do que a tela esconde."
+start: "Dois apps e uma chave de API restrita a um deles."
+result: "Cada perfil vê e faz só o que recebeu, e a API recusa com a mesma credencial o que a tela esconde."
+files:
+  - workers/core/cpanel/src/main.tsx
+  - workers/core/cpanel/src/components/api-keys.tsx
+  - workers/core/cpanel/src/components/confirm-dialog.tsx
+  - workers/core/cpanel/src/components/console-settings.tsx
+  - workers/core/cpanel/src/components/console-users.tsx
+  - workers/core/cpanel/src/components/login.tsx
+  - workers/core/cpanel/src/components/overview.tsx
+  - workers/core/cpanel/src/components/password-change.tsx
+  - workers/core/cpanel/src/lib/api.ts
+  - workers/core/cpanel/src/lib/live-query.ts
+  - workers/core/cpanel/src/lib/overview.ts
+surfaces:
+  - "operation:GET /api/admin/workers"
+  - "operation:GET /api/admin/workers/error-summary"
+  - "operation:POST /api/admin/workers/{name}/disable"
+  - "operation:POST /api/admin/workers/{name}/enable"
+  - "operation:GET /api/admin/users"
+  - "operation:POST /api/admin/users"
+  - "operation:POST /api/admin/login"
+  - "operation:POST /api/admin/logout"
+  - "operation:POST /api/admin/me/password"
+  - "operation:GET /api/admin/keys"
+  - "operation:DELETE /api/admin/keys/{id}"
+  - "operation:GET /api/admin/settings"
 ---
 
 ## User goal

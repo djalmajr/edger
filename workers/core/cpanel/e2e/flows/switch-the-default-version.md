@@ -6,6 +6,17 @@ preconditions:
   - EdgeR em execução no entry point
   - Sessão aberta com a chave root
   - Um app com a versão 1.0.0 publicada e o zip da versão 1.1.0
+goal: "Escolher qual versão responde no endereço sem versão, e poder voltar atrás."
+start: "Um app com a versão 1.0.0 publicada e o zip da versão 1.1.0."
+result: "O endereço sem versão segue a escolha a cada troca, e a outra versão continua no endereço com versão."
+files:
+  - workers/core/cpanel/src/main.tsx
+  - workers/core/cpanel/src/lib/api.ts
+  - workers/core/cpanel/src/lib/versions.ts
+surfaces:
+  - "operation:GET /api/admin/workers"
+  - "operation:POST /api/admin/workers/install"
+  - "operation:POST /api/admin/workers/{name}/promote"
 ---
 
 ## User goal

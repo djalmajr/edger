@@ -3,9 +3,12 @@
 
 #![cfg(target_os = "linux")]
 
+#[path = "support/clean_env.rs"]
+mod clean_env;
 #[path = "support/edger_port.rs"]
 mod edger_port;
 
+use clean_env::CleanEnv;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpStream};
@@ -406,7 +409,7 @@ fn the_binary_watches_its_apps_and_reports_the_kill() {
     let deno = std::env::var("EDGER_DENO_BIN").unwrap_or_else(|_| "deno".into());
     let mut command = Command::new(env!("CARGO_BIN_EXE_edger"));
     command
-        .env_clear()
+        .clean_env()
         .env("PATH", std::env::var("PATH").unwrap())
         .env("HOME", dir.path().join("home"))
         .env("TMPDIR", dir.path())

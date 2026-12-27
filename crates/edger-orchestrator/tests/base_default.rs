@@ -4,9 +4,12 @@
 //! EDG-116: the hosts of a manifest changed by a files upload or delete belong
 //! to the app at once; the routes change with the next load.
 
+#[path = "support/clean_env.rs"]
+mod clean_env;
 #[path = "support/edger_port.rs"]
 mod edger_port;
 
+use clean_env::CleanEnv;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
@@ -977,7 +980,7 @@ impl Edger {
         }
         let mut command = Command::new(env!("CARGO_BIN_EXE_edger"));
         command
-            .env_clear()
+            .clean_env()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", dir.join("home"))
             .env("TMPDIR", dir)
