@@ -1,4 +1,4 @@
-# Motor workerd (experimental, EDG-152, EDG-153 e EDG-163)
+# Motor workerd (experimental, EDG-152, EDG-153, EDG-163 e EDG-165)
 
 Com `EDGER_JS_RUNTIME=workerd`, uma instalação do EdgeR atende apps feitos para a
 Cloudflare Workers: um módulo com `export default { fetch }` e um `wrangler.json`.
@@ -66,8 +66,11 @@ export default {
 O EdgeR não empacota. Gere o arquivo com `wrangler deploy --dry-run --outdir dist`,
 aponte `main` para ele e declare `no_bundle: true`.
 
-Um pacote com `wrangler.json` ou `wrangler.jsonc` é sempre um Worker quando o
-manifesto não declara `kind` nem `entrypoint`: um `index.html` na raiz ou o `main`
+Se o app usa o plugin da Cloudflare para o Vite, veja "O pacote do `vite build`": o
+`wrangler.json` do build vai como está.
+
+Um pacote com `wrangler.json` ou `wrangler.jsonc` na raiz, ou com `wranglerConfig` no
+manifesto, é sempre um Worker quando o manifesto não declara `kind` nem `entrypoint`: um `index.html` na raiz ou o `main`
 do `package.json` não mudam isso. Com `kind: static` ou `entrypoint: index.html`
 declarado, o app é uma SPA estática, e o `wrangler.json` não é usado.
 
@@ -76,7 +79,7 @@ outro arquivo, com caminhos absolutos, numa pasta só daquele processo.
 
 | Campo | Regra |
 |---|---|
-| `main` | Obrigatório. Arquivo dentro da versão, também depois de resolver links. |
+| `main` | Obrigatório. Arquivo dentro da versão, também depois de resolver links. Ver "Caminhos". |
 | `no_bundle` | Obrigatório, `true`. |
 | `compatibility_date` | Obrigatório, `AAAA-MM-DD`. |
 | `compatibility_flags`, `vars` | Aceitos. |
@@ -85,13 +88,23 @@ outro arquivo, com caminhos absolutos, numa pasta só daquele processo.
 | `$schema`, `name` | Aceitos, sem efeito. |
 | `observability`, `routes`, `route`, `workers_dev`, `preview_urls`, `account_id`, `limits`, `placement` | Ignorados, com um `warn` por versão. |
 | `d1_databases`, `kv_namespaces`, `r2_buckets`, `durable_objects`, `migrations`, `queues`, `triggers` | Aceitos em parte: ver "Dados". |
-| `workflows` | Recusado: ainda não aceito. |
-| Qualquer outro, ou uma chave repetida | Recusado pelo nome. |
+| `configPath`, `userConfigPath`, `topLevelName`, `definedEnvironments`, `targetEnvironment`, `jsx_factory`, `jsx_fragment`, `dev`, `python_modules` | Aceitos, sem efeito e sem `warn`: o build os escreve sobre si mesmo. O valor nunca aparece em log nem em erro. |
+| `rules` | Só a forma padrão: `ESModule` para `**/*.js` e `**/*.mjs`. |
+| `workflows` | Recusado com conteúdo: ainda não aceito. |
+| Qualquer outro com conteúdo, ou uma chave repetida | Recusado pelo nome. |
+
+**Vazio não declara nada.** Um campo ou subcampo que o EdgeR não aceita passa quando o
+valor é `null`, `[]`, `{}` ou um objeto só com valores assim, como
+`"logfwdr": { "bindings": [] }`. `false`, `0` e `""` são conteúdo e são recusados.
+
+**Caminhos.** `main`, `assets.directory` e `migrations_dir` são relativos à pasta do
+arquivo de configuração. `..` vale enquanto o caminho fica dentro da versão. O EdgeR
+confere o texto e depois o destino dos links. Um caminho absoluto é recusado.
 
 Tudo o que está em `assets.directory` é público, arquivos com nome iniciado por
 ponto incluídos. Por isso, a raiz da versão é recusada, e também uma pasta que
-contém o arquivo `main`, o `wrangler.json` (ou `.jsonc`) ou o manifesto, direto ou
-por um link. Separe os arquivos públicos numa pasta, como `public` ou `dist/client`.
+contém o arquivo `main`, o `wrangler.json` (ou `.jsonc`), onde ele estiver, ou o
+manifesto, direto ou por um link. Separe os arquivos públicos numa pasta, como `public` ou `dist/client`.
 
 O manifesto também é conferido: `allowNet`, `egress.enabled`, `sse` e um `kind` JS
 diferente de `fetch` são recusados, porque este motor ainda não os aplica. Um app
@@ -104,8 +117,96 @@ A mesma conferência ocorre em três momentos:
 - antes de cada processo, com `WORKERD_CONFIG_INVALID`.
 
 Enquanto o `release` de uma versão não rodou, um arquivo que falta não é erro. Os
-valores são conferidos mesmo assim. Um envio pela rota `files` não é conferido até
-o processo seguinte.
+valores são conferidos mesmo assim. Um envio pela rota `files` não é recusado: o
+processo seguinte é que confere o que ficou no disco.
+
+## O pacote do `vite build`
+
+O plugin da Cloudflare para o Vite deixa o servidor em `dist/server`, com um
+`wrangler.json` próprio, e os arquivos públicos em `dist/client`. Acrescente o manifesto e
+as migrações, sem mudar o que o build escreveu:
+
+```
+manifest.yaml
+migrations/0001_inicio.sql
+dist/client/assets/app-5e6f.css
+dist/server/index.js
+dist/server/assets/api-1a2b.js
+dist/server/wrangler.json
+```
+
+O manifesto diz onde está a configuração:
+
+```yaml
+name: loja
+version: 1.0.0
+wranglerConfig: dist/server/wrangler.json
+```
+
+Um `dist/server/wrangler.json` do build, encurtado:
+
+```json
+{
+  "configPath": "/pasta/do/build/wrangler.jsonc",
+  "topLevelName": "loja",
+  "rules": [{ "type": "ESModule", "globs": ["**/*.js", "**/*.mjs"] }],
+  "main": "index.js",
+  "compatibility_date": "2026-12-01",
+  "no_bundle": true,
+  "assets": { "directory": "../client" },
+  "triggers": { "crons": ["0 3 * * *"] },
+  "r2_buckets": [{ "binding": "ARQUIVOS", "bucket_name": "loja" }],
+  "d1_databases": [{
+    "binding": "DB",
+    "database_id": "principal",
+    "migrations_dir": "../../migrations"
+  }],
+  "workflows": [],
+  "services": []
+}
+```
+
+- **`wranglerConfig`** é um caminho relativo, dentro da versão, até um arquivo chamado
+  `wrangler.json` ou `wrangler.jsonc`. Um link no lugar do arquivo é recusado. Com o campo, o
+  arquivo da raiz não é lido, nem quando o declarado não existe: a versão é recusada. Os
+  outros motores não olham para este campo.
+- **`database_id` é obrigatório.** O build só o escreve quando ele está no `wrangler.jsonc`
+  do app. Se faltar, declare ali um nome fixo e gere de novo. Ele escolhe o banco dentro
+  dos dados do app: trocá-lo depois abre um banco vazio.
+- **Mudar `wranglerConfig`** pela rota `files` só vale depois de um install com `force` ou de
+  um reinício do EdgeR. O conteúdo do arquivo declarado vale no processo seguinte.
+
+### O que tirar: `ai` e `send_email`
+
+O EdgeR ainda não tem estes dois. Com conteúdo, o install responde 400
+`DEPLOY_INVALID_PACKAGE` com o nome do campo. Para tirá-los:
+
+1. No `wrangler.jsonc` do app, e não no arquivo do build, crie um ambiente sem eles. `ai`,
+   `send_email`, `vars` e os bindings não passam do topo para um ambiente: repita nele os que
+   o app usa.
+
+   ```jsonc
+   {
+     "ai": { "binding": "AI" },
+     "send_email": [{ "name": "EMAIL" }],
+     "env": {
+       "edger": {
+         "d1_databases": [{
+           "binding": "DB",
+           "database_id": "principal",
+           "migrations_dir": "migrations"
+         }],
+         "r2_buckets": [{ "binding": "ARQUIVOS", "bucket_name": "loja" }]
+       }
+     }
+   }
+   ```
+
+2. Gere com `CLOUDFLARE_ENV=edger vite build`.
+3. No código, trate `env.AI` e `env.EMAIL` como ausentes: sem o campo, eles são
+   `undefined`. Chame o serviço por HTTP, ou desligue a função.
+
+Se o app só roda no EdgeR, basta apagar os dois campos e gerar de novo.
 
 ## Variáveis e segredos do app
 

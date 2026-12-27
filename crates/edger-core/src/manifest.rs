@@ -228,6 +228,16 @@ pub fn is_valid_api_prefix(value: &str) -> bool {
         .all(|component| !component.is_empty() && component != "." && component != "..")
 }
 
+fn text_of_any_value<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.map(|value| match value {
+        serde_json::Value::String(text) => text,
+        other => other.to_string(),
+    }))
+}
+
 /// Human-editable worker manifest (from manifest.yaml / package.json fallback).
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -242,6 +252,12 @@ pub struct WorkerManifest {
     #[serde(default, alias = "log_path")]
     pub log_path: LogPathMode,
     pub entrypoint: Option<String>,
+    /// (EDG-165) Path of the `wrangler.json` or `wrangler.jsonc` inside the
+    /// version, for the workerd engine. The other engines do not look at it, so
+    /// a value that is not a text is kept as its JSON text, which that engine
+    /// refuses, instead of an error here.
+    #[serde(default, deserialize_with = "text_of_any_value")]
+    pub wrangler_config: Option<String>,
     /// Command run once per deployed version before the worker serves (migrations, etc.).
     pub release: Option<String>,
     pub health_check: Option<WorkerHealthCheck>,

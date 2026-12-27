@@ -71,7 +71,10 @@ impl JsEngine {
         declares_what_runs: bool,
         manifest: &mut WorkerManifest,
     ) {
-        if self == Self::Workerd && !declares_what_runs && has_wrangler_file(worker_dir) {
+        // (EDG-165) A declared place counts even when nothing is there: the check
+        // then says so, and nothing else of the package is taken for the app.
+        let has_config = manifest.wrangler_config.is_some() || has_wrangler_file(worker_dir);
+        if self == Self::Workerd && !declares_what_runs && has_config {
             manifest.kind = Some("fetch".into());
             manifest.entrypoint = None;
         }

@@ -7,7 +7,11 @@
 //! fields listed here are accepted, and a new file is written from them, with
 //! absolute paths. A field that EdgeR does not apply is refused by its name:
 //! nothing is accepted and then ignored, except what only matters to publish on
-//! Cloudflare ([`PUBLISH_ONLY_FIELDS`]).
+//! Cloudflare ([`PUBLISH_ONLY_FIELDS`]) or to generate the package
+//! ([`BUILD_ONLY_FIELDS`]), and a field without a content ([`says_nothing`]).
+//!
+//! (EDG-165) The file may be in a folder of the package, as the build of
+//! Cloudflare leaves it, and its paths are relative to that folder.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -46,6 +50,21 @@ const PUBLISH_ONLY_FIELDS: [&str; 8] = [
     "account_id",
     "limits",
     "placement",
+];
+
+/// (EDG-165) Fields that a build writes about itself: without an effect in a
+/// package that is built. They may have a path of the machine of the build, so
+/// no value of them goes to a log or to an error.
+const BUILD_ONLY_FIELDS: [&str; 9] = [
+    "configPath",
+    "userConfigPath",
+    "topLevelName",
+    "definedEnvironments",
+    "targetEnvironment",
+    "jsx_factory",
+    "jsx_fragment",
+    "dev",
+    "python_modules",
 ];
 
 /// Fields that EdgeR means to support later.
@@ -143,7 +162,18 @@ pub(super) fn invalid(message: impl Into<String>) -> IsolationError {
     IsolationError::new(WORKERD_CONFIG_INVALID, message)
 }
 
-/// Whether the version has a wrangler configuration, readable or not.
+/// The wrangler configuration of a version.
+struct ConfigFile {
+    /// As the messages call it.
+    name: String,
+    /// Absolute, links followed.
+    path: PathBuf,
+    /// Its folder, below the version: the paths that it declares start there.
+    folder: PathBuf,
+    text: String,
+}
+
+/// Whether the root of the version has a wrangler configuration, readable or not.
 pub fn has_wrangler_file(worker_dir: &Path) -> bool {
     CONFIG_FILES
         .iter()
@@ -170,16 +200,22 @@ pub fn check_workerd_app(
     let root = worker_dir
         .canonicalize()
         .map_err(|err| invalid(format!("the version directory cannot be read: {err}")))?;
-    let Some((name, text)) = read_config_file(&root)? else {
-        return match files {
-            WorkerdFiles::Present => Err(invalid(
-                "the version has no wrangler.json or wrangler.jsonc in its root, which EDGER_JS_RUNTIME=workerd needs",
+    let place = config.wrangler_config.as_deref();
+    let Some(file) = read_config_file(&root, place)? else {
+        return match (files, place) {
+            (WorkerdFiles::BeforeRelease, _) => Ok(None),
+            (WorkerdFiles::Present, None) => Err(invalid(
+                "the version has no wrangler.json or wrangler.jsonc in its root, which EDGER_JS_RUNTIME=workerd needs; wranglerConfig of the manifest names another place",
             )),
-            WorkerdFiles::BeforeRelease => Ok(None),
+            // Never the one of the root instead.
+            (WorkerdFiles::Present, Some(place)) => Err(invalid(format!(
+                "wranglerConfig is not a file of the version: {:?}",
+                shortened(place)
+            ))),
         };
     };
-    let declared = parse_config(name, &text)?;
-    resolve(&root, declared, config, files)
+    let declared = parse_config(&file.name, &file.text)?;
+    resolve(&root, &file, declared, config, files)
 }
 
 /// What the manifest asks for and this engine does not apply. A rule that
@@ -201,22 +237,54 @@ fn refuse_manifest(kind: &ExecutionKind, config: &WorkerConfig) -> Result<(), Is
     )))
 }
 
-fn read_config_file(root: &Path) -> Result<Option<(&'static str, String)>, IsolationError> {
+/// The place that the manifest declares, below the version. `None` when nothing is
+/// there.
+fn declared_config(root: &Path, declared: &str) -> Result<Option<PathBuf>, IsolationError> {
+    let refused = |what: &str| invalid(format!("wranglerConfig {what}: {:?}", shortened(declared)));
+    let place = place_below(Path::new(""), declared)
+        .ok_or_else(|| refused("has to be a relative path inside the version"))?;
+    if !CONFIG_FILES.iter().any(|name| place.ends_with(name)) {
+        return Err(refused(
+            "has to be the path of a wrangler.json or wrangler.jsonc",
+        ));
+    }
+    match root.join(&place).symlink_metadata() {
+        Err(_) => Ok(None),
+        // The file that it names would have any name.
+        Ok(found) if found.is_symlink() => Err(refused("is a link and not a file")),
+        Ok(_) => Ok(Some(place)),
+    }
+}
+
+/// The only one in the root of the version.
+fn config_in_root(root: &Path) -> Result<Option<PathBuf>, IsolationError> {
     let present: Vec<_> = CONFIG_FILES
         .into_iter()
         .filter(|name| root.join(name).symlink_metadata().is_ok())
         .collect();
-    let name = match present.as_slice() {
-        [] => return Ok(None),
-        [name] => *name,
-        _ => {
-            return Err(invalid(
-                "the version has both wrangler.json and wrangler.jsonc; keep only one",
-            ))
-        }
+    match present.as_slice() {
+        [] => Ok(None),
+        [name] => Ok(Some(PathBuf::from(name))),
+        _ => Err(invalid(
+            "the version has both wrangler.json and wrangler.jsonc; keep only one",
+        )),
+    }
+}
+
+fn read_config_file(
+    root: &Path,
+    declared: Option<&str>,
+) -> Result<Option<ConfigFile>, IsolationError> {
+    let place = match declared {
+        Some(declared) => declared_config(root, declared)?,
+        None => config_in_root(root)?,
     };
+    let Some(place) = place else {
+        return Ok(None);
+    };
+    let name = shortened(&place.to_string_lossy()).to_string();
     let unreadable = |err: std::io::Error| invalid(format!("{name} cannot be read: {err}"));
-    let path = inside(root, name).ok_or_else(|| {
+    let path = inside(root, &place).ok_or_else(|| {
         invalid(format!(
             "{name} has to be a file inside the version directory"
         ))
@@ -225,14 +293,20 @@ fn read_config_file(root: &Path) -> Result<Option<(&'static str, String)>, Isola
         return Err(invalid(format!("{name} is not a file")));
     }
     let mut bytes = Vec::new();
-    std::fs::File::open(path)
+    std::fs::File::open(&path)
         .and_then(|file| file.take(MAX_CONFIG_BYTES + 1).read_to_end(&mut bytes))
         .map_err(unreadable)?;
     if bytes.len() as u64 > MAX_CONFIG_BYTES {
         return Err(invalid(format!("{name} is larger than 1 MiB")));
     }
     let text = String::from_utf8(bytes).map_err(|_| invalid(format!("{name} is not UTF-8")))?;
-    Ok(Some((name, text)))
+    let folder = place.parent().unwrap_or(Path::new("")).to_owned();
+    Ok(Some(ConfigFile {
+        name,
+        path,
+        folder,
+        text,
+    }))
 }
 
 fn parse_config(name: &str, text: &str) -> Result<Map<String, Value>, IsolationError> {
@@ -371,8 +445,39 @@ impl<'de> Visitor<'de> for UniqueKeys {
     }
 }
 
+/// (EDG-165) A build writes every field that it knows, most of them empty. A
+/// text, a number or a boolean is a content, whatever its value.
+fn says_nothing(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::Array(items) => items.is_empty(),
+        Value::Object(fields) => fields.values().all(says_nothing),
+        Value::Bool(_) | Value::Number(_) | Value::String(_) => false,
+    }
+}
+
+/// The first field that EdgeR does not take and that asks for something.
+pub(super) fn left_over(rest: &Map<String, Value>) -> Option<&str> {
+    rest.iter()
+        .find(|(_, value)| !says_nothing(value))
+        .map(|(field, _)| field.as_str())
+}
+
+/// The rules say how a build reads the files that the app imports. In a built
+/// package only the ones that workerd has anyway are true.
+fn refuse_other_rules(rules: &Value) -> Result<(), IsolationError> {
+    let default = json!([{ "type": "ESModule", "globs": ["**/*.js", "**/*.mjs"] }]);
+    if says_nothing(rules) || *rules == default {
+        return Ok(());
+    }
+    Err(invalid(
+        "rules is accepted only with the type ESModule for **/*.js and **/*.mjs: EdgeR does not apply another rule to a package that is already built",
+    ))
+}
+
 fn resolve(
     root: &Path,
+    file: &ConfigFile,
     mut declared: Map<String, Value>,
     config: &WorkerConfig,
     files: WorkerdFiles,
@@ -382,6 +487,12 @@ fn resolve(
         .into_iter()
         .filter(|field| declared.remove(*field).is_some())
         .collect();
+    for field in BUILD_ONLY_FIELDS {
+        declared.remove(field);
+    }
+    if let Some(rules) = declared.remove("rules") {
+        refuse_other_rules(&rules)?;
+    }
     if let Some(name) = declared.remove("name") {
         string("name", name)?;
     }
@@ -393,8 +504,8 @@ fn resolve(
     let assets = declared.remove("assets");
     let secrets = declared.remove("secrets");
     let mut data = DataBindings::take(&mut declared)?;
-    if let Some(field) = declared.keys().next() {
-        return Err(if NOT_YET_FIELDS.contains(&field.as_str()) {
+    if let Some(field) = left_over(&declared) {
+        return Err(if NOT_YET_FIELDS.contains(&field) {
             invalid(format!("{field} is not accepted yet by EdgeR"))
         } else {
             invalid(format!(
@@ -413,7 +524,12 @@ fn resolve(
         "main",
         main.ok_or_else(|| invalid("main is missing: the file of the app, already built"))?,
     )?;
-    let main = path_inside(root, "main", &declared_main, files, Path::is_file, "a file")?;
+    let paths = Paths {
+        root,
+        folder: &file.folder,
+        files,
+    };
+    let main = paths.find("main", &declared_main, Path::is_file, "a file")?;
     let compatibility_date = compatibility_date
         .ok_or_else(|| invalid("compatibility_date is missing, such as \"2026-12-01\""))
         .and_then(|date| string("compatibility_date", date))?;
@@ -446,7 +562,7 @@ fn resolve(
     }
 
     let assets = assets
-        .map(|assets| resolve_assets(root, assets, files))
+        .map(|assets| resolve_assets(&paths, assets))
         .transpose()?;
     let binding = assets
         .as_ref()
@@ -472,21 +588,19 @@ fn resolve(
         ));
     }
     // One that the release still has to write is judged by its name.
-    let of_app = main.clone().unwrap_or_else(|| root.join(&declared_main));
+    let of_app = main.found.clone().unwrap_or(main.place);
     let mut private = vec![("the main file", of_app)];
     let mut migrations = Vec::new();
     let mut complete = true;
     for of in std::mem::take(&mut data.d1_migrations) {
-        let directory = path_inside(
-            root,
+        let directory = paths.find(
             "d1_databases.migrations_dir",
             &of.directory,
-            files,
             Path::is_dir,
             "a folder",
         )?;
         const PRIVATE: &str = "a migration";
-        match directory {
+        match directory.found {
             Some(directory) => {
                 let files = migration_files(root, &directory)?;
                 private.extend(files.iter().map(|file| (PRIVATE, file.path.clone())));
@@ -498,12 +612,13 @@ fn resolve(
                 });
             }
             None => {
-                private.push((PRIVATE, root.join(&of.directory)));
+                private.push((PRIVATE, directory.place));
                 complete = false;
             }
         }
     }
     if let Some((Some(directory), _)) = &assets {
+        private.push(("the wrangler configuration", file.path.clone()));
         refuse_public_sources(root, directory, private)?;
     }
     let assets = match assets {
@@ -512,7 +627,7 @@ fn resolve(
         Some((None, _)) => return Ok(None),
         None => None,
     };
-    let Some(main) = main.filter(|_| complete) else {
+    let Some(main) = main.found.filter(|_| complete) else {
         return Ok(None);
     };
     Ok(Some(WorkerdApp {
@@ -528,13 +643,16 @@ fn resolve(
     }))
 }
 
+const ASSETS_OPTIONS: [&str; 4] = [
+    "binding",
+    "html_handling",
+    "not_found_handling",
+    "run_worker_first",
+];
+
 type DeclaredAssets = (Option<PathBuf>, Map<String, Value>);
 
-fn resolve_assets(
-    root: &Path,
-    assets: Value,
-    files: WorkerdFiles,
-) -> Result<DeclaredAssets, IsolationError> {
+fn resolve_assets(paths: &Paths, assets: Value) -> Result<DeclaredAssets, IsolationError> {
     let Value::Object(mut assets) = assets else {
         return Err(wrong_type("assets", "an object"));
     };
@@ -542,6 +660,7 @@ fn resolve_assets(
         .remove("directory")
         .ok_or_else(|| invalid("assets.directory is missing"))
         .and_then(|directory| string("assets.directory", directory))?;
+    assets.retain(|key, value| ASSETS_OPTIONS.contains(&key.as_str()) || !says_nothing(value));
     for (key, value) in &assets {
         match key.as_str() {
             "binding" | "html_handling" | "not_found_handling" => {
@@ -560,15 +679,8 @@ fn resolve_assets(
             }
         }
     }
-    let directory = path_inside(
-        root,
-        "assets.directory",
-        &directory,
-        files,
-        Path::is_dir,
-        "a folder",
-    )?;
-    Ok((directory, assets))
+    let directory = paths.find("assets.directory", &directory, Path::is_dir, "a folder")?;
+    Ok((directory.found, assets))
 }
 
 /// Everything below the folder of the assets is served to anyone, links
@@ -617,40 +729,78 @@ fn refuse_public_sources(
     Ok(())
 }
 
-/// The absolute path of `declared`, links followed. `None` when it is not there
-/// yet and a release may create it.
-fn path_inside(
-    root: &Path,
-    field: &str,
-    declared: &str,
+/// What the paths of the configuration are judged with.
+struct Paths<'a> {
+    root: &'a Path,
+    /// The one of the configuration, below `root`.
+    folder: &'a Path,
     files: WorkerdFiles,
-    is_expected: fn(&Path) -> bool,
-    expected: &str,
-) -> Result<Option<PathBuf>, IsolationError> {
-    let quoted = shortened(declared);
-    let stays = !declared.is_empty()
-        && Path::new(declared)
-            .components()
-            .all(|part| matches!(part, Component::Normal(_) | Component::CurDir));
-    if !stays {
-        return Err(invalid(format!(
-            "{field} has to be a relative path inside the version, without \"..\": {quoted:?}"
-        )));
+}
+
+struct Found {
+    /// By the text alone, absolute.
+    place: PathBuf,
+    /// Links followed. `None` when it is not there yet and a release may create
+    /// it.
+    found: Option<PathBuf>,
+}
+
+impl Paths<'_> {
+    fn find(
+        &self,
+        field: &str,
+        declared: &str,
+        is_expected: fn(&Path) -> bool,
+        expected: &str,
+    ) -> Result<Found, IsolationError> {
+        let quoted = shortened(declared);
+        let place = place_below(self.folder, declared).ok_or_else(|| {
+            invalid(format!(
+                "{field} has to be a relative path that stays inside the version: {quoted:?}"
+            ))
+        })?;
+        let absolute = self.root.join(&place);
+        if self.files == WorkerdFiles::BeforeRelease && absolute.symlink_metadata().is_err() {
+            return Ok(Found {
+                place: absolute,
+                found: None,
+            });
+        }
+        match inside(self.root, &place) {
+            Some(path) if is_expected(&path) => Ok(Found {
+                place: absolute,
+                found: Some(path),
+            }),
+            _ => Err(invalid(format!(
+                "{field} is not {expected} of the version: {quoted:?}"
+            ))),
+        }
     }
-    if files == WorkerdFiles::BeforeRelease && root.join(declared).symlink_metadata().is_err() {
-        return Ok(None);
+}
+
+/// `declared`, which is relative to `folder`, as a path of the version without
+/// any `..`. `None` for an absolute one and for one that leaves the version, even
+/// if it comes back. Only the text counts here, as in a build: [`inside`] then
+/// follows the links.
+fn place_below(folder: &Path, declared: &str) -> Option<PathBuf> {
+    if declared.is_empty() {
+        return None;
     }
-    match inside(root, declared) {
-        Some(path) if is_expected(&path) => Ok(Some(path)),
-        _ => Err(invalid(format!(
-            "{field} is not {expected} of the version: {quoted:?}"
-        ))),
+    let mut place = folder.to_owned();
+    for part in Path::new(declared).components() {
+        match part {
+            Component::Normal(name) => place.push(name),
+            Component::CurDir => {}
+            Component::ParentDir if place.pop() => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
     }
+    Some(place)
 }
 
 /// Where `relative` ends, links followed, when that exists below `root`
 /// (canonical) and can be written in JSON.
-fn inside(root: &Path, relative: &str) -> Option<PathBuf> {
+fn inside(root: &Path, relative: &Path) -> Option<PathBuf> {
     root.join(relative)
         .canonicalize()
         .ok()
@@ -662,7 +812,7 @@ fn required_secrets(secrets: Value) -> Result<Vec<String>, IsolationError> {
         return Err(wrong_type("secrets", "an object"));
     };
     let required = secrets.remove("required");
-    if let Some(key) = secrets.keys().next() {
+    if let Some(key) = left_over(&secrets) {
         return Err(invalid(format!(
             "secrets.{:?} is not accepted; remove it from the configuration",
             shortened(key)
@@ -778,5 +928,74 @@ impl WorkerdApp {
     /// What the app needs the data folder for.
     pub fn data_use(&self) -> WorkerdDataUse {
         self.data.data_use()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use edger_core::{create_worker_ref, WorkerManifest};
+
+    /// What workerd reads, with the version as `@`, for a package with every
+    /// field in the root of the version.
+    #[test]
+    fn the_file_for_workerd_has_only_what_was_checked() {
+        let version = tempfile::tempdir().unwrap();
+        let root = version.path().canonicalize().unwrap();
+        for dir in ["dist", "public", "migrations"] {
+            std::fs::create_dir(root.join(dir)).unwrap();
+        }
+        std::fs::write(root.join("dist/worker.js"), "").unwrap();
+        let config = json!({
+            "$schema": "any", "name": "any", "account_id": "any",
+            "main": "./dist/worker.js",
+            "compatibility_date": "2026-12-01",
+            "compatibility_flags": ["nodejs_compat"],
+            "no_bundle": true,
+            "vars": { "A": "1", "B": { "c": [null, false] } },
+            "secrets": { "required": ["TOKEN"] },
+            "assets": {
+                "directory": "public/", "binding": "ASSETS", "html_handling": "none",
+                "not_found_handling": "404-page", "run_worker_first": ["/api/*"],
+            },
+            "d1_databases": [{
+                "binding": "DB", "database_name": "x", "database_id": "one",
+                "migrations_dir": "migrations", "migrations_table": "t",
+            }],
+            "kv_namespaces": [{ "binding": "KV", "id": "two" }],
+            "r2_buckets": [{ "binding": "R2", "bucket_name": "three" }],
+            "durable_objects": { "bindings": [{ "name": "ROOM", "class_name": "Room" }] },
+            "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Room"] }],
+            "queues": {
+                "producers": [{ "binding": "QUEUE", "queue": "jobs" }],
+                "consumers": [{ "queue": "jobs", "max_retries": 2 }],
+            },
+            "triggers": { "crons": ["0 3 * * *"] },
+        });
+        std::fs::write(root.join("wrangler.json"), config.to_string()).unwrap();
+        let manifest: WorkerManifest =
+            serde_json::from_value(json!({ "name": "app", "env": { "A": "2" } })).unwrap();
+        let worker = create_worker_ref(root.clone(), manifest).unwrap();
+        let app = check_workerd_app(&root, &worker.kind, &worker.config, WorkerdFiles::Present)
+            .unwrap()
+            .unwrap();
+        let written = app
+            .render(&["TOKEN"], true)
+            .replace(root.to_str().unwrap(), "@");
+        let expected = concat!(
+            r#"{"assets":{"binding":"ASSETS","directory":"@/public","html_handling":"none","#,
+            r#""not_found_handling":"404-page","run_worker_first":["/api/*"]},"#,
+            r#""compatibility_date":"2026-12-01","compatibility_flags":["nodejs_compat"],"#,
+            r#""d1_databases":[{"binding":"DB","database_id":"one"}],"#,
+            r#""durable_objects":{"bindings":[{"class_name":"Room","name":"ROOM"}]},"#,
+            r#""kv_namespaces":[{"binding":"KV","id":"two"}],"main":"@/dist/worker.js","#,
+            r#""migrations":[{"new_sqlite_classes":["Room"],"tag":"v1"}],"name":"app","#,
+            r#""no_bundle":true,"queues":{"consumers":[{"max_retries":2,"queue":"jobs"}],"#,
+            r#""producers":[{"binding":"QUEUE","queue":"jobs"}]},"#,
+            r#""r2_buckets":[{"binding":"R2","bucket_name":"three"}],"#,
+            r#""secrets":{"required":["TOKEN"]},"triggers":{"crons":["0 3 * * *"]},"#,
+            r#""vars":{"A":"2","B":{"c":[null,false]}}}"#,
+        );
+        assert_eq!(written, expected);
     }
 }

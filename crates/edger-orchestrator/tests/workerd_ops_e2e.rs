@@ -1529,3 +1529,140 @@ async fn a_deletion_next_to_an_install_a_visit_and_a_copy_takes_all_or_nothing()
     eprintln!("{deleted} of 12 deletions came first");
     assert!(deleted > 0);
 }
+
+/// (EDG-165) The server of a build: files that import each other, and what the
+/// app has from each binding.
+const BUILT: [(&str, &str); 6] = [
+    (
+        "dist/server/index.js",
+        r#"
+import { answer } from "./assets/api-1a2b.js";
+export default {
+  async scheduled(event, env) { await env.DB.prepare("INSERT INTO lines VALUES ('cron')").run(); },
+  async fetch(request, env) { return answer(request, env); },
+};"#,
+    ),
+    (
+        "dist/server/assets/api-1a2b.js",
+        r#"
+export async function answer(request, env) {
+  const { pathname } = new URL(request.url);
+  if (pathname === "/lazy") return new Response((await import("./lazy-3c4d.mjs")).default);
+  if (pathname === "/lines") return Response.json((await env.DB.prepare("SELECT what FROM lines").raw()).flat());
+  if (pathname === "/file") {
+    await env.FILES.put("one", "kept in R2");
+    return new Response((await env.FILES.get("one")).body);
+  }
+  return new Response("the server answers " + pathname, { status: 404 });
+}"#,
+    ),
+    (
+        "dist/server/assets/lazy-3c4d.mjs",
+        r#"export default "a module that came later";"#,
+    ),
+    ("dist/client/assets/app-5e6f.css", "body { color: red }"),
+    (
+        "migrations/0001_lines.sql",
+        "CREATE TABLE lines (what TEXT)",
+    ),
+    ("migrations/0001_lines.test.ts", "not a migration"),
+];
+
+fn built_config() -> Value {
+    json!({
+        "configPath": "/build/of/someone/wrangler.jsonc",
+        "userConfigPath": "/build/of/someone/wrangler.jsonc",
+        "topLevelName": "shop",
+        "definedEnvironments": ["staging", "production"],
+        "account_id": "0123456789abcdef",
+        "compatibility_date": "2026-12-01",
+        "compatibility_flags": ["nodejs_compat"],
+        "jsx_factory": "React.createElement",
+        "jsx_fragment": "React.Fragment",
+        "rules": [{ "type": "ESModule", "globs": ["**/*.js", "**/*.mjs"] }],
+        "name": "shop",
+        "main": "index.js",
+        "triggers": { "crons": ["* * * * *"] },
+        "assets": { "directory": "../client" },
+        "vars": { "STAGE": "test" },
+        "durable_objects": { "bindings": [] },
+        "workflows": [],
+        "migrations": [],
+        "exports": {},
+        "kv_namespaces": [],
+        "cloudchamber": {},
+        "send_email": [],
+        "queues": { "producers": [], "consumers": [] },
+        "r2_buckets": [{ "binding": "FILES", "bucket_name": "shop" }],
+        "d1_databases": [{
+            "binding": "DB", "database_name": "shop", "database_id": "main",
+            "migrations_dir": "../../migrations",
+        }],
+        "services": [],
+        "logfwdr": { "bindings": [] },
+        "observability": { "enabled": true },
+        "python_modules": { "exclude": ["**/*.pyc"] },
+        "dev": { "ip": "localhost", "enable_containers": true, "generate_types": false },
+        "no_bundle": true,
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs workerd"]
+async fn the_package_of_a_build_runs_as_the_build_left_it() {
+    const PLACE: &str = "dist/server/wrangler.json";
+    let volume = Volume::new();
+    let edger = Edger::start(&volume).await;
+    let mut files: Vec<(&str, String)> = BUILT.map(|(path, text)| (path, text.into())).to_vec();
+    files.push((
+        "manifest.yaml",
+        format!("name: shop\nversion: 1.0.0\nwranglerConfig: {PLACE}\n"),
+    ));
+    files.push((PLACE, built_config().to_string()));
+    let install = edger.zipped("/workers/install", &files);
+    edger.admin_ok(install).await;
+
+    let text = |path: &str| edger.text(&format!("/shop{path}"));
+    assert_eq!(text("/lazy").await, "a module that came later");
+    assert_eq!(text("/file").await, "kept in R2");
+    assert_eq!(text("/assets/app-5e6f.css").await, "body { color: red }");
+    // Only the folder of the client is public.
+    for private in ["wrangler.json", "index.js", "server/wrangler.json"] {
+        let (status, body) = edger.get(&format!("/shop/{private}")).await;
+        assert_eq!(status, 404, "{private}: {body}");
+        assert!(body.starts_with("the server answers"), "{private}: {body}");
+    }
+    // The migration made the table, and the cron writes to it.
+    let lines = || async { serde_json::from_str::<Vec<String>>(&text("/lines").await).unwrap() };
+    let deadline = Instant::now() + Duration::from_secs(75);
+    while lines().await.is_empty() {
+        assert!(Instant::now() < deadline, "no cron");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert!(lines().await.iter().all(|line| line == "cron"));
+    let written = log(&volume);
+    assert!(!written.contains("/build/of/someone"), "{written}");
+    assert!(!written.contains("0123456789abcdef"), "{written}");
+
+    // The check is made again before each process.
+    let place = volume.path("apps/shop@1.0.0").join(PLACE);
+    let place = if place.exists() {
+        place
+    } else {
+        volume.path("apps/shop").join(PLACE)
+    };
+    let mut outside = built_config();
+    outside["main"] = json!("../../../../core/index.js");
+    fs::write(&place, outside.to_string()).unwrap();
+    let recycle = edger.admin(Method::POST, "/workers/shop/recycle?version=1.0.0");
+    edger.admin_ok(recycle).await;
+    let (status, body) = edger.get("/shop/lazy").await;
+    assert!(
+        status >= 500 && body.contains("WORKERD_CONFIG_INVALID"),
+        "{status}: {body}"
+    );
+    fs::write(&place, built_config().to_string()).unwrap();
+    let recycle = edger.admin(Method::POST, "/workers/shop/recycle?version=1.0.0");
+    edger.admin_ok(recycle).await;
+    assert_eq!(text("/lazy").await, "a module that came later");
+}

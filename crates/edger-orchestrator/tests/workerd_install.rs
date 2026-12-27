@@ -182,7 +182,11 @@ async fn a_package_that_workerd_cannot_run_is_refused_before_any_write() {
         ("", changed("no_bundle", json!(false)), "no_bundle"),
         ("", changed("main", json!("../worker.js")), "main"),
         ("", changed("main", json!("dist/none.js")), "main"),
-        ("", changed("workflows", json!([])), "workflows"),
+        (
+            "",
+            changed("workflows", json!([{ "name": "x" }])),
+            "workflows",
+        ),
         (
             "",
             changed("assets", json!({ "directory": "/etc" })),
@@ -285,7 +289,7 @@ async fn a_version_on_disk_that_workerd_cannot_run_is_left_out_of_the_boot() {
             "deno",
             &named("deno", "entrypoint: dist/worker.js\n", None),
         );
-        let flows = changed("workflows", json!([]));
+        let flows = changed("workflows", json!([{ "name": "x" }]));
         write(apps, "flows", &named("flows", "", flows));
         write(
             apps,
@@ -486,5 +490,224 @@ fn an_engine_that_does_not_run_aborts_the_boot() {
             text.contains("EDGER_JS_RUNTIME=workerd") && text.contains("--version failed"),
             "{binary}: {text}"
         );
+    }
+}
+
+/// (EDG-165) What a build of Cloudflare leaves, with a manifest and the
+/// migrations next to it. `config` changes its configuration.
+fn built(manifest: &str, config: &[(&str, Value)]) -> Files {
+    let mut wrangler = json!({
+        "configPath": "/build/of/someone/wrangler.jsonc",
+        "topLevelName": "demo",
+        "rules": [{ "type": "ESModule", "globs": ["**/*.js", "**/*.mjs"] }],
+        "main": "index.js",
+        "compatibility_date": "2026-12-01",
+        "no_bundle": true,
+        "assets": { "directory": "../client" },
+        "d1_databases": [{
+            "binding": "DB", "database_id": "main", "migrations_dir": "../../migrations",
+        }],
+        "workflows": [],
+        "exports": {},
+    });
+    for (field, value) in config {
+        wrangler[*field] = value.clone();
+    }
+    vec![
+        (
+            "manifest.yaml",
+            format!("name: demo\nversion: 1.0.0\nwranglerConfig: {PLACE}\n{manifest}"),
+        ),
+        ("migrations/0001.sql", "SELECT 1".into()),
+        ("dist/client/index.html", "<h1>hi</h1>".into()),
+        ("dist/server/index.js", "export default {}".into()),
+        (PLACE, wrangler.to_string()),
+    ]
+}
+
+const PLACE: &str = "dist/server/wrangler.json";
+
+/// `files` without the one at `place`.
+fn without(mut files: Files, place: &str) -> Files {
+    files.retain(|(name, _)| *name != place);
+    files
+}
+
+#[tokio::test]
+async fn the_package_of_a_build_is_judged_the_same_wherever_it_comes_in() {
+    // Good ones in the root, which must not stand for the declared one.
+    let mut fallback = without(built("", &[]), PLACE);
+    fallback.push(("dist/worker.js", "export default {}".into()));
+    fallback.push(("wrangler.json", wrangler().to_string()));
+    let bad = [
+        (fallback, "wranglerConfig"),
+        (built("", &[("main", json!("../../../index.js"))]), "main"),
+        (built("", &[("ai", json!({ "binding": "AI" }))]), "\"ai\""),
+        (
+            built("", &[("send_email", json!([{ "name": "MAIL" }]))]),
+            "\"send_email\"",
+        ),
+        (
+            built("", &[("workflows", json!([{ "name": "x" }]))]),
+            "workflows",
+        ),
+        (
+            built("", &[("assets", json!({ "directory": "." }))]),
+            "assets.directory",
+        ),
+    ];
+    for (files, reason) in bad {
+        let lab = Lab::new(JsEngine::Workerd, |_| {});
+        let (status, body) = lab.install(zip(&files)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{reason}: {body}");
+        assert_eq!(body["code"], "DEPLOY_INVALID_PACKAGE", "{body}");
+        assert!(body["message"].as_str().unwrap().contains(reason), "{body}");
+        let text = lab.install_over_mcp(&files).await;
+        assert!(
+            text.contains(r#""isError":true"#)
+                && text.contains(r#""status":400"#)
+                && text.contains(reason.trim_matches('"'))
+                && !text.contains("someone"),
+            "{reason}: {text}"
+        );
+        assert!(lab.files().is_empty(), "{reason}");
+
+        write(&lab.apps, "demo", &files);
+        let (status, body) = lab.rescan().await;
+        assert!(!status.is_success(), "{reason}: {body}");
+        assert_eq!(body["code"], "WORKERD_CONFIG_INVALID", "{body}");
+        assert!(body["message"].as_str().unwrap().contains(reason), "{body}");
+        assert!(lab.versions().is_empty(), "{reason}");
+
+        let booted = Lab::new(JsEngine::Workerd, |apps| write(apps, "demo", &files));
+        assert!(booted.versions().is_empty(), "{reason}");
+    }
+
+    let good = built("", &[]);
+    let lab = Lab::new(JsEngine::Workerd, |_| {});
+    let (status, body) = lab.install(zip(&good)).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(lab.versions(), ["demo@1.0.0"]);
+    let lab = Lab::new(JsEngine::Workerd, |_| {});
+    let text = lab.install_over_mcp(&good).await;
+    assert_eq!(lab.versions(), ["demo@1.0.0"], "{text}");
+    let lab = Lab::new(JsEngine::Workerd, |_| {});
+    write(&lab.apps, "demo", &good);
+    let (status, body) = lab.rescan().await;
+    assert!(status.is_success(), "{body}");
+    assert_eq!(lab.versions(), ["demo@1.0.0"]);
+    let booted = Lab::new(JsEngine::Workerd, |apps| write(apps, "demo", &good));
+    assert_eq!(booted.versions(), ["demo@1.0.0"]);
+}
+
+impl Lab {
+    async fn install_over_mcp(&self, files: &Files) -> String {
+        use base64::Engine;
+        let package = base64::engine::general_purpose::STANDARD.encode(zip(files));
+        let call = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "edger.install_worker", "arguments": { "zipBase64": package } },
+        });
+        let (_, body) = self
+            .post("/api/mcp", "test-root", call.to_string().into_bytes())
+            .await;
+        body.to_string()
+    }
+
+    async fn rescan(&self) -> (StatusCode, Value) {
+        let body = json!({ "dryRun": false }).to_string().into_bytes();
+        self.post("/api/admin/workers/rescan", "test-root", body)
+            .await
+    }
+
+    fn data_use(&self) -> edger_core::WorkerdDataUse {
+        self.index.worker_refs()[0].config.workerd_data
+    }
+}
+
+#[tokio::test]
+async fn the_index_follows_the_declared_configuration_when_its_file_changes() {
+    let mut files = built("", &[("secrets", json!({ "required": ["TOKEN"] }))]);
+    // One that says something else, in the root.
+    files.push(("wrangler.json", wrangler().to_string()));
+    let lab = Lab::new(JsEngine::Workerd, |apps| write(apps, "demo", &files));
+    let config = lab.index.worker_refs().remove(0).config;
+    assert_eq!(config.workerd_secrets, ["TOKEN"]);
+    assert!(config.workerd_data.stores && !config.workerd_data.crons);
+
+    let crons = [("triggers", json!({ "crons": ["0 3 * * *"] }))];
+    let changed = built("", &crons).pop().unwrap();
+    let upload = "/api/admin/workers/demo/files?version=1.0.0";
+    let (status, body) = lab.post(upload, "test-root", zip(&vec![changed])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(lab.data_use().crons, "the uploaded file counts");
+}
+
+#[tokio::test]
+async fn a_declared_configuration_makes_a_worker_and_nothing_of_the_root_does() {
+    let page = || ("index.html", "<h1>hi</h1>".to_owned());
+    let mut files = built("", &[]);
+    files.push(page());
+    files.push(("package.json", r#"{"main":"index.html"}"#.into()));
+    let lab = Lab::new(JsEngine::Workerd, |apps| write(apps, "demo", &files));
+    let worker = lab.index.worker_refs().remove(0);
+    assert_eq!(worker.kind, ExecutionKind::FetchHandler);
+    assert_eq!(worker.config.entrypoint, None);
+    assert_eq!(worker.config.max_processes, 32);
+
+    // With the file missing it is a broken Worker, and not a page.
+    let lab = Lab::new(JsEngine::Workerd, |_| {});
+    let (status, body) = lab.install(zip(&without(files, PLACE))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["message"].as_str().unwrap().contains("wranglerConfig"),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn before_its_release_a_version_may_still_miss_the_declared_configuration() {
+    let release = "release: make\n";
+    let lab = Lab::new(JsEngine::Workerd, |apps| {
+        write(apps, "later", &without(built(release, &[]), PLACE));
+    });
+    assert_eq!(lab.versions(), ["demo@1.0.0"]);
+    let other = built(release, &[]);
+    let mut wrong = without(other, PLACE);
+    wrong[0].1 = wrong[0].1.replace(PLACE, "../wrangler.json");
+    for files in [
+        wrong,
+        built(release, &[("no_bundle", json!(false))]),
+        built(release, &[("main", json!("../../../later.js"))]),
+    ] {
+        let lab = Lab::new(JsEngine::Workerd, |apps| write(apps, "demo", &files));
+        assert!(lab.versions().is_empty(), "{files:?}");
+    }
+}
+
+#[tokio::test]
+async fn the_other_engines_do_not_look_at_the_declared_configuration() {
+    for engine in [JsEngine::Deno, JsEngine::Bridge] {
+        for place in ["none/wrangler.json", "../../x", "1", "[a]", "{ a: 1 }", ""] {
+            let files = |declared: String| {
+                vec![
+                    (
+                        "manifest.yaml",
+                        format!("name: demo\nversion: 1.0.0\n{declared}"),
+                    ),
+                    ("index.html", "<h1>hi</h1>".to_owned()),
+                ]
+            };
+            let kind = |files: &Files| {
+                let lab = Lab::new(engine, |apps| write(apps, "demo", files));
+                let worker = lab.index.worker_refs().remove(0);
+                (worker.kind, worker.config.entrypoint)
+            };
+            let declared = files(format!("wranglerConfig: {place}\n"));
+            assert_eq!(kind(&declared), kind(&files(String::new())), "{place}");
+            let lab = Lab::new(engine, |_| {});
+            let (status, body) = lab.install(zip(&declared)).await;
+            assert_eq!(status, StatusCode::CREATED, "{place}: {body}");
+        }
     }
 }
