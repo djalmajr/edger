@@ -327,9 +327,9 @@ type WorkerEnabledPredicate = Arc<dyn Fn(&WorkerRef) -> bool + Send + Sync>;
 #[derive(Default)]
 struct CircuitBreakerState {
     consecutive_failures: u32,
-    first_failure_at: Option<Instant>,
-    last_failure_at: Option<Instant>,
-    open_until: Option<Instant>,
+    first_failure_at: Option<tokio::time::Instant>,
+    last_failure_at: Option<tokio::time::Instant>,
+    open_until: Option<tokio::time::Instant>,
 }
 
 /// Shared worker pool — cheaply cloneable for TTL timer callbacks.
@@ -525,7 +525,7 @@ impl WorkerPool {
         }
 
         let key = WorkerCacheKey::from_worker_ref(worker_ref);
-        let now = Instant::now();
+        let now = tokio::time::Instant::now();
         let mut circuit_breakers = self.inner.circuit_breakers.lock().expect("breaker lock");
         let Some(state) = circuit_breakers.get_mut(&key) else {
             return Ok(());
@@ -552,8 +552,15 @@ impl WorkerPool {
             .remove(&key);
     }
 
-    /// `started` is when the spawn that failed began.
-    fn record_spawn_failure(&self, worker_ref: &WorkerRef, started: Instant) {
+    /// `started` is when the spawn that failed began. Failures in a row open the
+    /// circuit breaker, and what is in a row depends on the backend:
+    ///
+    /// - by default, the ones within one `cooldown` of the first;
+    /// - with a shared start (EDG-152), which counts once however many requests
+    ///   wait for it, the ones whose start began at most one `cooldown` after
+    ///   the failure before it. A start that hangs lasts the whole `timeout`,
+    ///   so three of them may never fit in one `cooldown`.
+    fn record_spawn_failure(&self, worker_ref: &WorkerRef, started: tokio::time::Instant) {
         let threshold = worker_ref.config.circuit_breaker_failures;
         if threshold == 0 {
             return;
@@ -561,21 +568,26 @@ impl WorkerPool {
 
         let cooldown = Duration::from_millis(worker_ref.config.cooldown_ms);
         let key = WorkerCacheKey::from_worker_ref(worker_ref);
-        let now = Instant::now();
+        let now = tokio::time::Instant::now();
         let mut circuit_breakers = self.inner.circuit_breakers.lock().expect("breaker lock");
         let state = circuit_breakers.entry(key).or_default();
         // It began before a failure that already counted: the same start.
-        if self.inner.factory.shares_start(worker_ref)
-            && state.last_failure_at.is_some_and(|last| started <= last)
-        {
+        let shares_start = self.inner.factory.shares_start(worker_ref);
+        if shares_start && state.last_failure_at.is_some_and(|last| started <= last) {
             return;
         }
+        let in_a_row = if shares_start {
+            state
+                .last_failure_at
+                .is_some_and(|last| started.duration_since(last) <= cooldown)
+        } else {
+            state
+                .first_failure_at
+                .is_some_and(|first| now.duration_since(first) <= cooldown)
+        };
         state.last_failure_at = Some(now);
-        let starts_new_window = state
-            .first_failure_at
-            .is_none_or(|first| now.duration_since(first) > cooldown);
 
-        if starts_new_window {
+        if !in_a_row {
             state.first_failure_at = Some(now);
             state.consecutive_failures = 1;
             state.open_until = None;
@@ -598,7 +610,7 @@ impl WorkerPool {
             self.sync_worker_counts();
             return Err(err);
         }
-        let spawn_start = Instant::now();
+        let spawn_start = tokio::time::Instant::now();
         let result = Supervisor::spawn(instance).await;
         self.inner
             .metrics

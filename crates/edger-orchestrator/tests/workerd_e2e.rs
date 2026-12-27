@@ -660,45 +660,46 @@ async fn a_loop_whose_client_left_does_not_wait_for_the_time_limit() {
 async fn a_long_computation_survives_the_clients_that_leave() {
     let volume = Volume::with_app("timeout: 30s\n");
     let edger = Edger::start(&volume).await;
-    let id = edger.text("/w/id").await;
-    // The clock of the app stops while it computes: measure from outside.
-    let mut rounds = 20_000_000u64;
-    let per_second = loop {
+    // The clock of the app stops while it computes, and how fast it computes
+    // changes with what else the machine does: a round says something only when
+    // its computation lasted more than a second of silence and less than the
+    // limit. Another one follows, with the speed just seen, when it did not.
+    const LONG_ENOUGH: std::ops::Range<Duration> =
+        Duration::from_millis(1800)..Duration::from_millis(4500);
+    let mut steps = 100_000_000u64;
+    for _ in 0..12 {
+        let id = edger.text("/w/id").await;
+        let idle = edger.unix_sockets();
+        let leaving: Vec<_> = (0..8)
+            .map(|_| {
+                let request = edger.request(Method::GET, "/w/slow?ms=60000");
+                tokio::spawn(request.timeout(Duration::from_millis(600)).send())
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(300)).await;
         let started = Instant::now();
-        edger.text(&format!("/w/burn?n={rounds}")).await;
-        let took = started.elapsed();
-        if took > Duration::from_millis(400) {
-            break rounds as f64 / took.as_secs_f64();
+        let burning = edger.later(&format!("/w/burn?n={steps}"));
+        for gone in leaving {
+            assert!(gone.await.unwrap().unwrap_err().is_timeout());
         }
-        rounds *= 2;
-    };
-    let idle = edger.unix_sockets();
-
-    let leaving: Vec<_> = (0..8)
-        .map(|_| {
-            let request = edger.request(Method::GET, "/w/slow?ms=60000");
-            tokio::spawn(request.timeout(Duration::from_millis(600)).send())
-        })
-        .collect();
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let started = Instant::now();
-    let burning = edger.later(&format!("/w/burn?n={}", (per_second * 3.0) as u64));
-    for gone in leaving {
-        assert!(gone.await.unwrap().unwrap_err().is_timeout());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let connections = edger.unix_sockets();
+        let was_computing = !burning.is_finished();
+        let answer = burning.await.unwrap();
+        let took = started.elapsed();
+        if !LONG_ENOUGH.contains(&took) {
+            steps = (steps as f64 * 2.7 / took.as_secs_f64()) as u64;
+            continue;
+        }
+        assert_eq!(answer, (200, id.clone()), "{took:?}");
+        // The connection that computes, and one question for the eight that left.
+        assert!(was_computing);
+        assert_eq!(connections - idle, 2);
+        assert_eq!(edger.text("/w/id").await, id);
+        eventually("end of the question", || edger.unix_sockets() == idle).await;
+        return;
     }
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    // The connection that computes, and one question for the eight that left.
-    assert!(!burning.is_finished());
-    assert_eq!(edger.unix_sockets() - idle, 2);
-
-    assert_eq!(burning.await.unwrap(), (200, id.clone()));
-    let took = started.elapsed();
-    assert!(
-        (Duration::from_millis(1800)..Duration::from_millis(4500)).contains(&took),
-        "it has to outlast one second of silence and not the limit: {took:?}"
-    );
-    assert_eq!(edger.text("/w/id").await, id);
-    assert_eq!(edger.unix_sockets(), idle);
+    panic!("no computation of the right length");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1277,12 +1278,26 @@ async fn a_failed_start_is_not_kept_by_the_slots_that_stay() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs workerd"]
 async fn a_version_that_never_starts_opens_the_circuit_breaker() {
-    let volume = Volume::with_app("timeout: 1s\n");
-    fs::write(volume.path("apps/w/dist/worker.js"), HANGS).unwrap();
+    // Each start lasts as long as the breaker looks back, as with the defaults.
+    let volume = Volume::with_app("timeout: 2s\ncooldown: 2s\n");
+    volume.app("rare", "timeout: 1s\ncooldown: 1s\n", &wrangler());
+    for app in ["w", "rare"] {
+        fs::write(volume.path(&format!("apps/{app}/dist/worker.js")), HANGS).unwrap();
+    }
     let edger = Edger::start(&volume).await;
-    for _ in 0..3 {
-        let (_, body) = edger.get("/w/id").await;
+    // Failures further apart than a cooldown are not in a row: the third one
+    // would open the breaker for the last visit, which comes right after it.
+    for wait in [0, 1300, 1300, 0] {
+        tokio::time::sleep(Duration::from_millis(wait)).await;
+        let (_, body) = edger.get("/rare/id").await;
         assert!(body.contains("WORKERD_SPAWN_FAILED"), "{body}");
+    }
+    for _ in 0..3 {
+        let round: Vec<_> = (0..8).map(|_| edger.later("/w/id")).collect();
+        for visit in round {
+            let (_, body) = visit.await.unwrap();
+            assert!(body.contains("WORKERD_SPAWN_FAILED"), "{body}");
+        }
     }
     let started = Instant::now();
     let (_, body) = edger.get("/w/id").await;
