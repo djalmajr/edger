@@ -771,10 +771,11 @@ mod unix_fs {
     };
 
     /// Só testes: força a falha da limpeza (o `unlinkat` real não falha de
-    /// forma portável num diretório 0700 do próprio euid).
+    /// forma portável num diretório 0700 do próprio euid) no diretório com este
+    /// inode, e só nele: os outros testes rodam ao mesmo tempo.
     #[cfg(all(test, unix))]
-    pub(super) static FORCE_RETENTION_UNLINK_FAILURE: std::sync::atomic::AtomicBool =
-        std::sync::atomic::AtomicBool::new(false);
+    pub(super) static FORCE_RETENTION_UNLINK_FAILURE: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
 
     const PENDING: u8 = 0;
     const COMMITTING: u8 = 1;
@@ -1147,7 +1148,9 @@ mod unix_fs {
         let mut removed = false;
         for (_, name) in candidates.into_iter().skip(KEEP_COPIES - 1) {
             #[cfg(all(test, unix))]
-            if FORCE_RETENTION_UNLINK_FAILURE.load(Ordering::SeqCst) {
+            if fs::fstat(dir).is_ok_and(|stat| {
+                stat.st_ino == FORCE_RETENTION_UNLINK_FAILURE.load(Ordering::SeqCst)
+            }) {
                 incomplete = true;
                 continue;
             }
@@ -1416,9 +1419,10 @@ mod tests {
             .collect();
         let store = SqldBackupStore::new(&origin, dir.path().to_path_buf()).unwrap();
         let flag = &unix_fs::FORCE_RETENTION_UNLINK_FAILURE;
-        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        let inode = std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(dir.path()).unwrap());
+        flag.store(inode, std::sync::atomic::Ordering::SeqCst);
         let art = store.create(NS, Zeroizing::new("tok".to_owned())).await;
-        flag.store(false, std::sync::atomic::Ordering::SeqCst);
+        flag.store(0, std::sync::atomic::Ordering::SeqCst);
         let art = art.unwrap();
         assert_eq!(art.retention, RetentionStatus::Incomplete);
         assert_eq!(

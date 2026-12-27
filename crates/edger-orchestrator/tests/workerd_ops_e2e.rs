@@ -373,7 +373,17 @@ async fn each_migration_runs_once_whatever_happens_to_the_app() {
         .await;
     check(&edger, 6, "a recycle").await;
     kill(owners(&volume, &edger, "w")[0]);
-    eventually("end", || owners(&volume, &edger, "w").is_empty()).await;
+    // A process that is ending may still take a connection, and that visit is lost.
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let (status, body) = edger.get("/w/version").await;
+        if status == 200 {
+            break;
+        }
+        let lost = status == 503 || body.contains("WORKERD_IO");
+        assert!(lost && Instant::now() < deadline, "{status}: {body}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     check(&edger, 6, "a kill of workerd").await;
     edger.signal("-KILL");
     edger.child.wait().unwrap();
@@ -1143,7 +1153,7 @@ async fn an_alarm_set_during_a_copy_rings_after_it_is_restored() {
             .await;
     }
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-    let at = now.unwrap().as_millis() + 8_000;
+    let at = now.unwrap().as_millis() + 20_000;
     let copy = tokio::spawn(edger.admin(Method::POST, "/workers/w/data/backup").send());
     // The lists of alarms are of an instant that passed: the copy has begun.
     let has_begun = || {
@@ -1160,14 +1170,16 @@ async fn an_alarm_set_during_a_copy_rings_after_it_is_restored() {
     let visits: Vec<_> = (0..8)
         .map(|visit| {
             let (from, to) = (visit * part, (visit + 1) * part);
-            edger.later(&format!("/w/wake?from={from}&to={to}&at={at}"))
+            let visit = edger.request(Method::GET, &format!("/w/wake?from={from}&to={to}&at={at}"));
+            // Each alarm waits for the disk, which the copy uses too.
+            tokio::spawn(visit.timeout(Duration::from_secs(60)).send())
         })
         .collect();
     let copy = copy.await.unwrap().unwrap();
     assert_eq!(copy.status(), 200);
     let copy: Value = copy.json().await.unwrap();
     for visit in visits {
-        assert_eq!(visit.await.unwrap().0, 200);
+        assert_eq!(visit.await.unwrap().unwrap().status(), 200);
     }
     let name = copy["backup"]["name"].as_str().unwrap();
     let made = volume.path("apps/.edger/workerd-backups/w").join(name);

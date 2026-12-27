@@ -764,11 +764,10 @@ async fn run() -> anyhow::Result<()> {
         );
         WorkerdData::new(root, Arc::new(owner), crons)
     });
-    if let Some(root) = data_root {
-        let folders = DataFolders::new(root);
+    let data_folders = data_root.map(DataFolders::new);
+    if let Some(folders) = &data_folders {
         server.set_data_folders(folders.clone());
-        tokio::spawn(folders.clone().clear_leftovers(server.leadership()));
-        tokio::spawn(folders.measure());
+        tokio::spawn(folders.clone().measure());
     }
     let isolate_factory = RuntimeIsolateFactory::from_env(
         js_engine,
@@ -948,6 +947,10 @@ async fn run() -> anyhow::Result<()> {
     // (EDG-115) Only the leader runs it.
     let cron = crons.then(|| CronSchedulerConfig::new(state.auth.root_key_for_internal_clients()));
     let handover = Arc::new(Handover::start(role, loaded, state.clone(), app.clone(), cron).await);
+    // Not before: a start that fails gives the lock back without waiting for a change.
+    if let Some(folders) = data_folders {
+        tokio::spawn(folders.clear_leftovers(server.leadership()));
+    }
 
     // No sinal, a liderança é entregue primeiro (EDG-115): alterações novas são
     // recusadas, as em curso terminam, o cron para e a trava é solta. Só então o
