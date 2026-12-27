@@ -20,7 +20,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use base64::Engine;
@@ -31,6 +31,8 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use zeroize::Zeroizing;
 
 use crate::app_secrets_file::VaultFile;
+use crate::boot_wait::set_wait;
+use crate::sqlite_store::{Limits, Queue, WAIT};
 
 /// Master key length in bytes (ChaCha20 key size).
 const KEY_LEN: usize = 32;
@@ -41,7 +43,6 @@ pub const MAX_SECRET_VALUE_BYTES: usize = 16 * 1024;
 /// Per-worker storage cap (F5): a NEW secret name is rejected with
 /// `SECRETS_LIMIT` once the worker holds this many (overwrite never hits it).
 pub const MAX_SECRETS_PER_WORKER: usize = 64;
-const SQLITE_BUSY_TIMEOUT_MS: u64 = 5_000;
 
 fn now_unix_seconds() -> i64 {
     SystemTime::now()
@@ -127,11 +128,7 @@ impl Slot {
         let Some(file) = &mut self.file else {
             return Ok(());
         };
-        file.follow(
-            &mut self.conn,
-            Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS),
-        )
-        .map_err(|reason| {
+        file.follow(&mut self.conn, WAIT).map_err(|reason| {
             CoreError::new(
                 "STORE_ERROR",
                 format!("the app secrets file was replaced and cannot be used: {reason}"),
@@ -145,9 +142,9 @@ impl AppSecretsStore {
         let path = path.as_ref();
         let before = VaultFile::before_open(path);
         let mut conn = Connection::open(path).map_err(db_err)?;
-        conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS))
-            .map_err(db_err)?;
+        set_wait(&mut conn, WAIT).map_err(db_err)?;
         Self::init_schema(&mut conn)?;
+        conn.busy_timeout(WAIT).map_err(db_err)?;
         // (F6) o banco é criptografado, mas não pode estar legível por
         // outros usuários do host: 0600 no arquivo (e sidecars, se houver).
         restrict_vault_permissions(path);
@@ -200,11 +197,41 @@ impl AppSecretsStore {
         &self,
         work: impl FnOnce(&mut Connection) -> Result<T, CoreError>,
     ) -> Result<(T, bool), CoreError> {
-        let mut slot = self.slot.lock().map_err(|_| lock_err())?;
+        // Only an operation that took a turn has limits of its own.
+        let limits = Limits::of_this_turn();
+        let mut slot = match limits {
+            Some(limits) => limits.lock(&self.slot)?,
+            None => self.slot.lock().map_err(|_| lock_err())?,
+        };
         slot.follow()?;
+        if let Some(limits) = limits {
+            limits.to_begin(&mut slot.conn).map_err(db_err)?;
+        }
         let done = work(&mut slot.conn);
+        if limits.is_some() {
+            slot.conn.busy_timeout(WAIT).map_err(db_err)?;
+        }
         let in_place = slot.file.as_ref().is_none_or(VaultFile::in_place);
         done.map(|done| (done, in_place))
+    }
+
+    /// The changes of the routes: the right to write from the start, so that a
+    /// wait to begin and one to commit is all that they do.
+    fn change<T>(
+        &self,
+        work: impl FnOnce(&Connection) -> Result<T, CoreError>,
+    ) -> Result<T, CoreError> {
+        self.write_with(|conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(db_err)?;
+            let done = work(&tx)?;
+            if let Some(limits) = Limits::of_this_turn() {
+                limits.to_commit(&tx).map_err(db_err)?;
+            }
+            tx.commit().map_err(db_err)?;
+            Ok(done)
+        })
     }
 
     /// Caminho do arquivo de banco, se o store persiste em arquivo.
@@ -255,7 +282,7 @@ impl AppSecretsStore {
         now: i64,
         max: usize,
     ) -> Result<(), CoreError> {
-        self.write_with(|conn| {
+        self.change(|conn| {
             let count: i64 = conn
                 .query_row(
                     "SELECT COUNT(*) FROM app_secrets WHERE worker = ?1",
@@ -387,7 +414,7 @@ impl AppSecretsStore {
     }
 
     fn delete(&self, worker: &str, name: &str) -> Result<bool, CoreError> {
-        self.write_with(|conn| {
+        self.change(|conn| {
             let removed = conn
                 .execute(
                     "DELETE FROM app_secrets WHERE worker = ?1 AND name = ?2",
@@ -470,6 +497,8 @@ struct AppSecretVaultInner {
     /// realmente termina — o job em voo nunca é preemptado: o SQLite em voo
     /// roda até o fim e o permit sai com o job.
     lookup_slot: Arc<tokio::sync::Semaphore>,
+    /// (EDG-160) The operations of the routes, one at a time.
+    routes: Queue,
     /// (EDG-52 06b) Só em teste: quantos jobs bloqueantes o `resolve_secret`
     /// DESTE cofre criou. Um contador do processo somaria os dos testes ao
     /// lado, que correm em threads paralelas.
@@ -531,6 +560,7 @@ impl AppSecretVault {
                 store,
                 key,
                 lookup_slot: Arc::new(tokio::sync::Semaphore::new(1)),
+                routes: Queue::new(),
                 #[cfg(test)]
                 jobs_spawned: Default::default(),
                 #[cfg(test)]
@@ -643,6 +673,22 @@ impl AppSecretVault {
                 updated_at,
             })
             .collect())
+    }
+
+    /// (EDG-160) Run `work` away from the threads of the runtime, for
+    /// asynchronous code: an operation of the vault waits for another instance,
+    /// and for the others of this one, and would hold the visits meanwhile.
+    ///
+    /// It is the turn of the console store ([`crate::sqlite_store`]), with its
+    /// limits, but over the one connection of the vault: a second one would have
+    /// to follow a replaced file too (EDG-147), and the two could be on
+    /// different files.
+    pub(crate) async fn in_turn<T: Send + 'static>(
+        self: &Arc<Self>,
+        work: impl FnOnce(&Self) -> Result<T, CoreError> + Send + 'static,
+    ) -> Result<T, CoreError> {
+        let (turn, vault) = (self.inner.routes.next(WAIT).await?, Arc::clone(self));
+        turn.run(move || work(&vault)).await
     }
 
     /// Store subjacente (caminho do banco, export `VACUUM INTO`).
@@ -863,6 +909,7 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::time::Duration;
 
     fn key(bytes: u8) -> Zeroizing<[u8; KEY_LEN]> {
         Zeroizing::new([bytes; KEY_LEN])

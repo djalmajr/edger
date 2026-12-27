@@ -46,6 +46,7 @@ use tokio::sync::Semaphore;
 use zeroize::Zeroizing;
 
 use crate::app_secrets::AppSecretVault;
+use crate::boot_wait::BootWait;
 use crate::sqld_admin::SqldAdminError;
 use crate::sqld_backup::SqldBackupError;
 use crate::sqld_provision::{SqldProvisionError, SqldProvisionService};
@@ -367,11 +368,23 @@ pub async fn load_sqld_managed(
     vault_master: SqldVaultMasterEvidence,
     roots: Vec<PathBuf>,
 ) -> Result<SqldManagedRuntime, SqldManagedError> {
+    // With no time of its own, the registry waits as in any operation.
+    load_sqld_managed_at_boot(settings, vault, vault_master, roots, None).await
+}
+
+/// (EDG-160) [`load_sqld_managed`], with the wait of the start for the registry.
+pub async fn load_sqld_managed_at_boot(
+    settings: SqldManagedSettings,
+    vault: Arc<AppSecretVault>,
+    vault_master: SqldVaultMasterEvidence,
+    roots: Vec<PathBuf>,
+    wait: Option<BootWait>,
+) -> Result<SqldManagedRuntime, SqldManagedError> {
     let config = match settings {
         SqldManagedSettings::Off => return Ok(SqldManagedRuntime::Off),
         SqldManagedSettings::Configured(config) => config,
     };
-    load_configured(config, vault, vault_master, roots).await
+    load_configured(config, vault, vault_master, roots, wait).await
 }
 
 #[cfg(not(unix))]
@@ -380,6 +393,7 @@ async fn load_configured(
     _vault: Arc<AppSecretVault>,
     _vault_master: SqldVaultMasterEvidence,
     _roots: Vec<PathBuf>,
+    _wait: Option<BootWait>,
 ) -> Result<SqldManagedRuntime, SqldManagedError> {
     Err(SqldManagedError::Unsupported)
 }
@@ -390,12 +404,17 @@ async fn load_configured(
     vault: Arc<AppSecretVault>,
     vault_master: SqldVaultMasterEvidence,
     roots: Vec<PathBuf>,
+    wait: Option<BootWait>,
 ) -> Result<SqldManagedRuntime, SqldManagedError> {
     if !vault.is_available() {
         return Err(SqldManagedError::VaultUnavailable);
     }
     run_admitted(boot_admission(), BOOT_ADMISSION_WAIT, move || {
-        unix::build(config, vault, vault_master, roots)
+        let build = || unix::build(config, vault, vault_master, roots);
+        match wait {
+            Some(wait) => wait.on("managed database registry", build),
+            None => build(),
+        }
     })
     .await?
 }
