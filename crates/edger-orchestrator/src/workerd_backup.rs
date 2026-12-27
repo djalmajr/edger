@@ -399,11 +399,14 @@ impl Copies {
         }
     }
 
-    /// Delete what the copies that were cut left, of every app. No copy may be in
-    /// progress.
-    pub(crate) fn clear_unfinished(state_root: &Path) -> io::Result<()> {
+    /// Delete what the copies that were cut left, of every app, until `stop`. No
+    /// copy may be in progress.
+    pub(crate) fn clear_unfinished(state_root: &Path, stop: &dyn Fn() -> bool) -> io::Result<()> {
         let mut result = Ok(());
         for app in directories(&state_root.join(".edger").join(BACKUPS_DIR))? {
+            if stop() {
+                break;
+            }
             result = result.and(clear_unfinished_in(&app));
         }
         result
@@ -765,6 +768,10 @@ mod tests {
         /// The value of the only key of KV, and what D1 has.
         fn value(&self, blob: &str, text: &str) {
             self.write(&format!("kv/blobs/{blob}"), text);
+            self.entry(blob);
+        }
+
+        fn entry(&self, blob: &str) {
             self.sql(
                 "kv/KVNamespace/a.sqlite",
                 &format!(
@@ -843,6 +850,39 @@ mod tests {
         };
         app.copies().make(&app.data(), still, &stop).unwrap();
         assert!(looked.get() >= 19, "{}", looked.get());
+    }
+
+    /// The first link was made while workerd still wrote the value, in `tmp`.
+    #[test]
+    fn a_file_that_was_incomplete_somewhere_else_is_looked_at_again() {
+        use std::io::Write as _;
+
+        let (app, _database) = App::new();
+        let (early, place) = (app.data().join("kv/tmp"), app.data().join("kv/blobs"));
+        for directory in [&early, &place] {
+            fs::create_dir_all(directory).unwrap();
+        }
+        fs::write(early.join("value"), "ha").unwrap();
+        let stops = std::cell::Cell::new(0);
+        let still = || {
+            if stops.replace(stops.get() + 1) == 0 {
+                let value = fs::OpenOptions::new()
+                    .append(true)
+                    .open(early.join("value"));
+                value.unwrap().write_all(b"lf").unwrap();
+                fs::rename(early.join("value"), place.join("value")).unwrap();
+                app.entry("value");
+            }
+            Ok(Some(()))
+        };
+        let made = app.copies().make(&app.data(), still, &|| false);
+        let copy = app.copies().directory.join(made.unwrap().unwrap().name);
+        assert_eq!(
+            fs::read_to_string(copy.join("kv/blobs/value")).unwrap(),
+            "half"
+        );
+        // It was not made again: the first one was good.
+        assert_eq!(stops.get(), 1);
     }
 
     #[test]

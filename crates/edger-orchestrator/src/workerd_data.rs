@@ -174,16 +174,20 @@ impl DataFolders {
     }
 
     /// (EDG-163) Delete what a copy and a deletion that were cut left behind, once
-    /// this instance leads. On standby they may be in progress in the leader.
+    /// this instance leads. In another instance that leads they may be in progress,
+    /// so this one gives the lock back only after the last deletion.
     pub async fn clear_leftovers(self, leadership: Leadership) {
         while !leadership.is_leader() {
             tokio::time::sleep(TICK).await;
         }
         let turn = Arc::clone(&self.turn).lock_owned().await;
+        let Ok(change) = leadership.begin_change() else {
+            return;
+        };
         let cleared = tokio::task::spawn_blocking(move || {
-            let _turn = turn;
+            let _until_the_end = (turn, change);
             clear_removed_workerd_data(&self.state_root);
-            Copies::clear_unfinished(&self.state_root)
+            Copies::clear_unfinished(&self.state_root, &|| !leadership.is_leader())
         });
         match cleared.await {
             Ok(Ok(())) => {}
@@ -708,5 +712,54 @@ mod tests {
         clearing.await.unwrap();
         assert_eq!(there(), 0);
         assert!(stays.exists());
+    }
+
+    /// The next leader may be making a copy, which looks the same.
+    #[tokio::test]
+    async fn nothing_is_cleared_after_this_instance_gave_the_lock_back() {
+        let root = tempfile::tempdir().unwrap();
+        let backups = root.path().join(".edger/workerd-backups");
+        for app in ["a", "b"] {
+            let copy = backups.join(app).join(".new-1/copy");
+            std::fs::create_dir_all(&copy).unwrap();
+            for file in 0..20_000 {
+                std::fs::write(copy.join(file.to_string()), "").unwrap();
+            }
+        }
+        let left = || -> usize {
+            ["a", "b"]
+                .iter()
+                .filter_map(|app| std::fs::read_dir(backups.join(app).join(".new-1/copy")).ok())
+                .map(Iterator::count)
+                .sum()
+        };
+        let folders = DataFolders::new(root.path().to_owned());
+
+        // It stops leading while the clearing waits for its turn.
+        let leadership = Leadership::default();
+        let turn = folders.begin().unwrap();
+        let clearing = tokio::spawn(folders.clone().clear_leftovers(leadership.clone()));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        leadership.set_role(LeadershipRole::Stopping);
+        drop(turn);
+        clearing.await.unwrap();
+        assert_eq!(left(), 40_000);
+
+        // Between two apps it looks again.
+        Copies::clear_unfinished(root.path(), &|| true).unwrap();
+        assert_eq!(left(), 40_000);
+
+        // In the middle of a folder, the lock waits for its end.
+        let leadership = Leadership::default();
+        let clearing = tokio::spawn(folders.clear_leftovers(leadership.clone()));
+        while left() == 40_000 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        leadership.set_role(LeadershipRole::Stopping);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        assert!(leadership.changes_ended(Some(deadline)).await);
+        let then = left();
+        clearing.await.unwrap();
+        assert_eq!(left(), then);
     }
 }
