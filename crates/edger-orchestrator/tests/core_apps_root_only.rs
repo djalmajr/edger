@@ -374,12 +374,13 @@ const METHOD_CALLS: [(&str, Option<&str>); 6] = [
 ];
 
 /// The other calls the router makes. None of them declares a route.
-const OTHER_CALLS: [&str; 7] = [
+const OTHER_CALLS: [&str; 8] = [
     "new",
     "layer",
     "route_layer",
     "max",
     "map_response",
+    "from_fn",
     "from_fn_with_state",
     "clone",
 ];

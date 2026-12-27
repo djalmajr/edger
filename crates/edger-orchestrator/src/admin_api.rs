@@ -191,11 +191,15 @@ pub fn router(state: OrchestratorState) -> Router<OrchestratorState> {
             state,
             guard_leadership,
         ))
-        .route_layer(axum::middleware::from_fn(
-            |request: Request<axum::body::Body>, next: axum::middleware::Next| {
-                crate::sqlite_store::one_request(next.run(request))
-            },
-        ))
+        .route_layer(axum::middleware::from_fn(share_store_time))
+}
+
+/// The operations of one request on the console store share one deadline.
+async fn share_store_time(
+    request: Request<axum::body::Body>,
+    next: axum::middleware::Next,
+) -> Response {
+    crate::sqlite_store::one_request(next.run(request)).await
 }
 
 /// Routes with a write method that an instance on standby answers, besides
