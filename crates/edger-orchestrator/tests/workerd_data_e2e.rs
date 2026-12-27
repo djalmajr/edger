@@ -33,6 +33,11 @@ const lines = async (env) => {
   try { return (await env.DB.prepare("SELECT what FROM lines ORDER BY rowid").all()).results.map((row) => row.what); }
   catch { return []; }
 };
+const compute = (steps) => {
+  let x = 1;
+  for (let left = steps; left > 0; left--) x = (x * 1103515245 + 12345) % 2147483648;
+  return x;
+};
 export class Room extends DurableObject {
   add(value) {
     const all = [...(this.ctx.storage.kv.get("all") ?? []), value];
@@ -40,8 +45,23 @@ export class Room extends DurableObject {
     return all;
   }
   all() { return this.ctx.storage.kv.get("all") ?? []; }
-  async wake(ms) { await this.ctx.storage.setAlarm(Date.now() + ms); }
-  async alarm() { await line(this.env, "alarm " + VERSION); }
+  async wake(ms, does, steps) {
+    this.ctx.storage.kv.put("steps", steps);
+    this.ctx.storage.kv.put("does", does);
+    await this.ctx.storage.setAlarm(Date.now() + ms);
+  }
+  async alarm() {
+    const does = this.ctx.storage.kv.get("does");
+    if (does === "loop") for (;;) {}
+    if (does === "compute") {
+      // One after the other, with nothing in between.
+      const x = compute(this.ctx.storage.kv.get("steps"));
+      await line(this.env, "computed " + x);
+      await this.ctx.storage.setAlarm(Date.now());
+      return;
+    }
+    await line(this.env, "alarm " + VERSION);
+  }
 }
 export default {
   async fetch(request, env) {
@@ -67,16 +87,19 @@ export default {
         room: await room.all(),
       });
       case "/lines": return Response.json(await lines(env));
-      case "/wake": await room.wake(Number(value)); return new Response("ok");
+      case "/wake": await room.wake(Number(value), url.searchParams.get("does"), Number(url.searchParams.get("steps"))); return new Response("ok");
+      case "/compute": return new Response(String(compute(Number(value))));
       case "/send": await env.JOBS.send(value); return new Response("ok");
       case "/slow": await scheduler.wait(Number(value)); return new Response(VERSION);
     }
     return new Response("the app answers " + url.pathname);
   },
   async queue(batch, env) {
+    if (env.LOOP) for (;;) {}
     for (const message of batch.messages) await line(env, `queue ${message.body} ${VERSION}`);
   },
   async scheduled(event, env) {
+    if (env.LOOP) for (;;) {}
     await line(env, `cron ${event.scheduledTime / 60000} ${VERSION}`);
   },
 };
@@ -827,4 +850,214 @@ async fn a_link_in_the_place_of_the_data_is_refused() {
     );
     assert!(!body.contains("workerd-data"), "{body}");
     assert_eq!(edger.workerds().len(), 1);
+}
+
+/// A process of an app, seen from outside.
+#[derive(Debug)]
+struct Life {
+    pid: u32,
+    started: Instant,
+    ended: Option<Instant>,
+    /// CPU time in seconds.
+    cpu: f64,
+}
+
+/// The processes of `w`, until `many` of them ended.
+async fn lives(volume: &Volume, many: usize, limit: Duration) -> Vec<Life> {
+    let mut lives: Vec<Life> = Vec::new();
+    let deadline = Instant::now() + limit;
+    while lives.iter().filter(|life| life.ended.is_some()).count() < many {
+        assert!(Instant::now() < deadline, "{lives:?}");
+        let now = owners(volume, "w");
+        for life in lives.iter_mut().filter(|life| life.ended.is_none()) {
+            if now.contains(&life.pid) {
+                life.cpu = cpu_seconds(life.pid).unwrap_or(life.cpu);
+            } else {
+                life.ended = Some(Instant::now());
+            }
+        }
+        for pid in now {
+            if !lives.iter().any(|life| life.pid == pid) {
+                lives.push(Life {
+                    pid,
+                    started: Instant::now(),
+                    ended: None,
+                    cpu: 0.0,
+                });
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    lives
+}
+
+fn cpu_seconds(pid: u32) -> Option<f64> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let fields: Vec<_> = stat.rsplit_once(')')?.1.split_whitespace().collect();
+    let ticks: u64 = fields[11].parse::<u64>().ok()? + fields[12].parse::<u64>().ok()?;
+    // Always 100 a second in what the kernel shows.
+    Some(ticks as f64 / 100.0)
+}
+
+/// `w` starts to loop without any visit: its process is killed, and each next
+/// one, which loops again, is killed sooner and comes later.
+async fn a_loop_is_cut(volume: &Volume, many: usize, limit: Duration) {
+    let lives = lives(volume, many, limit).await;
+    let waits: Vec<_> = lives
+        .windows(2)
+        .map(|two| two[1].started - two[0].ended.unwrap())
+        .collect();
+    eprintln!(
+        "CPU of each process: {:?}; waits between them: {waits:?}",
+        lives.iter().map(|life| life.cpu).collect::<Vec<_>>()
+    );
+    // At most 30 s until it is asked, and 5 s to answer.
+    assert!(lives[0].cpu < 38.0, "{lives:?}");
+    for life in &lives[1..many] {
+        assert!(life.cpu < 9.0, "{lives:?}");
+    }
+    for (wait, least) in waits.iter().zip([9.5, 19.5]) {
+        assert!(wait.as_secs_f64() > least, "{waits:?}");
+    }
+    let log = fs::read_to_string(volume.path("edger.log")).unwrap();
+    let said: Vec<_> = log
+        .lines()
+        .filter(|line| line.contains("workerd process gave no answer in 5000 ms; killed"))
+        .collect();
+    assert!(said.len() >= many, "{log}");
+    assert!(
+        said.iter()
+            .all(|line| line.contains("worker=w") && line.contains("version=1.0.0")),
+        "{said:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs workerd"]
+async fn an_alarm_in_a_loop_is_cut_without_any_visit() {
+    let volume = Volume::new();
+    add_version(&volume, "w", "1.0.0", "", &stores());
+    let edger = Edger::start(&volume).await;
+    edger.text("/w/wake?v=100&does=loop").await;
+    a_loop_is_cut(&volume, 3, Duration::from_secs(120)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs workerd"]
+async fn a_queue_consumer_in_a_loop_is_cut_without_any_visit() {
+    let volume = Volume::new();
+    let mut config = database();
+    config["vars"] = json!({ "LOOP": "yes" });
+    config["queues"] = json!({
+        "producers": [{ "binding": "JOBS", "queue": "jobs" }],
+        "consumers": [{ "queue": "jobs", "max_batch_timeout": 1 }],
+    });
+    add_version(&volume, "w", "1.0.0", "", &config);
+    let edger = Edger::start(&volume).await;
+    edger.text("/w/send?v=one").await;
+    a_loop_is_cut(&volume, 3, Duration::from_secs(120)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs workerd"]
+async fn a_cron_in_a_loop_is_cut_without_any_visit() {
+    let volume = Volume::new();
+    let mut config = database();
+    config["vars"] = json!({ "LOOP": "yes" });
+    config["triggers"] = json!({ "crons": ["* * * * *"] });
+    add_version(&volume, "w", "1.0.0", "", &config);
+    let _edger = Edger::start(&volume).await;
+    // It may take a minute to start, each time.
+    a_loop_is_cut(&volume, 2, Duration::from_secs(200)).await;
+}
+
+/// Not a loop: 3 s of work, again and again, for longer than it takes until the
+/// process is asked.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs workerd"]
+async fn an_alarm_that_computes_for_three_seconds_is_not_cut() {
+    let volume = Volume::new();
+    add_version(&volume, "w", "1.0.0", "", &stores());
+    let edger = Edger::start(&volume).await;
+    let mut steps = 50_000_000u64;
+    let mut took = Duration::ZERO;
+    for _ in 0..2 {
+        let started = Instant::now();
+        edger.text(&format!("/w/compute?v={steps}")).await;
+        took = started.elapsed();
+        steps = (steps as f64 * 3.0 / took.as_secs_f64()) as u64;
+    }
+    assert!(took > Duration::from_secs(2), "{took:?}");
+    let process = owners(&volume, "w");
+    edger
+        .text(&format!("/w/wake?v=0&does=compute&steps={steps}"))
+        .await;
+    tokio::time::sleep(Duration::from_secs(45)).await;
+    assert_eq!(owners(&volume, "w"), process);
+    let log = fs::read_to_string(volume.path("edger.log")).unwrap();
+    assert!(!log.contains("gave no answer"), "{log}");
+    let done = lines(&edger, "w").await.len();
+    assert!((9..20).contains(&done), "{done}");
+}
+
+/// An app with data that was visited does not make the exit of EdgeR longer: its
+/// slot is still in the pool, and its process is gone.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs workerd"]
+async fn edger_ends_as_soon_with_a_visited_app_that_has_data() {
+    for (what, config) in [
+        ("no data", wrangler()),
+        ("D1", database()),
+        ("a Durable Object", stores()),
+    ] {
+        let volume = Volume::new();
+        add_version(&volume, "w", "1.0.0", "", &config);
+        let mut edger = Edger::start(&volume).await;
+        assert_eq!(edger.text("/w/version").await, "1.0.0");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let started = Instant::now();
+        edger.signal("-TERM");
+        eventually("exit", || edger.child.try_wait().unwrap().is_some()).await;
+        let took = started.elapsed();
+        eprintln!("exit with {what}: {took:?}");
+        assert!(took < Duration::from_secs(4), "{what}: {took:?}");
+        assert!(owners(&volume, "w").is_empty());
+        let log = fs::read_to_string(volume.path("edger.log")).unwrap();
+        for false_alarm in ["drain deadline", "still has the data"] {
+            assert!(!log.contains(false_alarm), "{what}: {log}");
+        }
+    }
+}
+
+/// The pool gives up the version that was visited longest ago when too many are
+/// in use. That is not a failure of the app.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs workerd"]
+async fn an_app_that_the_pool_gives_up_again_and_again_has_a_process_at_once() {
+    let volume = Volume::new();
+    add_version(&volume, "w", "1.0.0", "", &stores());
+    // One more than the pool keeps.
+    let others: Vec<_> = (0..33).map(|n| format!("other{n}")).collect();
+    for name in &others {
+        add_version(&volume, name, "1.0.0", "", &wrangler());
+    }
+    let edger = Edger::start(&volume).await;
+    let mut slowest = Duration::ZERO;
+    for round in 0..5 {
+        edger.text("/w/version").await;
+        let old = owners(&volume, "w");
+        assert_eq!(old.len(), 1);
+        for name in &others {
+            edger.text(&format!("/{name}/version")).await;
+        }
+        eventually("eviction", || owners(&volume, "w") != old).await;
+        let gone = Instant::now();
+        eventually("process", || owners(&volume, "w").len() == 1).await;
+        slowest = slowest.max(gone.elapsed());
+        assert!(
+            slowest < Duration::from_millis(1500),
+            "{round}: {slowest:?}"
+        );
+    }
+    eprintln!("longest time without a process: {slowest:?}");
 }

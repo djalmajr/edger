@@ -899,6 +899,8 @@ async fn run() -> anyhow::Result<()> {
     finish_boot().await;
     // A task of its own: the drain deadline drops the server, not this.
     let stepping_down = Arc::clone(&handover);
+    let stepped_down = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let given_back = Arc::clone(&stepped_down);
     tokio::spawn(async move {
         if shutdown.await.is_err() {
             std::future::pending::<()>().await;
@@ -912,6 +914,7 @@ async fn run() -> anyhow::Result<()> {
             }
         });
         sse_shutdown.shutdown();
+        given_back.store(true, std::sync::atomic::Ordering::Release);
         let _ = stepped_down_tx.send(());
     });
     let serve_future = serve(config, app, async move {
@@ -933,10 +936,18 @@ async fn run() -> anyhow::Result<()> {
             tokio::select! {
                 result = &mut serve_future => result,
                 () = deadline => {
-                    tracing::warn!(
-                        drain_ms = limit.as_millis() as u64,
-                        "HTTP drain deadline reached; closing the remaining connections"
-                    );
+                    let drain_ms = limit.as_millis() as u64;
+                    if stepped_down.load(std::sync::atomic::Ordering::Acquire) {
+                        tracing::warn!(
+                            drain_ms,
+                            "HTTP drain deadline reached; closing the remaining connections"
+                        );
+                    } else {
+                        tracing::warn!(
+                            drain_ms,
+                            "HTTP drain deadline reached while a change, a job or a process with the data of an app was still ending; closing the server"
+                        );
+                    }
                     Ok(())
                 }
             }

@@ -4,8 +4,8 @@ use std::collections::VecDeque;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use edger_core::{IsolationError, WorkerConfig};
@@ -96,14 +96,75 @@ pub(super) struct ProcessData {
     pub held: DataHeld,
 }
 
+/// The child, and what counts it as one that has data. It counts until the child
+/// ended, whoever still knows it: by then the kernel closed its descriptors, so
+/// the lock of the data is free. A signal alone does not prove that.
+struct Running {
+    child: Arc<WatchedChild>,
+    data: Mutex<Option<DataHeld>>,
+}
+
+impl Running {
+    async fn ended(child: &WatchedChild) {
+        while !child.has_ended() {
+            tokio::time::sleep(LOOK_AGAIN).await;
+        }
+    }
+
+    /// Resolves when the child ended, and its data are given back.
+    async fn data_given_back(&self) {
+        Self::ended(&self.child).await;
+        drop(
+            self.data
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take(),
+        );
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let data = self.data.get_mut().unwrap_or_else(PoisonError::into_inner);
+        let Some(held) = data.take() else {
+            return;
+        };
+        self.child.kill_now();
+        // Without a runtime EdgeR itself is ending.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let child = Arc::clone(&self.child);
+            runtime.spawn(async move {
+                Self::ended(&child).await;
+                drop(held);
+            });
+        }
+    }
+}
+
+/// Why a process is not there any more.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProcessEnd {
+    /// EdgeR closed it while it ran: for another process, or for good.
+    Closed,
+    /// By itself, or killed for its memory.
+    Died,
+    /// Killed because it gave no answer, which it did not do for this long.
+    Hung(Duration),
+}
+
 pub(super) struct WorkerdProcess {
-    child: WatchedChild,
+    /// Dropped before the directory of its socket.
+    running: Running,
+    worker: ConsoleLogContext,
     id: String,
     socket: PathBuf,
     health: watch::Sender<Health>,
     visits: watch::Sender<Visits>,
-    /// After the child, whose drop kills it.
-    _data: Option<DataHeld>,
+    /// When it answered last.
+    answered: Mutex<Instant>,
+    hung: OnceLock<Duration>,
+    /// EdgeR closed it, and it was still running.
+    closed: AtomicBool,
     /// The socket, the configuration and what workerd stores.
     _workdir: TempDir,
 }
@@ -211,13 +272,18 @@ impl WorkerdProcess {
             ));
         }
         // Watched from the start: a module can also leak while it loads.
-        let child = WatchedChild::watch(
+        let worker = identity.worker.clone();
+        let child = Arc::new(WatchedChild::watch(
             child,
             &id,
             identity.worker,
             crate::limits::ResourceLimits::from_config(config),
             identity.memory_guard.as_deref(),
-        );
+        ));
+        let running = Running {
+            child: Arc::clone(&child),
+            data: Mutex::new(held),
+        };
 
         // workerd answers only after it loaded the app; one that does not load
         // ends the process.
@@ -227,12 +293,15 @@ impl WorkerdProcess {
             }
             if answers(&socket, deadline.min(Instant::now() + START_TRY_LIMIT)).await {
                 return Ok(Self {
-                    child,
+                    running,
+                    worker,
                     id,
                     socket,
                     health: watch::Sender::new(Health::Answers),
                     visits: watch::Sender::new(Visits::default()),
-                    _data: held,
+                    answered: Mutex::new(Instant::now()),
+                    hung: OnceLock::new(),
+                    closed: AtomicBool::new(false),
                     _workdir: workdir,
                 });
             }
@@ -273,20 +342,43 @@ impl WorkerdProcess {
     /// [`DATA_VISITS_LIMIT`], and end the process, by force if it has to be. The
     /// data of the app is free when it is gone.
     pub(super) fn give_data_back(self: &Arc<Self>) {
+        self.closed.store(self.is_alive(), Ordering::Release);
         self.visits.send_modify(|visits| visits.closed = true);
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            self.child.kill_now();
+            self.child().kill_now();
             return;
         };
         let process = Arc::clone(self);
         runtime.spawn(async move {
             let mut visits = process.visits.subscribe();
             let ended = visits.wait_for(|visits| visits.open == 0);
-            let _ = tokio::time::timeout(DATA_VISITS_LIMIT, ended).await;
-            if !process.stop_within(DATA_STOP_LIMIT).await {
-                process.child.kill_now();
+            tokio::select! {
+                _ = tokio::time::timeout(DATA_VISITS_LIMIT, ended) => {}
+                // What its visits still do does not need the data.
+                () = Running::ended(process.child()) => {}
             }
+            if !process.stop_within(DATA_STOP_LIMIT).await {
+                process.child().kill_now();
+            }
+            process.running.data_given_back().await;
         });
+    }
+
+    fn child(&self) -> &WatchedChild {
+        &self.running.child
+    }
+
+    /// `None` while it runs.
+    pub(super) fn end(&self) -> Option<ProcessEnd> {
+        if let Some(silent) = self.hung.get() {
+            Some(ProcessEnd::Hung(*silent))
+        } else if self.closed.load(Ordering::Acquire) {
+            Some(ProcessEnd::Closed)
+        } else if !self.is_alive() {
+            Some(ProcessEnd::Died)
+        } else {
+            None
+        }
     }
 
     pub(super) async fn connect(&self) -> Result<UnixStream, IsolationError> {
@@ -297,17 +389,18 @@ impl WorkerdProcess {
 
     /// The error of a request that lost its connection.
     pub(super) fn failure(&self, reason: &str) -> IsolationError {
-        self.child
-            .memory_error()
+        self.memory_error()
             .unwrap_or_else(|| IsolationError::new(WORKERD_IO, reason))
     }
 
     pub(super) fn memory_error(&self) -> Option<IsolationError> {
-        self.child.memory_error()
+        self.child().memory_error()
     }
 
     pub(super) fn is_alive(&self) -> bool {
-        *self.health.borrow() != Health::Dead && !self.child.was_killed() && !self.child.has_ended()
+        *self.health.borrow() != Health::Dead
+            && !self.child().was_killed()
+            && !self.child().has_ended()
     }
 
     /// Wait for the end of the question of [`Self::suspect`], if there is one.
@@ -317,10 +410,11 @@ impl WorkerdProcess {
         let _ = health.wait_for(|health| *health != Health::Suspect).await;
     }
 
-    /// A request ended without its answer: ask the process for one, and kill it
-    /// when it gives none. A process that never lets go of the CPU serves
-    /// nobody, and all of its requests fail with it. One question at a time for
-    /// the whole process, however many requests end together.
+    /// Ask the process for an answer, and kill it when it gives none: after a
+    /// request that ended without its own, and now and then when the process
+    /// also works without requests. A process that never lets go of the CPU
+    /// serves nobody, and all of its requests fail with it. One question at a
+    /// time for the whole process, whoever asks.
     pub(super) fn suspect(self: &Arc<Self>) {
         let asks = self.health.send_if_modified(|health| {
             let asks = *health == Health::Answers;
@@ -334,20 +428,49 @@ impl WorkerdProcess {
         }
         let process = Arc::clone(self);
         tokio::spawn(async move {
-            let health = if answers(&process.socket, Instant::now() + ANSWER_LIMIT).await {
+            let health = if process.answers().await {
                 Health::Answers
             } else {
-                if process.child.kill_now() {
-                    tracing::warn!(
-                        process_id = %process.id,
-                        "workerd process gave no answer in {} ms after a request that did not end; killed",
-                        ANSWER_LIMIT.as_millis()
-                    );
-                }
                 Health::Dead
             };
             process.health.send_replace(health);
         });
+    }
+
+    /// `false` when it ended, or was killed here.
+    async fn answers(&self) -> bool {
+        let deadline = Instant::now() + ANSWER_LIMIT;
+        loop {
+            // Only silence counts: a connection may fail for a reason that is not
+            // in the process.
+            if answers(&self.socket, deadline).await {
+                *self.answered() = Instant::now();
+                return true;
+            }
+            if self.child().was_killed() || self.child().has_ended() {
+                return false;
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(LOOK_AGAIN).await;
+        }
+        let silent = self.answered().elapsed();
+        if self.child().kill_now() {
+            let _ = self.hung.set(silent);
+            tracing::warn!(
+                worker = %self.worker.worker,
+                version = %self.worker.version,
+                process_id = %self.id,
+                "workerd process gave no answer in {} ms; killed",
+                ANSWER_LIMIT.as_millis()
+            );
+        }
+        false
+    }
+
+    fn answered(&self) -> std::sync::MutexGuard<'_, Instant> {
+        self.answered.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Ask the process to end, and wait for about `grace`. It is killed with its
@@ -358,8 +481,8 @@ impl WorkerdProcess {
 
     async fn stop_within(&self, limit: Duration) -> bool {
         let deadline = Instant::now() + limit;
-        self.child.ask_to_end();
-        while !self.child.has_ended() {
+        self.child().ask_to_end();
+        while !self.child().has_ended() {
             if Instant::now() >= deadline {
                 return false;
             }

@@ -2643,16 +2643,19 @@ fn check_routing_policy_eligibility(
     Ok(())
 }
 
-/// The version the public unversioned route serves: among the enabled,
-/// public, non-staged versions, the promoted default when it is one of them,
-/// otherwise the highest semver. An internal draft never counts, whatever
-/// its semver. `resolve_public_worker` and the retention (EDG-98) share it.
+/// The version that the route without a version serves: the public default, or,
+/// for an app that has no public version, what `resolve_worker(name, None)`
+/// chooses, which may be an internal one.
 fn served_version_locked(state: &ManifestIndexState, name: &str) -> Option<String> {
     public_default_locked(state, name)
         .or_else(|_| resolve_version_locked(state, name, None))
         .ok()
 }
 
+/// The version the public unversioned route serves: among the enabled,
+/// public, non-staged versions, the promoted default when it is one of them,
+/// otherwise the highest semver. An internal draft never counts, whatever
+/// its semver. `resolve_public_worker` and the retention (EDG-98) share it.
 fn public_default_locked(state: &ManifestIndexState, name: &str) -> Result<String, CoreError> {
     #[cfg(test)]
     tests::DEFAULT_LOOKUPS.set(tests::DEFAULT_LOOKUPS.get() + 1);
