@@ -24,7 +24,7 @@ const EVERY = [
 // Which apps and versions there are, and which one answers.
 const VERSIONS = server("apps_origin.rs", "deploy.rs", "js_engine.rs", "manifest_loader.rs", "router.rs", "routing_policy.rs", "version_dir.rs")
 // The process of an app: its start, its stop and the visit to it.
-const PROCESSES = ["edger-isolation/src/", "edger-worker/src/", ...server("bin/", "egress_database.rs", "egress_guard.rs", "egress_wasm_bridge.rs", "managed_database_config.rs", "managed_database_egress.rs", "managed_database_isolate.rs", "observability.rs")]
+const PROCESSES = ["edger-isolation/src/", "edger-worker/src/", ...server("bin/", "egress_database.rs", "egress_guard.rs", "egress_wasm_bridge.rs", "managed_database_config.rs", "managed_database_egress.rs", "managed_database_isolate.rs", "observability.rs", "sqld_provision.rs", "sqld_registry.rs")]
 const SECRETS = server("app_secrets.rs", "app_secrets_file.rs", "state_file.rs")
 const WORKERD_DATA = ["edger-isolation/src/workerd/", "edger-worker/src/", ...server("workerd_backup.rs", "workerd_backup/check.rs")]
 // The whole path of a request to an app.
