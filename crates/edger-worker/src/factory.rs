@@ -19,4 +19,11 @@ pub trait IsolateFactory: Send + Sync {
     fn survives(&self, _worker_ref: &WorkerRef, _err: &IsolationError) -> bool {
         false
     }
+
+    /// (EDG-152) Whether the isolates of `worker_ref` share one start, and so
+    /// the failure of it: the circuit breaker then counts one failure, and not
+    /// one per isolate that waited.
+    fn shares_start(&self, _worker_ref: &WorkerRef) -> bool {
+        false
+    }
 }

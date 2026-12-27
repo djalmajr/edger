@@ -669,6 +669,7 @@ impl ManifestIndex {
     /// (EDG-116) The claims of the version are the ones of `manifest`, the one
     /// now in effect on disk, next to the ones it was loaded with.
     pub(crate) fn settle_disk_claims(&self, name: &str, version: &str, manifest: &WorkerManifest) {
+        let secrets = self.workerd_secrets_on_disk(name, version, manifest);
         let Ok(mut state) = self.inner.write() else {
             return;
         };
@@ -679,7 +680,34 @@ impl ManifestIndex {
         let declared = DiskClaims::declared(&state, manifest, origin);
         if let Some(entry) = version_entry(&mut state, name, version) {
             entry.on_disk = declared;
+            if let Some(config) = secrets {
+                entry.worker.config.secrets = config.secrets;
+                entry.worker.config.workerd_secrets = config.workerd_secrets;
+            }
         }
+    }
+
+    /// (EDG-152) On workerd each process reads the wrangler file again, so the
+    /// secrets are the one thing of the manifest that follows the files without
+    /// a load: with the old names here, a changed pair of lists would never
+    /// agree, and the version would not start again.
+    fn workerd_secrets_on_disk(
+        &self,
+        name: &str,
+        version: &str,
+        manifest: &WorkerManifest,
+    ) -> Option<edger_core::WorkerConfig> {
+        let engine = self.js_engine();
+        let mut worker = {
+            let mut state = self.inner.write().ok()?;
+            version_entry(&mut state, name, version)?.worker.clone()
+        };
+        if !engine.uses_wrangler_config(&worker) {
+            return None;
+        }
+        worker.config.secrets = manifest.secrets.clone().unwrap_or_default();
+        engine.read_secrets(&mut worker);
+        Some(worker.config)
     }
 
     /// Refuse a manifest that declares a host registered by another app

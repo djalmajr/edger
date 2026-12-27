@@ -262,9 +262,11 @@ impl OutsideState {
         if !worker.kind.uses_process_backend() {
             return true;
         }
+        let config = &worker.config;
+        let mut secrets = config.secrets.iter().chain(&config.workerd_secrets);
         let database = now.database(worker);
         self.database(worker) == database
-            && worker.config.secrets.iter().all(|name| {
+            && secrets.all(|name| {
                 // The host guard uses the renewed token of a managed database,
                 // not the one in the process.
                 (name == SQLD_TOKEN_SECRET && database != Database::None)
@@ -640,7 +642,8 @@ fn stale_versions(
 mod tests {
     use super::*;
     use crate::app_secrets::AppSecretVault;
-    use crate::manifest_loader::load_manifests_from_dirs;
+    use crate::js_engine::JsEngine;
+    use crate::manifest_loader::{load_manifests_at_boot_with_engine, load_manifests_from_dirs};
     use std::path::Path;
     use zeroize::Zeroizing;
 
@@ -751,6 +754,39 @@ mod tests {
         assert_eq!(
             stale(root.path(), Some(then), &outside(&vault, &[])),
             ["@a/app", "created", "removed", "swapped", "twice"]
+        );
+    }
+
+    // EDG-152: on workerd the wrangler file may be the only one to name them.
+    #[test]
+    fn a_secret_that_only_the_wrangler_file_names_starts_its_app_again() {
+        let root = tempfile::tempdir().unwrap();
+        for name in ["changed", "kept"] {
+            let dir = write_app(root.path(), name, "");
+            let config = r#"{"main":"index.ts","compatibility_date":"2026-12-01","no_bundle":true,"secrets":{"required":["TOKEN"]}}"#;
+            std::fs::write(dir.join("wrangler.json"), config).unwrap();
+        }
+        let load = || {
+            load_manifests_at_boot_with_engine(
+                &[],
+                None,
+                &[root.path().to_path_buf()],
+                Default::default(),
+                JsEngine::Workerd,
+            )
+            .unwrap()
+        };
+        let vault = vault(&root);
+        let (serving, then) = (load(), outside(&vault, &[]));
+        vault.set("changed", "TOKEN", "new").unwrap();
+        let loaded = LoadedState {
+            revisions: revisions(&serving),
+            outside: Some(then),
+        };
+        let now = outside(&vault, &[]);
+        assert_eq!(
+            stale_versions(&serving, &loaded, &load(), Some(&now)),
+            [("changed".to_owned(), "1.0.0".to_owned())]
         );
     }
 

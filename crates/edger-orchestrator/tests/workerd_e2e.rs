@@ -104,14 +104,9 @@ fn wrangler() -> Value {
 
 fn write_app(dir: &Path, name: &str, version: &str, manifest: &str, wrangler: &Value) {
     fs::create_dir_all(dir.join("dist")).unwrap();
-    let ttl = if manifest.contains("ttl:") {
-        ""
-    } else {
-        "ttl: 5m\n"
-    };
     fs::write(
         dir.join("manifest.yaml"),
-        format!("name: {name}\nversion: {version}\n{ttl}{manifest}"),
+        format!("name: {name}\nversion: {version}\n{manifest}"),
     )
     .unwrap();
     fs::write(dir.join("dist/worker.js"), APP).unwrap();
@@ -266,6 +261,20 @@ impl Edger {
     fn admin(&self, method: Method, path: &str) -> RequestBuilder {
         self.request(method, &format!("/api/admin{path}"))
             .bearer_auth(ROOT_KEY)
+    }
+
+    /// A `POST` of `files` in a ZIP.
+    fn zipped(&self, path: &str, files: &[(&str, String)]) -> RequestBuilder {
+        let mut package = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (name, text) in files {
+            package
+                .start_file(*name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            package.write_all(text.as_bytes()).unwrap();
+        }
+        self.admin(Method::POST, path)
+            .header("content-type", "application/zip")
+            .body(package.finish().unwrap().into_inner())
     }
 
     async fn admin_ok(&self, request: RequestBuilder) -> Value {
@@ -1059,24 +1068,310 @@ async fn no_process_outlives_edger() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs workerd"]
-async fn a_package_is_installed_and_served() {
+async fn the_package_of_the_guide_is_installed_and_stays() {
     let volume = Volume::new();
     let edger = Edger::start(&volume).await;
-    let mut package = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-    for (name, text) in [
-        ("manifest.yaml", "name: w\nversion: 1.0.0\nttl: 5m\n".into()),
+    let guide = include_str!("../../../planning/edger/docs/workerd.md");
+    // The first block of code after the name of each file, as the text has it.
+    let block = |name: &str| {
+        let (_, after) = guide.split_once(&format!("`{name}`, ")).expect(name);
+        let code = after.split("```").nth(1).unwrap();
+        code.split_once('\n').unwrap().1.to_owned()
+    };
+    let package =
+        ["manifest.yaml", "wrangler.json", "dist/worker.js"].map(|name| (name, block(name)));
+    let install = edger.zipped("/workers/install", &package);
+    edger.admin_ok(install).await;
+    // The same process, with what it has in memory.
+    for visit in 1..=4 {
+        assert_eq!(edger.text("/contador/").await, format!("visita {visit}"));
+    }
+    assert_eq!(edger.workerds().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs workerd"]
+async fn only_an_explicit_ttl_of_zero_makes_an_app_ephemeral() {
+    let volume = Volume::with_app("");
+    volume.app("floor", "minProcesses: 1\n", &wrangler());
+    volume.app("ephemeral", "ttl: 0\n", &wrangler());
+    let edger = Edger::start(&volume).await;
+    for app in ["w", "floor"] {
+        let path = format!("/{app}/id");
+        assert_eq!(edger.text(&path).await, edger.text(&path).await, "{app}");
+    }
+    let one = edger.text("/ephemeral/id").await;
+    assert_ne!(edger.text("/ephemeral/id").await, one);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs workerd"]
+async fn a_page_in_the_root_does_not_hide_the_worker() {
+    let volume = Volume::with_app("");
+    fs::write(volume.path("apps/w/index.html"), "a page").unwrap();
+    let edger = Edger::start(&volume).await;
+    assert_eq!(edger.text("/w/").await, "the app answers /");
+    let package = [
+        ("manifest.yaml", "name: sent\nversion: 1.0.0\n".to_owned()),
         ("wrangler.json", wrangler().to_string()),
         ("dist/worker.js", APP.to_owned()),
-    ] {
-        package
-            .start_file(name, zip::write::SimpleFileOptions::default())
-            .unwrap();
-        package.write_all(text.as_bytes()).unwrap();
+        ("index.html", "a page".to_owned()),
+    ];
+    edger
+        .admin_ok(edger.zipped("/workers/install", &package))
+        .await;
+    assert_eq!(edger.text("/sent/").await, "the app answers /");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs workerd"]
+async fn the_names_of_the_secrets_change_with_the_files_and_a_recycle() {
+    let volume = Volume::new();
+    // Already with one when EdgeR loads them.
+    let mut config = wrangler();
+    config["secrets"] = json!({ "required": ["ONE"] });
+    volume.app("w", "", &config);
+    volume.app("both", "secrets: [ONE]\n", &config);
+    let edger = Edger::start(&volume).await;
+    for app in ["w", "both"] {
+        for name in ["ONE", "TWO"] {
+            let put = edger.admin(Method::PUT, &format!("/workers/{app}/secrets/{name}"));
+            edger
+                .admin_ok(put.json(&json!({ "value": format!("v{name}") })))
+                .await;
+        }
     }
-    let install = edger
-        .admin(Method::POST, "/workers/install")
-        .header("content-type", "application/zip")
-        .body(package.finish().unwrap().into_inner());
-    edger.admin_ok(install).await;
-    assert_eq!(edger.text("/w/").await, "the app answers /");
+    // `w` names them only in `secrets.required`, and `both` in the two lists.
+    for names in [&["ONE", "TWO"][..], &["TWO"], &["ONE"], &[], &["ONE"]] {
+        let mut config = wrangler();
+        config["secrets"] = json!({ "required": names });
+        let manifest = format!("name: both\nversion: 1.0.0\nsecrets: {}\n", json!(names));
+        let files = [
+            ("wrangler.json", config.to_string()),
+            ("manifest.yaml", manifest),
+        ];
+        for (app, files) in [("w", &files[..1]), ("both", &files[..])] {
+            let upload = edger.zipped(&format!("/workers/{app}/files?version=1.0.0"), files);
+            edger.admin_ok(upload).await;
+            let recycle = format!("/workers/{app}/recycle?version=1.0.0");
+            edger.admin_ok(edger.admin(Method::POST, &recycle)).await;
+            let seen: Value =
+                serde_json::from_str(&edger.text(&format!("/{app}/env")).await).unwrap();
+            let expected: serde_json::Map<_, _> = names
+                .iter()
+                .map(|name| (name.to_string(), json!(format!("v{name}"))))
+                .collect();
+            assert_eq!(seen["env"], Value::Object(expected), "{app} {names:?}");
+        }
+    }
+    // Lists that do not agree are still refused.
+    let mut config = wrangler();
+    config["secrets"] = json!({ "required": ["ONE"] });
+    let manifest = "name: both\nversion: 1.0.0\nsecrets: [TWO]\n".to_owned();
+    let files = [
+        ("wrangler.json", config.to_string()),
+        ("manifest.yaml", manifest),
+    ];
+    edger
+        .admin_ok(edger.zipped("/workers/both/files?version=1.0.0", &files))
+        .await;
+    let recycle = edger.admin(Method::POST, "/workers/both/recycle?version=1.0.0");
+    edger.admin_ok(recycle).await;
+    let (status, body) = edger.get("/both/env").await;
+    assert_eq!(status, 500, "{body}");
+    assert!(body.contains("name different secrets"), "{body}");
+}
+
+/// A module that never finishes loading.
+const HANGS: &str = "for (;;) {}\nexport default {};";
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs workerd"]
+async fn requests_that_wait_for_one_start_share_its_failure() {
+    let volume = Volume::with_app("timeout: 2s\n");
+    let worker = volume.path("apps/w/dist/worker.js");
+    fs::write(&worker, HANGS).unwrap();
+    let edger = Edger::start(&volume).await;
+    let started = Instant::now();
+    let visits: Vec<_> = (0..8).map(|_| edger.later("/w/id")).collect();
+    for visit in visits {
+        let (status, body) = visit.await.unwrap();
+        assert_eq!(status, 500, "{body}");
+        assert!(body.contains("WORKERD_SPAWN_FAILED"), "{body}");
+    }
+    assert!(
+        started.elapsed() < Duration::from_millis(3500),
+        "{started:?}"
+    );
+
+    // The failure is not kept, and it was one for the circuit breaker, which
+    // opens at the third in a row.
+    fs::write(&worker, APP).unwrap();
+    let id = edger.text("/w/id").await;
+    assert_eq!(edger.text("/w/id").await, id);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs workerd"]
+async fn requests_that_wait_for_a_start_do_not_repeat_it() {
+    let volume = Volume::with_app("");
+    // It takes about a second to fail.
+    let slow_to_fail = "let x = 1;
+        for (let i = 0; i < 60_000_000; i++) x = (x * 1103515245 + 12345) % 2147483648;
+        throw new Error('broken at load ' + x);";
+    fs::write(volume.path("apps/w/dist/worker.js"), slow_to_fail).unwrap();
+    let edger = Edger::start(&volume).await;
+    let started = Instant::now();
+    let visits: Vec<_> = (0..8)
+        .map(|_| {
+            let visit = edger.later("/w/id");
+            tokio::spawn(async move { (visit.await.unwrap(), started.elapsed()) })
+        })
+        .collect();
+    let mut took = Vec::new();
+    for visit in visits {
+        let ((status, body), after) = visit.await.unwrap();
+        assert_eq!(status, 500, "{body}");
+        // The error of the start, and not one of the wait.
+        assert!(body.contains("broken at load"), "{body}");
+        took.push(after);
+    }
+    let (first, last) = (took.iter().min().unwrap(), took.iter().max().unwrap());
+    assert!(*first > Duration::from_millis(200), "{took:?}");
+    assert!(*last < *first * 2, "one start for all of them: {took:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs workerd"]
+async fn a_failed_start_is_not_kept_by_the_slots_that_stay() {
+    let volume = Volume::with_app("");
+    let worker = volume.path("apps/w/dist/worker.js");
+    let edger = Edger::start(&volume).await;
+    edger.fill_two_slots().await;
+    let id = edger.text("/w/id").await;
+    // The process ends, and its slots stay in the pool.
+    let pid = edger.workerds()[0];
+    fs::write(&worker, "throw new Error('broken at load');").unwrap();
+    let killed = Command::new("kill")
+        .args(["-KILL", &pid.to_string()])
+        .status();
+    assert!(killed.unwrap().success());
+    eventually("end of the process", || !is_running(pid)).await;
+    // Its last threads may still hold the socket for a moment: that request
+    // fails on its own, before any start.
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let post = edger.request(Method::POST, "/w/id").send().await.unwrap();
+        assert_eq!(post.status(), 500);
+        let body = post.text().await.unwrap();
+        if body.contains("broken at load") {
+            break;
+        }
+        assert!(body.contains("WORKERD_IO"), "{body}");
+        assert!(Instant::now() < deadline, "{body}");
+    }
+    fs::write(&worker, APP).unwrap();
+    assert_ne!(edger.text("/w/id").await, id);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs workerd"]
+async fn a_version_that_never_starts_opens_the_circuit_breaker() {
+    let volume = Volume::with_app("timeout: 1s\n");
+    fs::write(volume.path("apps/w/dist/worker.js"), HANGS).unwrap();
+    let edger = Edger::start(&volume).await;
+    for _ in 0..3 {
+        let (_, body) = edger.get("/w/id").await;
+        assert!(body.contains("WORKERD_SPAWN_FAILED"), "{body}");
+    }
+    let started = Instant::now();
+    let (_, body) = edger.get("/w/id").await;
+    assert!(body.contains("WORKER_CIRCUIT_OPEN"), "{body}");
+    assert!(started.elapsed() < Duration::from_millis(500));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs workerd"]
+async fn nobody_waits_for_a_start_longer_than_its_own_time() {
+    let volume = Volume::with_app("timeout: 2s\n");
+    fs::write(volume.path("apps/w/dist/worker.js"), HANGS).unwrap();
+    let edger = Edger::start(&volume).await;
+    // The one that starts the process leaves, and another starts it again.
+    let first = edger
+        .request(Method::GET, "/w/id")
+        .timeout(Duration::from_millis(1200));
+    let first = tokio::spawn(first.send());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let started = Instant::now();
+    let visits: Vec<_> = (0..4)
+        .map(|_| {
+            let visit = edger.later("/w/id");
+            tokio::spawn(async move {
+                let (status, body) = visit.await.unwrap();
+                (status, body, started.elapsed())
+            })
+        })
+        .collect();
+    assert!(first.await.unwrap().unwrap_err().is_timeout());
+    let mut late = 0;
+    for visit in visits {
+        let (status, body, took) = visit.await.unwrap();
+        assert_eq!(status, 500, "{body}");
+        assert!(body.contains("was not ready in time"), "{body}");
+        late += usize::from(took > Duration::from_millis(2500));
+    }
+    assert!(late <= 1, "only the one that started it again: {late}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs workerd"]
+async fn no_setting_of_an_app_makes_the_process_send_traces() {
+    const NAME: &str = "OTEL_EXPORTER_OTLP_ENDPOINT";
+    let collector = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    collector.set_nonblocking(true).unwrap();
+    let address = format!("http://{}", collector.local_addr().unwrap());
+    let volume = Volume::new();
+    let mut config = wrangler();
+    config["vars"] = json!({ NAME: address });
+    volume.app("vars", "", &config);
+    volume.app(
+        "env",
+        &format!("env: {{ {NAME}: \"{address}\" }}\n"),
+        &wrangler(),
+    );
+    let edger = Edger::start(&volume).await;
+    for app in ["vars", "env"] {
+        let seen: Value = serde_json::from_str(&edger.text(&format!("/{app}/env")).await).unwrap();
+        assert_eq!(seen["env"][NAME], address, "{app}");
+        // The app has to call something for the process to have a trace.
+        let call = format!("/{app}/private?to={address}");
+        assert!(edger.text(&call).await.starts_with("refused"));
+    }
+    // As a secret it would go to the environment of the process.
+    let package = |manifest: &str, config: Value| {
+        [
+            (
+                "manifest.yaml",
+                format!("name: sent\nversion: 1.0.0\n{manifest}"),
+            ),
+            ("wrangler.json", config.to_string()),
+            ("dist/worker.js", APP.to_owned()),
+        ]
+    };
+    let mut required = wrangler();
+    required["secrets"] = json!({ "required": [NAME] });
+    for package in [
+        package(&format!("secrets: [{NAME}]\n"), wrangler()),
+        package("", required),
+    ] {
+        let install = edger.zipped("/workers/install", &package);
+        let install = install.send().await.unwrap();
+        assert_eq!(install.status(), 400);
+        let body = install.text().await.unwrap();
+        assert!(body.contains("is reserved"), "{body}");
+    }
+    // workerd sends its traces some seconds later.
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    let none = collector.accept().unwrap_err();
+    assert_eq!(none.kind(), std::io::ErrorKind::WouldBlock);
 }

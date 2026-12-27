@@ -463,6 +463,44 @@ fn the_two_lists_of_secrets_have_to_agree() {
         let message = check(None, Some(json!([name]))).unwrap_err();
         assert!(message.contains("secret"), "{name}: {message}");
     }
+    for name in [
+        "OTEL_EXPORTER_OTLP_ENDPOINT",
+        "OTEL_X",
+        "KJ_CLEAN_SHUTDOWN",
+        "SIMDUTF_FORCE_IMPLEMENTATION",
+        "OPENSSL_CONF",
+        "LC_ALL",
+        "ICU_DATA",
+        "TCMALLOC_X",
+        "SQLITE_TMPDIR",
+        "TMP",
+        "NO_COLOR",
+        "LLVM_SYMBOLIZER",
+        "LANG",
+        "PWD",
+        "RUST_BACKTRACE",
+        "TOKIO_WORKER_THREADS",
+    ] {
+        // In either list.
+        for (declared, required) in [(None, Some(json!([name]))), (Some(json!([name])), None)] {
+            let message = check(declared, required).unwrap_err();
+            assert!(
+                message.contains(name) && message.contains("is reserved"),
+                "{message}"
+            );
+            assert!(message.contains("use another name"), "{message}");
+        }
+        // Not a way around it: these are no names of a secret at all.
+        for name in [name.to_lowercase(), format!(" {name}"), format!("{name} ")] {
+            let message = check(None, Some(json!([name]))).unwrap_err();
+            assert!(message.contains("must match"), "{name:?}: {message}");
+        }
+    }
+    // Only the start of the name counts.
+    assert_eq!(
+        check(None, Some(json!(["MY_OTEL_KEY", "KJX"]))).unwrap(),
+        ["KJX", "MY_OTEL_KEY"]
+    );
     let many: Vec<_> = (0..33).map(|at| format!("S{at}")).collect();
     check(None, Some(json!(many))).unwrap_err();
 }

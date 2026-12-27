@@ -32,9 +32,12 @@ use edger_core::{
 };
 
 pub use config::{
-    check_workerd_app, runs_on_workerd, WorkerdApp, WorkerdFiles, WORKERD_CONFIG_INVALID,
+    check_workerd_app, has_wrangler_file, runs_on_workerd, WorkerdApp, WorkerdFiles,
+    WORKERD_CONFIG_INVALID,
 };
 use process::{ProcessIdentity, WorkerdProcess};
+use tokio::sync::watch;
+use tokio::time::Instant;
 
 use crate::multiproc::{ConsoleLogContext, ConsoleLogSender, StreamDetachBudget};
 use crate::MemoryGuard;
@@ -201,14 +204,49 @@ impl WorkerdRuntime {
 struct Members {
     slots: usize,
     process: Option<Arc<WorkerdProcess>>,
+    /// The start in progress. It says why it failed to the slots that wait for
+    /// it, and to nobody else: the next one that needs the process tries again.
+    starting: Option<watch::Receiver<Option<IsolationError>>>,
 }
 
 /// The process that the slots of a version share, with who uses it.
 #[derive(Default)]
 struct SharedProcess {
     members: Mutex<Members>,
-    /// Held while a process starts, so two first requests start only one.
-    starting: tokio::sync::Mutex<()>,
+}
+
+/// What a slot does when no process runs.
+enum Turn {
+    /// Another slot starts one: wait for the end of that.
+    Wait(watch::Receiver<Option<IsolationError>>),
+    Start(Starting),
+    /// One was started in the meantime.
+    Running,
+}
+
+/// The start in progress. Dropped without a result, when the request that made
+/// it was cancelled, it lets one of the slots that wait start again.
+struct Starting {
+    shared: Arc<SharedProcess>,
+    result: watch::Sender<Option<IsolationError>>,
+}
+
+impl Starting {
+    fn failed(self, err: IsolationError) {
+        // Out of the members first, so that nobody who comes later sees it.
+        self.shared.members().starting = None;
+        self.result.send_replace(Some(err));
+    }
+}
+
+impl Drop for Starting {
+    fn drop(&mut self) {
+        let mut members = self.shared.members();
+        let mine = |current: &watch::Receiver<_>| current.same_channel(&self.result.subscribe());
+        if members.starting.as_ref().is_some_and(mine) {
+            members.starting = None;
+        }
+    }
 }
 
 impl SharedProcess {
@@ -236,6 +274,26 @@ impl SharedProcess {
             }
             return Some(process);
         }
+    }
+
+    fn turn(self: &Arc<Self>) -> Turn {
+        let mut members = self.members();
+        if members
+            .process
+            .as_ref()
+            .is_some_and(|process| process.is_alive())
+        {
+            return Turn::Running;
+        }
+        if let Some(starting) = &members.starting {
+            return Turn::Wait(starting.clone());
+        }
+        let (result, starting) = watch::channel(None);
+        members.starting = Some(starting);
+        Turn::Start(Starting {
+            shared: Arc::clone(self),
+            result,
+        })
     }
 
     fn started(&self, process: &Arc<WorkerdProcess>, joined: &mut bool) {
@@ -278,17 +336,42 @@ impl WorkerdIsolate {
         config: &WorkerConfig,
     ) -> Result<Arc<WorkerdProcess>, IsolationError> {
         self.grace = Duration::from_millis(config.shutdown_grace_ms);
-        if let Some(process) = self.shared.running(&mut self.joined).await {
-            return Ok(process);
+        let deadline = Instant::now() + Duration::from_millis(config.timeout_ms.max(1));
+        loop {
+            if let Some(process) = self.shared.running(&mut self.joined).await {
+                return Ok(process);
+            }
+            match self.shared.turn() {
+                Turn::Running => {}
+                Turn::Wait(mut result) => {
+                    let result = result.wait_for(Option::is_some);
+                    match tokio::time::timeout_at(deadline, result).await {
+                        Ok(Ok(err)) => return Err(err.clone().expect("a failed start")),
+                        // It started, or nobody starts it any more.
+                        Ok(Err(_)) => {}
+                        Err(_) => {
+                            return Err(IsolationError::new(
+                                WORKERD_SPAWN_FAILED,
+                                "the process was not ready in time",
+                            ))
+                        }
+                    }
+                }
+                Turn::Start(starting) => {
+                    return match self.start(config).await {
+                        Ok(process) => {
+                            let process = Arc::new(process);
+                            self.shared.started(&process, &mut self.joined);
+                            Ok(process)
+                        }
+                        Err(err) => {
+                            starting.failed(err.clone());
+                            Err(err)
+                        }
+                    };
+                }
+            }
         }
-        let shared = Arc::clone(&self.shared);
-        let _starting = shared.starting.lock().await;
-        if let Some(process) = self.shared.running(&mut self.joined).await {
-            return Ok(process);
-        }
-        let process = Arc::new(self.start(config).await?);
-        self.shared.started(&process, &mut self.joined);
-        Ok(process)
     }
 
     async fn start(&self, config: &WorkerConfig) -> Result<WorkerdProcess, IsolationError> {

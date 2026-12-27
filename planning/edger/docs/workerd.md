@@ -22,15 +22,44 @@ O binário testado no CI é o do pacote npm `@cloudflare/workerd-linux-64`
 
 ## O pacote
 
-```text
-manifest.yaml      name, version e o que for do EdgeR (hosts, timeout, memoryMb, secrets, ...)
-wrangler.json      ou wrangler.jsonc, nunca os dois
-dist/worker.js     o app já empacotado
+Um ZIP com três arquivos. `manifest.yaml`, com `name`, `version` e o que for do
+EdgeR (`hosts`, `timeout`, `memoryMb`, `secrets` e outros):
+
+```yaml
+name: contador
+version: 1.0.0
+```
+
+`wrangler.json`, ou `wrangler.jsonc`, nunca os dois:
+
+```json
+{
+  "main": "dist/worker.js",
+  "compatibility_date": "2026-12-01",
+  "no_bundle": true
+}
+```
+
+`dist/worker.js`, o app já empacotado:
+
+```js
+let visitas = 0;
+
+export default {
+  async fetch(request) {
+    visitas += 1;
+    return new Response(`visita ${visitas}`);
+  },
+};
 ```
 
 O EdgeR não empacota. Gere o arquivo com `wrangler deploy --dry-run --outdir dist`,
-aponte `main` para ele e declare `no_bundle: true`. O `entrypoint` do manifesto não
-é usado.
+aponte `main` para ele e declare `no_bundle: true`.
+
+Um pacote com `wrangler.json` ou `wrangler.jsonc` é sempre um Worker quando o
+manifesto não declara `kind` nem `entrypoint`: um `index.html` na raiz ou o `main`
+do `package.json` não mudam isso. Com `kind: static` ou `entrypoint: index.html`
+declarado, o app é uma SPA estática, e o `wrangler.json` não é usado.
 
 O workerd nunca lê o `wrangler.json` do app. O EdgeR confere os campos e escreve
 outro arquivo, com caminhos absolutos, numa pasta só daquele processo.
@@ -75,8 +104,15 @@ segredos vêm do cofre e podem ser declarados em `secrets:` do manifesto ou em
 que falta no cofre gera um `warn`, e o app inicia sem ele.
 
 O valor de um segredo só existe no ambiente do processo. Por isso, um nome que o
-próprio processo lê (`PATH`, `LD_*`, `HTTPS_PROXY`, `WORKERD_*` e outros) é
-recusado. Nada do ambiente do EdgeR chega ao app.
+próprio processo lê é reservado e recusado: `PATH`, `HTTPS_PROXY`, `SSL_CERT_FILE`,
+`LANG`, os que começam por `LD_`, `LC_`, `OPENSSL_`, `OTEL_`, `KJ_`, `SIMDUTF_`,
+`WORKERD_` e outros. Basta usar outro nome, como `COLETOR_URL` no lugar de
+`OTEL_EXPORTER_OTLP_ENDPOINT`. Uma variável (`vars` ou `env`) não vai para o
+ambiente do processo e pode ter qualquer um desses nomes. Nada do ambiente do EdgeR
+chega ao app.
+
+A troca de nomes pela rota `files`, no `wrangler.json` ou no `secrets:` do
+manifesto, vale depois de um recycle.
 
 ## Processos, prazo e memória
 
@@ -85,7 +121,10 @@ recusado. Nada do ambiente do EdgeR chega ao app.
   `concurrency`) no manifesto valem 32, e não 1 como no Deno. O valor em vigor
   aparece em `/metrics/stats` e no console.
 - O processo começa na primeira visita, ou no prewarm, e termina quando a última
-  vaga sai (`ttl`).
+  vaga sai (`ttl`, 5 min quando o manifesto não o declara). Com `ttl: 0`, cada visita
+  tem a sua vaga, e o processo não fica à espera da próxima.
+- As visitas que esperam o mesmo início recebem o mesmo erro quando ele falha, e o
+  disjuntor conta uma falha. A visita seguinte tenta de novo.
 - Depois de um recycle, disable ou troca de arquivos, nenhuma visita nova entra no
   processo antigo. Ele termina as visitas em curso e sai.
 - `timeout` vale até a resposta começar e entre dois pedaços do corpo;

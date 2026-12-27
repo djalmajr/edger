@@ -566,6 +566,7 @@ pub fn install_worker_from_zip(
     let inspected_manifest = load_worker_manifest_with_name_fallback(
         &inspected_package_dir,
         package_name_hint.as_deref(),
+        index.js_engine(),
     )?;
     let inspected_worker =
         create_worker_ref(inspected_package_dir.clone(), inspected_manifest.clone())?;
@@ -630,8 +631,11 @@ pub fn install_worker_from_zip(
     extract_zip(bytes, staging.path(), true)?;
     let package_dir = package_root(staging.path())?;
 
-    let mut manifest =
-        load_worker_manifest_with_name_fallback(&package_dir, package_name_hint.as_deref())?;
+    let mut manifest = load_worker_manifest_with_name_fallback(
+        &package_dir,
+        package_name_hint.as_deref(),
+        index.js_engine(),
+    )?;
     if manifest.enabled == Some(false) {
         return Err(CoreError::new(
             "DEPLOY_INVALID_PACKAGE",
@@ -797,8 +801,11 @@ pub fn install_worker_from_zip(
             ));
         }
         refuse_package_claims(index, &owner, &package_dir, &target, None)?;
-        let previous_manifest =
-            load_worker_manifest_with_name_fallback(&target, Some(&worker.name))?;
+        let previous_manifest = load_worker_manifest_with_name_fallback(
+            &target,
+            Some(&worker.name),
+            index.js_engine(),
+        )?;
         let backup = replacement_backup_path(&target)?;
         fs::rename(&target, &backup)
             .map_err(|err| deploy_io(format!("failed to stage current deployment: {err}")))?;
@@ -1023,7 +1030,8 @@ pub(crate) fn delete_worker_and(
     let mut prepared = Vec::with_capacity(candidates.len());
     for info in candidates {
         let source = PathBuf::from(&info.source);
-        let mut manifest = load_worker_manifest_with_name_fallback(&source, Some(&info.name))?;
+        let mut manifest =
+            load_worker_manifest_with_name_fallback(&source, Some(&info.name), index.js_engine())?;
         manifest.enabled = Some(info.status != "disabled");
         prepared.push(Candidate {
             tombstone: replacement_backup_path(&source)?,
@@ -1135,7 +1143,9 @@ pub fn rescan_workers(index: &ManifestIndex, dry_run: bool) -> Result<RescanRepo
     let mut disk = Vec::new();
     let mut disk_keys = BTreeSet::new();
     for (root, origin) in roots {
-        for (dir, manifest) in scan_worker_manifests(std::slice::from_ref(&root))? {
+        for (dir, manifest) in
+            scan_worker_manifests(std::slice::from_ref(&root), index.js_engine())?
+        {
             refuse_outside_links(&dir, &manifest, origin)?;
             refuse_unsupported(index.js_engine(), &dir, &manifest)?;
             let worker = create_worker_ref(dir.clone(), manifest.clone())?;
