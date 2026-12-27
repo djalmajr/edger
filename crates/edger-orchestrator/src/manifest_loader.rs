@@ -907,6 +907,12 @@ fn operational_root_for_source(index: &ManifestIndex, source: &Path) -> Result<P
         })
 }
 
+/// The directory whose `.edger` has the operational state of the installation,
+/// for the first worker root.
+pub fn operational_state_root(first_worker_root: &Path) -> Option<PathBuf> {
+    pointer_root_for_configured_root(first_worker_root)
+}
+
 pub(crate) fn pointer_root_for_configured_root(root: &Path) -> Option<PathBuf> {
     if is_worker_dir(root) {
         root.parent().map(Path::to_path_buf)

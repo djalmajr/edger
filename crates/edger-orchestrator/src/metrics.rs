@@ -1117,6 +1117,29 @@ fn push_worker_sample(
     out.push('\n');
 }
 
+/// (EDG-153) The space that the data of each app takes, of the last look.
+pub(crate) fn data_metrics_prometheus(
+    sizes: &[edger_isolation::workerd::WorkerdDataSize],
+) -> String {
+    const NAME: &str = "edger_workerd_data_bytes";
+    let mut out = String::new();
+    push_metric_header(
+        &mut out,
+        NAME,
+        "gauge",
+        "Space on the disk of the data of an app on workerd, measured at most once a minute; a deleted app keeps its data",
+    );
+    for size in sizes {
+        out.push_str(&format!(
+            "{NAME}{{worker=\"{}\",namespace=\"{}\"}} {}\n",
+            escape_label_value(&size.name),
+            escape_label_value(size.namespace.as_deref().unwrap_or("")),
+            size.bytes
+        ));
+    }
+    out
+}
+
 fn push_metric_header(out: &mut String, name: &str, kind: &str, help: &str) {
     out.push_str("# HELP ");
     out.push_str(name);

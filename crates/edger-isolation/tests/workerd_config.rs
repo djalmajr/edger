@@ -127,19 +127,8 @@ fn what_only_publishes_on_cloudflare_is_ignored_by_name() {
 #[test]
 fn a_field_that_edger_does_not_apply_is_refused_by_name() {
     let version = Version::new();
-    for field in [
-        "d1_databases",
-        "kv_namespaces",
-        "r2_buckets",
-        "durable_objects",
-        "migrations",
-        "queues",
-        "workflows",
-        "triggers",
-    ] {
-        let reason = format!("{field} is not accepted yet");
-        refused(&version, &with(field, json!([])), &reason);
-    }
+    let reason = "workflows is not accepted yet";
+    refused(&version, &with("workflows", json!([])), reason);
     for field in ["env", "build", "services", "unsafe", "Main", "minify"] {
         let reason = format!("{field:?} is not accepted");
         refused(&version, &with(field, json!({})), &reason);
@@ -549,7 +538,7 @@ fn before_the_release_only_what_is_missing_is_forgiven() {
     before(Some(with("main", json!("../neighbor/worker.js")))).unwrap_err();
     before(Some(with("main", json!("dist")))).unwrap_err();
     before(Some(with("no_bundle", json!(false)))).unwrap_err();
-    before(Some(with("kv_namespaces", json!([])))).unwrap_err();
+    before(Some(with("workflows", json!([])))).unwrap_err();
 }
 
 #[test]
@@ -559,4 +548,250 @@ fn a_version_directory_that_is_not_there_is_an_error() {
     for files in [WorkerdFiles::Present, WorkerdFiles::BeforeRelease] {
         check_workerd_app(&worker.dir, &worker.kind, &worker.config, files).unwrap_err();
     }
+}
+
+/// Every field that keeps data, or that runs without a visit (EDG-153).
+fn with_data() -> Value {
+    let mut config = config();
+    for (field, value) in [
+        (
+            "d1_databases",
+            json!([{
+                "binding": "DB",
+                "database_name": "any",
+                "database_id": "../other",
+                "migrations_dir": "migrations",
+            }]),
+        ),
+        ("kv_namespaces", json!([{ "binding": "KV", "id": "a/b" }])),
+        (
+            "r2_buckets",
+            json!([{ "binding": "R2", "bucket_name": "files" }]),
+        ),
+        (
+            "durable_objects",
+            json!({ "bindings": [{ "name": "ROOM", "class_name": "Room" }] }),
+        ),
+        (
+            "migrations",
+            json!([
+                { "tag": "v1", "new_sqlite_classes": ["Hall"], "new_classes": ["Old"] },
+                {
+                    "tag": "v2",
+                    "renamed_classes": [{ "from": "Hall", "to": "Room" }],
+                    "deleted_classes": ["Old"],
+                },
+            ]),
+        ),
+        (
+            "queues",
+            json!({
+                "producers": [{ "binding": "QUEUE", "queue": "jobs" }],
+                "consumers": [{
+                    "queue": "jobs",
+                    "max_batch_size": 5,
+                    "max_batch_timeout": 0,
+                    "max_retries": 2,
+                    "retry_delay": 1,
+                    "max_concurrency": 1,
+                    "dead_letter_queue": "dead",
+                }],
+            }),
+        ),
+        ("triggers", json!({ "crons": ["*/5 * * * *"] })),
+    ] {
+        config[field] = value;
+    }
+    config
+}
+
+#[test]
+fn the_fields_that_keep_data_are_accepted() {
+    let version = Version::new();
+    let used = |config: &Value| version.check_config(config).unwrap().data_use();
+    let all = used(&with_data());
+    assert!(all.stores && all.wakes && all.crons, "{all:?}");
+    assert!(!used(&config()).opens_folder(true));
+
+    let only = |field: &str| with(field, with_data()[field].clone());
+    for field in ["d1_databases", "kv_namespaces", "r2_buckets"] {
+        let data = used(&only(field));
+        assert!(data.opens_folder(false), "{field}");
+        assert!(!data.needs_process(true), "{field}");
+    }
+    for field in ["durable_objects", "queues"] {
+        assert!(used(&only(field)).needs_process(false), "{field}");
+    }
+    let mut producer = only("queues");
+    producer["queues"]
+        .as_object_mut()
+        .unwrap()
+        .remove("consumers");
+    let data = used(&producer);
+    assert!(data.opens_folder(false) && !data.needs_process(true));
+    // Turned off for the installation, a cron needs nothing.
+    let crons = used(&only("triggers"));
+    assert!(crons.opens_folder(true) && crons.needs_process(true));
+    assert!(!crons.opens_folder(false) && !crons.needs_process(false));
+    // Nothing declared is nothing kept.
+    for (field, value) in [
+        ("kv_namespaces", json!([])),
+        ("queues", json!({})),
+        ("durable_objects", json!({ "bindings": [] })),
+        ("triggers", json!({ "crons": [] })),
+        ("migrations", json!([])),
+    ] {
+        assert!(!used(&with(field, value)).opens_folder(true), "{field}");
+    }
+}
+
+#[test]
+fn what_workerd_does_not_apply_to_the_data_is_refused_by_name() {
+    let version = Version::new();
+    for (path, value, reason) in [
+        ("/d1_databases/0/remote", json!(true), "\"remote\""),
+        (
+            "/d1_databases/0/preview_database_id",
+            json!("x"),
+            "preview_database_id",
+        ),
+        (
+            "/d1_databases/0/migrations_table",
+            json!("x"),
+            "migrations_table",
+        ),
+        ("/d1_databases/0/migrations_dir", json!(1), "migrations_dir"),
+        ("/d1_databases/0/database_id", json!(""), "database_id"),
+        ("/d1_databases/0/database_id", json!("a\nb"), "database_id"),
+        (
+            "/d1_databases/0/database_id",
+            json!("a".repeat(300)),
+            "database_id",
+        ),
+        ("/kv_namespaces/0/preview_id", json!("x"), "preview_id"),
+        ("/kv_namespaces/0/remote", json!(false), "\"remote\""),
+        ("/r2_buckets/0/jurisdiction", json!("eu"), "jurisdiction"),
+        (
+            "/r2_buckets/0/preview_bucket_name",
+            json!("x"),
+            "preview_bucket_name",
+        ),
+        (
+            "/durable_objects/bindings/0/script_name",
+            json!("x"),
+            "script_name",
+        ),
+        (
+            "/durable_objects/bindings/0/environment",
+            json!("x"),
+            "environment",
+        ),
+        (
+            "/durable_objects/bindings/0/class_name",
+            json!("../x"),
+            "class",
+        ),
+        (
+            "/durable_objects/bindings/0/class_name",
+            json!("a b"),
+            "class",
+        ),
+        (
+            "/durable_objects/bindings/0/class_name",
+            json!("1a"),
+            "class",
+        ),
+        (
+            "/durable_objects/bindings/0/class_name",
+            json!("Área"),
+            "class",
+        ),
+        ("/durable_objects/other", json!(1), "other"),
+        (
+            "/migrations/0/transferred_classes",
+            json!([]),
+            "transferred_classes",
+        ),
+        ("/migrations/0/new_sqlite_classes", json!(["../x"]), "class"),
+        ("/migrations/1/renamed_classes/0/from", json!("/"), "class"),
+        ("/queues/producers/0/remote", json!(true), "\"remote\""),
+        (
+            "/queues/producers/0/delivery_delay",
+            json!(1),
+            "delivery_delay",
+        ),
+        ("/queues/consumers/0/type", json!("http_pull"), "\"type\""),
+        ("/queues/consumers/0/max_retries", json!(-1), "max_retries"),
+        (
+            "/queues/consumers/0/max_batch_size",
+            json!("5"),
+            "max_batch_size",
+        ),
+        (
+            "/queues/consumers/1",
+            json!({ "queue": "jobs" }),
+            "more than one consumer",
+        ),
+        ("/triggers/other", json!(1), "other"),
+        ("/triggers/crons", json!(["bad"]), "triggers.crons"),
+        ("/triggers/crons", json!(["0 0 31 2 *"]), "never matches"),
+        (
+            "/triggers/crons",
+            json!(vec!["* * * * *"; 33]),
+            "more than 32",
+        ),
+    ] {
+        let mut config = with_data();
+        let (parent, key) = path.rsplit_once('/').unwrap();
+        match config.pointer_mut(parent).unwrap() {
+            Value::Array(items) => items.push(value),
+            parent => parent[key] = value,
+        }
+        refused(&version, &config, reason);
+    }
+    for (field, key) in [
+        ("/d1_databases/0", "binding"),
+        ("/d1_databases/0", "database_id"),
+        ("/kv_namespaces/0", "id"),
+        ("/r2_buckets/0", "bucket_name"),
+        ("/durable_objects/bindings/0", "class_name"),
+        ("/queues/producers/0", "queue"),
+    ] {
+        let mut config = with_data();
+        let item = config.pointer_mut(field).unwrap();
+        item.as_object_mut().unwrap().remove(key);
+        refused(&version, &config, &format!("{key} is missing"));
+    }
+}
+
+#[test]
+fn a_data_binding_has_a_name_of_its_own() {
+    let version = Version::new();
+    let mut twice = with_data();
+    twice["kv_namespaces"][0]["binding"] = json!("DB");
+    refused(&version, &twice, "\"DB\" is the name of more than one");
+    let mut variable = with_data();
+    variable["vars"] = json!({ "ROOM": "x" });
+    refused(&version, &variable, "\"ROOM\" is the name of more than one");
+    let mut secret = with_data();
+    secret["secrets"] = json!({ "required": ["QUEUE"] });
+    refused(&version, &secret, "\"QUEUE\" is the name of more than one");
+    let mut assets = with_data();
+    assets["assets"] = json!({ "directory": "./public", "binding": "R2" });
+    refused(&version, &assets, "\"R2\" is the name of more than one");
+}
+
+#[test]
+fn a_health_check_on_deploy_cannot_open_the_data() {
+    let version = Version::new();
+    let check = |config: &Value, mode: &str| {
+        fs::write(version.dir().join("wrangler.json"), config.to_string()).unwrap();
+        let mut manifest = manifest();
+        manifest["healthCheck"] = json!({ "path": "/", "mode": mode });
+        version.check(manifest, WorkerdFiles::Present)
+    };
+    let refused = check(&with_data(), "on-deploy").unwrap_err();
+    assert!(refused.contains("healthCheck"), "{refused}");
+    check(&with_data(), "manual").unwrap();
+    check(&config(), "on-deploy").unwrap();
 }

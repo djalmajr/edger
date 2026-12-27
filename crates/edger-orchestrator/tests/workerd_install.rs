@@ -179,7 +179,7 @@ async fn a_package_that_workerd_cannot_run_is_refused_before_any_write() {
         ("", changed("no_bundle", json!(false)), "no_bundle"),
         ("", changed("main", json!("../worker.js")), "main"),
         ("", changed("main", json!("dist/none.js")), "main"),
-        ("", changed("kv_namespaces", json!([])), "kv_namespaces"),
+        ("", changed("workflows", json!([])), "workflows"),
         (
             "",
             changed("assets", json!({ "directory": "/etc" })),
@@ -282,8 +282,8 @@ async fn a_version_on_disk_that_workerd_cannot_run_is_left_out_of_the_boot() {
             "deno",
             &named("deno", "entrypoint: dist/worker.js\n", None),
         );
-        let kv = changed("kv_namespaces", json!([]));
-        write(apps, "data", &named("data", "", kv));
+        let flows = changed("workflows", json!([]));
+        write(apps, "flows", &named("flows", "", flows));
         write(
             apps,
             "net",

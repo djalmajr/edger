@@ -819,6 +819,7 @@ dependencies = [
  "hyper-util",
  "libc",
  "postcard",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

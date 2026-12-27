@@ -51,6 +51,10 @@ pub struct WorkerConfig {
     /// engines. Only to know what a process got: the start of one reads the
     /// files again and judges them against `secrets`, the declared ones.
     pub workerd_secrets: Vec<String>,
+    /// (EDG-153) What a version on workerd keeps, from its wrangler
+    /// configuration; nothing for the other engines. Only to know which versions
+    /// need a process or a floor: the start of one reads the files again.
+    pub workerd_data: WorkerdDataUse,
     pub ttl_ms: u64,
     /// Optional maximum response-stream body duration; `Some(0)` disables it.
     pub stream_max_duration_ms: Option<u64>,
@@ -92,6 +96,31 @@ pub struct WorkerConfig {
     pub cron: Vec<crate::manifest::CronJob>,
     pub kind: Option<ExecutionKind>,
     pub fullstack: Option<FullstackConfig>,
+}
+
+/// (EDG-153) Why a version on workerd needs the data folder of its app.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WorkerdDataUse {
+    /// A database, a store, a Durable Object or a queue.
+    pub stores: bool,
+    /// A Durable Object, whose alarm may fire, or the consumer of a queue.
+    pub wakes: bool,
+    /// `triggers.crons`: workerd keeps in the folder which ones already ran.
+    pub crons: bool,
+}
+
+impl WorkerdDataUse {
+    /// Whether a process of the version opens the folder. `crons` is
+    /// `EDGER_CRON_ENABLED`.
+    pub fn opens_folder(self, crons: bool) -> bool {
+        self.stores || (crons && self.crons)
+    }
+
+    /// Whether the app has something to do without a visit, and so needs a
+    /// process that never leaves.
+    pub fn needs_process(self, crons: bool) -> bool {
+        self.wakes || (crons && self.crons)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -903,6 +932,7 @@ pub fn parse_worker_config(manifest: &WorkerManifest) -> WorkerConfig {
         sse: manifest.sse.as_ref().map(normalize_sse),
         secrets: manifest.secrets.clone().unwrap_or_default(),
         workerd_secrets: Vec::new(),
+        workerd_data: WorkerdDataUse::default(),
         ttl_ms,
         stream_max_duration_ms,
         timeout_ms,

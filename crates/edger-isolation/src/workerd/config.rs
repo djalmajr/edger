@@ -14,10 +14,14 @@ use std::fmt;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
-use edger_core::{validate_app_secret_name, ExecutionKind, IsolationError, WorkerConfig};
+use edger_core::{
+    validate_app_secret_name, ExecutionKind, IsolationError, WorkerConfig, WorkerHealthCheckMode,
+    WorkerdDataUse,
+};
 use serde::de::{DeserializeSeed, Deserializer, Error as _, MapAccess, SeqAccess, Visitor};
 use serde_json::{json, Map, Value};
 
+use super::bindings::DataBindings;
 use crate::guard_env::is_reserved_guard_env;
 use crate::quoted::shortened;
 
@@ -44,16 +48,7 @@ const PUBLISH_ONLY_FIELDS: [&str; 8] = [
 ];
 
 /// Fields that EdgeR means to support later.
-const NOT_YET_FIELDS: [&str; 8] = [
-    "d1_databases",
-    "kv_namespaces",
-    "r2_buckets",
-    "durable_objects",
-    "migrations",
-    "queues",
-    "workflows",
-    "triggers",
-];
+const NOT_YET_FIELDS: [&str; 1] = ["workflows"];
 
 /// Names that the workerd process, its libraries or its loader read from the
 /// environment. The value of a secret goes there, so with one of these names it
@@ -138,9 +133,10 @@ pub struct WorkerdApp {
     pub secrets: Vec<String>,
     /// Declared fields that EdgeR ignores.
     pub ignored: Vec<&'static str>,
+    data: DataBindings,
 }
 
-fn invalid(message: impl Into<String>) -> IsolationError {
+pub(super) fn invalid(message: impl Into<String>) -> IsolationError {
     IsolationError::new(WORKERD_CONFIG_INVALID, message)
 }
 
@@ -393,6 +389,7 @@ fn resolve(
     let no_bundle = declared.remove("no_bundle");
     let assets = declared.remove("assets");
     let secrets = declared.remove("secrets");
+    let data = DataBindings::take(&mut declared)?;
     if let Some(field) = declared.keys().next() {
         return Err(if NOT_YET_FIELDS.contains(&field.as_str()) {
             invalid(format!("{field} is not accepted yet by EdgeR"))
@@ -460,6 +457,17 @@ fn resolve(
             )));
         }
     }
+    let others = vars.keys().chain(&secrets).map(String::as_str);
+    data.refuse_repeated_names(others.chain(binding))?;
+    let on_deploy = config
+        .health_check
+        .as_ref()
+        .is_some_and(|check| check.mode == WorkerHealthCheckMode::OnDeploy);
+    if on_deploy && data.data_use().opens_folder(true) {
+        return Err(invalid(
+            "the manifest declares a healthCheck on deploy, and a version with data only runs after it is the default; use mode: manual",
+        ));
+    }
     if let Some((Some(directory), _)) = &assets {
         // One that the release still has to write is judged by its name.
         let main = main.clone().unwrap_or_else(|| root.join(&declared_main));
@@ -482,6 +490,7 @@ fn resolve(
         assets,
         secrets,
         ignored,
+        data,
     }))
 }
 
@@ -677,18 +686,18 @@ fn agreed_secrets(
     Ok(names)
 }
 
-fn wrong_type(field: &str, expected: &str) -> IsolationError {
+pub(super) fn wrong_type(field: &str, expected: &str) -> IsolationError {
     invalid(format!("{field} has to be {expected}"))
 }
 
-fn string(field: &str, value: Value) -> Result<String, IsolationError> {
+pub(super) fn string(field: &str, value: Value) -> Result<String, IsolationError> {
     match value {
         Value::String(text) => Ok(text),
         _ => Err(wrong_type(field, "a string")),
     }
 }
 
-fn strings(field: &str, value: Value) -> Result<Vec<String>, IsolationError> {
+pub(super) fn strings(field: &str, value: Value) -> Result<Vec<String>, IsolationError> {
     let Value::Array(items) = value else {
         return Err(wrong_type(field, "a list of strings"));
     };
@@ -710,7 +719,10 @@ impl WorkerdApp {
     /// The file that workerd reads. `secrets` are the names whose value is in
     /// the environment of the process: with one missing, workerd does not
     /// start. No value of a secret is ever here.
-    pub(super) fn render(&self, secrets: &[&str]) -> String {
+    ///
+    /// The name is the same for every app, whatever the package says: workerd
+    /// uses it in the folders of the Durable Objects.
+    pub(super) fn render(&self, secrets: &[&str], with_crons: bool) -> String {
         let mut file = json!({
             "name": "app",
             "main": self.main,
@@ -725,6 +737,17 @@ impl WorkerdApp {
             options.insert("directory".into(), json!(assets.directory));
             file["assets"] = options.into();
         }
+        self.data.render(&mut file, with_crons);
         file.to_string()
+    }
+
+    /// What the app needs the data folder for.
+    pub fn data_use(&self) -> WorkerdDataUse {
+        self.data.data_use()
+    }
+
+    /// Whether it declares migrations of a database, which nobody applies yet.
+    pub(super) fn has_d1_migrations(&self) -> bool {
+        self.data.d1_migrations
     }
 }

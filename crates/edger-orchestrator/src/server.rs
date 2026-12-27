@@ -94,6 +94,8 @@ struct ServerStateInner {
     /// `SSE_UNAVAILABLE`, as rotas `publish` descartam as diretivas e o
     /// `/metrics` sai sem as linhas `edger_sse_*`.
     sse_broker: std::sync::OnceLock<std::sync::Arc<crate::sse_broker::SseBroker>>,
+    /// (EDG-153) The data of the apps on workerd. `None` with another engine.
+    data_folders: std::sync::OnceLock<crate::workerd_data::DataFolders>,
     /// (EDG-115) Whether this instance may change the shared state.
     leadership: crate::leadership::Leadership,
     /// (EDG-136) When each version last had a refused script recorded.
@@ -130,6 +132,7 @@ impl ServerState {
                 sqld_managed: std::sync::OnceLock::new(),
                 egress_metrics: std::sync::OnceLock::new(),
                 sse_broker: std::sync::OnceLock::new(),
+                data_folders: std::sync::OnceLock::new(),
                 leadership: crate::leadership::Leadership::default(),
                 service_worker_refusals: crate::service_worker::RefusalLimit::default(),
                 invalid_hosts: crate::request_host::InvalidHostLog::default(),
@@ -173,6 +176,21 @@ impl ServerState {
             .egress_metrics
             .get()
             .map(crate::metrics::egress_metrics_prometheus)
+    }
+
+    /// (EDG-153) Set once, at boot.
+    pub fn set_data_folders(&self, folders: crate::workerd_data::DataFolders) {
+        let _ = self.inner.data_folders.set(folders);
+    }
+
+    pub fn data_folders(&self) -> Option<&crate::workerd_data::DataFolders> {
+        self.inner.data_folders.get()
+    }
+
+    /// The `edger_workerd_data_*` lines, only with workerd.
+    pub(crate) fn data_metrics_prometheus(&self) -> Option<String> {
+        self.data_folders()
+            .map(|folders| crate::metrics::data_metrics_prometheus(&folders.sizes()))
     }
 
     /// Registra o broker SSE do host (EDG-55). Definido no boot, uma vez;
@@ -402,6 +420,9 @@ async fn metrics(State(state): State<ServerState>) -> impl IntoResponse {
     }
     if let Some(egress) = state.egress_metrics_prometheus() {
         body.push_str(&egress);
+    }
+    if let Some(data) = state.data_metrics_prometheus() {
+        body.push_str(&data);
     }
     if let Some(sse) = state.sse_metrics_prometheus() {
         body.push_str(&sse);

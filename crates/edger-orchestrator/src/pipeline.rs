@@ -13,7 +13,7 @@ use edger_core::{
     SerializedRequest, SerializedResponse, WorkerRef, WorkerResponse, INTERNAL_REQUEST_HEADER,
 };
 use edger_isolation::is_fullstack_host_route;
-use edger_isolation::workerd::WORKERD_IO;
+use edger_isolation::workerd::{WORKERD_DATA_BUSY, WORKERD_DATA_OTHER_VERSION, WORKERD_IO};
 use edger_worker::{CompletedResponse, Visit, WorkerError, WorkerPool};
 use serde_json::json;
 use tower_http::compression::predicate::Predicate;
@@ -206,6 +206,9 @@ async fn metrics_handler(
     if let Some(egress) = state.server.egress_metrics_prometheus() {
         body.push_str(&egress);
     }
+    if let Some(data) = state.server.data_metrics_prometheus() {
+        body.push_str(&data);
+    }
     if let Some(sse) = state.server.sse_metrics_prometheus() {
         body.push_str(&sse);
     }
@@ -331,6 +334,8 @@ struct PendingRequest {
     rate_counted: Option<String>,
     /// The retry of `fetch_with_retry` happens once per request.
     transport_retried: bool,
+    /// (EDG-153) The last version that could not open the data of its app.
+    refused_version: Option<String>,
 }
 
 impl PendingRequest {
@@ -343,6 +348,7 @@ impl PendingRequest {
             started: None,
             rate_counted: None,
             transport_retried: false,
+            refused_version: None,
         };
         (pending, body)
     }
@@ -1284,7 +1290,16 @@ async fn dispatch_to_worker(
             .await
         }
     };
-    if matches!(worker_result, Err(WorkerError::Recycled))
+    // (EDG-153) The default version may have changed after this visit resolved
+    // it. Refused twice, the visit asks for a version that is not the default.
+    let not_default = matches!(&worker_result, Err(WorkerError::Isolation(err))
+        if err.code == WORKERD_DATA_OTHER_VERSION)
+        && pending
+            .refused_version
+            .replace(worker.version.clone())
+            .as_ref()
+            != Some(&worker.version);
+    if (not_default || matches!(worker_result, Err(WorkerError::Recycled)))
         && state.pool.renew_visit(&mut pending.visit)
     {
         tracing::info!(
@@ -1972,7 +1987,7 @@ fn map_error_status(err: &CoreError) -> StatusCode {
         "UNAUTHORIZED" => StatusCode::UNAUTHORIZED,
         "FORBIDDEN" | "SERVICE_WORKER_SCOPE" => StatusCode::FORBIDDEN,
         "NOT_FOUND" | "TENANT_NOT_FOUND" => StatusCode::NOT_FOUND,
-        "COLLISION" => StatusCode::CONFLICT,
+        "COLLISION" | WORKERD_DATA_OTHER_VERSION => StatusCode::CONFLICT,
         "PAYLOAD_TOO_LARGE" => StatusCode::PAYLOAD_TOO_LARGE,
         "HEADER_TOO_LARGE" => StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
         "HEADER_INVALID" => StatusCode::BAD_REQUEST,
@@ -1983,7 +1998,7 @@ fn map_error_status(err: &CoreError) -> StatusCode {
         | "TENANT_IDENTITY_UNAVAILABLE"
         | "LOCK_ERROR"
         | "ROUTING_UNAVAILABLE" => StatusCode::SERVICE_UNAVAILABLE,
-        "WORKER_CIRCUIT_OPEN" => StatusCode::SERVICE_UNAVAILABLE,
+        "WORKER_CIRCUIT_OPEN" | WORKERD_DATA_BUSY => StatusCode::SERVICE_UNAVAILABLE,
         "VALIDATION_ERROR" | "PARSE_ERROR" | "BODY_ERROR" => StatusCode::BAD_REQUEST,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     }
@@ -2002,6 +2017,11 @@ fn worker_error_to_core(err: WorkerError) -> CoreError {
             .contains(&err.code.as_str()) =>
         {
             CoreError::new(edger_isolation::MEMORY_LIMIT_CODE, err.message)
+        }
+        WorkerError::Isolation(err)
+            if [WORKERD_DATA_BUSY, WORKERD_DATA_OTHER_VERSION].contains(&err.code.as_str()) =>
+        {
+            CoreError::new(&err.code, err.message)
         }
         WorkerError::Isolation(err) if err.code == edger_isolation::OUTSIDE_SYMLINK_CODE => {
             CoreError::new(edger_isolation::OUTSIDE_SYMLINK_CODE, err.message)
@@ -2140,7 +2160,21 @@ fn json_error(status: StatusCode, code: &str, message: &str) -> Response<Body> {
 }
 
 fn error_response(status: StatusCode, err: &CoreError) -> Response<Body> {
-    json_error(status, &err.code, &err.message)
+    let mut response = json_error(status, &err.code, &err.message);
+    set_retry_after(&mut response, err);
+    response
+}
+
+/// (EDG-153) How long a visitor waits before another try for data that another
+/// process has. Most often it leaves in much less.
+const DATA_RETRY_AFTER: HeaderValue = HeaderValue::from_static("5");
+
+pub(crate) fn set_retry_after(response: &mut Response<Body>, err: &CoreError) {
+    if err.code == WORKERD_DATA_BUSY {
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, DATA_RETRY_AFTER);
+    }
 }
 
 #[cfg(test)]

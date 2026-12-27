@@ -77,7 +77,7 @@ use edger_core::ExecutionKind;
 use edger_isolation::cgroup::ContainerMemory;
 use edger_isolation::deno::{stop_bundling, BundleLimits};
 use edger_isolation::workerd::{
-    check_workerd_binary, workerd_slot_survives, WorkerdRuntime, WorkerdStreams,
+    check_workerd_binary, workerd_slot_survives, WorkerdData, WorkerdRuntime, WorkerdStreams,
 };
 use edger_isolation::{
     ConsoleLogContext, ConsoleLogSender, ConsoleStream, DenoFacade, DenoIsolate,
@@ -94,6 +94,7 @@ use edger_orchestrator::observability::{
     OperationalEventInput, OperationalEventLevel, OperationalEventSource, OperationalStore,
 };
 use edger_orchestrator::tenant_identity::TenantIdentityClient;
+use edger_orchestrator::workerd_data::{give_data_back, DataFolders, DefaultVersionOwner, Keeper};
 use edger_orchestrator::{
     assemble_wasm_isolate, bind_ip_from_env, build_pipeline, init_tracing_from_env,
     load_manifests_at_boot_with_engine, parse_runtime_worker_dirs, port_from_env, serve,
@@ -204,6 +205,7 @@ impl RuntimeIsolateFactory {
         egress_guard: Arc<edger_orchestrator::EgressGuard>,
         managed: Option<edger_orchestrator::sqld_managed_config::SqldManagedEnabled>,
         memory_guard: Arc<MemoryGuard>,
+        workerd_data: Option<WorkerdData>,
     ) -> Self {
         let stream_detach_max_bytes = stream_detach_env(
             "EDGER_STREAM_DETACH_MAX_BYTES",
@@ -237,12 +239,14 @@ impl RuntimeIsolateFactory {
                 budget: Arc::clone(&stream_detach_budget),
                 max_duration_default_ms: stream_max_duration_ms,
             };
-            Arc::new(
-                WorkerdRuntime::new(workerd_binary_from_env(), streams)
-                    .with_console(console_sender.clone())
-                    .with_app_secrets(app_secret_resolver.clone())
-                    .with_memory_guard(Arc::clone(&memory_guard)),
-            )
+            let runtime = WorkerdRuntime::new(workerd_binary_from_env(), streams)
+                .with_console(console_sender.clone())
+                .with_app_secrets(app_secret_resolver.clone())
+                .with_memory_guard(Arc::clone(&memory_guard));
+            Arc::new(match workerd_data {
+                Some(data) => runtime.with_data(data),
+                None => runtime,
+            })
         });
         Self {
             console_sender,
@@ -419,6 +423,12 @@ impl IsolateFactory for RuntimeIsolateFactory {
         if let Some(workerd) = &self.workerd {
             workerd.retire(name, version);
         }
+    }
+
+    fn may_start(&self, worker_ref: &edger_core::WorkerRef) -> bool {
+        self.workerd
+            .as_ref()
+            .is_none_or(|workerd| workerd.may_start(worker_ref))
     }
 
     fn survives(
@@ -704,6 +714,22 @@ async fn run() -> anyhow::Result<()> {
         edger_orchestrator::sse_broker::SseLimits::from_env(),
     );
     server.set_sse_broker(Arc::clone(&sse_broker));
+    // (EDG-153) Next to the leader lock: when the first root is itself an app,
+    // its data are out of its reach.
+    let crons = env_flag_default_true("EDGER_CRON_ENABLED");
+    let data_root = worker_dirs
+        .first()
+        .filter(|_| js_engine == JsEngine::Workerd)
+        .and_then(|root| edger_orchestrator::manifest_loader::operational_state_root(root));
+    let workerd_data = data_root.as_ref().map(|root| {
+        let owner = DefaultVersionOwner::new(index.clone(), server.leadership());
+        WorkerdData::new(root, Arc::new(owner), crons)
+    });
+    if let Some(root) = data_root {
+        let folders = DataFolders::new(root);
+        server.set_data_folders(folders.clone());
+        tokio::spawn(folders.measure());
+    }
     let isolate_factory = RuntimeIsolateFactory::from_env(
         js_engine,
         console_sender,
@@ -711,6 +737,7 @@ async fn run() -> anyhow::Result<()> {
         Arc::new(egress_guard),
         managed,
         start_memory_guard(&server, ContainerMemory::default()),
+        workerd_data,
     );
     // Only the process backends (Deno and workerd) use the detach pipeline
     // (and therefore feed the counters of the shared budget). With the legacy
@@ -723,9 +750,10 @@ async fn run() -> anyhow::Result<()> {
         max_bytes: isolate_factory.abandon_drain_max_bytes,
         max_ms: isolate_factory.abandon_drain_max_ms,
     };
+    let isolate_factory = Arc::new(isolate_factory);
     let pool = WorkerPool::with_factory_and_lifecycle_abandon_drain(
         PoolConfig::default(),
-        Arc::new(isolate_factory),
+        Arc::clone(&isolate_factory) as Arc<dyn IsolateFactory>,
         Some(lifecycle_sender),
         abandon_drain,
     );
@@ -741,6 +769,18 @@ async fn run() -> anyhow::Result<()> {
         prewarm_at_standby_boot(&index, &pool, &server.operational_events()).await;
     } else {
         release_and_prewarm_at_boot(&index, &pool, &server.operational_events()).await;
+    }
+    let workerd = isolate_factory.workerd.clone();
+    if let Some(workerd) = &workerd {
+        let factory = Arc::clone(&isolate_factory) as Arc<dyn IsolateFactory>;
+        let keeper = Keeper::new(
+            index.clone(),
+            server.leadership(),
+            Arc::clone(workerd),
+            factory,
+            crons,
+        );
+        tokio::spawn(keeper.run());
     }
 
     // Console por senha (root user + sessões `ses-` persistentes): mesmo
@@ -835,8 +875,7 @@ async fn run() -> anyhow::Result<()> {
     // (only the version the unversioned route resolves to contributes), so
     // no registration list is collected at boot here anymore.
     // (EDG-115) Only the leader runs it.
-    let cron = env_flag_default_true("EDGER_CRON_ENABLED")
-        .then(|| CronSchedulerConfig::new(state.auth.root_key_for_internal_clients()));
+    let cron = crons.then(|| CronSchedulerConfig::new(state.auth.root_key_for_internal_clients()));
     let handover = Arc::new(Handover::start(role, loaded, state.clone(), app.clone(), cron).await);
 
     // No sinal, a liderança é entregue primeiro (EDG-115): alterações novas são
@@ -865,7 +904,13 @@ async fn run() -> anyhow::Result<()> {
             std::future::pending::<()>().await;
         }
         let _ = signalled_tx.send(());
-        stepping_down.step_down(drain_limit).await;
+        // The role changes at the first poll of the first one. An app that keeps
+        // data answers `WORKERD_DATA_BUSY` from here on.
+        tokio::join!(stepping_down.step_down(drain_limit), async {
+            if let Some(workerd) = &workerd {
+                give_data_back(workerd).await;
+            }
+        });
         sse_shutdown.shutdown();
         let _ = stepped_down_tx.send(());
     });

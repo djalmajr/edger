@@ -102,6 +102,7 @@ impl JsEngine {
         worker.config.concurrency = config.concurrency;
         worker.config.min_processes = config.min_processes;
         self.read_secrets(worker);
+        self.read_data(worker);
     }
 
     /// The secrets of the version as its files are now: an instance that takes
@@ -110,6 +111,13 @@ impl JsEngine {
     pub(crate) fn read_secrets(self, worker: &mut WorkerRef) {
         if let Ok(Some(app)) = self.read_app(worker) {
             worker.config.workerd_secrets = app.secrets;
+        }
+    }
+
+    /// (EDG-153) What the version keeps, as its files are now.
+    pub(crate) fn read_data(self, worker: &mut WorkerRef) {
+        if let Ok(Some(app)) = self.read_app(worker) {
+            worker.config.workerd_data = app.data_use();
         }
     }
 

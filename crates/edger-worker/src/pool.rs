@@ -347,8 +347,20 @@ pub struct WorkerPool {
 fn is_not_about_the_app(err: &WorkerError) -> bool {
     matches!(err, WorkerError::Isolation(err)
         if ["DENO_BUNDLE_BUSY", CONTAINER_MEMORY_CODE].contains(&err.code.as_str())
+            || DATA_CODES.contains(&err.code.as_str())
             || is_bundle_pause(err))
 }
+
+/// (EDG-153) The data of an app on workerd are with another process, or for
+/// another version. As the code of the bundle above, these are of a backend that
+/// this crate does not enable.
+const DATA_CODES: [&str; 3] = [
+    "WORKERD_DATA_BUSY",
+    "WORKERD_DATA_OTHER_VERSION",
+    NOT_DELIVERED_CODE,
+];
+/// The process of the isolate was closed before it received the request.
+const NOT_DELIVERED_CODE: &str = "WORKERD_NOT_DELIVERED";
 
 /// The isolate that refuses a version for a symbolic link that leaves its
 /// directory (EDG-106) knows the directory, not the identity: the pool adds it.
@@ -788,7 +800,7 @@ impl WorkerPool {
                 .close_admission
                 .lock()
                 .expect("close/admission lock");
-            if !self.worker_is_enabled(&worker_ref) {
+            if !self.worker_is_enabled(&worker_ref) || !self.inner.factory.may_start(&worker_ref) {
                 return Ok(0);
             }
             let group = self.get_or_create_group(&worker_ref)?;
@@ -1128,6 +1140,10 @@ impl WorkerPool {
                 // The start takes long, and its failure may come from files
                 // that the recycle replaced.
                 if self.recycled_since(worker_ref, visit) {
+                    return Err(WorkerError::Recycled);
+                }
+                if matches!(&spawned, Err(WorkerError::Isolation(err)) if err.code == NOT_DELIVERED_CODE)
+                {
                     return Err(WorkerError::Recycled);
                 }
                 spawned?;
@@ -1775,6 +1791,13 @@ impl WorkerPool {
                     frame_timeout_elapsed_ms: None,
                 }))
             }
+            Err(err) if err.code == NOT_DELIVERED_CODE => {
+                drop(isolate_guard);
+                cancel_guard.finish_undelivered();
+                self.release_failed(&mut cancel_guard, &config, &err).await;
+                self.sync_worker_counts();
+                Err(WorkerError::Recycled)
+            }
             Err(err) => {
                 drop(isolate_guard);
                 // Terminal count, exactly once, centralized in the guard
@@ -1894,6 +1917,12 @@ impl WorkerPool {
                 // without reclassifying the known result.
                 cancel_guard.finish_ok();
                 res
+            }
+            Err(err) if err.code == NOT_DELIVERED_CODE => {
+                cancel_guard.finish_undelivered();
+                self.release_failed(&mut cancel_guard, &config, &err).await;
+                self.sync_worker_counts();
+                return Err(WorkerError::Recycled);
             }
             Err(err) => {
                 // Terminal count, exactly once, centralized in the guard
@@ -2143,6 +2172,7 @@ impl WorkerPool {
                 || group.is_closed()
                 || self.inner.shutdown.load(Ordering::SeqCst)
                 || !self.worker_is_enabled(worker_ref)
+                || !self.inner.factory.may_start(worker_ref)
             {
                 return;
             }
@@ -3602,6 +3632,8 @@ enum DispatchTerminal {
     Error,
     /// The stream lifecycle owns the terminal count.
     Streamed,
+    /// No process received the request.
+    Undelivered,
 }
 
 /// RAII guard that recycles an `Active` instance if the dispatch exits
@@ -3655,6 +3687,13 @@ impl DispatchCancelGuard<'_> {
                 .metrics
                 .record_worker_group_requests_error(&self.instance.worker_ref);
         }
+        self.protect = false;
+    }
+
+    /// (EDG-153) Nothing received the request: it is not a result of the app, and
+    /// the caller resolves it again.
+    fn finish_undelivered(&mut self) {
+        self.terminal = DispatchTerminal::Undelivered;
         self.protect = false;
     }
 

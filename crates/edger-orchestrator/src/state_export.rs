@@ -90,6 +90,10 @@ struct StateManifest {
     api_keys_db: Option<String>,
     app_secrets_db: Option<String>,
     skipped_symlinks: u64,
+    /// (EDG-153) `excluded` when apps keep data on workerd: a copy of files that
+    /// a process writes would not be one of any moment.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workerd_data: Option<&'static str>,
 }
 
 /// Inicia o export (aguardando o plano de mutações) e monta o ZIP em
@@ -230,6 +234,14 @@ fn build_zip(
         }
     }
 
+    let has_workerd_data = user_roots
+        .iter()
+        .filter_map(|root| crate::manifest_loader::pointer_root_for_configured_root(root))
+        .any(|root| root.join(".edger/workerd-data").is_dir());
+    if has_workerd_data {
+        tracing::warn!("state export: the data of the apps on workerd are not in it");
+    }
+
     // O manifesto vai por último: precisa do total de symlinks pulados.
     // Caminhos ABSOLUTOS no manifesto (revisão ponto 9): o restore usa esses
     // valores sem depender do cwd do processo que fez o export.
@@ -245,6 +257,7 @@ fn build_zip(
         api_keys_db,
         app_secrets_db,
         skipped_symlinks,
+        workerd_data: has_workerd_data.then_some("excluded"),
     };
     writer
         .start_file("edger-state.json", zip::write::SimpleFileOptions::default())

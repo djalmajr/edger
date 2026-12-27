@@ -1,4 +1,4 @@
-# Motor workerd (experimental, EDG-152)
+# Motor workerd (experimental, EDG-152 e EDG-153)
 
 Com `EDGER_JS_RUNTIME=workerd`, uma instalação do EdgeR atende apps feitos para a
 Cloudflare Workers: um módulo com `export default { fetch }` e um `wrangler.json`.
@@ -74,7 +74,8 @@ outro arquivo, com caminhos absolutos, numa pasta só daquele processo.
 | `secrets.required` | Nomes de segredos do cofre do EdgeR. |
 | `$schema`, `name` | Aceitos, sem efeito. |
 | `observability`, `routes`, `route`, `workers_dev`, `preview_urls`, `account_id`, `limits`, `placement` | Ignorados, com um `warn` por versão. |
-| `d1_databases`, `kv_namespaces`, `r2_buckets`, `durable_objects`, `migrations`, `queues`, `workflows`, `triggers` | Recusados: ainda não aceitos. |
+| `d1_databases`, `kv_namespaces`, `r2_buckets`, `durable_objects`, `migrations`, `queues`, `triggers` | Aceitos em parte: ver "Dados". |
+| `workflows` | Recusado: ainda não aceito. |
 | Qualquer outro, ou uma chave repetida | Recusado pelo nome. |
 
 Tudo o que está em `assets.directory` é público, arquivos com nome iniciado por
@@ -114,6 +115,93 @@ chega ao app.
 A troca de nomes pela rota `files`, no `wrangler.json` ou no `secrets:` do
 manifesto, vale depois de um recycle.
 
+## Dados
+
+Um app pode guardar dados e trabalhar sem visitas:
+
+| Campo | Subcampos aceitos |
+|---|---|
+| `d1_databases` | `binding`, `database_id`; `database_name` e `migrations_dir` sem efeito |
+| `kv_namespaces` | `binding`, `id` |
+| `r2_buckets` | `binding`, `bucket_name` |
+| `durable_objects.bindings` | `name`, `class_name` |
+| `migrations` | `tag`, `new_sqlite_classes`, `new_classes`, `renamed_classes` (`from`, `to`), `deleted_classes` |
+| `queues.producers` | `binding`, `queue` |
+| `queues.consumers` | `queue`, `max_batch_size`, `max_batch_timeout`, `max_retries`, `retry_delay`, `max_concurrency`, `dead_letter_queue` |
+| `triggers` | `crons`, até 32 |
+
+Qualquer outro é recusado pelo nome, como `script_name`, `environment`, `remote`,
+`preview_database_id` e `jurisdiction`. O nome de uma classe só tem letras ASCII,
+dígitos, `_` e `$`. Dois bindings, variáveis ou segredos não podem ter o mesmo nome.
+
+O EdgeR **não aplica** as migrações do D1: com `migrations_dir`, sai um `warn` por
+versão, e o app tem de criar as próprias tabelas.
+
+Os dados ficam em `<primeira raiz de workers>/.edger/workerd-data/<app>/`, numa
+pasta 0700 por app, dividida entre as versões. Quando a primeira raiz é ela mesma um
+app, o `.edger` fica ao lado dela. Os ids valem só dentro do app: dois apps com o
+mesmo `database_id` não enxergam os dados um do outro. No mesmo app:
+
+- mudar `database_id`, `id` ou `bucket_name` abre um armazenamento vazio. O anterior
+  continua no disco, e volta quando o id volta;
+- mudar o `name` do `wrangler.json` ou o `database_name` não muda nada;
+- renomear uma classe de Durable Object exige `renamed_classes`; sem ele, os objetos
+  começam vazios.
+
+### Uma versão por vez
+
+Só a versão padrão abre os dados, no EdgeR que é o líder. Outra versão que guarda
+dados (`@versão`, peso de rollout, `staged`) responde 409 `WORKERD_DATA_OTHER_VERSION`
+e não inicia processo. Por isso, um `healthCheck` com `mode: on-deploy`, que roda antes de a
+versão ser a padrão, é recusado no install; use `manual`.
+
+Nunca há dois processos com a pasta aberta: cada um inicia com uma trava, que o
+sistema solta quando ele termina, mesmo que o EdgeR já tenha morrido. O volume
+precisa aceitar `flock`; sem ele, um app com dados não inicia.
+
+Numa troca (promote, rollback, recycle, install com `force`), há uma parada curta:
+
+1. o processo antigo deixa de receber visitas;
+2. ele termina as que tem, em até 10 s;
+3. recebe SIGTERM e, 1 s depois, SIGKILL;
+4. o novo abre os dados.
+
+As visitas que chegam nesse intervalo esperam, até o `timeout` delas. Depois disso
+respondem 503 `WORKERD_DATA_BUSY`, com `Retry-After: 5`. Num teste com
+100 trocas e visitas curtas (build de debug, disco local), a parada mediana ficou perto
+de 0,1 s, e a maior, com a máquina ocupada, em 1,8 s.
+
+O que roda sem visita é cortado no passo 3 e recomeça no processo novo: um alarme,
+um lote de fila ou um cron em andamento é executado outra vez. Escreva esses
+handlers de modo que repetir não faça mal, como na Cloudflare.
+
+Na troca entre dois EdgeR no mesmo volume, o que está em espera não abre dados, mesmo
+que ninguém os use: as visitas a esses apps esperam e recebem o mesmo 503. O que deixa
+de ser líder solta os dados na hora.
+
+### Sem visitas
+
+Um app com Durable Object, consumidor de fila ou cron tem sempre um processo, na
+versão padrão, mesmo sem `minProcesses`. Ele não sai por `ttl` e volta em cerca de um
+segundo quando morre. Se morrer várias vezes seguidas, a espera dobra até 1 min.
+
+`triggers.crons` usa o dialeto da Cloudflare, em UTC, com os dias da semana de 1
+(domingo) a 7. Uma expressão inválida é recusada. O workerd guarda na pasta o que já
+rodou, então uma troca não repete um horário que terminou. Um horário que passou com o
+app parado roda uma vez no início seguinte. `EDGER_CRON_ENABLED=false` desliga esses
+crons também. O `cron[]` do manifesto não muda.
+
+### O que não há
+
+- **Backup.** O export de estado não leva os dados: `edger-state.json` diz
+  `"workerdData": "excluded"`, e sai um `warn` no log.
+- **Limite de disco.** Um app pode encher o volume. Acompanhe
+  `edger_workerd_data_bytes{worker,namespace}` em `/metrics`, medido no máximo uma vez
+  por minuto.
+- **Rota para apagar.** Apagar o app não apaga os dados: a resposta do delete da última
+  versão traz `"data": "kept"`, e reinstalar o app com o mesmo nome os encontra. Para
+  apagar, remova a pasta com o app fora do ar.
+
 ## Processos, prazo e memória
 
 - Há um processo por versão. `maxProcesses` é o número de visitas ao mesmo tempo,
@@ -148,12 +236,13 @@ manifesto, vale depois de um recycle.
   esquema original está em `X-Forwarded-Proto`.
 - Não há saída de rede controlada: o app alcança qualquer endereço público. O
   próprio workerd recusa endereços privados e de loopback.
-- Não há dados: D1, KV, R2, Durable Objects, filas e banco gerenciado.
+- Não há `workflows` nem banco gerenciado. Os limites dos dados estão em "O que não há".
 - O trabalho de `waitUntil` que ainda não terminou se perde quando o processo sai.
-- A Cache API grava na pasta do processo, sem limite próprio, e se perde com ele.
+- A Cache API não tem limite próprio. Ela grava na pasta do processo e se perde com
+  ele; num app com dados, grava na pasta dos dados e fica.
 
 ## Testes
 
-`EDGER_WORKERD_BIN=<binário> cargo test -p edger-orchestrator --test workerd_e2e -- --ignored`,
+`EDGER_WORKERD_BIN=<binário> cargo test -p edger-orchestrator --test workerd_e2e --test workerd_data_e2e -- --ignored`,
 ou `scripts/real-tests.sh workerd`. As recusas não precisam do binário:
 `edger-isolation/tests/workerd_config.rs` e `edger-orchestrator/tests/workerd_install.rs`.
