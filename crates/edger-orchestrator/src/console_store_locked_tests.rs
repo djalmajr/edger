@@ -61,6 +61,7 @@ impl Fixture {
         let (now, end) = (self.now as u64, (self.now + lasts) as u64);
         self.store
             .issue_session_if_proof_still_valid(user, HASH, token, now, end)
+            .map(drop)
     }
 }
 
