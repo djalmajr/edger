@@ -133,7 +133,11 @@ spawn**: `activation: "nextSpawn"`; processos vivos não são tocados (use o
 
 Cada falha do serviço deixa um `warn` no log, `managed database request failed`, com
 `worker`, `operation`, `reason` (o nome do erro, por exemplo `KeyNotVisible`,
-`TokenConflict` ou `DataStatus`) e `code`. Nunca há token, chave nem URL.
+`TokenConflict` ou `DataStatus`) e `code`. O `PUT` recusado por uma versão
+incompatível também, com a primeira `version` que o recusou. Nunca há token, chave
+nem URL. O `PUT` registra a falha mesmo se o cliente já saiu; um backup para com o
+cliente e então não registra nada. As recusas do próprio pedido (credencial, corpo,
+worker ausente, serviço não configurado) não passam por aqui.
 
 ### Namespace que continua sem chave
 
@@ -323,6 +327,11 @@ antes de o `sqld` gravar a chave, e então relê (EDG-159). Quem perde o
 compare-and-set na semeadura do token recebe `409 SQLD_CONFLICT` e, ao repetir,
 lê o token válido do outro como `Fresh` e recebe 200. Portanto o `PUT` concorrente
 pode devolver 200 ou um 409 transitório; repetir converge para 200.
+
+Isso vale para duas instâncias da mesma instalação, com o mesmo ledger. **Duas
+instalações diferentes não devem dividir o mesmo `sqld`:** o nome do namespace só
+depende do app, e em 1 de 200 criações simultâneas do mesmo app o `sqld` 0.24.32
+aceitou as duas, deixou uma ler a própria chave e depois a trocou pela da outra.
 
 Limite da prova: o teste de binário com dois processos
 (`two_edger_processes_race_to_provision_the_same_app`) aceita 200 ou 409 e só roda

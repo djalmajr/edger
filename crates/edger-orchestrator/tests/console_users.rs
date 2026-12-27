@@ -1853,7 +1853,9 @@ async fn hash_slot_limit_denies_when_saturated_and_releases_on_drop() {
     assert!(json["token"].as_str().is_some());
 }
 
-#[tokio::test]
+/// The clock is the one of `tokio` and stands still while a hash is calculated, so
+/// on a slow machine no login runs out of the 5 s that it waits for its turn.
+#[tokio::test(start_paused = true)]
 async fn slow_logins_do_not_block_light_routes_and_serialize_under_limit() {
     // 2 slots de hash: os logins (Argon2 real, centenas de ms cada) se
     // serializam na pool de blocking — e o runtime continua servindo
@@ -1867,67 +1869,35 @@ async fn slow_logins_do_not_block_light_routes_and_serialize_under_limit() {
     service.seed_root_if_empty(Some(STRONG)).unwrap();
     let app = build_pipeline(state_with_console(service.clone()));
 
-    // Referência: um único login errado já responde 401 antes do burst
-    // (a serialização é provada pelo pico observado, sem margem de
-    // milissegundos).
-    let (status, _j) = login(&app, IP_A, "root", "Wrong!Pass1").await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
-
-    // 6 logins errados CONCORRENTES (3 rodadas com o limite de 2) + 3
-    // consultas a `/livez` no meio: nenhuma pode esperar por Argon2.
-    let livez = app.clone();
-    let livez_task = tokio::spawn(async move {
-        let mut latencies = Vec::new();
-        for _ in 0..3 {
-            let started = Instant::now();
-            let (status, _h, _j, _t) =
-                send(&livez, IP_B, "GET", "/livez", host_headers(), vec![]).await;
-            assert_eq!(status, StatusCode::OK);
-            latencies.push(started.elapsed());
-            tokio::time::sleep(Duration::from_millis(150)).await;
-        }
-        latencies
-    });
-    let mut handles = (0..6u8)
+    // 6 logins errados CONCORRENTES: 3 rodadas com o limite de 2.
+    let logins = (0..6u8)
         .map(|_| {
             let app = app.clone();
-            tokio::spawn(async move {
-                let (status, _j) = login(&app, IP_A, "root", "Wrong!Pass1").await;
-                status
-            })
+            tokio::spawn(async move { login(&app, IP_A, "root", "Wrong!Pass1").await.0 })
         })
         .collect::<Vec<_>>();
-    let mut login_statuses = Vec::new();
-    for handle in handles.drain(..) {
-        login_statuses.push(handle.await.unwrap());
+    // 3 consultas a `/livez`, cada uma com os 2 slots ocupados. A prova é a
+    // ordem, sem margem de tempo: todas respondem antes do fim dos logins, o
+    // que não acontece se um hash ocupar a thread do runtime.
+    let running = || logins.iter().filter(|login| !login.is_finished()).count();
+    for _ in 0..3 {
+        while service.hash_slots().available_permits() > 0 {
+            assert!(running() > 0, "os logins acabaram antes do `/livez`");
+            tokio::task::yield_now().await;
+        }
+        let (status, _h, _j, _t) = send(&app, IP_B, "GET", "/livez", host_headers(), vec![]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(running() > 0, "`/livez` esperou por todos os logins");
     }
-    let livez_latencies = livez_task.await.unwrap();
 
-    // Todos os 6 negados (senha errada).
-    assert!(
-        login_statuses
-            .iter()
-            .all(|status| *status == StatusCode::UNAUTHORIZED),
-        "{login_statuses:?}"
-    );
-    // A serialização pelo limite, SEM margem de tempo: o pico de hashes
-    // Argon2 simultâneos observado fica DENTRO do teto de 2 (fila sem
-    // limite deixaria os 6 em paralelo: pico > 2) e o limite é exercitado
-    // (pico >= 1). A ocupação exata dos 2 slots é provada de forma
-    // determinística (trabalho controlado + canais) no teste unitário
-    // `two_hash_slots_are_held_deterministically_...` de `console_auth.rs`
-    // — não por sobreposição casual do pool de blocking.
-    let peak = service.max_observed_hash_concurrency();
-    assert!(
-        peak <= 2,
-        "o limite de 2 hashes simultâneos foi excedido: {peak}"
-    );
-    assert!(peak >= 1, "nenhum hash foi medido: {peak}");
-    // `/livez` respondeu rápido em todos os pontos (runtime não bloqueou).
-    for latency in &livez_latencies {
-        assert!(
-            *latency < Duration::from_secs(2),
-            "/livez demorou {latency:?} durante logins lentos"
-        );
+    // Todos os 6 negados pela senha errada: nenhum perdeu a vez (503).
+    for login in logins {
+        assert_eq!(login.await.unwrap(), StatusCode::UNAUTHORIZED);
     }
+    // O pico de hashes simultâneos fica DENTRO do teto de 2 (sem limite, os 6
+    // rodariam em paralelo). A ocupação exata dos 2 slots é provada no teste
+    // unitário `two_hash_slots_are_held_deterministically_...` de
+    // `console_auth.rs`.
+    let peak = service.max_observed_hash_concurrency();
+    assert!((1..=2).contains(&peak), "hashes simultâneos: {peak}");
 }

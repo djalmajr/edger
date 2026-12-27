@@ -1978,7 +1978,14 @@ async fn a_put_in_the_middle_of_a_creation_is_unavailable_and_goes_on_later() {
     let reply = fx.root("PUT", &put_uri("app"), quota_body()).await;
     assert_static_error(&reply, StatusCode::SERVICE_UNAVAILABLE, "SQLD_UNAVAILABLE");
     assert_ne!(reply.json["message"], failed.json["message"]);
-    assert!(reply.text.contains("without a key"), "{}", reply.text);
+    for part in [
+        "without a key",
+        "try again",
+        "may belong to somebody else",
+        "guide",
+    ] {
+        assert!(reply.text.contains(part), "{part}: {}", reply.text);
+    }
     let intent = Some(SqldRegistryState::Intent);
     assert_eq!(fx.owner_record("app", None), intent);
 
@@ -2005,6 +2012,40 @@ async fn a_put_in_the_middle_of_a_creation_is_unavailable_and_goes_on_later() {
 #[derive(Clone, Default)]
 struct Log(Arc<Mutex<Vec<u8>>>);
 
+impl Log {
+    /// The lines of this thread go here while the guard lives.
+    fn capture(&self) -> (tracing::Dispatch, tracing::subscriber::DefaultGuard) {
+        let writer = self.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        // With a single subscriber, `tracing` asks only the thread that first gets
+        // to a log line, here often the one of another test, and drops it for all.
+        let second = tracing::Dispatch::new(tracing_subscriber::fmt().finish());
+        (second, tracing::subscriber::set_default(subscriber))
+    }
+
+    fn failures(&self) -> Vec<String> {
+        let text = String::from_utf8(self.0.lock().unwrap().clone()).unwrap();
+        text.lines()
+            .filter(|line| line.contains("managed database request failed"))
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+#[track_caller]
+fn assert_failure(line: &str, parts: [&str; 3]) {
+    for part in parts.into_iter().chain(["WARN", "worker=\"app\""]) {
+        assert!(line.contains(part), "{part}: {line}");
+    }
+    for secret in [ROOT_KEY, ADMIN_KEY, "127.0.0.1", "http", "edger_"] {
+        let line = line.replace("edger_orchestrator", "");
+        assert!(!line.contains(secret), "{line}");
+    }
+}
+
 impl std::io::Write for Log {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         self.0.lock().unwrap().extend_from_slice(bytes);
@@ -2022,23 +2063,7 @@ impl std::io::Write for Log {
 #[tokio::test]
 async fn the_reason_of_a_failure_is_in_the_log_and_not_in_the_answer() {
     let log = Log::default();
-    let writer = log.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_writer(move || writer.clone())
-        .finish();
-    // With a single subscriber, `tracing` asks only the thread that first gets to
-    // a log line, here often the one of another test, and drops it for all.
-    let _second = tracing::Dispatch::new(tracing_subscriber::fmt().finish());
-    let _subscriber = tracing::subscriber::set_default(subscriber);
-    let failures = || {
-        let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
-        let failed = |line: &&str| line.contains("managed database request failed");
-        text.lines()
-            .filter(failed)
-            .map(str::to_owned)
-            .collect::<Vec<_>>()
-    };
+    let _capture = log.capture();
 
     let fx = Fixture::new(vec![Install::user(deno("app", "1.0.0"))]).await;
     fx.fake.with(|state| state.create_status = Some(500));
@@ -2046,26 +2071,97 @@ async fn the_reason_of_a_failure_is_in_the_log_and_not_in_the_answer() {
     assert_static_error(&reply, StatusCode::SERVICE_UNAVAILABLE, "SQLD_UNAVAILABLE");
     let reply = fx.root("POST", &backup_uri("app"), Value::Null).await;
     assert_static_error(&reply, StatusCode::CONFLICT, "SQLD_CONFLICT");
-    let lines = failures();
+    let lines = log.failures();
     assert_eq!(lines.len(), 2, "{lines:?}");
     for (line, parts) in lines.iter().zip([
         ["provision", "Admin(UnexpectedStatus)", "SQLD_UNAVAILABLE"],
         ["backup", "NotReady", "SQLD_CONFLICT"],
     ]) {
-        for part in parts.into_iter().chain(["WARN", "worker=\"app\""]) {
-            assert!(line.contains(part), "{part}: {line}");
-        }
-        for secret in [ROOT_KEY, ADMIN_KEY, "127.0.0.1", "http", "edger_"] {
-            assert!(
-                !line.replace("edger_orchestrator", "").contains(secret),
-                "{line}"
-            );
-        }
+        assert_failure(line, parts);
     }
 
     fx.fake.with(|state| state.create_status = None);
     let reply = fx.root("PUT", &put_uri("app"), quota_body()).await;
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
-    assert_eq!(failures().len(), 2, "a success leaves no line");
+    let read = fx.root("GET", &put_uri("app"), Value::Null).await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.text);
+    assert_eq!(log.failures().len(), 2, "a success leaves no line");
+    fx.finish().await;
+}
+
+/// The read fails when the registry cannot be used.
+#[tokio::test]
+async fn the_reason_of_a_failed_read_is_in_the_log() {
+    let log = Log::default();
+    let _capture = log.capture();
+    let fx = Fixture::new(vec![Install::user(deno("app", "1.0.0"))]).await;
+    std::fs::remove_file(fx.dir.path().join("ledger/ledger.db")).unwrap();
+    let reply = fx.root("GET", &put_uri("app"), Value::Null).await;
+    assert_static_error(&reply, StatusCode::SERVICE_UNAVAILABLE, "SQLD_UNAVAILABLE");
+    let lines = log.failures();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_failure(&lines[0], ["read", "Registry(Storage)", "SQLD_UNAVAILABLE"]);
+    fx.finish().await;
+}
+
+/// The work of a `PUT` goes on without its client, and so does the record of how
+/// it failed: one line, as with the client there.
+#[tokio::test]
+async fn the_reason_is_in_the_log_when_the_client_left() {
+    let log = Log::default();
+    let _capture = log.capture();
+    let fx = Arc::new(Fixture::new(vec![Install::user(deno("app", "1.0.0"))]).await);
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    fx.fake
+        .with(|state| state.dump_gate = Some(Arc::clone(&gate)));
+    let client = {
+        let fx = Arc::clone(&fx);
+        tokio::spawn(async move { fx.root("PUT", &put_uri("app"), quota_body()).await.status })
+    };
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    while fx.fake.count("GET", "/dump") == 0 {
+        assert!(tokio::time::Instant::now() < deadline, "no dump");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    client.abort();
+    assert!(client.await.unwrap_err().is_cancelled());
+    assert_eq!(log.failures(), [""; 0], "it did not fail yet");
+    // The registry goes away: the backup ends and its result cannot be recorded.
+    std::fs::remove_file(fx.dir.path().join("ledger/ledger.db")).unwrap();
+    gate.add_permits(10);
+    let leadership = fx.state.server.leadership();
+    assert!(leadership.changes_ended(Some(deadline)).await);
+    let lines = log.failures();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_failure(
+        &lines[0],
+        ["provision", "Registry(Storage)", "SQLD_UNAVAILABLE"],
+    );
+    Arc::into_inner(fx).unwrap().finish().await;
+}
+
+/// The answer to a version that does not fit is as static as the others.
+#[tokio::test]
+async fn the_version_that_refuses_a_database_is_in_the_log() {
+    let log = Log::default();
+    let _capture = log.capture();
+    let old = WorkerManifest {
+        allow_net: None,
+        ..deno("app", "0.4.0")
+    };
+    let fx = Fixture::new(vec![
+        Install::user(old),
+        Install::user(deno("app", "1.0.0")),
+    ])
+    .await;
+    let reply = fx.root("PUT", &put_uri("app"), quota_body()).await;
+    assert_static_error(&reply, StatusCode::CONFLICT, "SQLD_CONFLICT");
+    let lines = log.failures();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_failure(
+        &lines[0],
+        ["provision", "DenoAllowNetRequired", "SQLD_CONFLICT"],
+    );
+    assert!(lines[0].contains("version=\"0.4.0\""), "{lines:?}");
     fx.finish().await;
 }

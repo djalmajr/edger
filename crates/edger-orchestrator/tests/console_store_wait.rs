@@ -5,14 +5,18 @@
 //! a single operation that blocks it stops everything.
 #![cfg(target_os = "linux")]
 
+#[path = "support/edger_port.rs"]
+mod edger_port;
+
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use edger_port::Port;
 use serde_json::{json, Value};
 
 const ROOT_KEY: &str = "store-wait-root";
@@ -30,6 +34,7 @@ const READ: Duration = Duration::from_secs(1);
 struct Edger {
     child: Child,
     port: u16,
+    _held: Port,
     dir: tempfile::TempDir,
 }
 
@@ -64,11 +69,9 @@ impl Edger {
             "name: page\nversion: 1.0.0\nkind: static\nentrypoint: index.html\n",
         )
         .unwrap();
-        let log = fs::File::create(path("log")).unwrap();
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-        let child = Command::new(env!("CARGO_BIN_EXE_edger"))
+        let mut held = Port::free();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_edger"));
+        command
             .env_clear()
             .env("PATH", std::env::var("PATH").unwrap())
             .env("HOME", path("home"))
@@ -76,20 +79,21 @@ impl Edger {
             .env("TOKIO_WORKER_THREADS", threads.to_string())
             .env("ROOT_API_KEY", ROOT_KEY)
             .env("EDGER_BIND", "127.0.0.1")
-            .env("PORT", port.to_string())
             .env("RUNTIME_WORKER_DIRS", path("apps"))
             .env("EDGER_CORE_WORKER_DIR", path("core"))
             .env("EDGER_CORE_WORKER_OVERLAY_DIR", path("overlay"))
             .env("EDGER_API_KEYS_DB", path("keys.db"))
             .env("EDGER_ROOT_PASSWORD_FILE", path("password"))
             .current_dir(dir.path())
-            .stdin(Stdio::null())
-            .stdout(log.try_clone().unwrap())
-            .stderr(log)
-            .spawn()
-            .unwrap();
-        let mut edger = Self { child, port, dir };
+            .stdin(Stdio::null());
         let started = Instant::now();
+        let child = edger_port::launch(&mut command, &mut held, &path("log"), PATIENCE);
+        let mut edger = Self {
+            child,
+            port: held.number(),
+            _held: held,
+            dir,
+        };
         while !edger
             .send(None, "GET", "/ready", "")
             .is_some_and(|reply| reply.status == 200)
