@@ -396,7 +396,11 @@ mod linux {
 
         /// The spare takes the place of the active one, once it is ready.
         fn fill_the_vacancy(&mut self) {
-            if self.stopping.is_some() || !self.spare.as_ref().is_some_and(|spare| spare.ready) {
+            // One that was told to give its memory back is already ending.
+            if self.stopping.is_some()
+                || self.evicted
+                || !self.spare.as_ref().is_some_and(|spare| spare.ready)
+            {
                 return;
             }
             let Some((reason, since)) = self.vacant.take() else {
@@ -1059,6 +1063,33 @@ mod linux {
                 } else {
                     assert_eq!(code, Some(1));
                 }
+            }
+        }
+
+        /// Both at once: the spare was already told to end when the active one did.
+        #[tokio::test]
+        async fn a_spare_that_is_ending_for_memory_does_not_take_the_place() {
+            for evicted in [true, false] {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let (messages, answers) =
+                    (mpsc::unbounded_channel().0, mpsc::unbounded_channel().0);
+                let mut guardian = Guardian::new(listener, messages, answers).unwrap();
+                let (ours, _theirs) = tokio::net::UnixStream::pair().unwrap();
+                let now = Instant::now();
+                guardian.spare = Some(Process {
+                    number: 2,
+                    // Nothing here sends it a signal.
+                    pid: rustix::process::getpid(),
+                    channel: ours.into_split().1,
+                    ready: true,
+                    born: now,
+                    ponged: now,
+                });
+                guardian.evicted = evicted;
+                guardian.vacant = Some((Reason::Crash, now));
+                guardian.fill_the_vacancy();
+                assert_eq!(guardian.active.is_none(), evicted);
+                assert_eq!(guardian.spare.is_some(), evicted);
             }
         }
 
