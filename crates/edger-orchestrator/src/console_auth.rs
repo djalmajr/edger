@@ -60,6 +60,8 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
+use crate::sqlite_store::{StoreConnection, WAIT};
+
 /// Prefixo discriminante da sessão: disjunto de `egk_` (api-keys) e de JWT
 /// (base64url de um JWT começa sempre com `eyJ`), então o dispatch por
 /// prefixo no `ControlAuth` é ambiguo-zero.
@@ -534,7 +536,7 @@ fn new_session_token() -> Result<String, CoreError> {
 }
 
 pub struct SqliteConsoleStore {
-    conn: Mutex<Connection>,
+    conn: StoreConnection,
     /// Caminho do arquivo de banco (None em memória). Mesma pasta/arquivo do
     /// store de api-keys quando persistido.
     path: Option<PathBuf>,
@@ -546,12 +548,12 @@ impl SqliteConsoleStore {
         let mut conn = Connection::open(path).map_err(store_err)?;
         // Dois stores escrevem no mesmo arquivo (api-keys + console): sem
         // busy timeout, uma escrita concorrente vira "database is locked".
-        conn.pragma_update(None, "busy_timeout", 5_000)
-            .map_err(store_err)?;
+        // Depois de aberto, quem cuida da espera é `StoreConnection`.
+        conn.busy_timeout(WAIT).map_err(store_err)?;
         Self::init_schema(&mut conn)?;
         Self::purge_expired(&mut conn)?;
         Ok(Self {
-            conn: Mutex::new(conn),
+            conn: StoreConnection::new(conn),
             path: Some(path.to_path_buf()),
         })
     }
@@ -560,7 +562,7 @@ impl SqliteConsoleStore {
         let mut conn = Connection::open_in_memory().map_err(store_err)?;
         Self::init_schema(&mut conn)?;
         Ok(Self {
-            conn: Mutex::new(conn),
+            conn: StoreConnection::new(conn),
             path: None,
         })
     }
@@ -715,7 +717,7 @@ impl SqliteConsoleStore {
 
     /// Linha do root, se existir: `(id, password_hash, active)`.
     fn root_user(&self) -> Result<Option<(i64, String, bool)>, CoreError> {
-        let conn = self.conn.lock().map_err(|_| lock_err())?;
+        let conn = self.conn.lock()?;
         let mut stmt = conn
             .prepare("SELECT id, password_hash, active FROM console_users WHERE username = ?1")
             .map_err(store_err)?;
@@ -733,7 +735,7 @@ impl SqliteConsoleStore {
     /// Linha do usuário pelo nome (case-insensitive via COLLATE NOCASE):
     /// `(id, password_hash, active)` — a âncora da prova de senha.
     fn user_by_username(&self, username: &str) -> Result<Option<(i64, String, bool)>, CoreError> {
-        let conn = self.conn.lock().map_err(|_| lock_err())?;
+        let conn = self.conn.lock()?;
         let mut stmt = conn
             .prepare("SELECT id, password_hash, active FROM console_users WHERE username = ?1")
             .map_err(store_err)?;
@@ -752,7 +754,7 @@ impl SqliteConsoleStore {
     /// principal da sessão é resolvido em cada request. Erro de parse do
     /// JSON de escopos é STORE_ERROR (falha fechada), nunca `Ok` parcial.
     fn user_by_id(&self, id: i64) -> Result<Option<UserRecord>, CoreError> {
-        let conn = self.conn.lock().map_err(|_| lock_err())?;
+        let conn = self.conn.lock()?;
         Self::user_by_id_locked(&conn, id)
     }
 
@@ -864,7 +866,7 @@ impl SqliteConsoleStore {
     }
 
     fn list_users(&self, actor: &ConsoleActor) -> Result<Vec<ConsoleUserInfo>, CoreError> {
-        let mut conn = self.conn.lock().map_err(|_| lock_err())?;
+        let mut conn = self.conn.lock()?;
         let tx = conn.transaction().map_err(store_err)?;
         let actor = Self::revalidate_actor(&tx, actor)?;
         let conn = &tx;
@@ -932,7 +934,7 @@ impl SqliteConsoleStore {
         let hash = hash_password(password)?;
         let now = now_epoch()? as i64;
         let all = json_array(&["*".to_string()])?;
-        let conn = self.conn.lock().map_err(|_| lock_err())?;
+        let conn = self.conn.lock()?;
         let inserted = conn
             .execute(
                 "INSERT INTO console_users
@@ -956,8 +958,8 @@ impl SqliteConsoleStore {
         password_hash: &str,
         now: i64,
     ) -> Result<ConsoleUserInfo, CoreError> {
-        let mut conn = self.conn.lock().map_err(|_| lock_err())?;
-        let tx = conn.transaction().map_err(store_err)?;
+        let mut conn = self.conn.lock()?;
+        let tx = conn.write().map_err(store_err)?;
         let actor = Self::revalidate_actor(&tx, actor)?;
         validate_console_role(&actor, request.role.as_deref(), false)?;
         validate_user_grant(
@@ -1010,8 +1012,8 @@ impl SqliteConsoleStore {
         patch: &ConsoleUserPatch,
         now: i64,
     ) -> Result<ConsoleUserInfo, CoreError> {
-        let mut conn = self.conn.lock().map_err(|_| lock_err())?;
-        let tx = conn.transaction().map_err(store_err)?;
+        let mut conn = self.conn.lock()?;
+        let tx = conn.write().map_err(store_err)?;
         let actor = Self::revalidate_actor(&tx, actor)?;
         validate_console_role(&actor, patch.role.as_deref(), true)?;
         let old = Self::require_target(&tx, &actor, id)?;
@@ -1078,8 +1080,8 @@ impl SqliteConsoleStore {
         new_hash: &str,
         now: i64,
     ) -> Result<ConsoleUserInfo, CoreError> {
-        let mut conn = self.conn.lock().map_err(|_| lock_err())?;
-        let tx = conn.transaction().map_err(store_err)?;
+        let mut conn = self.conn.lock()?;
+        let tx = conn.write().map_err(store_err)?;
         let actor = Self::revalidate_actor(&tx, actor)?;
         Self::require_target(&tx, &actor, id)?;
         tx.execute(
@@ -1105,8 +1107,8 @@ impl SqliteConsoleStore {
     /// ordem garante que não sobra sessão órfã; mesmo assim o lookup de
     /// sessão falha fechado para `user_id` sem usuário.
     fn delete_user_tx(&self, actor: &ConsoleActor, id: i64) -> Result<(), CoreError> {
-        let mut conn = self.conn.lock().map_err(|_| lock_err())?;
-        let tx = conn.transaction().map_err(store_err)?;
+        let mut conn = self.conn.lock()?;
+        let tx = conn.write().map_err(store_err)?;
         let actor = Self::revalidate_actor(&tx, actor)?;
         Self::require_target(&tx, &actor, id)?;
         tx.execute(
@@ -1151,7 +1153,7 @@ impl SqliteConsoleStore {
         current: &str,
     ) -> Result<Option<String>, CoreError> {
         let hash = hash_token(session_token);
-        let conn = self.conn.lock().map_err(|_| lock_err())?;
+        let conn = self.conn.lock()?;
         let session: Option<(i64, i64)> = conn
             .query_row(
                 "SELECT user_id, expires_at FROM console_sessions WHERE token_hash = ?1",
@@ -1160,6 +1162,7 @@ impl SqliteConsoleStore {
             )
             .ok();
         let Some((user_id, expires_at)) = session else {
+            drop(conn);
             dummy_verify(current);
             return Ok(None);
         };
@@ -1170,6 +1173,7 @@ impl SqliteConsoleStore {
                 params![hash],
             )
             .map_err(store_err)?;
+            drop(conn);
             dummy_verify(current);
             return Ok(None);
         }
@@ -1180,6 +1184,8 @@ impl SqliteConsoleStore {
                 |row| Ok((row.get::<_, i64>(0)? == 1, row.get::<_, String>(1)?)),
             )
             .ok();
+        // O Argon2 roda sem a conexão, para não segurar as outras operações.
+        drop(conn);
         let Some((active, stored)) = user else {
             dummy_verify(current);
             return Ok(None);
@@ -1203,8 +1209,8 @@ impl SqliteConsoleStore {
         created_at: u64,
         expires_at: u64,
     ) -> Result<(), CoreError> {
-        let mut conn = self.conn.lock().map_err(|_| lock_err())?;
-        let tx = conn.transaction().map_err(store_err)?;
+        let mut conn = self.conn.lock()?;
+        let tx = conn.write().map_err(store_err)?;
         let (hash, active): (String, bool) = tx
             .query_row(
                 "SELECT password_hash, active FROM console_users WHERE id = ?1",
@@ -1237,16 +1243,17 @@ impl SqliteConsoleStore {
     /// de "não existe": o caller falha fechado.
     fn lookup_session(&self, raw_token: &str) -> Result<Option<SessionRecord>, CoreError> {
         let hash = hash_token(raw_token);
-        let conn = self.conn.lock().map_err(|_| lock_err())?;
-        let mut stmt = conn
-            .prepare("SELECT user_id, expires_at FROM console_sessions WHERE token_hash = ?1")
+        let conn = self.conn.lock()?;
+        // The read ends here: with it open, the DELETE below would not wait for
+        // another writer.
+        let row = conn
+            .query_row(
+                "SELECT user_id, expires_at FROM console_sessions WHERE token_hash = ?1",
+                params![hash],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .optional()
             .map_err(store_err)?;
-        let mut rows = stmt
-            .query_map(params![hash], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
-            })
-            .map_err(store_err)?;
-        let row = rows.next().transpose().map_err(store_err)?;
         let Some((user_id, expires_at)) = row else {
             return Ok(None);
         };
@@ -1265,7 +1272,7 @@ impl SqliteConsoleStore {
     /// `true` quando a sessão existia e foi removida (revogação é terminal).
     fn delete_session(&self, raw_token: &str) -> Result<bool, CoreError> {
         let hash = hash_token(raw_token);
-        let conn = self.conn.lock().map_err(|_| lock_err())?;
+        let conn = self.conn.lock()?;
         let removed = conn
             .execute(
                 "DELETE FROM console_sessions WHERE token_hash = ?1",
@@ -1285,7 +1292,7 @@ impl SqliteConsoleStore {
         actor: &ConsoleActor,
         now: i64,
     ) -> Result<(Vec<SessionInfo>, bool), CoreError> {
-        let mut conn = self.conn.lock().map_err(|_| lock_err())?;
+        let mut conn = self.conn.lock()?;
         let tx = conn.transaction().map_err(store_err)?;
         let current = Self::revalidate_actor(&tx, actor)?;
         let caller_token_hash = actor.session_hash.as_deref();
@@ -1378,8 +1385,8 @@ impl SqliteConsoleStore {
         actor: &ConsoleActor,
         session_id: &str,
     ) -> Result<RevokeSessionOutcome, CoreError> {
-        let mut conn = self.conn.lock().map_err(|_| lock_err())?;
-        let tx = conn.transaction().map_err(store_err)?;
+        let mut conn = self.conn.lock()?;
+        let tx = conn.write().map_err(store_err)?;
         let current = Self::revalidate_actor(&tx, actor)?;
         let caller_token_hash = actor.session_hash.as_deref();
         let target: Option<(String, i64)> = tx
@@ -1429,8 +1436,8 @@ impl SqliteConsoleStore {
         raw_token: &str,
         now: i64,
     ) -> Result<(), CoreError> {
-        let mut conn = self.conn.lock().map_err(|_| lock_err())?;
-        let tx = conn.transaction().map_err(store_err)?;
+        let mut conn = self.conn.lock()?;
+        let tx = conn.write().map_err(store_err)?;
         // (1) A sessão que pediu a troca continua viva (não saiu por logout,
         // revogação ou expiração entre a prova e o commit).
         let (user_id, expires_at): (i64, i64) = tx
@@ -1743,7 +1750,7 @@ impl ConsoleAuthService {
     }
 
     pub fn session_must_change_password(&self, raw_token: &str) -> Result<bool, CoreError> {
-        let conn = self.store.conn.lock().map_err(|_| lock_err())?;
+        let conn = self.store.conn.lock()?;
         conn.query_row(
             "SELECT u.must_change_password FROM console_sessions s JOIN console_users u ON u.id = s.user_id
              WHERE s.token_hash = ?1 AND s.expires_at > ?2 AND u.active = 1",
@@ -1765,7 +1772,7 @@ impl ConsoleAuthService {
                 .filter(|token| token.starts_with(SESSION_PREFIX))
                 .map(hash_token),
         };
-        let conn = self.store.conn.lock().map_err(|_| lock_err())?;
+        let conn = self.store.conn.lock()?;
         SqliteConsoleStore::revalidate_actor(&conn, &actor)?;
         Ok(actor)
     }
@@ -1965,7 +1972,7 @@ impl ConsoleAuthService {
         request: &ConsoleUserCreate,
     ) -> Result<ConsoleUserInfo, CoreError> {
         {
-            let conn = self.store.conn.lock().map_err(|_| lock_err())?;
+            let conn = self.store.conn.lock()?;
             let current = SqliteConsoleStore::revalidate_actor(&conn, actor)?;
             validate_console_role(&current, request.role.as_deref(), false)?;
             validate_user_grant(
@@ -2000,7 +2007,7 @@ impl ConsoleAuthService {
         password: &str,
     ) -> Result<ConsoleUserInfo, CoreError> {
         {
-            let conn = self.store.conn.lock().map_err(|_| lock_err())?;
+            let conn = self.store.conn.lock()?;
             let current = SqliteConsoleStore::revalidate_actor(&conn, actor)?;
             SqliteConsoleStore::require_target(&conn, &current, id)?;
         }
@@ -2171,10 +2178,6 @@ fn proof_stale_err() -> CoreError {
 
 fn store_err<E: std::fmt::Display>(err: E) -> CoreError {
     CoreError::new("STORE_ERROR", err.to_string())
-}
-
-fn lock_err() -> CoreError {
-    CoreError::new("STORE_ERROR", "sqlite connection lock poisoned")
 }
 
 #[cfg(test)]
@@ -3888,3 +3891,7 @@ mod tests {
         assert_eq!(service.hash_slots().available_permits(), 1);
     }
 }
+
+#[cfg(test)]
+#[path = "console_store_locked_tests.rs"]
+mod locked_tests;

@@ -50,6 +50,7 @@ pub mod sqld_managed_config;
 pub mod sqld_provision;
 pub mod sqld_registry;
 pub mod sqld_signer;
+mod sqlite_store;
 pub mod sse_broker;
 pub mod sse_directive;
 pub mod state_export;

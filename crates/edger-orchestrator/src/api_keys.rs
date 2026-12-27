@@ -14,16 +14,18 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, RwLock};
+use std::sync::RwLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use edger_core::{
     normalize_host_scope, validate_key_grant, AdminApiKeyCreatedResponse, AdminApiKeyInfo,
     ApiKeyPrincipal, ApiKeyStore, CoreError, CreateApiKeyRequest, NewApiKey, PERMISSION_CATALOG,
 };
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
+
+use crate::sqlite_store::{StoreConnection, WAIT};
 
 /// Prefixo discriminante (padrão `lwc_` do Studio): é ele que decide se um
 /// Bearer toca o SQLite — JWTs de OIDC nunca pagam o lookup.
@@ -31,10 +33,9 @@ pub const API_KEY_PREFIX: &str = "egk_";
 
 const CACHE_TTL: Duration = Duration::from_secs(60);
 const TOUCH_THROTTLE: Duration = Duration::from_secs(60);
-const SQLITE_BUSY_TIMEOUT_MS: u64 = 5_000;
 
 pub struct SqliteApiKeyStore {
-    conn: Mutex<Connection>,
+    conn: StoreConnection,
     /// Caminho do arquivo de banco (None em memória). O export de estado (D36)
     /// usa o caminho para excluir o arquivo bruto do zip e para apontar a
     /// cópia consistente produzida por `VACUUM INTO`.
@@ -45,11 +46,10 @@ impl SqliteApiKeyStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, CoreError> {
         let path = path.as_ref();
         let mut conn = Connection::open(path).map_err(db_err)?;
-        conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS))
-            .map_err(db_err)?;
+        conn.busy_timeout(WAIT).map_err(db_err)?;
         Self::init_schema(&mut conn)?;
         Ok(Self {
-            conn: Mutex::new(conn),
+            conn: StoreConnection::new(conn),
             path: Some(path.to_path_buf()),
         })
     }
@@ -58,7 +58,7 @@ impl SqliteApiKeyStore {
         let mut conn = Connection::open_in_memory().map_err(db_err)?;
         Self::init_schema(&mut conn)?;
         Ok(Self {
-            conn: Mutex::new(conn),
+            conn: StoreConnection::new(conn),
             path: None,
         })
     }
@@ -73,7 +73,7 @@ impl SqliteApiKeyStore {
     /// pela própria conexão (segurando o Mutex do store). O destino deve
     /// ainda não existir; o caller usa um caminho temporário.
     pub fn export_to(&self, target: &Path) -> Result<(), CoreError> {
-        let conn = self.conn.lock().map_err(|_| lock_err())?;
+        let conn = self.conn.lock()?;
         conn.execute(
             "VACUUM INTO ?1",
             params![target.to_string_lossy().into_owned()],
@@ -115,7 +115,7 @@ impl SqliteApiKeyStore {
     /// processes opening the same file do not add it twice.
     fn add_hosts_column(conn: &mut Connection) -> Result<(), CoreError> {
         let tx = conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_err)?;
         let present: bool = tx
             .query_row(
@@ -137,14 +137,18 @@ impl SqliteApiKeyStore {
     /// baixando arquivos, `workers:install` segue subindo, `workers:promote`
     /// segue ligando/desligando. `files:delete` NUNCA é concedida: era
     /// capacidade inexistente. Idempotente — com user_version >= 1 é no-op.
+    /// A versão é lida na transação que grava: duas instâncias que abrem o
+    /// mesmo arquivo não migram as mesmas linhas.
     fn migrate_permissions(conn: &mut Connection) -> Result<(), CoreError> {
-        let user_version: i64 = conn
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        let user_version: i64 = tx
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .map_err(db_err)?;
         if user_version >= 1 {
             return Ok(());
         }
-        let tx = conn.transaction().map_err(db_err)?;
         let rows: Vec<(i64, String)> = {
             let mut stmt = tx
                 .prepare("SELECT id, permissions FROM api_keys")
@@ -293,7 +297,7 @@ fn info_from_row(row: KeyRow) -> Result<AdminApiKeyInfo, CoreError> {
 impl ApiKeyStore for SqliteApiKeyStore {
     fn lookup_by_key(&self, raw_key: &str) -> Result<Option<ApiKeyPrincipal>, CoreError> {
         let hash = Self::hash_key(raw_key);
-        let conn = self.conn.lock().map_err(|_| lock_err())?;
+        let conn = self.conn.lock()?;
         let mut stmt = conn
             .prepare(&format!(
                 "SELECT {KEY_COLUMNS} FROM api_keys WHERE key_hash = ?1 AND revoked_at IS NULL"
@@ -324,7 +328,7 @@ impl ApiKeyStore for SqliteApiKeyStore {
     }
 
     fn list_keys(&self) -> Result<Vec<AdminApiKeyInfo>, CoreError> {
-        let conn = self.conn.lock().map_err(|_| lock_err())?;
+        let conn = self.conn.lock()?;
         let mut stmt = conn
             .prepare(&format!(
                 "SELECT {KEY_COLUMNS} FROM api_keys ORDER BY id ASC"
@@ -339,7 +343,7 @@ impl ApiKeyStore for SqliteApiKeyStore {
     }
 
     fn get_key(&self, id: u64) -> Result<Option<AdminApiKeyInfo>, CoreError> {
-        let conn = self.conn.lock().map_err(|_| lock_err())?;
+        let conn = self.conn.lock()?;
         let mut stmt = conn
             .prepare(&format!("SELECT {KEY_COLUMNS} FROM api_keys WHERE id = ?1"))
             .map_err(db_err)?;
@@ -356,10 +360,8 @@ impl ApiKeyStore for SqliteApiKeyStore {
         permissions: &[String],
     ) -> Result<AdminApiKeyInfo, CoreError> {
         let permissions_json = serde_json::to_string(permissions).map_err(json_err)?;
-        let mut conn = self.conn.lock().map_err(|_| lock_err())?;
-        let tx = conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(db_err)?;
+        let mut conn = self.conn.lock()?;
+        let tx = conn.write().map_err(db_err)?;
         let revoked_at: Option<i64> = tx
             .query_row(
                 "SELECT revoked_at FROM api_keys WHERE id = ?1",
@@ -402,7 +404,7 @@ impl ApiKeyStore for SqliteApiKeyStore {
             .map(serde_json::to_string)
             .transpose()
             .map_err(json_err)?;
-        let conn = self.conn.lock().map_err(|_| lock_err())?;
+        let conn = self.conn.lock()?;
         conn.execute(
             "INSERT INTO api_keys (name, key_hash, key_prefix, role, permissions, namespaces, workers, expires_at, hosts)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -424,7 +426,7 @@ impl ApiKeyStore for SqliteApiKeyStore {
 
     fn revoke_key(&self, id: u64) -> Result<bool, CoreError> {
         let now = now_epoch()? as i64;
-        let conn = self.conn.lock().map_err(|_| lock_err())?;
+        let conn = self.conn.lock()?;
         // Idempotente: revogar de novo não reescreve o timestamp original.
         let changed = conn
             .execute(
@@ -442,30 +444,34 @@ impl ApiKeyStore for SqliteApiKeyStore {
     }
 
     fn delete_key(&self, id: u64) -> Result<bool, CoreError> {
-        let conn = self.conn.lock().map_err(|_| lock_err())?;
-        let mut stmt = conn
-            .prepare("SELECT revoked_at FROM api_keys WHERE id = ?1")
+        let mut conn = self.conn.lock()?;
+        let tx = conn.write().map_err(db_err)?;
+        let found: Option<Option<i64>> = tx
+            .query_row(
+                "SELECT revoked_at FROM api_keys WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()
             .map_err(db_err)?;
-        let mut rows = stmt
-            .query_map(params![id], |row| row.get::<_, Option<i64>>(0))
-            .map_err(db_err)?;
-        let Some(revoked_at) = rows.next() else {
+        let Some(revoked_at) = found else {
             return Ok(false);
         };
-        if revoked_at.map_err(db_err)?.is_none() {
+        if revoked_at.is_none() {
             return Err(CoreError::new(
                 "KEY_NOT_REVOKED",
                 "revoke the key before deleting it",
             ));
         }
-        conn.execute("DELETE FROM api_keys WHERE id = ?1", params![id])
+        tx.execute("DELETE FROM api_keys WHERE id = ?1", params![id])
             .map_err(db_err)?;
+        tx.commit().map_err(db_err)?;
         Ok(true)
     }
 
     fn touch_last_used(&self, id: u64) -> Result<(), CoreError> {
         let now = now_epoch()? as i64;
-        let conn = self.conn.lock().map_err(|_| lock_err())?;
+        let conn = self.conn.lock()?;
         conn.execute(
             "UPDATE api_keys SET last_used_at = ?2 WHERE id = ?1",
             params![id, now],
@@ -483,7 +489,7 @@ pub struct ApiKeyService {
     cache_generation: AtomicU64,
     last_touch: RwLock<HashMap<u64, Instant>>,
     #[cfg(test)]
-    after_store_lookup: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    after_store_lookup: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl ApiKeyService {
@@ -502,7 +508,7 @@ impl ApiKeyService {
             cache_generation: AtomicU64::new(0),
             last_touch: RwLock::new(HashMap::new()),
             #[cfg(test)]
-            after_store_lookup: Mutex::new(None),
+            after_store_lookup: std::sync::Mutex::new(None),
         }
     }
 
@@ -731,13 +737,10 @@ fn json_err(err: serde_json::Error) -> CoreError {
     CoreError::new("STORE_ERROR", err.to_string())
 }
 
-fn lock_err() -> CoreError {
-    CoreError::new("STORE_ERROR", "sqlite connection lock poisoned")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sqlite_store::testing::while_another_writes;
     use edger_core::root_principal;
     use std::sync::mpsc::{self, Receiver, SyncSender};
 
@@ -1174,5 +1177,55 @@ mod tests {
             service.try_authenticate(&created.raw_key).unwrap_err().code,
             "STORE_ERROR"
         );
+    }
+
+    fn insert(store: &SqliteApiKeyStore, name: &str) -> Result<u64, CoreError> {
+        store.insert_key(NewApiKey {
+            name,
+            raw_key: name,
+            role: "operator",
+            permissions: &["workers:read".to_string()],
+            namespaces: &["*".to_string()],
+            workers: &["*".to_string()],
+            hosts: None,
+            expires_at: None,
+        })
+    }
+
+    #[test]
+    fn each_change_of_a_key_waits_for_the_other_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keys.db");
+        let store = SqliteApiKeyStore::open(&path).unwrap();
+        let id = while_another_writes(&path, || insert(&store, "one")).unwrap();
+        let permissions = ["workers:read".to_string()];
+        while_another_writes(&path, || store.update_key_permissions(id, &permissions)).unwrap();
+        while_another_writes(&path, || store.touch_last_used(id)).unwrap();
+        assert!(while_another_writes(&path, || store.revoke_key(id)).unwrap());
+    }
+
+    #[test]
+    fn a_removal_of_a_key_waits_for_the_other_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keys.db");
+        let store = SqliteApiKeyStore::open(&path).unwrap();
+        let id = insert(&store, "one").unwrap();
+        assert_eq!(store.delete_key(id).unwrap_err().code, "KEY_NOT_REVOKED");
+        store.revoke_key(id).unwrap();
+        assert!(while_another_writes(&path, || store.delete_key(id)).unwrap());
+        assert!(!store.delete_key(id).unwrap());
+    }
+
+    #[test]
+    fn the_permission_migration_waits_for_the_other_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keys.db");
+        let store = SqliteApiKeyStore::open(&path).unwrap();
+        insert(&store, "one").unwrap();
+        let mut conn = Connection::open(&path).unwrap();
+        conn.execute_batch("PRAGMA user_version = 0").unwrap();
+        while_another_writes(&path, || SqliteApiKeyStore::migrate_permissions(&mut conn)).unwrap();
+        let key = &store.list_keys().unwrap()[0];
+        assert_eq!(key.permissions, ["workers:read", "files:read"]);
     }
 }
