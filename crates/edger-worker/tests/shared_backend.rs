@@ -1,8 +1,10 @@
 //! EDG-152: what the pool tells a backend whose isolates share a process: when
-//! a version stops taking new isolates, and whether a failed one stays.
+//! a version stops taking new isolates, and whether a failed one stays. And how
+//! the circuit breaker counts a start that many requests share.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use edger_core::{
@@ -160,4 +162,197 @@ async fn an_isolate_stays_only_after_an_error_that_it_survives() {
     }
     assert_eq!(ask(&pool, &worker, "BREAKS").await.unwrap_err(), "BREAKS");
     assert_eq!(ask(&pool, &worker, "").await.unwrap(), "1");
+}
+
+/// A backend whose starts take `takes` and then fail, until `works` is set.
+#[derive(Clone)]
+struct Starts {
+    shared: bool,
+    takes: Duration,
+    works: Arc<AtomicBool>,
+    begun: Arc<AtomicUsize>,
+}
+
+struct Starting(Starts);
+
+#[async_trait]
+impl Isolate for Starting {
+    async fn prepare(&mut self, _config: &WorkerConfig) -> Result<(), IsolationError> {
+        self.0.begun.fetch_add(1, Ordering::SeqCst);
+        tokio::time::sleep(self.0.takes).await;
+        if self.0.works.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        Err(IsolationError::new("HANGS", "it never loads"))
+    }
+
+    async fn execute_fetch(
+        &mut self,
+        req: SerializedRequest,
+        config: &WorkerConfig,
+    ) -> Result<SerializedResponse, IsolationError> {
+        Slot(0).execute_fetch(req, config).await
+    }
+
+    async fn execute_routes(
+        &mut self,
+        req: SerializedRequest,
+        config: &WorkerConfig,
+    ) -> Result<SerializedResponse, IsolationError> {
+        self.execute_fetch(req, config).await
+    }
+
+    async fn serve_static_spa(
+        &mut self,
+        _path: &str,
+        _base_href: Option<&str>,
+        _config: &WorkerConfig,
+    ) -> Result<SerializedResponse, IsolationError> {
+        unreachable!("no static app here")
+    }
+
+    async fn execute_wasm(
+        &mut self,
+        req: SerializedRequest,
+        config: &WorkerConfig,
+    ) -> Result<SerializedResponse, IsolationError> {
+        self.execute_fetch(req, config).await
+    }
+}
+
+impl IsolateFactory for Starts {
+    fn create_isolate(&self, _worker: &WorkerRef) -> Box<dyn Isolate> {
+        Box::new(Starting(self.clone()))
+    }
+
+    fn shares_start(&self, _worker: &WorkerRef) -> bool {
+        self.shared
+    }
+}
+
+const COOLDOWN: Duration = Duration::from_secs(3);
+const TICK: Duration = Duration::from_millis(1);
+
+struct Breaker {
+    starts: Starts,
+    pool: WorkerPool,
+}
+
+impl Breaker {
+    fn new(shared: bool, takes: Duration) -> Self {
+        let starts = Starts {
+            shared,
+            takes,
+            works: Arc::default(),
+            begun: Arc::default(),
+        };
+        let pool = WorkerPool::with_factory(PoolConfig::default(), Arc::new(starts.clone()));
+        Self { starts, pool }
+    }
+
+    /// `visits` at once to `name`, one tick from now: what each one got.
+    async fn round(&self, name: &str, visits: usize, code: &str) -> Vec<String> {
+        // The paused clock would give the end of a start and the next one the
+        // same instant.
+        tokio::time::sleep(TICK).await;
+        let mut app = worker(name);
+        app.config.max_processes = visits;
+        app.config.cooldown_ms = COOLDOWN.as_millis() as u64;
+        let request = SerializedRequest {
+            method: "GET".into(),
+            uri: format!("/{code}"),
+            headers: vec![],
+            body: None,
+            request_id: "r".into(),
+            base_href: None,
+        };
+        let visits: Vec<_> = (0..visits)
+            .map(|_| {
+                let (pool, app, request) = (self.pool.clone(), app.clone(), request.clone());
+                tokio::spawn(async move {
+                    match pool.fetch_worker(&app, request, None).await {
+                        Ok(_) => "ok".to_owned(),
+                        Err(WorkerError::Isolation(err)) => err.code,
+                        Err(WorkerError::CircuitOpen { .. }) => "open".to_owned(),
+                        Err(err) => panic!("{err}"),
+                    }
+                })
+            })
+            .collect();
+        let mut answers = Vec::new();
+        for visit in visits {
+            answers.push(visit.await.unwrap());
+        }
+        answers.dedup();
+        answers
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_shared_start_that_hangs_opens_the_breaker_at_the_third_failure() {
+    // Shorter than the cooldown, exactly as long, and longer.
+    for takes in [COOLDOWN / 3, COOLDOWN, COOLDOWN * 2] {
+        let app = Breaker::new(true, takes);
+        for round in 1..=3 {
+            assert_eq!(
+                app.round("app", 8, "").await,
+                ["HANGS"],
+                "{takes:?} {round}"
+            );
+        }
+        let begun = app.starts.begun.load(Ordering::SeqCst);
+        assert_eq!(app.round("app", 8, "").await, ["open"], "{takes:?}");
+        assert_eq!(app.starts.begun.load(Ordering::SeqCst), begun);
+        // Of this version, and not of the backend.
+        assert_eq!(app.round("neighbor", 8, "").await, ["HANGS"]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn failures_further_apart_than_a_cooldown_are_not_in_a_row() {
+    for (apart, last) in [(COOLDOWN, "open"), (COOLDOWN + TICK, "HANGS")] {
+        let app = Breaker::new(true, COOLDOWN);
+        for _ in 0..2 {
+            app.round("app", 8, "").await;
+            tokio::time::sleep(apart - TICK).await;
+        }
+        assert_eq!(app.round("app", 8, "").await, ["HANGS"], "{apart:?}");
+        // The third in a row opens it; otherwise the row is two long.
+        assert_eq!(app.round("app", 8, "").await, [last], "{apart:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_good_start_ends_the_row() {
+    // Short enough for the good start not to outlast the cooldown: the time
+    // alone would end the row.
+    let app = Breaker::new(true, COOLDOWN / 3);
+    for _ in 0..2 {
+        assert_eq!(app.round("app", 1, "").await, ["HANGS"]);
+    }
+    // It starts, and its isolate falls with the request.
+    app.starts.works.store(true, Ordering::SeqCst);
+    assert_eq!(app.round("app", 1, "BREAKS").await, ["BREAKS"]);
+    app.starts.works.store(false, Ordering::SeqCst);
+    for _ in 0..3 {
+        assert_eq!(app.round("app", 1, "").await, ["HANGS"]);
+    }
+    assert_eq!(app.round("app", 1, "").await, ["open"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn without_a_shared_start_the_window_is_still_the_one_of_the_first_failure() {
+    let app = Breaker::new(false, COOLDOWN);
+    for _ in 0..6 {
+        assert_eq!(app.round("app", 1, "").await, ["HANGS"]);
+    }
+    let app = Breaker::new(false, COOLDOWN / 3);
+    for _ in 0..3 {
+        assert_eq!(app.round("app", 1, "").await, ["HANGS"]);
+    }
+    assert_eq!(app.round("app", 1, "").await, ["open"]);
+    // Each isolate has its own start, and each failure counts.
+    let app = Breaker::new(false, COOLDOWN);
+    assert_eq!(app.round("app", 3, "").await, ["HANGS"]);
+    assert_eq!(app.round("app", 3, "").await, ["open"]);
 }
