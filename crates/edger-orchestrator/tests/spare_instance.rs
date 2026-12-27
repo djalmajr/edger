@@ -327,6 +327,8 @@ fn an_instance_that_hangs_is_replaced() {
         volume.page("page", "the page");
         let edger = Edger::start(&volume, &[]);
         edger.wait_spare();
+        // After its first answer to the guardian.
+        std::thread::sleep(Duration::from_secs(1));
         let hung = edger.active();
         let started = Instant::now();
         let stopped = runtime_only.then(|| StoppedThreads::of(hung, "tokio-rt-worker"));
@@ -336,6 +338,7 @@ fn an_instance_that_hangs_is_replaced() {
         // A connection of its own until one is answered: the ones that the hung
         // one accepted are lost with it.
         let answered = loop {
+            assert!(started.elapsed() < PATIENCE, "{}", edger.log());
             if edger
                 .try_call(Duration::from_secs(1), "GET", "/page/")
                 .is_some_and(|reply| reply.body.contains("the page"))
@@ -350,6 +353,24 @@ fn an_instance_that_hangs_is_replaced() {
         assert!(edger.log().contains("reason=\"hang\""), "{}", edger.log());
         drop(stopped);
     }
+}
+
+/// One that was told to take over and never says that it accepts connections: it
+/// is known by its channel, for it never answered through the port.
+#[test]
+fn an_instance_that_never_takes_over_is_replaced() {
+    let volume = Volume::new();
+    volume.page("page", "the page");
+    let edger = Edger::start(&volume, &[]);
+    edger.wait_spare();
+    signal(edger.spare().unwrap(), "STOP");
+    let started = Instant::now();
+    let stuck = edger.kill_active();
+    assert_eq!(edger.ok("GET", "/page/", b"").body, "the page");
+    let took = started.elapsed();
+    println!("replaced after {took:?}");
+    assert!(took < Duration::from_secs(12), "{took:?}");
+    assert!(!is_alive(stuck));
 }
 
 /// Z6: a hang with nothing to take its place is left alone.
@@ -572,6 +593,49 @@ fn a_spare_that_does_not_start_is_tried_again_after_a_wait() {
     edger.wait_metric("edger_spare_ready 1");
 }
 
+/// The wait of the spare is of the spare: when the active one ends during it,
+/// another one starts at once.
+#[test]
+fn the_wait_of_the_spare_does_not_hold_an_active_one() {
+    std::thread::scope(|scope| {
+        for case in ["memory", "memory and end at once", "failures"] {
+            scope.spawn(move || {
+                let volume = Volume::new();
+                volume.page("page", "the page");
+                let edger = Edger::start(&volume, &[]);
+                edger.wait_spare();
+                let waits = || edger.fields("starts after a wait", "wait_ms");
+                if case == "failures" {
+                    let (core, aside) = (volume.path("core"), volume.path("core-aside"));
+                    fs::rename(&core, &aside).unwrap();
+                    signal(edger.spare().unwrap(), "KILL");
+                    wait_until(
+                        "a long wait",
+                        || waits().last() == Some(&8000),
+                        || edger.log(),
+                    );
+                    fs::rename(&aside, &core).unwrap();
+                } else {
+                    edger.say_as_active("memory\n");
+                    if case == "memory" {
+                        wait_until("a long wait", || !waits().is_empty(), || edger.log());
+                        assert_eq!(waits(), [30_000]);
+                    }
+                }
+                let started = Instant::now();
+                edger.kill_active_now();
+                assert_eq!(edger.ok("GET", "/page/", b"").body, "the page");
+                let took = started.elapsed();
+                println!("{case}: the next one answered after {took:?}");
+                assert!(took < Duration::from_secs(5), "{case}: {took:?}");
+                edger.wait_metric("edger_leader 1");
+                // And then the spare, without the rest of that wait.
+                edger.wait_metric("edger_spare_ready 1");
+            });
+        }
+    });
+}
+
 /// Z4 and Z5: an active one that never was ready, and both ends before any is.
 #[test]
 fn the_guardian_ends_when_nobody_can_serve() {
@@ -733,6 +797,180 @@ fn two_guardians_on_one_volume_have_one_leader() {
     assert_eq!(new.ok("GET", "/late/", b"").body, "late page");
 }
 
+/// Another instance, for the lock: it leads for as long as it has it.
+fn lead_instead(volume: &Volume) -> fs::File {
+    use rustix::fs::{flock, FlockOperation};
+    let lock = fs::File::open(volume.path("apps/.edger/leader.lock")).unwrap();
+    flock(&lock, FlockOperation::LockExclusive).unwrap();
+    lock
+}
+
+/// The active one ends and `other` gets the lock before its spare can try it.
+fn lose_the_lock(edger: &Edger, volume: &Volume) -> fs::File {
+    let spare = edger.spare().unwrap();
+    signal(spare, "STOP");
+    edger.kill_active();
+    let lock = lead_instead(volume);
+    signal(spare, "CONT");
+    lock
+}
+
+/// A spare that does not lead serves what is on the volume, not what it loaded
+/// at its start, and its first connection waits for that.
+#[test]
+fn a_spare_that_does_not_lead_reads_the_state_again() {
+    let volume = Volume::new();
+    volume.page("page", "first");
+    volume.page("gone", "gone");
+    let edger = Edger::start(&volume, &[]);
+    let secret = json!({ "value": "x" }).to_string();
+    let secret_path = "/api/admin/workers/page/secrets/TOKEN";
+    edger.ok("PUT", secret_path, secret.as_bytes());
+    edger.wait_spare();
+    edger.install(&page_zip("page", "2.0.0", "second"));
+    edger.ok("POST", "/api/admin/workers/gone/disable?version=1.0.0", b"");
+    // The state cannot be read for a while.
+    let vault = rusqlite::Connection::open(volume.path("apps/.edger/app-secrets.db")).unwrap();
+    vault.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    let lock = lose_the_lock(&edger, &volume);
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| edger.ok("GET", "/page/", b"").body);
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(!first.is_finished(), "it accepted before it read");
+        vault.execute_batch("COMMIT").unwrap();
+        assert_eq!(first.join().unwrap(), "second");
+    });
+    assert_eq!(edger.status_as(ROOT_KEY, "/gone/"), 404);
+    assert!(edger.metrics().contains("\nedger_leader 0\n"));
+    let refused = edger.call_as(ROOT_KEY, "PUT", secret_path, secret.as_bytes());
+    assert_eq!(refused.unwrap().status, 503);
+    // It leads once it can, as any instance on standby.
+    drop(lock);
+    edger.wait_metric("edger_leader 1");
+    edger.ok("PUT", secret_path, secret.as_bytes());
+}
+
+/// The limit is the one of a takeover, and the state is still read after it.
+#[test]
+fn a_spare_that_does_not_lead_waits_five_seconds_at_most() {
+    let volume = Volume::new();
+    volume.page("page", "first");
+    let edger = Edger::start(&volume, &[]);
+    edger.ok(
+        "PUT",
+        "/api/admin/workers/page/secrets/TOKEN",
+        json!({ "value": "x" }).to_string().as_bytes(),
+    );
+    edger.wait_spare();
+    edger.install(&page_zip("page", "2.0.0", "second"));
+    let vault = rusqlite::Connection::open(volume.path("apps/.edger/app-secrets.db")).unwrap();
+    vault.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    let started = Instant::now();
+    let _lock = lose_the_lock(&edger, &volume);
+    assert_eq!(edger.ok("GET", "/page/", b"").body, "first");
+    let waited = started.elapsed();
+    assert!(waited > Duration::from_millis(4500), "{waited:?}");
+    assert!(waited < Duration::from_secs(7), "{waited:?}");
+    assert!(edger.log().contains("could not be read again in time"));
+    vault.execute_batch("COMMIT").unwrap();
+    wait_until(
+        "the new version",
+        || edger.ok("GET", "/page/", b"").body == "second",
+        || edger.log(),
+    );
+    assert!(edger.metrics().contains("\nedger_leader 0\n"));
+}
+
+/// The other instance leaves in the middle of that reading: this one leads, and
+/// its first answer is already the last state.
+#[test]
+fn a_lock_that_gets_free_during_the_reading_is_taken() {
+    let volume = Volume::new();
+    volume.page("page", "first");
+    let edger = Edger::start(&volume, &[]);
+    let secret = json!({ "value": "x" }).to_string();
+    let secret_path = "/api/admin/workers/page/secrets/TOKEN";
+    edger.ok("PUT", secret_path, secret.as_bytes());
+    edger.wait_spare();
+    edger.install(&page_zip("page", "2.0.0", "second"));
+    let vault = rusqlite::Connection::open(volume.path("apps/.edger/app-secrets.db")).unwrap();
+    vault.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    let lock = lose_the_lock(&edger, &volume);
+    let said = "another instance has the leader lock";
+    wait_until("the reading", || edger.log().contains(said), || edger.log());
+    std::thread::sleep(Duration::from_millis(300));
+    drop(lock);
+    std::thread::sleep(Duration::from_millis(300));
+    vault.execute_batch("COMMIT").unwrap();
+    assert_eq!(edger.ok("GET", "/page/", b"").body, "second");
+    edger.wait_metric("edger_leader 1");
+    edger.ok("PUT", secret_path, secret.as_bytes());
+}
+
+/// A reading that fails is tried again, and the first connection waits for it.
+#[test]
+fn a_spare_that_does_not_lead_tries_the_reading_again() {
+    let volume = Volume::new();
+    volume.page("page", "first");
+    let edger = Edger::start(&volume, &[]);
+    edger.ok(
+        "PUT",
+        "/api/admin/workers/page/secrets/TOKEN",
+        json!({ "value": "x" }).to_string().as_bytes(),
+    );
+    edger.wait_spare();
+    edger.install(&page_zip("page", "2.0.0", "second"));
+    let vault = rusqlite::Connection::open(volume.path("apps/.edger/app-secrets.db")).unwrap();
+    vault
+        .execute_batch("ALTER TABLE app_secrets RENAME COLUMN nonce TO hidden")
+        .unwrap();
+    let _lock = lose_the_lock(&edger, &volume);
+    wait_until(
+        "the first try",
+        || {
+            edger
+                .log()
+                .contains("on standby with the apps already loaded")
+        },
+        || edger.log(),
+    );
+    vault
+        .execute_batch("ALTER TABLE app_secrets RENAME COLUMN hidden TO nonce")
+        .unwrap();
+    assert_eq!(edger.ok("GET", "/page/", b"").body, "second");
+    assert!(edger.metrics().contains("\nedger_leader 0\n"));
+}
+
+/// A lock that cannot be opened says so, and says nothing of another instance.
+#[test]
+fn a_lock_without_permission_is_said_as_it_is() {
+    use std::os::unix::fs::PermissionsExt;
+    if rustix::process::geteuid().is_root() {
+        eprintln!("skipped: root opens a file without permission");
+        return;
+    }
+    let volume = Volume::new();
+    volume.page("page", "first");
+    let edger = Edger::start(&volume, &[]);
+    edger.wait_spare();
+    edger.install(&page_zip("page", "2.0.0", "second"));
+    let lock = volume.path("apps/.edger/leader.lock");
+    fs::set_permissions(&lock, fs::Permissions::from_mode(0o000)).unwrap();
+    edger.kill_active();
+    assert_eq!(edger.ok("GET", "/page/", b"").body, "second");
+    let log = edger.log();
+    assert!(
+        log.contains("the leader lock is there and cannot be opened"),
+        "{log}"
+    );
+    assert!(
+        !log.contains("another instance has the leader lock"),
+        "{log}"
+    );
+    fs::set_permissions(&lock, fs::Permissions::from_mode(0o600)).unwrap();
+    edger.wait_metric("edger_leader 1");
+}
+
 // --- off -------------------------------------------------------------------
 
 /// W9 and Z11.
@@ -838,6 +1076,45 @@ fn a_secret_changed_right_before_the_end_is_in_the_first_answer() {
         edger.kill_active();
         assert_eq!(edger.ok("GET", "/app/", b"").body, value);
     }
+}
+
+/// The same when it does not lead: no process with the old value answers.
+#[test]
+#[ignore = "needs deno"]
+fn a_process_with_an_old_secret_does_not_answer_for_a_spare_that_does_not_lead() {
+    let volume = Volume::new();
+    volume.app(
+        "app",
+        "kind: fetch\nentrypoint: index.ts\nttl: 5m\nminProcesses: 1\nsecrets: [TOKEN]\n",
+        &[(
+            "index.ts",
+            "Deno.serve(() => new Response(Deno.env.get(\"TOKEN\")));\n",
+        )],
+    );
+    let edger = Edger::start(&volume, &[("EDGER_DENO_BIN", &deno())]);
+    let set = |value: &str| {
+        let body = json!({ "value": value }).to_string();
+        edger.ok(
+            "PUT",
+            "/api/admin/workers/app/secrets/TOKEN",
+            body.as_bytes(),
+        );
+    };
+    set("first");
+    signal(edger.spare().unwrap(), "KILL");
+    edger.wait_started(3);
+    edger.wait_spare();
+    set("second");
+    let lock = lose_the_lock(&edger, &volume);
+    for _ in 0..5 {
+        assert_eq!(edger.ok("GET", "/app/", b"").body, "second");
+    }
+    // Nothing changed since, so it leads with the process it has.
+    let processes = descendants(edger.active());
+    drop(lock);
+    edger.wait_metric("edger_leader 1");
+    assert_eq!(edger.ok("GET", "/app/", b"").body, "second");
+    assert!(processes.iter().all(|pid| is_alive(*pid)));
 }
 
 /// W4: a job of every second, through the ends. The job holds a connection to

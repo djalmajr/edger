@@ -167,16 +167,22 @@ impl LoadedState {
                 None
             }
         };
-        let revisions = index
-            .worker_refs()
-            .into_iter()
-            .map(|worker| {
-                let revision = deploy::worker_revision(&worker.dir);
-                ((worker.name, worker.version), revision)
-            })
-            .collect();
-        Self { revisions, outside }
+        Self {
+            revisions: revisions(index),
+            outside,
+        }
     }
+}
+
+fn revisions(index: &ManifestIndex) -> Revisions {
+    index
+        .worker_refs()
+        .into_iter()
+        .map(|worker| {
+            let revision = deploy::worker_revision(&worker.dir);
+            ((worker.name, worker.version), revision)
+        })
+        .collect()
 }
 
 /// What a process gets at its start from outside its version directory and the
@@ -427,7 +433,7 @@ impl Successor {
     /// (EDG-164) A spare: nothing until the guardian asks for it. Then the lock
     /// is most likely free, and the connections wait for the takeover.
     async fn lead_when_promoted(
-        self,
+        mut self,
         lock: Option<LeaderLock>,
         mut stop: watch::Receiver<bool>,
         takeover: Takeover,
@@ -447,7 +453,11 @@ impl Successor {
 
     /// Where the lock does not work: the active one led without it too, and it is
     /// gone. As [`BootRole::take`] does.
-    async fn lead_without_lock(&self, mut stop: watch::Receiver<bool>, takeover: Takeover) -> Duty {
+    async fn lead_without_lock(
+        &mut self,
+        mut stop: watch::Receiver<bool>,
+        takeover: Takeover,
+    ) -> Duty {
         let mut retry = RETRY_MIN;
         let mut unread_since = None;
         loop {
@@ -514,10 +524,11 @@ impl Successor {
 
     /// Wait for the lock, take over and return the duties. Told to stop, it
     /// returns none, except after the last step of the takeover. With `takeover`
-    /// the first try is at once, and what it finds decides when the connections
-    /// are accepted.
+    /// the first try is at once. When this instance does not lead, it still reads
+    /// the state again, for it may have loaded it long ago, and the connections
+    /// wait for that too.
     async fn lead_when_free(
-        self,
+        mut self,
         lock: LeaderLock,
         mut stop: watch::Receiver<bool>,
         takeover: Option<Takeover>,
@@ -527,8 +538,12 @@ impl Successor {
         let mut warned = false;
         // Since when the outside state cannot be read, without a leader.
         let mut unread_since: Option<Instant> = None;
-        // The boot already said it.
+        // The boot, or the first look of a spare, already said it.
         let mut warn_denied_at = Instant::now() + DENIED_WARN_EVERY;
+        // What to open, and when to try, while the state is the one of the start.
+        let mut outdated = takeover.clone();
+        let mut read_at = Instant::now();
+        let mut read_retry = RETRY_MIN;
         loop {
             let pause = match looks {
                 0 => LOCK_POLL,
@@ -548,10 +563,13 @@ impl Successor {
                     // As at the start: most likely only a look, of another
                     // instance on standby.
                     Ok(StandbyAttempt::Trying) if looks > 0 => continue,
-                    Ok(_) => {
+                    Ok(StandbyAttempt::Denied(error)) => {
+                        looks = 0;
+                        tracing::warn!(lock = ?lock.path(), %error, "{LOCK_DENIED}");
+                    }
+                    Ok(StandbyAttempt::Leader | StandbyAttempt::Trying) => {
                         tracing::info!("another instance has the leader lock; on standby");
                         looks = 0;
-                        takeover.open();
                     }
                     Err(error) => {
                         tracing::warn!(
@@ -560,6 +578,31 @@ impl Successor {
                             "the leader lock does not work here; leading without it: never run two instances on this volume"
                         );
                         return self.lead_without_lock(stop, takeover.clone()).await;
+                    }
+                }
+            }
+            if let Some(waiting) = outdated.as_ref().filter(|_| {
+                !matches!(attempt, Ok(StandbyAttempt::Held(_))) && Instant::now() >= read_at
+            }) {
+                let read = tokio::select! {
+                    biased;
+                    _ = stop.changed() => return Duty::default(),
+                    read = self.catch_up() => read,
+                };
+                match read {
+                    Ok(()) => {
+                        waiting.open();
+                        outdated = None;
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            code = %error.code,
+                            error = ?error.message,
+                            retry_ms = read_retry.as_millis() as u64,
+                            "cannot read the state again; on standby with the apps already loaded"
+                        );
+                        read_at = Instant::now() + read_retry;
+                        read_retry = (read_retry * 2).min(RETRY_MAX);
                     }
                 }
             }
@@ -639,15 +682,14 @@ impl Successor {
     /// `unread_since`: then every process starts again, and the answer has why it
     /// could not be read.
     async fn take_over(
-        &self,
+        &mut self,
         unread_since: &mut Option<Instant>,
         takeover: Option<&Takeover>,
     ) -> Result<Option<CoreError>, CoreError> {
         let started = Instant::now();
-        let live = &self.state.index;
-        let serving = live.clone();
         // Nobody else changes them any more: this instance has the lock.
-        let (now, unread) = match OutsideState::read(live, &self.state.server).await {
+        let read = OutsideState::read(&self.state.index, &self.state.server).await;
+        let (now, unread) = match read {
             Ok(now) => {
                 *unread_since = None;
                 (Some(now), None)
@@ -657,11 +699,54 @@ impl Successor {
             }
             Err(error) => return Err(error),
         };
+        let (fresh, releases) = self.serve_the_volume(now).await?;
+        if releases {
+            // What is served from here on is up to date, and the versions that
+            // wait for their release are not served.
+            if let Some(takeover) = takeover {
+                takeover.open();
+            }
+            deploy::run_releases_at_takeover(&fresh, &self.state.server.operational_events()).await;
+            self.state.index.replace_with(&fresh)?;
+            self.clear_key_cache();
+        }
+        Ok(unread)
+    }
+
+    /// (EDG-164) The state of the volume for an instance that does not lead: as
+    /// in a takeover, and the pending releases stay with the leader. The leader
+    /// may change it meanwhile, as after the start of an instance on standby.
+    async fn catch_up(&mut self) -> Result<(), CoreError> {
+        let now = OutsideState::read(&self.state.index, &self.state.server).await?;
+        self.serve_the_volume(Some(now)).await?;
+        deploy::prewarm_in_background(
+            &self.state.index,
+            &self.state.pool,
+            &self.state.server.operational_events(),
+        );
+        Ok(())
+    }
+
+    /// Serve what is on the volume now, without the versions that wait for their
+    /// release; the answer has all of them, and whether there is any. `now` was
+    /// read before this, so a process that starts later runs nothing older.
+    async fn serve_the_volume(
+        &mut self,
+        now: Option<OutsideState>,
+    ) -> Result<(ManifestIndex, bool), CoreError> {
+        let live = &self.state.index;
+        let serving = live.clone();
         let loaded = Arc::clone(&self.loaded);
-        let (fresh, stale) = tokio::task::spawn_blocking(move || {
+        let (fresh, stale, now) = tokio::task::spawn_blocking(move || {
             let fresh = load_manifests_at_takeover(&serving)?;
-            let stale = stale_versions(&serving, &loaded, &fresh, now.as_ref());
-            Ok::<_, CoreError>((fresh, stale))
+            // One look at the files, for the comparison and for the next one.
+            let now = LoadedState {
+                revisions: revisions(&fresh),
+                outside: now,
+            };
+            let outside = now.outside.as_ref();
+            let stale = stale_versions(&serving, &loaded, &fresh, &now.revisions, outside);
+            Ok::<_, CoreError>((fresh, stale, now))
         })
         .await
         .map_err(|error| {
@@ -676,19 +761,10 @@ impl Successor {
         let first = fresh.detached()?;
         let releases = deploy::hold_versions_to_release(&first);
         live.replace_with(&first)?;
+        self.loaded = Arc::new(now);
         self.recycle(stale).await;
         self.clear_key_cache();
-        if releases {
-            // What is served from here on is up to date, and the versions that
-            // wait for their release are not served.
-            if let Some(takeover) = takeover {
-                takeover.open();
-            }
-            deploy::run_releases_at_takeover(&fresh, &self.state.server.operational_events()).await;
-            live.replace_with(&fresh)?;
-            self.clear_key_cache();
-        }
-        Ok(unread)
+        Ok((fresh, releases))
     }
 
     fn clear_key_cache(&self) {
@@ -730,11 +806,12 @@ async fn wait_for_next_try(lock: &LeaderLock, wait: Duration, unread_since: &mut
 
 /// The versions of `serving` whose processes must not go on: removed, turned
 /// off, or with another configuration, other files, other secrets or another
-/// database. All of them when `now` could not be read.
+/// database. All of them when `now` could not be read. `revisions` are of `fresh`.
 fn stale_versions(
     serving: &ManifestIndex,
     loaded: &LoadedState,
     fresh: &ManifestIndex,
+    revisions: &Revisions,
     now: Option<&OutsideState>,
 ) -> Vec<(String, String)> {
     let fresh = fresh
@@ -751,7 +828,8 @@ fn stale_versions(
                 new.dir == old.dir
                     && new.kind == old.kind
                     && new.config == old.config
-                    && loaded.revisions.get(&key) == Some(&deploy::worker_revision(&new.dir))
+                    && revisions.contains_key(&key)
+                    && loaded.revisions.get(&key) == revisions.get(&key)
                     && loaded
                         .outside
                         .as_ref()
@@ -807,17 +885,6 @@ mod tests {
         stale_after(root, &serving, revisions(&serving), then, now)
     }
 
-    fn revisions(index: &ManifestIndex) -> Revisions {
-        index
-            .worker_refs()
-            .into_iter()
-            .map(|worker| {
-                let revision = deploy::worker_revision(&worker.dir);
-                ((worker.name, worker.version), revision)
-            })
-            .collect()
-    }
-
     fn stale_after(
         root: &Path,
         serving: &ManifestIndex,
@@ -830,10 +897,16 @@ mod tests {
             revisions,
             outside: then,
         };
-        let mut names: Vec<_> = stale_versions(serving, &loaded, &fresh, Some(now))
-            .into_iter()
-            .map(|(name, _)| name)
-            .collect();
+        let mut names: Vec<_> = stale_versions(
+            serving,
+            &loaded,
+            &fresh,
+            &super::revisions(&fresh),
+            Some(now),
+        )
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
         names.sort();
         names
     }
@@ -908,9 +981,9 @@ mod tests {
             revisions: revisions(&serving),
             outside: Some(then),
         };
-        let now = outside(&vault, &[]);
+        let (now, fresh) = (outside(&vault, &[]), load());
         assert_eq!(
-            stale_versions(&serving, &loaded, &load(), Some(&now)),
+            stale_versions(&serving, &loaded, &fresh, &revisions(&fresh), Some(&now)),
             [("changed".to_owned(), "1.0.0".to_owned())]
         );
     }
@@ -1292,7 +1365,7 @@ mod tests {
             let server = ServerState::new_unready();
             server.set_app_secrets(Arc::new(vault(&root)));
             let loaded = Arc::new(LoadedState::read(&index, &server).await);
-            let successor = Successor {
+            let mut successor = Successor {
                 state: OrchestratorState {
                     server,
                     pool: WorkerPool::with_factory(PoolConfig::default(), Arc::new(Mock)),
@@ -1367,8 +1440,9 @@ mod tests {
                 outside: Some(outside(&vault(&root), &[])),
             };
             let now = outside(&vault(&root), &[]);
-            assert!(stale_versions(&index, &loaded, &index, Some(&now)).is_empty());
-            assert_eq!(stale_versions(&index, &loaded, &index, None).len(), 2);
+            let stale = |now| stale_versions(&index, &loaded, &index, &loaded.revisions, now);
+            assert!(stale(Some(&now)).is_empty());
+            assert_eq!(stale(None).len(), 2);
         }
     }
 }
