@@ -11,8 +11,11 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+#[path = "support/edger_port.rs"]
+mod edger_port;
 #[path = "support/provenance.rs"]
 mod provenance;
+use edger_port::Port;
 use provenance::{sha256_hex, GO_WASM_CRUD, GO_WASM_HTTP};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -528,7 +531,9 @@ fn helper_main(token: &str, spec_path: &std::path::Path) -> io::Result<()> {
     command
         .current_dir(spec["cwd"].as_str().ok_or_else(|| bad("cwd"))?)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(fs::File::create(
+            spec["stdout"].as_str().ok_or_else(|| bad("stdout"))?,
+        )?)
         .stderr(fs::File::create(
             spec["stderr"].as_str().ok_or_else(|| bad("stderr"))?,
         )?);
@@ -636,6 +641,7 @@ impl CleanupReport {
 struct SubreaperTree {
     edger_pid: u32,
     edger_stderr: PathBuf,
+    edger_stdout: PathBuf,
     finished: bool,
     helper: OwnedChild,
     helper_stderr: PathBuf,
@@ -658,9 +664,10 @@ impl SubreaperTree {
             .map_err(io::Error::other)?
             .as_nanos();
         let token = format!("subreaper-{}-{nanos}", std::process::id());
-        let (spec_path, edger_stderr, helper_stderr) = (
+        let (spec_path, edger_stderr, edger_stdout, helper_stderr) = (
             root.join(format!("{label}-spec.json")),
             root.join(format!("{label}.stderr")),
+            root.join(format!("{label}.stdout")),
             root.join(format!("{label}-helper.stderr")),
         );
         let mut env = serde_json::Map::new();
@@ -682,6 +689,7 @@ impl SubreaperTree {
             "env": env,
             "program": text(command.get_program())?,
             "stderr": edger_stderr.to_str().ok_or_else(|| io::Error::other("non-UTF-8 path"))?,
+            "stdout": edger_stdout.to_str().ok_or_else(|| io::Error::other("non-UTF-8 path"))?,
             "token": token,
         });
         fs::write(&spec_path, spec.to_string())?;
@@ -727,6 +735,7 @@ impl SubreaperTree {
         let mut tree = Self {
             edger_pid: 0,
             edger_stderr,
+            edger_stdout,
             finished: false,
             helper,
             helper_stderr,
@@ -801,6 +810,13 @@ impl SubreaperTree {
                 }
             }
         }
+    }
+
+    /// What EdgeR wrote so far, on both outputs.
+    fn edger_log(&self) -> String {
+        [&self.edger_stdout, &self.edger_stderr]
+            .map(|path| String::from_utf8_lossy(&fs::read(path).unwrap_or_default()).into_owned())
+            .concat()
     }
 
     /// `Some(reason)` once EdgeR itself has exited, with its stderr.
@@ -1438,7 +1454,7 @@ fn deno_manifest(name: &str, allow_net: &str, extra: &str) -> String {
     )
 }
 
-/// Every `*.stderr` log directly under `dir`, searched for each canary text and
+/// Every `*.stderr` and `*.stdout` log directly under `dir`, searched for each canary text and
 /// for the raw signer/vault key bytes. Returns the number of logs read and one
 /// line per leak (never the canary itself).
 fn scan_logs(dir: &std::path::Path, canaries: &[String]) -> (usize, Vec<String>) {
@@ -1446,7 +1462,10 @@ fn scan_logs(dir: &std::path::Path, canaries: &[String]) -> (usize, Vec<String>)
     let mut leaks = Vec::new();
     for entry in fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
-        if path.extension().is_none_or(|ext| ext != "stderr") {
+        if path
+            .extension()
+            .is_none_or(|ext| ext != "stderr" && ext != "stdout")
+        {
             continue;
         }
         let bytes = fs::read(&path).unwrap();
@@ -1950,6 +1969,7 @@ fn unix_now() -> i64 {
 struct ExtraEdger {
     label: String,
     tree: SubreaperTree,
+    _held: Port,
 }
 
 struct Stack {
@@ -1968,31 +1988,9 @@ struct Stack {
     sqld_bin: PathBuf,
     budget: u64,
     user_port: u16,
+    held: Port,
+    _held_sqld: [Port; 2],
     root: tempfile::TempDir,
-}
-
-fn free_port() -> u16 {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    listener.local_addr().unwrap().port()
-}
-
-/// Three DISTINCT free ports for one stack. All probe listeners stay open
-/// until the three ports are known and only then are released: three calls to
-/// `free_port` could get the same port back from the kernel, because each
-/// probe is closed before the next one binds.
-fn free_ports() -> [u16; 3] {
-    let probes: Vec<TcpListener> = (0..3)
-        .map(|_| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap())
-        .collect();
-    let ports: Vec<u16> = probes
-        .iter()
-        .map(|probe| probe.local_addr().unwrap().port())
-        .collect();
-    assert!(
-        ports[0] != ports[1] && ports[0] != ports[2] && ports[1] != ports[2],
-        "the stack ports are distinct"
-    );
-    [ports[0], ports[1], ports[2]]
 }
 
 impl Stack {
@@ -2033,9 +2031,10 @@ impl Stack {
             canaries.push(b64(&key));
             canaries.push(key.iter().map(|byte| format!("{byte:02x}")).collect());
         }
-        let [admin_port, port, user_port] = free_ports();
+        // Held together, so three different ones.
+        let [held_admin, held, held_user] = [Port::free(), Port::free(), Port::free()];
         Self {
-            admin_port,
+            admin_port: held_admin.number(),
             admin_proxy: None,
             extras: Vec::new(),
             user_proxy: None,
@@ -2044,13 +2043,15 @@ impl Stack {
             deno,
             edger: None,
             edger_logs: Vec::new(),
-            port,
+            port: held.number(),
+            held,
             reports: Vec::new(),
             root,
             runs: 0,
             sqld: None,
             sqld_bin,
-            user_port,
+            user_port: held_user.number(),
+            _held_sqld: [held_admin, held_user],
         }
     }
 
@@ -2171,11 +2172,23 @@ impl Stack {
         assert!(self.edger.is_none(), "an EdgeR run is already live");
         self.runs += 1;
         let label = format!("edger-{}", self.runs);
-        let mut tree = SubreaperTree::start(&self.edger_command(), self.root.path(), &label)
-            .expect("start EdgeR under a subreaper");
+        let limit = Duration::from_secs(30);
+        let deadline = Instant::now() + limit;
+        let mut held = self.held.clone();
+        let mut tree = edger_port::start(
+            &mut held,
+            limit,
+            |port| {
+                self.port = port.number();
+                SubreaperTree::start(&self.edger_command(), self.root.path(), &label)
+                    .expect("start EdgeR under a subreaper")
+            },
+            SubreaperTree::exited,
+            SubreaperTree::edger_log,
+        );
+        self.held = held;
         self.edger_logs
             .push(self.root.path().join(format!("{label}.stderr")));
-        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             if let Some(reason) = tree.exited() {
                 panic!("edger exited before ready: {reason}");
@@ -2251,8 +2264,8 @@ impl Stack {
         let (scanned, leaks) = scan_logs(self.root.path(), &self.canaries);
         assert!(leaks.is_empty(), "canaries leaked: {leaks:?}");
         assert!(
-            scanned >= 2,
-            "expected the EdgeR and SQLD logs, saw {scanned}"
+            scanned >= 4,
+            "expected both outputs of EdgeR and of SQLD, saw {scanned}"
         );
     }
 
@@ -2275,7 +2288,6 @@ impl Stack {
     }
 
     fn start_another_edger(&mut self, own_root: Option<PathBuf>) -> u16 {
-        let port = free_port();
         let label = format!("edger-extra-{}", self.extras.len() + 1);
         let mut command = self.edger_command();
         let workers = self.root.path().join("workers");
@@ -2283,12 +2295,22 @@ impl Stack {
             Some(own) => format!("{}:{}", own.display(), workers.display()),
             None => workers.display().to_string(),
         };
-        command
-            .env("PORT", port.to_string())
-            .env("RUNTIME_WORKER_DIRS", roots);
-        let mut tree = SubreaperTree::start(&command, self.root.path(), &label)
-            .expect("start the extra EdgeR under a subreaper");
-        let deadline = Instant::now() + Duration::from_secs(30);
+        command.env("RUNTIME_WORKER_DIRS", roots);
+        let limit = Duration::from_secs(30);
+        let deadline = Instant::now() + limit;
+        let mut held = Port::free();
+        let mut tree = edger_port::start(
+            &mut held,
+            limit,
+            |port| {
+                command.env("PORT", port.number().to_string());
+                SubreaperTree::start(&command, self.root.path(), &label)
+                    .expect("start the extra EdgeR under a subreaper")
+            },
+            SubreaperTree::exited,
+            SubreaperTree::edger_log,
+        );
+        let port = held.number();
         loop {
             if let Some(reason) = tree.exited() {
                 panic!("the extra edger exited before ready: {reason}");
@@ -2302,7 +2324,11 @@ impl Stack {
             );
             std::thread::sleep(Duration::from_millis(50));
         }
-        self.extras.push(ExtraEdger { label, tree });
+        self.extras.push(ExtraEdger {
+            label,
+            tree,
+            _held: held,
+        });
         port
     }
 

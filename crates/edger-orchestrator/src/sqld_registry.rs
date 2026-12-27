@@ -847,8 +847,9 @@ impl SqldProvisionRegistry {
     }
 
     /// Host-only: grava `Conflict` terminal quando o host provou, por um GET
-    /// remoto fresco, que a chave pública remota do namespace está ausente
-    /// ou é inválida (nada a comparar com `mark_proven`). Mesma transação,
+    /// remoto fresco, que a chave pública remota do namespace é inválida ou,
+    /// depois da prova, ausente (nada a comparar com `mark_proven`). Em `Intent`
+    /// a ausência não prova nada (EDG-159). Mesma transação,
     /// master e integridade de `mark_proven`; nunca troca a chave nem a
     /// quota. Idempotente: um dono já em `Conflict` devolve o mesmo registro.
     /// Não há caminho de volta (`mark_*` e token seguem negados).

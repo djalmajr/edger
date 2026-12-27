@@ -124,6 +124,9 @@ enum CreateAct {
     Status(u16),
     /// Registers the namespace then closes the socket without a response.
     RegisterThenDrop,
+    /// 400 while another client creates the namespace: this many config GETs
+    /// find it before sqld has written its key.
+    Reject400Keyless(usize),
 }
 
 #[derive(Debug, Clone)]
@@ -146,6 +149,8 @@ enum DumpMode {
 
 struct Ns {
     jwt_key: Value,
+    /// Config GETs that still find the namespace without its key.
+    keyless_reads: usize,
     max_pages: i64,
 }
 
@@ -228,11 +233,17 @@ impl Fake {
 
     /// Registers `ns` the way the real server would after a CREATE.
     fn register(&self, ns: &str, jwt_key: Value, quota: u64) {
+        self.register_keyless(ns, jwt_key, quota, 0);
+    }
+
+    /// The same, and the first `keyless_reads` config GETs do not see the key.
+    fn register_keyless(&self, ns: &str, jwt_key: Value, quota: u64, keyless_reads: usize) {
         self.with(|s| {
             s.namespaces.insert(
                 ns.to_owned(),
                 Ns {
                     jwt_key,
+                    keyless_reads,
                     max_pages: (quota / 4096) as i64,
                 },
             );
@@ -359,41 +370,54 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<Mutex<FakeState>>) -> Opt
             if !authed {
                 Act::Empty(401)
             } else if req.method == "GET" && req.path.ends_with("/config") {
-                match st.namespaces.get(ns_from_path(&req.path)?) {
+                match st.namespaces.get_mut(ns_from_path(&req.path)?) {
                     None => Act::Empty(404),
-                    Some(ns) => Act::Json(
-                        200,
-                        json!({"block_reads": false, "block_writes": false, "jwt_key": ns.jwt_key,
-                               "max_db_size": "16mb", "allow_attach": false}),
-                    ),
+                    Some(ns) => {
+                        let key = if ns.keyless_reads > 0 {
+                            ns.keyless_reads -= 1;
+                            Value::Null
+                        } else {
+                            ns.jwt_key.clone()
+                        };
+                        Act::Json(
+                            200,
+                            json!({"block_reads": false, "block_writes": false, "jwt_key": key,
+                                   "max_db_size": "16mb", "allow_attach": false}),
+                        )
+                    }
                 }
             } else if req.method == "POST" && req.path.ends_with("/create") {
                 let ns = ns_from_path(&req.path)?.to_owned();
                 let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
                 let pages = body["max_db_size"].as_u64().unwrap_or(0) / 4096;
-                let register = |st: &mut FakeState| {
+                let register = |st: &mut FakeState, keyless_reads| {
                     st.namespaces.insert(
                         ns.clone(),
                         Ns {
                             jwt_key: body["jwt_key"].clone(),
+                            keyless_reads,
                             max_pages: pages as i64,
                         },
                     );
                 };
                 match st.create_script.pop_front().unwrap_or(CreateAct::Ok) {
                     CreateAct::Ok => {
-                        register(&mut st);
+                        register(&mut st, 0);
                         Act::Empty(200)
                     }
                     CreateAct::Reject400 => Act::Json(400, json!({"error": "nope"})),
                     CreateAct::Reject400Registered => {
-                        register(&mut st);
+                        register(&mut st, 0);
                         Act::Json(400, json!({"error": "exists"}))
                     }
                     CreateAct::Status(code) => Act::Empty(code),
                     CreateAct::RegisterThenDrop => {
-                        register(&mut st);
+                        register(&mut st, 0);
                         Act::Drop
+                    }
+                    CreateAct::Reject400Keyless(reads) => {
+                        register(&mut st, reads);
+                        Act::Json(400, json!({"error": "exists"}))
                     }
                 }
             } else {
@@ -1115,7 +1139,6 @@ async fn proven_and_ready_with_a_missing_remote_never_create_an_empty_replacemen
 async fn foreign_namespaces_are_refused_persistently_without_takeover_or_config_calls() {
     let variants: Vec<(&str, Value)> = vec![
         ("other key", pub_b64([9u8; 32])),
-        ("absent key", Value::Null),
         ("empty key", json!("")),
         (
             "private-looking",
@@ -1157,6 +1180,167 @@ async fn foreign_namespaces_are_refused_persistently_without_takeover_or_config_
         let mut env = env;
         env.rebuild();
         assert_eq!(env.state(&o), Some(SqldRegistryState::Conflict), "{label}");
+        env.finish().await;
+    }
+}
+
+/// sqld creates a namespace and then writes its key (EDG-159). A read between
+/// the two is not a conflict: the same `ensure` reads again and is `Ready`.
+#[tokio::test]
+async fn a_namespace_read_in_the_middle_of_its_creation_is_not_a_conflict() {
+    let o = app("a");
+    // Another client is creating it: our CREATE gets a 400.
+    let env = Env::new().await;
+    env.fake
+        .with(|s| s.create_script.push_back(CreateAct::Reject400Keyless(3)));
+    let done = env.svc().ensure(&o, QUOTA).await.unwrap();
+    assert_eq!(done.metadata.state, SqldRegistryState::Ready);
+    assert_eq!(env.fake.count("POST", "/create"), 1);
+    env.finish().await;
+
+    // An earlier `ensure` gave up and sqld went on: found by the first GET.
+    let env = Env::new().await;
+    env.fake
+        .with(|s| s.create_script.push_back(CreateAct::Status(500)));
+    assert!(env.svc().ensure(&o, QUOTA).await.is_err());
+    let own = pub_b64(own_pubkey(&env, &o));
+    env.fake.register_keyless(&env.ns(&o), own, QUOTA, 3);
+    let done = env.svc().ensure(&o, QUOTA).await.unwrap();
+    assert_eq!(done.metadata.state, SqldRegistryState::Ready);
+    assert_eq!(env.fake.count("POST", "/create"), 1, "no second CREATE");
+    env.finish().await;
+}
+
+/// A namespace that stays without a key may belong to somebody else: it is never
+/// taken, nothing is recorded, and a later `ensure` goes on from there.
+#[tokio::test]
+async fn a_namespace_that_stays_without_a_key_is_refused_for_now_and_never_taken() {
+    let env = Env::new().await;
+    let o = app("a");
+    let ns = env.ns(&o);
+    env.fake.register(&ns, Value::Null, QUOTA);
+    let started = std::time::Instant::now();
+    let svc = env.svc();
+    let refused = tokio::time::timeout(Duration::from_secs(10), svc.ensure(&o, QUOTA))
+        .await
+        .expect("the wait has an end");
+    assert_eq!(refused.unwrap_err(), SqldProvisionError::KeyNotVisible);
+    let waited = started.elapsed();
+    assert!(
+        (Duration::from_secs(5)..Duration::from_secs(10)).contains(&waited),
+        "{waited:?}"
+    );
+    assert_eq!(env.state(&o), Some(SqldRegistryState::Intent));
+    assert_eq!(env.token(&o), None);
+    assert_eq!(
+        env.fake.count("POST", ""),
+        0,
+        "no CREATE and no config POST"
+    );
+    assert_eq!(env.fake.count("GET", "/dump"), 0);
+
+    // The key shows up: the next one ends the work.
+    env.fake.register(&ns, pub_b64(own_pubkey(&env, &o)), QUOTA);
+    let done = env.svc().ensure(&o, QUOTA).await.unwrap();
+    assert_eq!(done.metadata.state, SqldRegistryState::Ready);
+    env.finish().await;
+}
+
+/// What the wait finds is judged as in the first read.
+#[tokio::test]
+async fn the_key_that_shows_up_during_the_wait_is_judged_as_any_other() {
+    let o = app("a");
+    for (label, key) in [
+        ("other key", pub_b64([9u8; 32])),
+        ("invalid key", json!("not-a-key")),
+    ] {
+        let env = Env::new().await;
+        env.fake.register_keyless(&env.ns(&o), key, QUOTA, 3);
+        assert_eq!(
+            env.svc().ensure(&o, QUOTA).await.unwrap_err(),
+            SqldProvisionError::KeyConflict,
+            "{label}"
+        );
+        assert_eq!(env.state(&o), Some(SqldRegistryState::Conflict), "{label}");
+        assert_eq!(env.fake.count("POST", ""), 0, "{label}");
+        env.finish().await;
+    }
+
+    // The namespace is gone again: nothing is recorded.
+    let env = Env::new().await;
+    env.fake.register(&env.ns(&o), Value::Null, QUOTA);
+    let ensure = {
+        let (svc, o) = (env.svc(), o.clone());
+        tokio::spawn(async move { svc.ensure(&o, QUOTA).await })
+    };
+    env.fake
+        .wait_for("a second read", |s| {
+            s.log
+                .iter()
+                .filter(|r| r.path.contains("/edger_") && !r.path.contains("probe"))
+                .count()
+                > 1
+        })
+        .await;
+    env.fake.with(|s| s.namespaces.clear());
+    assert_eq!(
+        ensure.await.unwrap().unwrap_err(),
+        SqldProvisionError::CreateNotVisible
+    );
+    assert_eq!(env.state(&o), Some(SqldRegistryState::Intent));
+    env.finish().await;
+}
+
+/// The last read is at the end of the wait, so a key that takes almost all of it
+/// is still seen.
+#[tokio::test]
+async fn a_key_that_shows_up_at_the_end_of_the_wait_is_seen() {
+    let env = Env::new().await;
+    let o = app("a");
+    env.fake.with(|s| {
+        s.create_script
+            .push_back(CreateAct::Reject400Keyless(usize::MAX))
+    });
+    let ensure = {
+        let (svc, o) = (env.svc(), o.clone());
+        tokio::spawn(async move { svc.ensure(&o, QUOTA).await })
+    };
+    env.fake
+        .wait_for("the CREATE", |s| !s.namespaces.is_empty())
+        .await;
+    tokio::time::sleep(Duration::from_millis(4700)).await;
+    assert!(!ensure.is_finished());
+    env.fake.with(|s| {
+        for ns in s.namespaces.values_mut() {
+            ns.keyless_reads = 0;
+        }
+    });
+    let done = ensure.await.unwrap().unwrap();
+    assert_eq!(done.metadata.state, SqldRegistryState::Ready);
+    env.finish().await;
+}
+
+/// After the proof the key can only have been taken away: a conflict at once.
+#[tokio::test]
+async fn a_proven_or_ready_owner_without_a_remote_key_is_a_conflict_at_once() {
+    let o = app("a");
+    for (dump, state) in [
+        (DumpMode::Status(500), SqldRegistryState::Proven),
+        (DumpMode::Ok, SqldRegistryState::Ready),
+    ] {
+        let env = Env::new().await;
+        env.fake.with(|s| s.dump = dump);
+        let _ = env.svc().ensure(&o, QUOTA).await;
+        assert_eq!(env.state(&o), Some(state));
+        env.fake.register(&env.ns(&o), Value::Null, QUOTA);
+        let reads = env.fake.count("GET", "/config");
+        assert_eq!(
+            env.svc().ensure(&o, QUOTA).await.unwrap_err(),
+            SqldProvisionError::KeyConflict
+        );
+        // Two of the probe and one of the namespace.
+        assert_eq!(env.fake.count("GET", "/config"), reads + 3);
+        assert_eq!(env.state(&o), Some(SqldRegistryState::Conflict));
         env.finish().await;
     }
 }
@@ -2148,6 +2332,17 @@ impl Ctx {
             .status()
             .as_u16()
     }
+
+    async fn admin_delete(&self, ns: &str) -> u16 {
+        self.client
+            .delete(format!("{}/v1/namespaces/{ns}", self.admin_base))
+            .header("authorization", format!("Basic {ADMIN_KEY}"))
+            .send()
+            .await
+            .expect("admin delete completes")
+            .status()
+            .as_u16()
+    }
 }
 
 fn restore_dump(path: &Path) -> rusqlite::Connection {
@@ -2351,15 +2546,27 @@ async fn real_scenario(ctx: Ctx) {
             .await,
         200
     );
-    for (o, ns) in [(&c, &ns_c), (&d, &ns_d)] {
+    // Another key is final. No key is only refused: it may be a creation that
+    // has not ended (EDG-159).
+    for (o, ns, error, state) in [
+        (
+            &c,
+            &ns_c,
+            SqldProvisionError::KeyConflict,
+            SqldRegistryState::Conflict,
+        ),
+        (
+            &d,
+            &ns_d,
+            SqldProvisionError::KeyNotVisible,
+            SqldRegistryState::Intent,
+        ),
+    ] {
         let before_cfg = admin.read_config(ns).await.expect("config before");
-        assert_eq!(
-            svc.ensure(o, QUOTA).await.unwrap_err(),
-            SqldProvisionError::KeyConflict
-        );
+        assert_eq!(svc.ensure(o, QUOTA).await.unwrap_err(), error);
         assert_eq!(
             parts.registry.get(&reg_owner(o)).unwrap().unwrap().state,
-            SqldRegistryState::Conflict
+            state
         );
         assert_eq!(
             admin.read_config(ns).await.expect("config after"),
@@ -2371,11 +2578,16 @@ async fn real_scenario(ctx: Ctx) {
             "no token on conflict"
         );
         assert_eq!(count_files(ns), 0, "no backup for a conflict");
-        assert_eq!(
-            svc.ensure(o, QUOTA).await.unwrap_err(),
-            SqldProvisionError::KeyConflict
-        );
+        assert_eq!(svc.ensure(o, QUOTA).await.unwrap_err(), error);
     }
+    // The way out that the guide gives to the operator: with the namespace
+    // removed from sqld, the next `ensure` creates it.
+    assert_eq!(ctx.admin_delete(&ns_d).await, 200);
+    let out = svc
+        .ensure(&d, QUOTA)
+        .await
+        .expect("created after the removal");
+    assert_eq!(out.metadata.state, SqldRegistryState::Ready);
 
     // 5. concurrency, same owner: one identity, one initial backup
     let e = app("real-e");

@@ -14,7 +14,7 @@
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -24,8 +24,11 @@ use reqwest::header::{HeaderMap, ACCEPT_ENCODING, AUTHORIZATION, CONTENT_ENCODIN
 use reqwest::{Client, Method, StatusCode};
 use url::Url;
 
+#[path = "support/edger_port.rs"]
+mod edger_port;
 #[path = "support/provenance.rs"]
 mod provenance;
+use edger_port::Port;
 use provenance::{sha256_hex as sha_hex, GO_WASM_FULLSTACK_ZIP, GO_WASM_HTTP};
 
 const APP: &str = "wasm-fullstack";
@@ -222,11 +225,7 @@ struct Edger {
     stdout_log: PathBuf,
     stderr_log: PathBuf,
     deno_missing: PathBuf,
-}
-
-fn free_loopback_port() -> u16 {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    listener.local_addr().unwrap().port()
+    _held: Port,
 }
 
 fn log_tail(path: &Path) -> String {
@@ -237,6 +236,16 @@ fn log_tail(path: &Path) -> String {
 
 impl Edger {
     fn launch(root: &Path) -> Edger {
+        edger_port::start(
+            &mut Port::free(),
+            Duration::from_secs(60),
+            |port| Edger::spawn(root, port),
+            |edger| Some(edger.child.try_wait().unwrap()?.to_string()),
+            |edger| log_tail(&edger.stdout_log) + &log_tail(&edger.stderr_log),
+        )
+    }
+
+    fn spawn(root: &Path, held: &Port) -> Edger {
         let workers = root.join("workers");
         let core = root.join("core");
         let overlay = root.join("overlay");
@@ -246,7 +255,6 @@ impl Edger {
         for dir in [&workers, &core, &overlay, &state, &home, &tmp] {
             fs::create_dir_all(dir).unwrap();
         }
-        let port = free_loopback_port();
         let stdout_log = root.join("edger.stdout.log");
         let stderr_log = root.join("edger.stderr.log");
         let deno_missing = root.join("no-deno-here/deno");
@@ -261,7 +269,7 @@ impl Edger {
             .env("XDG_CONFIG_HOME", home.join(".config"))
             .env("TMPDIR", &tmp)
             .env("EDGER_BIND", "127.0.0.1")
-            .env("PORT", port.to_string())
+            .env("PORT", held.number().to_string())
             .env("RUNTIME_WORKER_DIRS", &workers)
             .env("EDGER_CORE_WORKER_DIR", &core)
             .env("EDGER_CORE_WORKER_OVERLAY_DIR", &overlay)
@@ -277,12 +285,13 @@ impl Edger {
         let pid = child.id();
         Edger {
             child,
-            addr: SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+            addr: SocketAddr::from((Ipv4Addr::LOCALHOST, held.number())),
             pid,
             root: root.to_path_buf(),
             stdout_log,
             stderr_log,
             deno_missing,
+            _held: held.clone(),
         }
     }
 

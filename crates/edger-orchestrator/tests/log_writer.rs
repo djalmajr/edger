@@ -3,13 +3,17 @@
 //! until the test says so. One test needs `deno` (`EDGER_DENO_BIN` or PATH).
 #![cfg(target_os = "linux")]
 
+#[path = "support/edger_port.rs"]
+mod edger_port;
+
 use std::fs;
 use std::io::{pipe, BufRead, BufReader, ErrorKind, PipeReader, PipeWriter, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use edger_port::Port;
 use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
 
 const ROOT_KEY: &str = "log-root";
@@ -82,7 +86,9 @@ impl Volume {
 
 struct Edger {
     child: Child,
-    port: u16,
+    /// Held, so an answer there is of this process: its log cannot say that it
+    /// listens, because in these tests nobody reads it.
+    port: Port,
 }
 
 impl Drop for Edger {
@@ -104,11 +110,7 @@ impl Edger {
         stdout: impl Into<Stdio>,
         stderr: impl Into<Stdio>,
     ) -> Self {
-        let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let port = Port::free();
         let child = Command::new(env!("CARGO_BIN_EXE_edger"))
             .env_clear()
             .env("PATH", std::env::var("PATH").unwrap())
@@ -117,7 +119,7 @@ impl Edger {
             .env("NO_COLOR", "1")
             .env("ROOT_API_KEY", ROOT_KEY)
             .env("EDGER_BIND", "127.0.0.1")
-            .env("PORT", port.to_string())
+            .env("PORT", port.number().to_string())
             .env("RUNTIME_WORKER_DIRS", volume.path("apps"))
             .env("EDGER_CORE_WORKER_DIR", volume.path("core"))
             .env("EDGER_CORE_WORKER_OVERLAY_DIR", volume.path("overlay"))
@@ -148,7 +150,6 @@ impl Edger {
             if let Some(status) = edger.child.try_wait().unwrap() {
                 panic!("edger exited at boot ({status})");
             }
-            // Until it listens, another program may have the port for a moment.
             TcpStream::connect(edger.address())
                 .and_then(|stream| {
                     stream.set_read_timeout(Some(ANSWER_LIMIT))?;
@@ -160,7 +161,7 @@ impl Edger {
     }
 
     fn address(&self) -> SocketAddr {
-        SocketAddr::from((Ipv4Addr::LOCALHOST, self.port))
+        SocketAddr::from((Ipv4Addr::LOCALHOST, self.port.number()))
     }
 
     #[track_caller]

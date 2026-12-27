@@ -1,5 +1,8 @@
 #![cfg(target_os = "linux")]
 
+#[path = "support/edger_port.rs"]
+mod edger_port;
+
 use std::fs;
 use std::io::{self, BufRead, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
@@ -263,9 +266,7 @@ fn with_child<T>(command: &mut Command, run: impl FnOnce(&mut OwnedChild) -> T) 
 fn rejects_before_vault(settings: &[(&str, &str)], expected: &str) {
     let root = tempfile::tempdir().unwrap();
     let vault = root.path().join("vault-dir").join("vault.db");
-    let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let addr = port.local_addr().unwrap();
-    drop(port);
+    let port = edger_port::Port::free();
     let mut command = Command::new(env!("CARGO_BIN_EXE_edger"));
     command
         .env_clear()
@@ -275,7 +276,7 @@ fn rejects_before_vault(settings: &[(&str, &str)], expected: &str) {
         .env("XDG_CONFIG_HOME", root.path())
         .env("TMPDIR", root.path())
         .env("PATH", "")
-        .env("PORT", addr.port().to_string())
+        .env("PORT", port.number().to_string())
         .env("EDGER_APP_SECRETS_DB", &vault)
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
@@ -327,7 +328,8 @@ fn partial_and_invalid_configuration_fail_before_vault() {
 struct Fixture {
     root: tempfile::TempDir,
     admin: TcpListener,
-    port: u16,
+    /// Held, so an answer there is of the process that the test started.
+    port: edger_port::Port,
 }
 
 impl Fixture {
@@ -369,9 +371,7 @@ impl Fixture {
         }
         let admin = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         admin.set_nonblocking(true).unwrap();
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
+        let port = edger_port::Port::free();
         Self { root, admin, port }
     }
 
@@ -385,7 +385,7 @@ impl Fixture {
             .env("XDG_CONFIG_HOME", root.join("home"))
             .env("TMPDIR", root)
             .env("PATH", "")
-            .env("PORT", self.port.to_string())
+            .env("PORT", self.port.number().to_string())
             .env("EDGER_BIND", "127.0.0.1")
             .env("RUNTIME_WORKER_DIRS", root.join("workers"))
             .env("EDGER_CORE_WORKER_DIR", root.join("core"))
@@ -438,7 +438,7 @@ impl Fixture {
     }
 
     fn request(&self, path: &str, auth: bool) -> Option<String> {
-        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, self.port));
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, self.port.number()));
         let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(100)).ok()?;
         stream
             .set_read_timeout(Some(Duration::from_secs(2)))

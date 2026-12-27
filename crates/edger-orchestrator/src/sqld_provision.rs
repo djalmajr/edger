@@ -18,7 +18,10 @@
 //! `allow_attach:false`, feito pelo cliente) e novo GET mesmo em 400;
 //! ausente + `Proven`/`Ready` → `MissingRemote` (nunca banco vazio
 //! substituto); presente → chave decodificada confere por `mark_proven`
-//! (divergente) ou `mark_conflict` (ausente/inválida), ambos persistentes;
+//! (divergente) ou `mark_conflict` (inválida, ou ausente depois da prova),
+//! ambos persistentes; ausente em `Intent` → releitura por até 5 s, porque o
+//! sqld responde pelo namespace antes de gravar a chave, e depois
+//! `KeyNotVisible`, sem gravar nada (EDG-159);
 //! (7) token próprio (semeado com CAS(None), renovado com CAS(valor exato
 //! lido)); (8) quota remota por `PRAGMA max_page_count` com o token próprio;
 //! (9) `Proven` novo → backup inicial escopado e só então `mark_ready`.
@@ -67,6 +70,7 @@ use reqwest::header::{HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use reqwest::{Client, StatusCode, Url};
 use serde_json::Value;
 use tokio::sync::{OwnedMutexGuard, Semaphore};
+use tokio::time::Instant;
 use zeroize::Zeroizing;
 
 use crate::app_secrets::AppSecretVault;
@@ -92,6 +96,11 @@ pub const MAX_DATA_RESPONSE_BYTES: usize = 64 * 1024;
 pub const DEFAULT_MAX_BLOCKING: usize = 4;
 /// Espera máxima por admissão antes de `Busy`.
 pub const ADMISSION_WAIT: Duration = Duration::from_secs(15);
+/// (EDG-159) Quanto uma leitura espera a chave de um namespace que o sqld ainda
+/// cria: ele responde pelo namespace antes de gravar a chave. A última leitura
+/// começa no fim deste prazo.
+const KEY_WAIT: Duration = Duration::from_secs(5);
+const KEY_PAUSE: Duration = Duration::from_millis(50);
 const PAGE_BYTES: u64 = QUOTA_ALIGN_BYTES;
 const MAX_JWT_BYTES: usize = 16 * 1024;
 
@@ -109,8 +118,12 @@ pub enum SqldProvisionError {
     TokenMissing,
     QuotaConflict,
     BudgetExceeded,
-    /// Registro em `Conflict` ou chave remota divergente/ausente/inválida.
+    /// Registro em `Conflict`, chave remota divergente ou inválida, ou ausente
+    /// depois da prova.
     KeyConflict,
+    /// (EDG-159) O namespace existe e segue sem chave: a criação dele não
+    /// terminou, ou ele é de outro. Passageiro, nada é gravado.
+    KeyNotVisible,
     /// Proven/Ready sem namespace remoto: sem recriação.
     MissingRemote,
     /// CREATE recusado/ineficaz e o GET seguinte não encontrou o namespace.
@@ -146,6 +159,7 @@ impl fmt::Display for SqldProvisionError {
             Self::QuotaConflict => "sqld provision: quota differs from the reserved one",
             Self::BudgetExceeded => "sqld provision: managed budget exceeded",
             Self::KeyConflict => "sqld provision: namespace key conflict",
+            Self::KeyNotVisible => "sqld provision: namespace has no key yet",
             Self::MissingRemote => "sqld provision: remote namespace is missing",
             Self::CreateNotVisible => "sqld provision: created namespace is not visible",
             Self::NotFound => "sqld provision: owner not provisioned",
@@ -869,6 +883,11 @@ impl SqldProvisionService {
                 return Err(SqldProvisionError::CreateNotVisible);
             }
         }
+        // Sem prova ainda, a falta da chave não diz de quem é o namespace: o nome
+        // só depende do dono, e outra instalação pode estar a criá-lo.
+        if record.state == SqldRegistryState::Intent {
+            config = self.wait_for_key(&record.sql_namespace, config).await?;
+        }
         match config {
             SqldNamespaceConfig::Present {
                 key: SqldRemoteKey::Single(observed),
@@ -891,6 +910,31 @@ impl SqldProvisionService {
             }
             SqldNamespaceConfig::Missing => Err(SqldProvisionError::MissingRemote),
         }
+    }
+
+    /// Relê enquanto o namespace estiver sem chave. O que aparecer é julgado por
+    /// quem chama; sem chave até o fim, ou sem namespace, o erro é passageiro.
+    async fn wait_for_key(
+        &self,
+        namespace: &str,
+        mut config: SqldNamespaceConfig,
+    ) -> Result<SqldNamespaceConfig, SqldProvisionError> {
+        const KEYLESS: SqldNamespaceConfig = SqldNamespaceConfig::Present {
+            key: SqldRemoteKey::Missing,
+        };
+        let deadline = Instant::now() + KEY_WAIT;
+        while config == KEYLESS {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(SqldProvisionError::KeyNotVisible);
+            }
+            tokio::time::sleep(left.min(KEY_PAUSE)).await;
+            config = self.inner.admin.read_config(namespace).await?;
+        }
+        if config == SqldNamespaceConfig::Missing {
+            return Err(SqldProvisionError::CreateNotVisible);
+        }
+        Ok(config)
     }
 
     /// Com o lock de token do dono já tomado: devolve um token próprio FRESCO.

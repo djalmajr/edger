@@ -2055,6 +2055,24 @@ impl From<CoreError> for SqldApiError {
     }
 }
 
+/// The answer to a failure of the service. The client gets a static text, and the
+/// log says which failure it was: these errors are names, without any value.
+fn sqld_failure(
+    worker: &str,
+    operation: &'static str,
+    error: crate::sqld_provision::SqldProvisionError,
+) -> SqldApiError {
+    let answer = sqld_service_error(error);
+    tracing::warn!(
+        worker,
+        operation,
+        reason = ?error,
+        code = %answer.err.code,
+        "managed database request failed"
+    );
+    answer
+}
+
 /// Mapeamento EXAUSTIVO (sem `_`) dos erros do serviço para status estáticos;
 /// nenhum texto do serviço/SQLD nem `Debug` aninhado chega ao cliente.
 fn sqld_service_error(error: crate::sqld_provision::SqldProvisionError) -> SqldApiError {
@@ -2084,6 +2102,11 @@ fn sqld_service_error(error: crate::sqld_provision::SqldProvisionError) -> SqldA
         | E::NotReady
         | E::QuotaMismatch => SqldApiError::conflict(),
         E::NotFound => SqldApiError::not_found(),
+        E::KeyNotVisible => SqldApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "SQLD_UNAVAILABLE",
+            "the namespace exists on the database server without a key: try again; if it goes on, nobody is creating it and the namespace has to be removed there first",
+        ),
         E::Unavailable
         | E::InvalidConfig
         | E::InvalidOrigin
@@ -2299,7 +2322,7 @@ async fn get_worker_database(
             .service
             .metadata(&target.owner)
             .await
-            .map_err(sqld_service_error)?;
+            .map_err(|error| sqld_failure(&name, "read", error))?;
         Ok(json!({
             "database": metadata.as_ref().map(sqld_database_json),
             "activation": "nextSpawn",
@@ -2346,7 +2369,7 @@ async fn put_worker_database(
             .service
             .ensure_to_the_end(&target.owner, payload.quota_bytes)
             .await
-            .map_err(sqld_service_error)?;
+            .map_err(|error| sqld_failure(&name, "provision", error))?;
         Ok(json!({
             "database": sqld_database_json(&outcome.metadata),
             "activation": "nextSpawn",
@@ -2381,7 +2404,7 @@ async fn backup_worker_database(
             .service
             .backup(&target.owner)
             .await
-            .map_err(sqld_service_error)?;
+            .map_err(|error| sqld_failure(&name, "backup", error))?;
         Ok(json!({ "backup": sqld_backup_json(&artifact) }))
     }
     .await;

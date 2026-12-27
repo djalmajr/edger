@@ -7,6 +7,9 @@
 //!
 //! `EDGER_DENO_BIN=... cargo test -p edger-orchestrator --test boot_app_failure -- --ignored`
 
+#[path = "support/edger_port.rs"]
+mod edger_port;
+
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -993,9 +996,10 @@ async fn a_boot_that_got_the_signal_goes_no_further() {
 
 #[cfg(target_os = "linux")]
 mod binary {
+    use super::edger_port::{self, Port};
     use super::*;
     use std::io::{Read, Write};
-    use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+    use std::net::{Ipv4Addr, SocketAddr, TcpStream};
     use std::process::{Child, Command, Stdio};
     use std::time::Instant;
 
@@ -1003,6 +1007,7 @@ mod binary {
         child: Child,
         port: u16,
         log: PathBuf,
+        _held: Port,
         _state: tempfile::TempDir,
     }
 
@@ -1016,12 +1021,16 @@ mod binary {
     impl Edger {
         /// Starts the binary on `workers` and waits until it answers.
         fn start(workers: &Path, deno: &str) -> Self {
-            let mut edger = Self::spawn(workers, deno);
-            let deadline = Instant::now() + Duration::from_secs(60);
+            let limit = Duration::from_secs(60);
+            let deadline = Instant::now() + limit;
+            let edger = edger_port::start(
+                &mut Port::free(),
+                limit,
+                |port| Self::spawn_on(port, workers, deno),
+                |edger| Some(edger.child.try_wait().unwrap()?.to_string()),
+                Self::log,
+            );
             while edger.try_get("/health").is_none() {
-                if let Some(status) = edger.child.try_wait().unwrap() {
-                    panic!("edger exited at boot ({status}):\n{}", edger.log());
-                }
                 assert!(Instant::now() < deadline, "no answer:\n{}", edger.log());
                 std::thread::sleep(Duration::from_millis(50));
             }
@@ -1030,16 +1039,16 @@ mod binary {
 
         /// Starts the binary on `workers` without waiting for the boot.
         fn spawn(workers: &Path, deno: &str) -> Self {
+            Self::spawn_on(&Port::free(), workers, deno)
+        }
+
+        fn spawn_on(held: &Port, workers: &Path, deno: &str) -> Self {
             let state = tempfile::tempdir().unwrap();
             let core = state.path().join("core");
             fs::create_dir(&core).unwrap();
             let log = state.path().join("edger.log");
             let output = fs::File::create(&log).unwrap();
-            let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-                .unwrap()
-                .local_addr()
-                .unwrap()
-                .port();
+            let port = held.number();
             let child = Command::new(env!("CARGO_BIN_EXE_edger"))
                 .env_clear()
                 .env("PATH", std::env::var("PATH").unwrap())
@@ -1064,6 +1073,7 @@ mod binary {
                 child,
                 port,
                 log,
+                _held: held.clone(),
                 _state: state,
             }
         }

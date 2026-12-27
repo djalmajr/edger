@@ -1946,3 +1946,126 @@ async fn an_abandoned_put_ends_its_steps_and_an_abandoned_wait_ends() {
     assert_eq!(fx.fake.total(), calls_of_one, "the second one went on");
     Arc::into_inner(fx).unwrap().finish().await;
 }
+
+/// EDG-159: sqld is in the middle of the creation. The `PUT` answers that it is
+/// not available, says what to do, and records nothing; and one whose client
+/// left waits for the key as well.
+#[tokio::test]
+async fn a_put_in_the_middle_of_a_creation_is_unavailable_and_goes_on_later() {
+    let fx = Arc::new(Fixture::new(vec![Install::user(deno("app", "1.0.0"))]).await);
+    fx.fake.with(|state| state.create_status = Some(500));
+    let failed = fx.root("PUT", &put_uri("app"), quota_body()).await;
+    assert_static_error(&failed, StatusCode::SERVICE_UNAVAILABLE, "SQLD_UNAVAILABLE");
+    let namespace = fx.root("GET", &put_uri("app"), Value::Null).await.json["database"]
+        ["sqlNamespace"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let own_key = fx.fake.with(|state| {
+        let create = state.log.iter().find(|req| req.method == "POST").unwrap();
+        serde_json::from_slice::<Value>(&create.body).unwrap()["jwt_key"].clone()
+    });
+    let set_key = |jwt_key: Value| {
+        fx.fake.with(|state| {
+            let max_pages = (QUOTA / 4096) as i64;
+            state
+                .namespaces
+                .insert(namespace.clone(), Ns { jwt_key, max_pages })
+        });
+    };
+
+    set_key(Value::Null);
+    let reply = fx.root("PUT", &put_uri("app"), quota_body()).await;
+    assert_static_error(&reply, StatusCode::SERVICE_UNAVAILABLE, "SQLD_UNAVAILABLE");
+    assert_ne!(reply.json["message"], failed.json["message"]);
+    assert!(reply.text.contains("without a key"), "{}", reply.text);
+    let intent = Some(SqldRegistryState::Intent);
+    assert_eq!(fx.owner_record("app", None), intent);
+
+    let reads = fx.fake.count("GET", &namespace);
+    let client = {
+        let fx = Arc::clone(&fx);
+        tokio::spawn(async move { fx.root("PUT", &put_uri("app"), quota_body()).await.status })
+    };
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    while fx.fake.count("GET", &namespace) < reads + 2 {
+        assert!(tokio::time::Instant::now() < deadline, "no second read");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    client.abort();
+    assert!(client.await.unwrap_err().is_cancelled());
+    assert_eq!(fx.owner_record("app", None), intent);
+    set_key(own_key);
+    let leadership = fx.state.server.leadership();
+    assert!(leadership.changes_ended(Some(deadline)).await);
+    assert_eq!(fx.owner_record("app", None), Some(SqldRegistryState::Ready));
+    Arc::into_inner(fx).unwrap().finish().await;
+}
+
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The client gets one static text for every failure of the database server, so
+/// the log is where the operator finds which one it was, once per request and
+/// without a credential or an address.
+#[tokio::test]
+async fn the_reason_of_a_failure_is_in_the_log_and_not_in_the_answer() {
+    let log = Log::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    // With a single subscriber, `tracing` asks only the thread that first gets to
+    // a log line, here often the one of another test, and drops it for all.
+    let _second = tracing::Dispatch::new(tracing_subscriber::fmt().finish());
+    let _subscriber = tracing::subscriber::set_default(subscriber);
+    let failures = || {
+        let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        let failed = |line: &&str| line.contains("managed database request failed");
+        text.lines()
+            .filter(failed)
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+
+    let fx = Fixture::new(vec![Install::user(deno("app", "1.0.0"))]).await;
+    fx.fake.with(|state| state.create_status = Some(500));
+    let reply = fx.root("PUT", &put_uri("app"), quota_body()).await;
+    assert_static_error(&reply, StatusCode::SERVICE_UNAVAILABLE, "SQLD_UNAVAILABLE");
+    let reply = fx.root("POST", &backup_uri("app"), Value::Null).await;
+    assert_static_error(&reply, StatusCode::CONFLICT, "SQLD_CONFLICT");
+    let lines = failures();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    for (line, parts) in lines.iter().zip([
+        ["provision", "Admin(UnexpectedStatus)", "SQLD_UNAVAILABLE"],
+        ["backup", "NotReady", "SQLD_CONFLICT"],
+    ]) {
+        for part in parts.into_iter().chain(["WARN", "worker=\"app\""]) {
+            assert!(line.contains(part), "{part}: {line}");
+        }
+        for secret in [ROOT_KEY, ADMIN_KEY, "127.0.0.1", "http", "edger_"] {
+            assert!(
+                !line.replace("edger_orchestrator", "").contains(secret),
+                "{line}"
+            );
+        }
+    }
+
+    fx.fake.with(|state| state.create_status = None);
+    let reply = fx.root("PUT", &put_uri("app"), quota_body()).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text);
+    assert_eq!(failures().len(), 2, "a success leaves no line");
+    fx.finish().await;
+}
