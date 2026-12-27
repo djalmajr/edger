@@ -2027,7 +2027,12 @@ fn a_held_port_is_only_for_the_binary() {
     drop(held);
     assert!(bind(false).is_err(), "a clone holds it as well");
     drop(clone);
-    bind(false).unwrap();
+    // A child that another test starts has a copy of the socket until its `exec`.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while let Err(error) = bind(false) {
+        assert!(Instant::now() < deadline, "{error}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// Another EdgeR, ready, has the port: its answers are not taken for the ones of
@@ -2073,8 +2078,12 @@ fn the_boot_is_read_from_the_log_of_the_process() {
 fn every_test_of_the_binary_takes_its_port_from_the_helper() {
     let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
     let mut seen = 0;
-    for entry in fs::read_dir(tests).unwrap() {
-        let path = entry.unwrap().path();
+    let mut left = vec![tests];
+    while let Some(path) = left.pop() {
+        if path.is_dir() {
+            left.extend(fs::read_dir(path).unwrap().map(|it| it.unwrap().path()));
+            continue;
+        }
         if path.extension().is_none_or(|kind| kind != "rs") {
             continue;
         }
