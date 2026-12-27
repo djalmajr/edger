@@ -634,6 +634,11 @@ fn the_wait_of_the_spare_does_not_hold_an_active_one() {
                     edger.wait_metric("edger_spare_ready 1");
                     return;
                 }
+                if edger.log().contains("takes the place of the active one") {
+                    // The end was seen before the message: the spare was still whole.
+                    assert_eq!(case, "memory and end at once");
+                    return;
+                }
                 // The memory did not come back with it: the spare still waits.
                 let left = || waits().last().copied().unwrap_or(30_000);
                 wait_until("the rest", || left() < 30_000, || edger.log());
