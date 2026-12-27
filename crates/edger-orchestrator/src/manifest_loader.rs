@@ -1619,6 +1619,75 @@ fn is_worker_dir(path: &Path) -> bool {
             .any(|entry| path.join(entry).is_file())
 }
 
+/// What [`installed_dirs`] finds in a worker root.
+pub(crate) struct InstalledDir {
+    pub path: PathBuf,
+    /// The name of its app, as the load completes it, whatever else is wrong
+    /// there. `None` for a directory that the load does not take for a version,
+    /// and an error when it cannot be known.
+    pub app: Result<Option<String>, String>,
+}
+
+/// (EDG-163) The directories of `root`, or `root` itself when it is an app, for
+/// who must not take one that does not load for one that does not exist: nothing
+/// that cannot be read is skipped here, as a load does.
+pub(crate) fn installed_dirs(root: &Path) -> std::io::Result<Vec<InstalledDir>> {
+    let found = |path: PathBuf| {
+        let app = app_on_disk(&path);
+        InstalledDir { path, app }
+    };
+    if is_worker_dir(root) {
+        return Ok(vec![found(root.to_path_buf())]);
+    }
+    let mut dirs = Vec::new();
+    for entry in fs::read_dir(root)? {
+        let path = entry?.path();
+        // A link that leads nowhere now may be an app when its volume is back.
+        let is_file = fs::metadata(&path).is_ok_and(|found| !found.is_dir());
+        if is_file || is_edger_staging_dir(&path) {
+            continue;
+        }
+        let found = found(path);
+        // The one that the file system makes, which only its root can read.
+        if found.app.is_err() && found.path.file_name() == Some("lost+found".as_ref()) {
+            continue;
+        }
+        dirs.push(found);
+    }
+    Ok(dirs)
+}
+
+fn app_on_disk(dir: &Path) -> Result<Option<String>, String> {
+    #[derive(serde::Deserialize)]
+    struct Named {
+        #[serde(default)]
+        name: String,
+    }
+    let unreadable = |err: std::io::Error| err.to_string();
+    drop(fs::read_dir(dir).map_err(unreadable)?);
+    // `is_worker_dir` takes a file that it cannot look at for one that is not there.
+    for file in MANIFEST_CANDIDATES.into_iter().chain(["package.json"]) {
+        dir.join(file).try_exists().map_err(unreadable)?;
+    }
+    if !is_worker_dir(dir) {
+        return Ok(None);
+    }
+    let mut identity = WorkerManifest::default();
+    if let Some(path) = manifest_in_effect(dir, |_| false) {
+        let text = fs::read_to_string(path).map_err(unreadable)?;
+        let named: Named = serde_saphyr::from_str_with_options(&text, manifest_yaml_options())
+            .map_err(|err| format!("the manifest does not parse: {err}"))?;
+        identity.name = named.name;
+    }
+    if identity.name.is_empty() {
+        let package = read_package_json(dir).map_err(|err| err.message)?;
+        complete_identity(dir, &mut identity, package.as_ref(), None);
+    }
+    edger_core::create_worker_ref(dir.to_path_buf(), identity)
+        .map(|worker| Some(worker.name))
+        .map_err(|err| err.message)
+}
+
 pub(crate) fn load_worker_manifest(
     worker_dir: &Path,
     engine: JsEngine,
@@ -2771,6 +2840,128 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(&marker_1).unwrap(), "enabled=false\n");
         assert!(!marker_2.exists());
+    }
+
+    /// (EDG-163) What a deletion for good asks before it starts.
+    #[test]
+    fn an_app_that_did_not_load_is_installed_whatever_its_directory_is_called() {
+        use crate::manifest_index_stub::Installation;
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let root = tempfile::tempdir().unwrap();
+        let (apps, solo) = (root.path().join("apps"), root.path().join("solo"));
+        let write = |dir: &Path, file: &str, text: &str| {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join(file), text).unwrap();
+        };
+        // `kind` is wrong in all of them.
+        write(&apps.join("one"), "manifest.yaml", "name: odd\nkind: [1]\n");
+        write(&apps.join("two"), "manifest.yml", "kind: [1]\n");
+        write(&apps.join("two"), "package.json", r#"{"name":"@team/odd"}"#);
+        write(&apps.join("three"), "manifest.yaml", "kind: [1]\n");
+        write(&solo, "manifest.yaml", "name: alone\nkind: [1]\n");
+        write(
+            &apps.join("off"),
+            "manifest.yaml",
+            "name: sleeps\nenabled: false\n",
+        );
+        fs::create_dir_all(apps.join("empty@9.0.0")).unwrap();
+        // What is there and is of no app.
+        write(&apps.join("fine"), "index.ts", "");
+        write(&apps.join(".edger"), "leader.lock", "");
+        write(&apps.join("notes"), "readme.md", "");
+        write(&apps.join(".edger-install-1"), "manifest.yaml", "name: [");
+        fs::write(apps.join("file"), "").unwrap();
+        let closed = |path: &Path, mode: u32| {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        fs::create_dir(apps.join("lost+found")).unwrap();
+        closed(&apps.join("lost+found"), 0o000);
+
+        let overlay = root.path().join("overlay");
+        let roots = [apps.clone(), solo.clone()];
+        let index =
+            load_manifests_at_boot(&[], Some(&overlay), &roots, ReservedHosts::default()).unwrap();
+        let loaded: Vec<_> = index
+            .admin_workers()
+            .into_iter()
+            .map(|app| app.name)
+            .collect();
+        assert_eq!(loaded, ["fine"]);
+        for name in [
+            "odd",
+            "@team/odd",
+            "three",
+            "alone",
+            "sleeps",
+            "empty",
+            "fine",
+        ] {
+            assert_eq!(index.installation(name), Installation::Installed, "{name}");
+        }
+        // Its directory may be named after another app: that one waits too.
+        assert_eq!(index.installation("two"), Installation::Installed);
+        for name in ["team/odd", "@other/odd", "nobody"] {
+            assert_eq!(index.installation(name), Installation::No, "{name}");
+        }
+
+        // The index still has another name for it.
+        write(&apps.join("fine"), "manifest.yaml", "name: next\n");
+        assert_eq!(index.installation("next"), Installation::Installed);
+        fs::write(apps.join("fine/manifest.yaml"), "name: [").unwrap();
+        assert_eq!(index.installation("nobody"), Installation::No);
+
+        // Any of these may be the app, and the answer names it.
+        let unknown = |path: &Path| match index.installation("nobody") {
+            Installation::Unknown(found, reason) => {
+                assert_eq!(found, path, "{reason}");
+                assert_eq!(index.installation("odd"), Installation::Installed);
+            }
+            other => panic!("{}: {other:?}", path.display()),
+        };
+        let place = apps.join("closed");
+        write(&place, "manifest.yaml", "name: other\n");
+        assert_eq!(index.installation("nobody"), Installation::No);
+        // Neither listed nor looked into; then only listed; then not even that.
+        for mode in [0o000, 0o400, 0o100] {
+            closed(&place, mode);
+            unknown(&place);
+        }
+        closed(&place, 0o700);
+        closed(&place.join("manifest.yaml"), 0o000);
+        unknown(&place);
+        closed(&place.join("manifest.yaml"), 0o600);
+        for text in ["name: [", "name: [a]\n", "name:\n  a: b\n"] {
+            fs::write(place.join("manifest.yaml"), text).unwrap();
+            unknown(&place);
+        }
+        fs::write(place.join("manifest.yaml"), "version: 1.0.0\n").unwrap();
+        fs::write(place.join("package.json"), "{").unwrap();
+        unknown(&place);
+        fs::remove_dir_all(&place).unwrap();
+        symlink("nowhere", &place).unwrap();
+        unknown(&place);
+        fs::remove_file(&place).unwrap();
+        assert_eq!(index.installation("nobody"), Installation::No);
+        // By a link, as the load follows it.
+        write(
+            &root.path().join("far"),
+            "manifest.yaml",
+            "name: far\nkind: [1]\n",
+        );
+        symlink("../far", &place).unwrap();
+        assert_eq!(index.installation("far"), Installation::Installed);
+        // The whole root.
+        closed(&apps, 0o000);
+        let found = index.installation("nobody");
+        closed(&apps, 0o700);
+        closed(&apps.join("lost+found"), 0o700);
+        assert!(matches!(found, Installation::Unknown(path, _) if path == apps));
+        fs::rename(&solo, root.path().join("gone")).unwrap();
+        assert!(matches!(
+            index.installation("nobody"),
+            Installation::Unknown(path, _) if path == solo
+        ));
     }
 }
 

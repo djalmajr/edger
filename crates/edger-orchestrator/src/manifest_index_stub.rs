@@ -371,6 +371,15 @@ impl Default for ManifestIndex {
     }
 }
 
+/// (EDG-163) What the index and the disk say about an app.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum Installation {
+    No,
+    Installed,
+    /// This directory cannot be read, and why: it may have the app.
+    Unknown(PathBuf, String),
+}
+
 impl ManifestIndex {
     #[cfg(test)]
     pub(crate) fn set_persist_worker_enabled_before_apply_for_test(
@@ -1098,28 +1107,55 @@ impl ManifestIndex {
     }
 
     /// (EDG-163) Whether some version of the app is installed, turned on or not,
-    /// and also one that did not load: its directory has the name of the app.
-    pub(crate) fn has_installed(&self, name: &str) -> bool {
+    /// and also one that did not load, whatever the name of its directory. For who
+    /// deletes for good: what cannot be read is not taken for nothing.
+    pub(crate) fn installation(&self, name: &str) -> Installation {
         let workers = self.admin_workers();
         if workers.iter().any(|worker| worker.name == name) {
-            return true;
+            return Installation::Installed;
         }
         let base = crate::deploy::sanitize_dir_name(name);
-        self.all_roots()
-            .iter()
-            .flat_map(|(root, _)| std::fs::read_dir(root).into_iter().flatten().flatten())
-            .filter(|entry| {
-                let directory = entry.file_name();
-                let directory = directory.to_string_lossy();
-                directory.split('@').next() == Some(base.as_str())
-            })
-            // Another app may have the same directory name.
-            .any(|entry| {
-                let path = entry.path();
-                !workers
+        let roots = self.all_roots();
+        if roots.is_empty() {
+            let reason = "the roots of the workers are not known".to_owned();
+            return Installation::Unknown(PathBuf::new(), reason);
+        }
+        let mut unknown = None;
+        for (root, origin) in roots {
+            let dirs = match crate::manifest_loader::installed_dirs(&root) {
+                Ok(dirs) => dirs,
+                // It comes with the first change to a core app.
+                Err(err)
+                    if origin == WorkerOrigin::CoreOverlay
+                        && err.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    continue
+                }
+                Err(err) => {
+                    unknown.get_or_insert(Installation::Unknown(root, err.to_string()));
+                    continue;
+                }
+            };
+            for dir in dirs {
+                let indexed = workers
                     .iter()
-                    .any(|worker| std::path::Path::new(&worker.source) == path)
-            })
+                    .any(|worker| std::path::Path::new(&worker.source) == dir.path);
+                let directory = dir.path.file_name().unwrap_or_default().to_string_lossy();
+                let named_after_it = directory.split('@').next() == Some(base.as_str());
+                match dir.app {
+                    // The next load takes it, whoever has the directory now.
+                    Ok(app) if app.as_deref() == Some(name) => return Installation::Installed,
+                    // Another app, by the index.
+                    _ if indexed => {}
+                    _ if named_after_it => return Installation::Installed,
+                    Ok(_) => {}
+                    Err(reason) => {
+                        unknown.get_or_insert(Installation::Unknown(dir.path, reason));
+                    }
+                }
+            }
+        }
+        unknown.unwrap_or(Installation::No)
     }
 
     /// (EDG-153) What the version keeps, as its files are now.

@@ -766,7 +766,8 @@ impl WorkerdIsolate {
         if nothing_declared {
             return self.take_data(starting, deadline).await;
         }
-        let limit = deadline.min(Instant::now() + MIGRATION_WAIT);
+        // From when one has the lock: the version before may take its time to end.
+        let mut limit = None;
         let runtime = &self.runtime;
         let mut ran = false;
         loop {
@@ -775,6 +776,8 @@ impl WorkerdIsolate {
             })?;
             if let Some(mut running) = running {
                 starting.result.send_replace(Start::WaitingForData);
+                let limit =
+                    *limit.get_or_insert_with(|| deadline.min(Instant::now() + MIGRATION_WAIT));
                 // It never sends: only its end is waited for.
                 let ended = async { while running.changed().await.is_ok() {} };
                 if tokio::time::timeout_at(limit, ended).await.is_err() {

@@ -1,6 +1,6 @@
 // The module of EdgeR that applies the migrations of a D1 database (EDG-163).
 // Only EdgeR calls it, before the app starts. A batch is one transaction: the
-// pieces of a file and its row are there together, or none of them is.
+// statements of a file and its row are there together, or none of them is.
 const quoted = (name) => `"${name.replaceAll('"', '""')}"`;
 
 export default {

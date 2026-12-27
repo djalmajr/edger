@@ -24,6 +24,11 @@ import { DurableObject } from "cloudflare:workers";
 export class Room extends DurableObject {
   add(value) { this.ctx.storage.kv.put(value, 1); }
   has(value) { return this.ctx.storage.kv.get(value) === 1; }
+  note(key, at) { this.ctx.storage.kv.put(key, at); }
+  noted(key) { return this.ctx.storage.kv.get(key); }
+  async wake(at) { await this.ctx.storage.setAlarm(at); }
+  async alarm() { this.ctx.storage.kv.put("rang", 1); }
+  async rang() { return [await this.ctx.storage.getAlarm(), this.ctx.storage.kv.get("rang") ?? 0]; }
 }
 const large = (value) => value + ":" + "x".repeat(60000);
 export default {
@@ -32,6 +37,9 @@ export default {
     const value = url.searchParams.get("v");
     const room = (value) => env.ROOM.getByName(value.split("-")[0]);
     switch (url.pathname) {
+      case "/slow":
+        await new Promise((done) => setTimeout(done, +value));
+        return new Response("ok");
       case "/version": return new Response("@VERSION@");
       case "/sql": {
         try {
@@ -57,6 +65,70 @@ export default {
         await env.FILES.put(hot, large(value));
         await room(value).add(value);
         return new Response(value);
+      }
+      case "/churn": {
+        // One more change of a key, in every store.
+        const { key, at, size, remove, parts } = await request.json();
+        const bytes = new Uint8Array(size).fill(at % 251);
+        const about = { at: String(at), size: String(size) };
+        if (remove) {
+          await env.FILES.delete(key);
+          await env.KV.delete(key);
+        } else if (parts) {
+          const upload = await env.FILES.createMultipartUpload(key, { customMetadata: about });
+          const first = await upload.uploadPart(1, new Uint8Array(5 << 20).fill(at % 251));
+          await upload.uploadPart(2, new Uint8Array(1000));
+          const second = await upload.uploadPart(2, bytes);
+          await upload.complete([first, second]);
+        } else {
+          await env.FILES.put(key, bytes, { customMetadata: about });
+        }
+        if (!remove) await env.KV.put(key, bytes, { metadata: about });
+        await env.DB.prepare("INSERT OR REPLACE INTO latest VALUES (?, ?)").bind(key, at).run();
+        await room(key).note(key, at);
+        return new Response("ok");
+      }
+      case "/many": {
+        for (let one = 0; one < +value; one++) await env.FILES.put("many-" + one, "x".repeat(341));
+        return new Response("ok");
+      }
+      case "/wake": {
+        // Without `at`, only make the objects.
+        const [from, to, at] = ["from", "to", "at"].map((name) => +url.searchParams.get(name));
+        for (let one = from; one < to; one++) {
+          const object = env.ROOM.getByName("sleeper" + one);
+          await (at ? object.wake(at) : object.note("made", 1));
+        }
+        return new Response("ok");
+      }
+      case "/rang": {
+        const all = [];
+        for (let one = 0; one < +url.searchParams.get("to"); one++) all.push(env.ROOM.getByName("sleeper" + one).rang());
+        return Response.json(await Promise.all(all));
+      }
+      case "/latest": {
+        // What each store has of each key: the number of the change, `null` for
+        // nothing, and -1 for a value that is not the one of that change.
+        const whole = (at, size, bytes) =>
+          bytes.length === size && bytes.every((byte) => byte === at % 251) ? at : -1;
+        const found = {};
+        for (const key of await request.json()) {
+          const file = await env.FILES.get(key);
+          const value = await env.KV.getWithMetadata(key, "arrayBuffer");
+          const row = await env.DB.prepare("SELECT at FROM latest WHERE key = ?").bind(key).first();
+          const read = async () => {
+            const bytes = new Uint8Array(await file.arrayBuffer());
+            const { at, size } = file.customMetadata;
+            return whole(+at, +size + (file.size >= (5 << 20) ? 5 << 20 : 0), bytes);
+          };
+          found[key] = {
+            r2: file && (await read()),
+            kv: value.value && whole(+value.metadata.at, +value.metadata.size, new Uint8Array(value.value)),
+            d1: row && row.at,
+            room: (await room(key).noted(key)) ?? null,
+          };
+        }
+        return Response.json(found);
       }
       case "/missing": {
         const missing = [];
@@ -643,6 +715,100 @@ async fn a_long_migration_outlives_the_visits_and_not_the_version() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs workerd"]
+async fn a_migration_takes_what_d1_takes_one_statement_at_a_time() {
+    let volume = Volume::new();
+    let config = database(Some("migrations"));
+    let line = "INSERT INTO a VALUES (1);\n";
+    let rows = "INSERT INTO a VALUES (2) RETURNING x;\nSELECT x FROM a LIMIT 2;\n";
+    let table = "CREATE TABLE a (x);\n";
+    let trigger = "CREATE TRIGGER t AFTER INSERT ON a WHEN new.x = 2 BEGIN UPDATE a SET x = 3 WHERE x = 2; END;\n";
+    let small = format!("{table}{trigger}{rows}{line}{line};; -- the end");
+    // The same line until the file has more than 100 KB, and 10 MB of them.
+    let equal = format!("{table}{}{rows}{line}", line.repeat(20_000));
+    let large = format!("{table}{}{rows}{line}", line.repeat(395_000));
+    let wrong = format!("{table}{rows}INSERT INTO nothing VALUES (1);\n{line}");
+    let apps = [
+        ("small", small, 3),
+        ("equal", equal, 20_002),
+        ("large", large, 395_002),
+    ];
+    for (name, sql, _) in &apps {
+        add(
+            &volume,
+            name,
+            "1.0.0",
+            &config,
+            &[("migrations/0001.sql", sql)],
+        );
+    }
+    add(
+        &volume,
+        "wrong",
+        "1.0.0",
+        &config,
+        &[("migrations/0001.sql", &wrong)],
+    );
+    let edger = Edger::start(&volume).await;
+    for (name, _, count) in &apps {
+        let query = "SELECT (SELECT count(*) FROM a), (SELECT count(*) FROM d1_migrations)";
+        let found = rows_of(&edger, name, query).await;
+        assert_eq!(found, json!([[count, 1]]), "{name}");
+    }
+    let query = "SELECT x FROM a ORDER BY rowid";
+    assert_eq!(
+        rows_of(&edger, "small", query).await,
+        json!([[3], [1], [1]])
+    );
+    // All of the file or nothing, and its line with it.
+    assert_eq!(edger.get("/wrong/version").await.0, 503);
+    let databases = databases(&data_folder(&volume, "wrong").join("d1"));
+    let database = databases
+        .iter()
+        .find(|path| !path.ends_with("metadata.sqlite"));
+    let database = open(database.unwrap());
+    let count = |query: &str| database.query_row(query, [], |row| row.get::<_, i64>(0));
+    assert_eq!(count("SELECT count(*) FROM d1_migrations"), Ok(0));
+    let table = "SELECT count(*) FROM sqlite_schema WHERE name = 'a'";
+    assert_eq!(count(table), Ok(0));
+}
+
+async fn rows_of(edger: &Edger, name: &str, query: &str) -> Value {
+    rows(edger, &format!("/{name}/sql"), query).await
+}
+
+/// The visit has 5 s for the migration, and not for the version before to end.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs workerd"]
+async fn a_slow_visit_of_the_version_before_is_not_time_of_the_migration() {
+    let volume = Volume::new();
+    add(&volume, "w", "1.0.0", &database(None), &[]);
+    add(
+        &volume,
+        "w",
+        "2.0.0",
+        &database(Some("migrations")),
+        &[LINES],
+    );
+    let edger = Edger::start(&volume).await;
+    promote(&edger, "1.0.0").await;
+    edger.text("/w/version").await;
+    let slow = edger.later("/w/slow?v=7000");
+    let since = Instant::now();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    promote(&edger, "2.0.0").await;
+    let (status, body) = edger.get("/w/version").await;
+    assert_eq!((status, body.as_str()), (200, "2.0.0"));
+    // It did wait for the other one.
+    assert!(
+        since.elapsed() > Duration::from_secs(6),
+        "{:?}",
+        since.elapsed()
+    );
+    assert_eq!(slow.await.unwrap().0, 200);
+}
+
 /// Eight visitors that write in every store.
 struct Writers {
     stop: Arc<AtomicBool>,
@@ -667,6 +833,9 @@ impl Writers {
                     let status = response.status();
                     assert_eq!(status, 200, "{}", response.text().await.unwrap());
                     confirmed.push((value, Instant::now(), since.elapsed()));
+                    // A fast disk would have more new data at each copy than a
+                    // build without optimization can check meanwhile.
+                    tokio::time::sleep(Duration::from_millis(40)).await;
                 }
                 confirmed
             })
@@ -747,6 +916,7 @@ async fn a_copy_made_with_the_app_writing_is_complete_and_can_be_restored() {
         tokio::time::sleep(Duration::from_millis(500)).await;
         let since = Instant::now();
         let request = edger.admin(Method::POST, "/workers/w/data/backup");
+        let request = request.timeout(Duration::from_secs(120));
         let response = request.send().await.unwrap();
         assert_eq!(response.headers()["cache-control"], "no-store");
         let status = response.status();
@@ -813,6 +983,229 @@ async fn a_copy_made_with_the_app_writing_is_complete_and_can_be_restored() {
             assert_eq!(missing, json!([]));
         }
     }
+}
+
+/// One change of a key: its number, whether it deletes, when it was asked for
+/// and when it was confirmed.
+struct Change {
+    at: u64,
+    remove: bool,
+    asked: Instant,
+    confirmed: Instant,
+}
+
+/// `EDGER_COPIES=200` for a long run, with `TMPDIR` in the file system to try.
+/// One that gives the number of a deleted file to the next one (ext4) shows more.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs workerd"]
+async fn each_copy_in_a_row_has_what_was_confirmed_before_it() {
+    const WRITERS: u64 = 6;
+    const KEYS: u64 = 8;
+    let wanted = std::env::var("EDGER_COPIES").map_or(8, |count| count.parse::<usize>().unwrap());
+    let sizes = [1, 0, 341, 60_005, 65_536, 65_537, 300_000, 5_000_000];
+    let latest = (
+        "migrations/0001.sql",
+        "CREATE TABLE latest (key TEXT PRIMARY KEY, at INTEGER)",
+    );
+    let (volume, other) = (Volume::new(), Volume::new());
+    for volume in [&volume, &other] {
+        add(volume, "w", "1.0.0", &stores(), &[latest]);
+    }
+    let edger = Edger::start(&volume).await;
+    // Nobody changes these: with them, a walk of the files takes long enough for
+    // the app to change others meanwhile.
+    edger.text("/w/many?v=1500").await;
+    let stop = Arc::new(AtomicBool::new(false));
+    let changes = Arc::new(std::sync::Mutex::new(BTreeMap::<String, Vec<Change>>::new()));
+    let write = |writer: u64| {
+        let (stop, changes) = (Arc::clone(&stop), Arc::clone(&changes));
+        let (client, port) = (edger.client.clone(), edger.port);
+        tokio::spawn(async move {
+            for at in 1.. {
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                // The same in every run, and not the same for two writers.
+                let some = ((at * 7 + writer) * 2_654_435_761) >> 7;
+                let key = format!("{writer}-{}", some % KEYS);
+                let size = sizes[(some / KEYS) as usize % sizes.len()];
+                let (remove, parts) = (some % 5 == 4, some.is_multiple_of(23));
+                let asked = Instant::now();
+                let change = json!({
+                    "key": key, "at": at, "size": size, "remove": remove, "parts": parts,
+                });
+                let mut noted = Change {
+                    at,
+                    remove,
+                    asked,
+                    confirmed: asked + Duration::from_secs(86_400),
+                };
+                changes
+                    .lock()
+                    .unwrap()
+                    .entry(key.clone())
+                    .or_default()
+                    .push(noted);
+                let url = format!("http://127.0.0.1:{port}/w/churn");
+                let response = client.post(url).json(&change).send().await.unwrap();
+                let status = response.status();
+                assert_eq!(status, 200, "{change}: {}", response.text().await.unwrap());
+                noted = changes
+                    .lock()
+                    .unwrap()
+                    .get_mut(&key)
+                    .unwrap()
+                    .pop()
+                    .unwrap();
+                noted.confirmed = Instant::now();
+                changes.lock().unwrap().get_mut(&key).unwrap().push(noted);
+            }
+        })
+    };
+    let writers: Vec<_> = (0..WRITERS).map(write).collect();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    let data = data_folder(&other, "w");
+    let started = Instant::now();
+    let mut files = 0;
+    for copy in 0..wanted {
+        let since = Instant::now();
+        let request = edger.admin(Method::POST, "/workers/w/data/backup");
+        let body = edger.admin_ok(request).await;
+        let until = Instant::now();
+        let name = body["backup"]["name"].as_str().unwrap();
+        let made = volume.path("apps/.edger/workerd-backups/w").join(name);
+        files += sound(&made);
+        let _ = fs::remove_dir_all(&data);
+        fs::create_dir_all(data.parent().unwrap()).unwrap();
+        let done = Command::new("cp").arg("-a").args([&made, &data]).status();
+        assert!(done.unwrap().success());
+        let mut restored = Edger::start(&other).await;
+        let keys: Vec<_> = changes.lock().unwrap().keys().cloned().collect();
+        let request = restored.request(Method::POST, "/w/latest").json(&keys);
+        let found = restored.admin_ok(request).await;
+        restored.signal("-TERM");
+        restored.child.wait().unwrap();
+        if copy % 20 == 19 {
+            eprintln!("{} copies in {:?}", copy + 1, started.elapsed());
+        }
+        for (key, changes) in changes.lock().unwrap().iter() {
+            // The last one before the copy, or one that ran during it.
+            let before = changes.iter().rposition(|change| change.confirmed < since);
+            let may: Vec<_> = changes[before.unwrap_or(0)..]
+                .iter()
+                .filter(|change| change.asked < until)
+                .collect();
+            for store in ["r2", "kv", "d1", "room"] {
+                let has = &found[key][store];
+                let object = ["r2", "kv"].contains(&store);
+                let possible = may.iter().any(|change| {
+                    if object && change.remove {
+                        has.is_null()
+                    } else {
+                        *has == json!(change.at)
+                    }
+                });
+                let first = before.is_none() && has.is_null();
+                assert!(
+                    possible || first,
+                    "copy {copy}, {key} in {store}: {has}, and not one of {:?}",
+                    may.iter().map(|change| change.at).collect::<Vec<_>>()
+                );
+            }
+        }
+    }
+    stop.store(true, Ordering::SeqCst);
+    for writer in writers {
+        writer.await.unwrap();
+    }
+    let changes = changes.lock().unwrap();
+    let count: usize = changes.values().map(Vec::len).sum();
+    eprintln!("{wanted} copies, {count} changes, {files} files of an index");
+    assert!(count > wanted && files > wanted, "{count}, {files}");
+}
+
+/// Each object is copied after the list of the alarms of its class.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs workerd"]
+async fn an_alarm_set_during_a_copy_rings_after_it_is_restored() {
+    const OBJECTS: usize = 400;
+    let (volume, other) = (Volume::new(), Volume::new());
+    for volume in [&volume, &other] {
+        add(volume, "w", "1.0.0", &stores(), &[LINES]);
+    }
+    let edger = Edger::start(&volume).await;
+    edger.text(&format!("/w/wake?from=0&to={OBJECTS}")).await;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let at = now.unwrap().as_millis() + 8_000;
+    let copy = tokio::spawn(edger.admin(Method::POST, "/workers/w/data/backup").send());
+    // The lists of alarms are of an instant that passed: the copy has begun.
+    let has_begun = || {
+        copies(&volume, "w").iter().any(|copy| {
+            fs::read_dir(copy.join("copy")).is_ok_and(|mut entries| entries.next().is_some())
+        })
+    };
+    while !has_begun() {
+        assert!(!copy.is_finished());
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    // Eight visits, each with its part of the objects.
+    let part = OBJECTS / 8;
+    let visits: Vec<_> = (0..8)
+        .map(|visit| {
+            let (from, to) = (visit * part, (visit + 1) * part);
+            edger.later(&format!("/w/wake?from={from}&to={to}&at={at}"))
+        })
+        .collect();
+    let copy = copy.await.unwrap().unwrap();
+    assert_eq!(copy.status(), 200);
+    let copy: Value = copy.json().await.unwrap();
+    for visit in visits {
+        assert_eq!(visit.await.unwrap().0, 200);
+    }
+    let name = copy["backup"]["name"].as_str().unwrap();
+    let made = volume.path("apps/.edger/workerd-backups/w").join(name);
+    let data = data_folder(&other, "w");
+    fs::create_dir_all(data.parent().unwrap()).unwrap();
+    let done = Command::new("cp").arg("-a").args([&made, &data]).status();
+    assert!(done.unwrap().success());
+    drop(edger);
+    // How many have an alarm says what the copy caught.
+    let set = databases(
+        &data.join(
+            fs::read_dir(&data)
+                .unwrap()
+                .flatten()
+                .find(|entry| entry.file_name().to_string_lossy().starts_with("app-"))
+                .unwrap()
+                .file_name(),
+        ),
+    );
+    let set = set
+        .iter()
+        .filter(|path| !path.ends_with("metadata.sqlite"))
+        .filter(|path| {
+            let time = "SELECT count(*) FROM _cf_METADATA WHERE key = 1 AND value IS NOT NULL";
+            open(path)
+                .query_row(time, [], |row| row.get::<_, i64>(0))
+                .unwrap_or(0)
+                == 1
+        });
+    let set = set.count();
+    eprintln!("{set} of {OBJECTS} objects had an alarm in the copy");
+    assert!(set > 0);
+
+    // workerd also looks at the alarm of an object that a visit opens, so nobody
+    // visits them before their time.
+    let restored = Edger::start(&other).await;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let left = (at + 4_000).saturating_sub(now.unwrap().as_millis());
+    tokio::time::sleep(Duration::from_millis(left.try_into().unwrap())).await;
+    let all = restored.text(&format!("/w/rang?to={OBJECTS}")).await;
+    let all: Vec<(Option<u64>, u64)> = serde_json::from_str(&all).unwrap();
+    let rang = all.iter().filter(|(_, rang)| *rang == 1).count();
+    let waiting = all.iter().filter(|(alarm, _)| alarm.is_some()).count();
+    assert_eq!((rang, waiting), (set, 0));
 }
 
 /// `EDGER_COPY_MB=1024` measures a large one.
@@ -969,6 +1362,102 @@ async fn the_data_are_deleted_only_when_nothing_uses_them() {
         rows(&edger, "/w/sql", "SELECT what FROM lines").await,
         json!([])
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs workerd"]
+async fn the_data_of_an_app_that_did_not_load_are_not_deleted() {
+    let volume = Volume::new();
+    // One in a folder with another name, and one that is a root by itself.
+    let root = volume.path("alone");
+    let places = [("odd", volume.path("apps/some-folder")), ("alone", root)];
+    for (name, place) in &places {
+        add(&volume, name, "1.0.0", &stores(), &[LINES]);
+        fs::rename(volume.path("apps").join(format!("{name}@1.0.0")), place).unwrap();
+    }
+    let roots = [volume.path("apps"), volume.path("alone")];
+    let roots = roots
+        .map(|root| root.to_str().unwrap().to_owned())
+        .join(":");
+    let env = [("RUNTIME_WORKER_DIRS", roots)];
+    let stop = |mut edger: Edger| {
+        edger.signal("-TERM");
+        edger.child.wait().unwrap();
+    };
+    let edger = Edger::start_with(&volume, &env).await;
+    for (name, _) in &places {
+        edger.text(&format!("/{name}/put?v=a-0")).await;
+    }
+    stop(edger);
+    let good = stores().to_string();
+    for (_, place) in &places {
+        fs::write(place.join("wrangler.json"), "{ \"main\": 1 }").unwrap();
+    }
+    let edger = Edger::start_with(&volume, &env).await;
+    let delete = async |name: &str| {
+        let path = format!("/workers/{name}/data?confirm={name}");
+        let response = edger.admin(Method::DELETE, &path).send().await.unwrap();
+        (response.status().as_u16(), response.text().await.unwrap())
+    };
+    for (name, _) in &places {
+        assert_eq!(edger.get(&format!("/{name}/version")).await.0, 404);
+        let (status, body) = delete(name).await;
+        assert_eq!(status, 409, "{name}: {body}");
+        assert!(body.contains("WORKERD_DATA_IN_USE"), "{body}");
+    }
+    // An app that is gone waits for a folder that may be of it.
+    fs::rename(data_folder(&volume, "odd"), data_folder(&volume, "gone")).unwrap();
+    let closed = volume.path("apps/closed");
+    fs::create_dir(&closed).unwrap();
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+    let (status, body) = delete("gone").await;
+    assert_eq!(status, 409, "{body}");
+    assert!(
+        body.contains("WORKERD_DATA_IN_USE") && !body.contains("closed"),
+        "{body}"
+    );
+    let log = log(&volume);
+    let line = log.lines().find(|line| line.contains("are not deleted"));
+    assert!(line.unwrap().contains("apps/closed"), "{line:?}");
+    assert!(data_folder(&volume, "gone").join("d1").is_dir());
+    fs::rename(data_folder(&volume, "gone"), data_folder(&volume, "odd")).unwrap();
+    fs::remove_dir(&closed).unwrap();
+    stop(edger);
+
+    for (_, place) in &places {
+        fs::write(place.join("wrangler.json"), &good).unwrap();
+    }
+    let edger = Edger::start_with(&volume, &env).await;
+    for (name, _) in &places {
+        let lines = rows_of(&edger, name, "SELECT what FROM lines").await;
+        assert_eq!(lines, json!([["a-0"]]), "{name}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs workerd"]
+async fn an_unfinished_copy_goes_away_with_the_next_leader() {
+    let volume = Volume::new();
+    add(&volume, "w", "1.0.0", &stores(), &[LINES]);
+    let left = volume.path("apps/.edger/workerd-backups/w/.new-cut");
+    let gone = async || {
+        let deadline = Instant::now() + PATIENCE;
+        while left.exists() {
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    fs::create_dir_all(left.join("copy/r2")).unwrap();
+    let mut first = Edger::start(&volume).await;
+    gone().await;
+    fs::create_dir_all(left.join("copy/r2")).unwrap();
+    let next = Edger::start(&volume).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(left.exists());
+    first.child.kill().unwrap();
+    first.child.wait().unwrap();
+    gone().await;
+    drop(next);
 }
 
 /// Whatever comes first, an app has all of its data or none of them.

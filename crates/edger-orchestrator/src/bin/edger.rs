@@ -767,6 +767,7 @@ async fn run() -> anyhow::Result<()> {
     if let Some(root) = data_root {
         let folders = DataFolders::new(root);
         server.set_data_folders(folders.clone());
+        tokio::spawn(folders.clone().clear_leftovers(server.leadership()));
         tokio::spawn(folders.measure());
     }
     let isolate_factory = RuntimeIsolateFactory::from_env(

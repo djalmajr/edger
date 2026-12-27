@@ -7,19 +7,25 @@
 //! link to each file and a read transaction in each database. The copy then
 //! reads those, and the app goes on. A file of R2 or KV is never written again
 //! after it is in place (workerd puts another one there), so a link keeps what it
-//! was, and its number is not given to another file; a transaction does the same for a database, whose log only grows until
-//! the copy ends. A Durable Object has a database of its own and there may be
-//! thousands: each one is copied at an instant of its own, after that.
+//! was; a transaction does the same for a database, whose log only grows until the
+//! copy ends. A Durable Object has a database of its own and there may be
+//! thousands: each one is copied at an instant of its own, after that, and its
+//! alarm goes with it (`Alarms`).
+//!
+//! Before a copy takes its name, `check` compares it with its own index. One that
+//! does not agree is thrown away, made once more, and then refused.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, DirEntryExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, DirEntryExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use edger_isolation::workerd::{workerd_tree_bytes, StillData};
-use rusqlite::{ffi, Connection, OpenFlags};
+use edger_isolation::workerd::workerd_tree_bytes;
+use rusqlite::{ffi, Connection, OpenFlags, OptionalExtension};
+
+mod check;
 
 const BACKUPS_DIR: &str = "workerd-backups";
 /// Copies kept for each app.
@@ -33,6 +39,8 @@ const STILL_LIMIT: Duration = Duration::from_secs(3);
 const FLUSH_BYTES: u64 = 16 * 1024 * 1024;
 /// Pages between two looks at whether to go on.
 const STEP_PAGES: i32 = 2048;
+/// How many times a copy is made, when it does not agree with its own index.
+const TRIES: usize = 2;
 /// A copy that is not complete.
 const STAGING: &str = ".new-";
 
@@ -43,6 +51,8 @@ pub(crate) enum CopyError {
     Busy,
     /// This EdgeR is ending.
     Stopped,
+    /// The copy does not agree with itself: the file, and why.
+    Unsound(PathBuf, &'static str),
     Io(io::Error),
     Database(rusqlite::Error),
 }
@@ -53,6 +63,13 @@ impl std::fmt::Display for CopyError {
             Self::NoSpace => formatter.write_str("no room for the copy"),
             Self::Busy => formatter.write_str("the data were not still in time"),
             Self::Stopped => formatter.write_str("EdgeR is ending"),
+            Self::Unsound(file, why) => {
+                write!(
+                    formatter,
+                    "the copy is not whole: {}: {why}",
+                    file.display()
+                )
+            }
             Self::Io(err) => err.fmt(formatter),
             Self::Database(err) => err.fmt(formatter),
         }
@@ -92,13 +109,28 @@ fn free_bytes(directory: &Path) -> io::Result<u64> {
     Ok(space.f_bavail.saturating_mul(space.f_frsize))
 }
 
+/// A file, by its number, which says whether it is still the same.
+struct File {
+    number: u64,
+    /// 0 until the file is kept.
+    bytes: u64,
+}
+
 /// The files of the app at one instant.
 #[derive(Default)]
 struct Instantaneous {
     directories: BTreeSet<PathBuf>,
-    /// With the number of the file, which says whether it is still the same.
-    files: BTreeMap<PathBuf, u64>,
+    files: BTreeMap<PathBuf, File>,
     databases: BTreeSet<PathBuf>,
+}
+
+/// What is kept of that instant.
+struct Noted {
+    instant: Instantaneous,
+    /// Of each database, but the ones of the Durable Objects.
+    snapshots: Vec<(PathBuf, Snapshot)>,
+    /// How long the app was stopped.
+    still: Duration,
 }
 
 /// What a walk of `root` finds, all relative to it.
@@ -129,7 +161,8 @@ fn look(root: &Path) -> io::Result<Instantaneous> {
             } else if text.ends_with(".sqlite") {
                 found.databases.insert(path);
             } else {
-                found.files.insert(path, entry.ino());
+                let number = entry.ino();
+                found.files.insert(path, File { number, bytes: 0 });
             }
         }
         found.directories.insert(directory);
@@ -230,9 +263,130 @@ impl Snapshot {
     }
 }
 
-/// Where the file number `at` of the instant is kept until it is copied.
-fn kept(links: &Path, number: u64) -> PathBuf {
-    links.join(number.to_string())
+/// The files of the app, kept until they are copied: a link to each one, named
+/// by its number. The number is of the file that the link HAS, and not of the one
+/// that a walk saw at that path: the app may put another one there in between, and
+/// the number of the first is then free for a third (ext4 gives it at once). While
+/// the link exists, no other file gets its number.
+struct Links {
+    directory: PathBuf,
+    /// By its number, where each file was and its size. In memory: the app is
+    /// stopped while this is asked for each file.
+    kept: HashMap<u64, (PathBuf, u64)>,
+}
+
+impl Links {
+    fn of(&self, number: u64) -> PathBuf {
+        self.directory.join(number.to_string())
+    }
+
+    /// Keep the file that is now at `path` of `data`, and say what it is.
+    fn keep(&mut self, data: &Path, path: &Path) -> io::Result<File> {
+        let new = self.directory.join("new");
+        fs::hard_link(data.join(path), &new)?;
+        let found = fs::symlink_metadata(&new)?;
+        let (number, bytes) = (found.ino(), found.len());
+        let known = self.kept.insert(number, (path.to_owned(), bytes));
+        // Two links to one file: a rename would leave both.
+        if known.is_some() {
+            fs::remove_file(new)?;
+        } else {
+            fs::rename(new, self.of(number))?;
+        }
+        Ok(File { number, bytes })
+    }
+
+    /// The size of a file that is kept already. One that was somewhere else then
+    /// may have been incomplete.
+    fn known(&self, path: &Path, number: u64) -> Option<u64> {
+        let (place, bytes) = self.kept.get(&number)?;
+        (place == path).then_some(*bytes)
+    }
+}
+
+/// The alarms of the Durable Objects. workerd reads, when it starts, the list of
+/// each class (`metadata.sqlite`), and the object has the time as well. The object
+/// is copied after the list, so the copy could have one with an alarm that the
+/// list does not have, and it would not ring until a visit opened the object. workerd takes one that rings too
+/// early, or for nothing, as it does after a power cut.
+struct Alarms<'a> {
+    copy: &'a Path,
+    of_class: BTreeMap<PathBuf, Vec<(String, i64)>>,
+}
+
+impl Alarms<'_> {
+    /// Look at the copy of one object.
+    fn note(&mut self, object: &Path) -> rusqlite::Result<()> {
+        let (Some(class), Some(id)) = (object.parent(), object.file_stem()) else {
+            return Ok(());
+        };
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let database = Connection::open_with_flags(self.copy.join(object), flags)?;
+        if !database.table_exists(None, "_cf_METADATA")? {
+            return Ok(());
+        }
+        let time = "SELECT value FROM _cf_METADATA WHERE key = 1 AND value IS NOT NULL";
+        let time = database.query_row(time, [], |row| row.get(0)).optional()?;
+        if let Some(time) = time {
+            let alarms = self.of_class.entry(class.to_path_buf()).or_default();
+            alarms.push((id.to_string_lossy().into_owned(), time));
+        }
+        Ok(())
+    }
+
+    /// No alarm of an object is missing in the list, or later there.
+    fn write(self) -> rusqlite::Result<()> {
+        for (class, alarms) in self.of_class {
+            let mut list = Connection::open(self.copy.join(class).join("metadata.sqlite"))?;
+            let list = list.transaction()?;
+            // As workerd makes it, for a class that had no alarm yet.
+            list.execute_batch(
+                "
+    CREATE TABLE IF NOT EXISTS _cf_ALARM (
+      actor_id TEXT PRIMARY KEY,
+      scheduled_time INTEGER,
+      actor_name TEXT
+    ) WITHOUT ROWID;
+  ",
+            )?;
+            for (id, time) in alarms {
+                list.execute(
+                    "INSERT INTO _cf_ALARM (actor_id, scheduled_time) VALUES (?1, ?2)
+                     ON CONFLICT DO UPDATE SET scheduled_time = min(scheduled_time, ?2)",
+                    (id, time),
+                )?;
+            }
+            list.commit()?;
+        }
+        Ok(())
+    }
+}
+
+/// The directories in `parent`, which may not exist. A link is not one.
+fn directories(parent: &Path) -> io::Result<Vec<PathBuf>> {
+    let entries = match fs::read_dir(parent) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        entries => entries?,
+    };
+    let mut found = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            found.push(entry.path());
+        }
+    }
+    Ok(found)
+}
+
+/// Of the copies of one app that were interrupted: only one runs at a time.
+fn clear_unfinished_in(copies: &Path) -> io::Result<()> {
+    for directory in directories(copies)? {
+        let name = directory.file_name().unwrap_or_default();
+        if name.to_string_lossy().starts_with(STAGING) {
+            fs::remove_dir_all(directory)?;
+        }
+    }
+    Ok(())
 }
 
 impl Copies {
@@ -243,6 +397,16 @@ impl Copies {
             directory: edger.join(BACKUPS_DIR).join(key),
             free_bytes,
         }
+    }
+
+    /// Delete what the copies that were cut left, of every app. No copy may be in
+    /// progress.
+    pub(crate) fn clear_unfinished(state_root: &Path) -> io::Result<()> {
+        let mut result = Ok(());
+        for app in directories(&state_root.join(".edger").join(BACKUPS_DIR))? {
+            result = result.and(clear_unfinished_in(&app));
+        }
+        result
     }
 
     /// The complete ones, the oldest first.
@@ -257,25 +421,37 @@ impl Copies {
         names
     }
 
-    /// Copy `data`. `still` stops the app. It blocks for as long as the copy
-    /// takes, and one copy runs at a time.
-    pub(crate) fn make(
+    /// Copy `data`. `still` stops the app until what it gives is dropped. It
+    /// blocks for as long as the copy takes, and one copy runs at a time.
+    pub(crate) fn make<Still>(
         &self,
         data: &Path,
-        still: impl Fn() -> Result<Option<StillData>, CopyError>,
+        still: impl Fn() -> Result<Option<Still>, CopyError>,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Option<DataCopy>, CopyError> {
+        let mut tries = 1;
+        loop {
+            match self.make_one(data, &still, stop) {
+                Err(CopyError::Unsound(file, why)) if tries < TRIES => {
+                    tracing::warn!(?file, why, "a copy of data is not whole; trying again");
+                    tries += 1;
+                }
+                made => return made,
+            }
+        }
+    }
+
+    fn make_one<Still>(
+        &self,
+        data: &Path,
+        still: impl Fn() -> Result<Option<Still>, CopyError>,
         stop: &dyn Fn() -> bool,
     ) -> Result<Option<DataCopy>, CopyError> {
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(&self.directory)?;
-        // Of a copy that was interrupted: only one runs at a time.
-        for entry in fs::read_dir(&self.directory)? {
-            let entry = entry?;
-            if entry.file_name().to_string_lossy().starts_with(STAGING) {
-                fs::remove_dir_all(entry.path())?;
-            }
-        }
+        clear_unfinished_in(&self.directory)?;
         let needed = workerd_tree_bytes(data).saturating_add(SPARE_BYTES);
         if (self.free_bytes)(&self.directory)? < needed {
             return Err(CopyError::NoSpace);
@@ -284,23 +460,32 @@ impl Copies {
         let staging = tempfile::Builder::new()
             .prefix(STAGING)
             .tempdir_in(&self.directory)?;
-        let (links, copy) = (staging.path().join("links"), staging.path().join("copy"));
-        for directory in [&links, &copy] {
+        let mut links = Links {
+            directory: staging.path().join("links"),
+            kept: HashMap::new(),
+        };
+        let copy = staging.path().join("copy");
+        for directory in [&links.directory, &copy] {
             fs::DirBuilder::new().mode(0o700).create(directory)?;
         }
         // Most of the files, with the app running: the stop is then short.
-        for (path, number) in look(data)?.files {
-            match fs::hard_link(data.join(path), kept(&links, number)) {
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                linked => linked?,
+        for path in look(data)?.files.keys() {
+            let kept = links.keep(data, path);
+            if !matches!(&kept, Err(err) if err.kind() == io::ErrorKind::NotFound) {
+                kept?;
             }
             if stop() {
                 return Err(CopyError::Stopped);
             }
         }
-        let Some((instant, snapshots, still)) = self.at_one_instant(data, &links, still)? else {
+        let Some(noted) = self.at_one_instant(data, &mut links, still)? else {
             return Ok(None);
         };
+        let Noted {
+            instant,
+            snapshots,
+            still,
+        } = noted;
 
         let mut flush = Flush {
             volume: fs::File::open(&copy)?,
@@ -316,20 +501,39 @@ impl Copies {
         for (path, snapshot) in snapshots {
             snapshot.copy_to(&copy.join(path), &mut flush, stop)?;
         }
+        let mut alarms = Alarms {
+            copy: &copy,
+            of_class: BTreeMap::new(),
+        };
         for path in instant.databases.iter().filter(|path| is_one_object(path)) {
             match Snapshot::open(&data.join(path)) {
-                Ok(snapshot) => snapshot.copy_to(&copy.join(path), &mut flush, stop)?,
+                Ok(snapshot) => {
+                    snapshot.copy_to(&copy.join(path), &mut flush, stop)?;
+                    alarms.note(path)?;
+                }
                 // The object deleted everything it had.
                 Err(_) if !data.join(path).exists() => {}
                 Err(err) => return Err(err.into()),
             }
         }
-        for (path, number) in &instant.files {
-            flush.wrote(fs::copy(kept(&links, *number), copy.join(path))?)?;
+        alarms.write()?;
+        for (path, file) in &instant.files {
+            let copied = fs::copy(links.of(file.number), copy.join(path))?;
+            // One that workerd only adds to may have grown.
+            if copied < file.bytes {
+                return Err(CopyError::Unsound(path.clone(), "it was cut"));
+            }
+            flush.wrote(copied)?;
             if stop() {
                 return Err(CopyError::Stopped);
             }
         }
+        let check = check::Check {
+            copy: &copy,
+            noted: &instant.files,
+            stop,
+        };
+        check.run()?;
         let files = instant.files.keys().chain(&instant.databases);
         for path in files {
             match fs::set_permissions(copy.join(path), fs::Permissions::from_mode(0o600)) {
@@ -341,24 +545,25 @@ impl Copies {
         flush.now()?;
         let name = self.publish(&copy)?;
         drop(staging);
-        for old in self.list().iter().rev().skip(KEEP) {
+        // By the name, but for this one: the clock may be behind the others.
+        let others = self.list().into_iter().filter(|other| *other != name);
+        for old in others.rev().skip(KEEP - 1) {
             fs::remove_dir_all(self.directory.join(old))?;
         }
         Ok(Some(DataCopy { name, bytes, still }))
     }
 
     /// Note everything there is while the app is stopped.
-    #[allow(clippy::type_complexity)]
-    fn at_one_instant(
+    fn at_one_instant<Still>(
         &self,
         data: &Path,
-        links: &Path,
-        still: impl Fn() -> Result<Option<StillData>, CopyError>,
-    ) -> Result<Option<(Instantaneous, Vec<(PathBuf, Snapshot)>, Duration)>, CopyError> {
+        links: &mut Links,
+        still: impl Fn() -> Result<Option<Still>, CopyError>,
+    ) -> Result<Option<Noted>, CopyError> {
         // The app may have been stopped in the middle of a commit, whose lock
         // nobody gives back meanwhile: let it go on, and try again.
-        const TRIES: usize = 5;
-        for _ in 0..TRIES {
+        const LOOKS: usize = 5;
+        for _ in 0..LOOKS {
             let Some(stopped) = still()? else {
                 return Ok(None);
             };
@@ -368,11 +573,15 @@ impl Copies {
                     true => Ok(()),
                     false => Err(CopyError::Busy),
                 };
-                let instant = look(data)?;
-                for (path, number) in &instant.files {
-                    let kept = kept(links, *number);
-                    if !kept.exists() {
-                        fs::hard_link(data.join(path), &kept)?;
+                let mut instant = look(data)?;
+                for (path, file) in &mut instant.files {
+                    let number = file.number;
+                    *file = match links.known(path, number) {
+                        Some(bytes) => File { number, bytes },
+                        None => links.keep(data, path)?,
+                    };
+                    if file.number != number {
+                        return Err(CopyError::Busy);
                     }
                     in_time()?;
                 }
@@ -385,7 +594,13 @@ impl Copies {
             })();
             drop(stopped);
             match noted {
-                Ok((instant, snapshots)) => return Ok(Some((instant, snapshots, since.elapsed()))),
+                Ok((instant, snapshots)) => {
+                    return Ok(Some(Noted {
+                        instant,
+                        snapshots,
+                        still: since.elapsed(),
+                    }))
+                }
                 Err(CopyError::Busy) => {}
                 Err(CopyError::Database(err)) if is_busy(&err) => {}
                 Err(err) => return Err(err),
@@ -483,15 +698,17 @@ mod tests {
         let (app, _database) = App::new();
         let mut copies = app.copies();
         copies.free_bytes = |_| Ok(SPARE_BYTES);
-        let never = || -> Result<Option<StillData>, CopyError> { panic!("the app was stopped") };
+        let never = || -> Result<Option<()>, CopyError> { panic!("the app was stopped") };
         let refused = copies.make(&app.data(), never, &|| false);
         assert!(matches!(refused, Err(CopyError::NoSpace)), "{refused:?}");
         copies.free_bytes = |_| Ok(u64::MAX);
         let ending = copies.make(&app.data(), never, &|| true);
         assert!(matches!(ending, Err(CopyError::Stopped)), "{ending:?}");
-        let busy = copies.make(&app.data(), || Err(CopyError::Busy), &|| false);
+        let busy = copies.make::<()>(&app.data(), || Err(CopyError::Busy), &|| false);
         assert!(matches!(busy, Err(CopyError::Busy)), "{busy:?}");
-        let gone = copies.make(&app.data(), || Ok(None), &|| false).unwrap();
+        let gone = copies
+            .make::<()>(&app.data(), || Ok(None), &|| false)
+            .unwrap();
         assert!(gone.is_none());
         assert_eq!(app.everything(), [""; 0]);
     }
@@ -514,5 +731,315 @@ mod tests {
             .collect();
         assert_eq!(alone, [&Path::new("app-Room/0a.sqlite")]);
         assert!(found.directories.contains(Path::new("r2/tmp")));
+    }
+
+    // What `md5sum` says of each content.
+    const NOTHING: &str = "d41d8cd98f00b204e9800998ecf8427e";
+    const FIRST: &str = "8b04d5e3775d298e78455efc5ca404d5";
+    const SECOND: &str = "a9f0e61a137d86aa9db53465e0801612";
+    const THIRD: &str = "dd5c8bf51558ffcbe5007071908e9524";
+    const FIRST_AND_SECOND: &str = "018d78427d06dd29caa19b06085b7e7e-2";
+
+    impl App {
+        /// Every write of a file goes to `r2/tmp` first, as in workerd.
+        fn write(&self, path: &str, text: &str) {
+            let place = self.data().join(path);
+            fs::create_dir_all(place.parent().unwrap()).unwrap();
+            fs::write(self.data().join("r2/tmp/new"), text).unwrap();
+            fs::rename(self.data().join("r2/tmp/new"), place).unwrap();
+        }
+
+        /// An object of R2: its files, then its description.
+        fn object(&self, name: &str, etag: &str, parts: &[(&str, &str)]) {
+            for (blob, text) in parts {
+                self.write(&format!("r2/blobs/{blob}"), text);
+            }
+            let blobs: Vec<_> = parts
+                .iter()
+                .map(|(blob, text)| (blob, text.len()))
+                .collect();
+            let object = serde_json::json!({ "key": name, "etag": etag, "blobs": blobs });
+            self.write(&format!("r2/objects/{name}"), &object.to_string());
+        }
+
+        /// The value of the only key of KV, and what D1 has.
+        fn value(&self, blob: &str, text: &str) {
+            self.write(&format!("kv/blobs/{blob}"), text);
+            self.sql(
+                "kv/KVNamespace/a.sqlite",
+                &format!(
+                    "CREATE TABLE IF NOT EXISTS entries (key TEXT PRIMARY KEY, blob TEXT);
+                     INSERT OR REPLACE INTO entries VALUES ('key', '{blob}');"
+                ),
+            );
+        }
+
+        fn sql(&self, path: &str, query: &str) {
+            let path = self.data().join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let database = Connection::open(path).unwrap();
+            database
+                .query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))
+                .unwrap();
+            database.execute_batch(query).unwrap();
+        }
+
+        fn remove(&self, path: &str) {
+            fs::remove_file(self.data().join(path)).unwrap();
+        }
+
+        /// A new value for `hot` in every store, whose old files go away.
+        fn change(&self, from: &str, to: &str, etag: &str) {
+            self.object("hot", etag, &[(to, to)]);
+            self.value(&format!("dir/b/{to}"), to);
+            self.sql("d1/D1Database/a.sqlite", "INSERT INTO a VALUES (0)");
+            self.remove(&format!("r2/blobs/{from}"));
+            self.remove(&format!("kv/blobs/dir/b/{from}"));
+        }
+
+        fn started(&self) {
+            self.object("hot", FIRST, &[("first", "first")]);
+            self.value("dir/b/first", "first");
+        }
+    }
+
+    /// Runs `0` when the app goes on.
+    struct Then<F: FnMut()>(F);
+
+    impl<F: FnMut()> Drop for Then<F> {
+        fn drop(&mut self) {
+            (self.0)();
+        }
+    }
+
+    /// With the number that the walk saw, a file that took that number later was
+    /// copied with the content of another one.
+    #[test]
+    fn a_link_is_named_by_the_file_that_it_is() {
+        let (app, _database) = App::new();
+        for at in 0..20 {
+            app.write(&format!("r2/objects/{at}"), "old");
+        }
+        let replaced = std::cell::Cell::new(false);
+        // The walk ended and one link is made: the app replaces everything.
+        let stop = || {
+            if !replaced.replace(true) {
+                for at in 0..20 {
+                    app.write(&format!("r2/objects/{at}"), "new");
+                }
+            }
+            false
+        };
+        let looked = std::cell::Cell::new(0);
+        let still = || -> Result<Option<()>, CopyError> {
+            let staging = app.everything().pop().unwrap();
+            for link in fs::read_dir(app.copies().directory.join(staging).join("links")).unwrap() {
+                let link = link.unwrap();
+                let number = link.metadata().unwrap().ino().to_string();
+                assert_eq!(link.file_name().to_str(), Some(number.as_str()));
+                looked.set(looked.get() + 1);
+            }
+            Ok(None)
+        };
+        app.copies().make(&app.data(), still, &stop).unwrap();
+        assert!(looked.get() >= 19, "{}", looked.get());
+    }
+
+    #[test]
+    fn a_copy_is_of_the_instant_at_which_the_app_was_stopped() {
+        let (app, _database) = App::new();
+        app.started();
+        let still = || {
+            // Its last writes, and the first ones after.
+            app.change("first", "second", SECOND);
+            Ok(Some(Then(|| app.change("second", "third", THIRD))))
+        };
+        let made = app.copies().make(&app.data(), still, &|| false);
+        let copy = app.copies().directory.join(made.unwrap().unwrap().name);
+        let read = |path: &str| fs::read_to_string(copy.join(path)).unwrap();
+        assert!(read("r2/objects/hot").contains(SECOND));
+        assert_eq!(read("r2/blobs/second"), "second");
+        assert_eq!(read("kv/blobs/dir/b/second"), "second");
+        let ask = |path: &str, query: &str| -> String {
+            let database = Connection::open(copy.join(path)).unwrap();
+            database.query_row(query, [], |row| row.get(0)).unwrap()
+        };
+        let blob = ask("kv/KVNamespace/a.sqlite", "SELECT blob FROM entries");
+        assert_eq!(blob, "dir/b/second");
+        let rows = "SELECT CAST(count(*) AS TEXT) FROM a";
+        assert_eq!(ask("d1/D1Database/a.sqlite", rows), "2");
+        // And the app has what it wrote later.
+        assert!(app.data().join("r2/blobs/third").exists());
+    }
+
+    #[test]
+    fn a_copy_that_does_not_agree_with_its_index_never_gets_a_name() {
+        // Everything that is right, which each case below makes wrong.
+        let good = || {
+            let (app, database) = App::new();
+            app.started();
+            app.object("empty", NOTHING, &[("nothing", "")]);
+            let parts = [("p1", "first"), ("p2", "second")];
+            app.object("parts", FIRST_AND_SECOND, &parts);
+            // The upload was given up and its first part is gone already.
+            let upload = serde_json::json!({ "key": "up", "parts": {
+                "1": (NOTHING, 9, "gone"), "2": (THIRD, 5, "p3"),
+            } });
+            app.write("r2/blobs/p3", "third");
+            app.write("r2/uploads/up", &upload.to_string());
+            // A write that did not end, and a namespace that nobody used.
+            app.write("r2/tmp/half", "ha");
+            app.sql("kv/KVNamespace/b.sqlite", "CREATE TABLE other (x)");
+            app.sql("kv/KVNamespace/metadata.sqlite", "CREATE TABLE other (x)");
+            (app, database)
+        };
+        let (app, _database) = good();
+        let made = app.copies().make(&app.data(), || Ok(Some(())), &|| false);
+        assert_eq!(app.everything(), [made.unwrap().unwrap().name]);
+
+        type Harm = fn(&App);
+        let cases: [(&str, Harm); 10] = [
+            ("r2/blobs/first", |app| app.write("r2/blobs/first", "firs")),
+            ("r2/objects/hot", |app| app.write("r2/blobs/first", "tsrif")),
+            ("r2/blobs/first", |app| app.remove("r2/blobs/first")),
+            ("r2/blobs/nothing", |app| app.write("r2/blobs/nothing", "x")),
+            ("r2/objects/parts", |app| app.write("r2/blobs/p2", "dnoces")),
+            ("r2/uploads/up", |app| app.write("r2/blobs/p3", "driht")),
+            ("r2/objects/hot", |app| app.write("r2/objects/hot", "first")),
+            ("r2/uploads/up", |app| app.write("r2/uploads/up", "{}")),
+            ("r2/blobs/../objects/hot", |app| {
+                app.object("empty", NOTHING, &[("../objects/hot", "")]);
+                app.started();
+            }),
+            ("kv/blobs/dir/b/first", |app| {
+                app.remove("kv/blobs/dir/b/first")
+            }),
+        ];
+        for (wrong, harm) in cases {
+            let (app, _database) = good();
+            harm(&app);
+            let tries = std::cell::Cell::new(0);
+            let still = || {
+                tries.set(tries.get() + 1);
+                Ok(Some(()))
+            };
+            match app.copies().make(&app.data(), still, &|| false) {
+                Err(CopyError::Unsound(file, _)) => assert_eq!(file, Path::new(wrong)),
+                made => panic!("{wrong}: {made:?}"),
+            }
+            assert_eq!(tries.get(), 2, "{wrong}");
+            assert_eq!(app.everything(), [""; 0], "{wrong}");
+        }
+    }
+
+    #[test]
+    fn a_copy_that_does_not_agree_is_made_once_more() {
+        let (app, _database) = App::new();
+        app.started();
+        app.remove("r2/blobs/first");
+        let tries = std::cell::Cell::new(0);
+        let still = || {
+            if tries.replace(tries.get() + 1) == 1 {
+                app.write("r2/blobs/first", "first");
+            }
+            Ok(Some(()))
+        };
+        let made = app.copies().make(&app.data(), still, &|| false);
+        assert_eq!(app.everything(), [made.unwrap().unwrap().name]);
+        assert_eq!(tries.get(), 2);
+    }
+
+    /// The object is copied after the list of alarms.
+    #[test]
+    fn an_alarm_goes_with_its_object() {
+        let (app, _database) = App::new();
+        let alarm = |object: &str, time: &str| {
+            let query = format!(
+                "CREATE TABLE IF NOT EXISTS _cf_METADATA (key INTEGER PRIMARY KEY, value BLOB);
+                 INSERT OR REPLACE INTO _cf_METADATA VALUES (1, {time}), (2, 77);"
+            );
+            app.sql(object, &query);
+        };
+        for (object, time) in [("a", "NULL"), ("b", "500"), ("c", "500"), ("d", "NULL")] {
+            alarm(&format!("app-Room/{object}.sqlite"), time);
+        }
+        app.sql("app-Room/e.sqlite", "CREATE TABLE other (x)");
+        app.sql(
+            "app-Room/metadata.sqlite",
+            "CREATE TABLE _cf_ALARM (actor_id TEXT PRIMARY KEY, scheduled_time INTEGER,
+             actor_name TEXT) WITHOUT ROWID;
+             INSERT INTO _cf_ALARM VALUES ('b', 500, 'bob'), ('c', 500, NULL);",
+        );
+        // A class whose first alarm is the one of now.
+        alarm("app-Other/f.sqlite", "NULL");
+        let still = || {
+            Ok(Some(Then(|| {
+                alarm("app-Room/a.sqlite", "900");
+                alarm("app-Room/b.sqlite", "300");
+                alarm("app-Room/c.sqlite", "800");
+                alarm("app-Other/f.sqlite", "600");
+            })))
+        };
+        let made = app.copies().make(&app.data(), still, &|| false);
+        let copy = app.copies().directory.join(made.unwrap().unwrap().name);
+        let listed = |class: &str| -> Vec<(String, i64, Option<String>)> {
+            let database = Connection::open(copy.join(class).join("metadata.sqlite")).unwrap();
+            let mut query = database
+                .prepare("SELECT * FROM _cf_ALARM ORDER BY actor_id")
+                .unwrap();
+            let rows = query.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)));
+            rows.unwrap().map(Result::unwrap).collect()
+        };
+        let room = [
+            ("a".to_owned(), 900, None),
+            ("b".to_owned(), 300, Some("bob".to_owned())),
+            ("c".to_owned(), 500, None),
+        ];
+        assert_eq!(listed("app-Room"), room);
+        assert_eq!(listed("app-Other"), [("f".to_owned(), 600, None)]);
+    }
+
+    /// workerd only adds to the index of the facets of an object, in its place.
+    #[test]
+    fn a_file_may_grow_while_it_is_copied_and_not_shrink() {
+        let (app, _database) = App::new();
+        for (then, whole) in [("0123456789", true), ("012", false)] {
+            let place = app.data().join("app-Room/a.facets");
+            let still = || {
+                app.write("app-Room/a.facets", "01234");
+                Ok(Some(Then(|| fs::write(&place, then).unwrap())))
+            };
+            match app.copies().make(&app.data(), still, &|| false) {
+                Ok(Some(_)) => assert!(whole),
+                Err(CopyError::Unsound(file, _)) => {
+                    assert_eq!(file, Path::new("app-Room/a.facets"));
+                    assert!(!whole);
+                }
+                made => panic!("{made:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_copy_older_than_the_others_by_its_name_is_kept() {
+        let (app, _database) = App::new();
+        let copies = app.copies();
+        let make = || copies.make(&app.data(), || Ok(Some(())), &|| false);
+        for name in [
+            "20990101T000000000Z",
+            "20990101T000000001Z",
+            "20990101T000000002Z",
+        ] {
+            fs::create_dir_all(copies.directory.join(name)).unwrap();
+        }
+        let name = make().unwrap().unwrap().name;
+        let kept = [&name, "20990101T000000001Z", "20990101T000000002Z"];
+        assert_eq!(copies.list(), kept);
+        // The one of before is the oldest by its name, and goes now.
+        std::thread::sleep(Duration::from_millis(5));
+        let next = make().unwrap().unwrap().name;
+        assert_ne!(name, next);
+        let kept = [&next, "20990101T000000001Z", "20990101T000000002Z"];
+        assert_eq!(copies.list(), kept);
     }
 }
