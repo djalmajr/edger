@@ -51,6 +51,9 @@ pub struct WorkerConfig {
     /// engines. Only to know what a process got: the start of one reads the
     /// files again and judges them against `secrets`, the declared ones.
     pub workerd_secrets: Vec<String>,
+    /// (EDG-165) Where a version on workerd has its wrangler configuration, as
+    /// the manifest declares it; `None` is the root of the version.
+    pub wrangler_config: Option<String>,
     /// (EDG-153) What a version on workerd keeps, from its wrangler
     /// configuration; nothing for the other engines. Only to know which versions
     /// need a process or a floor: the start of one reads the files again.
@@ -932,6 +935,7 @@ pub fn parse_worker_config(manifest: &WorkerManifest) -> WorkerConfig {
         sse: manifest.sse.as_ref().map(normalize_sse),
         secrets: manifest.secrets.clone().unwrap_or_default(),
         workerd_secrets: Vec::new(),
+        wrangler_config: manifest.wrangler_config.clone(),
         workerd_data: WorkerdDataUse::default(),
         ttl_ms,
         stream_max_duration_ms,

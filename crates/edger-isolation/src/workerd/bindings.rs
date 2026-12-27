@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use edger_core::{IsolationError, WorkerdDataUse};
 use serde_json::{json, Map, Value};
 
-use super::config::{invalid, string, strings, wrong_type};
+use super::config::{invalid, left_over, string, strings, wrong_type};
 use super::{cron, d1};
 use crate::quoted::shortened;
 
@@ -337,7 +337,7 @@ fn optional_string(
 }
 
 fn nothing_else(field: &str, rest: &Fields) -> Result<(), IsolationError> {
-    match rest.keys().next() {
+    match left_over(rest) {
         None => Ok(()),
         Some(key) => Err(invalid(format!(
             "{field}.{:?} is not accepted; remove it from the configuration",

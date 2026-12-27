@@ -133,10 +133,10 @@ fn what_only_publishes_on_cloudflare_is_ignored_by_name() {
 fn a_field_that_edger_does_not_apply_is_refused_by_name() {
     let version = Version::new();
     let reason = "workflows is not accepted yet";
-    refused(&version, &with("workflows", json!([])), reason);
+    refused(&version, &with("workflows", json!([{}])), reason);
     for field in ["env", "build", "services", "unsafe", "Main", "minify"] {
         let reason = format!("{field:?} is not accepted");
-        refused(&version, &with(field, json!({})), &reason);
+        refused(&version, &with(field, json!({ "any": 1 })), &reason);
     }
     // A name of the package is never repeated whole.
     let long = "x".repeat(5000);
@@ -177,8 +177,9 @@ fn main_and_assets_stay_in_the_version() {
     for path in [
         "../neighbor/worker.js".to_owned(),
         "dist/../../neighbor/worker.js".to_owned(),
-        // Even one that ends inside: the rule is about the text.
-        "dist/../dist/worker.js".to_owned(),
+        // Even one that comes back: the rule is about the text.
+        "../version/dist/worker.js".to_owned(),
+        "dist/../../version/dist/worker.js".to_owned(),
         absolute("neighbor/worker.js"),
         absolute("version/dist/worker.js"),
         String::new(),
@@ -192,7 +193,14 @@ fn main_and_assets_stay_in_the_version() {
     for path in ["dist/linked.js", "linked/worker.js", "dist/none.js", "dist"] {
         refused(&version, &with("main", json!(path)), "main is not a file");
     }
-    for path in ["dist/worker.js", "./dist//worker.js", "inside.js"] {
+    for path in [
+        "dist/worker.js",
+        "./dist//worker.js",
+        "inside.js",
+        "public/../dist/worker.js",
+        // By the text, as a build does it, and not through the link.
+        "linked/../dist/worker.js",
+    ] {
         version.check_config(&with("main", json!(path))).unwrap();
     }
 
@@ -317,7 +325,7 @@ fn a_value_of_the_wrong_type_is_refused() {
         ("assets", json!({ "directory": "public", "other": 1 })),
         ("secrets", json!(["TOKEN"])),
         ("secrets", json!({ "required": "TOKEN" })),
-        ("secrets", json!({ "optional": [] })),
+        ("secrets", json!({ "optional": ["TOKEN"] })),
     ] {
         refused(&version, &with(field, value), field);
     }
@@ -572,7 +580,7 @@ fn before_the_release_only_what_is_missing_is_forgiven() {
     before(Some(with("main", json!("../neighbor/worker.js")))).unwrap_err();
     before(Some(with("main", json!("dist")))).unwrap_err();
     before(Some(with("no_bundle", json!(false)))).unwrap_err();
-    before(Some(with("workflows", json!([])))).unwrap_err();
+    before(Some(with("workflows", json!([{}])))).unwrap_err();
 }
 
 #[test]
@@ -758,7 +766,7 @@ fn what_workerd_does_not_apply_to_the_data_is_refused_by_name() {
         ("/durable_objects/other", json!(1), "other"),
         (
             "/migrations/0/transferred_classes",
-            json!([]),
+            json!([{ "from": "A", "from_script": "b", "to": "C" }]),
             "transferred_classes",
         ),
         ("/migrations/0/new_sqlite_classes", json!(["../x"]), "class"),
@@ -938,4 +946,541 @@ fn a_migration_that_would_not_run_as_it_is_is_refused() {
         fs::write(directory.join(name), "").unwrap();
     }
     refused(&version, &config, "same length");
+}
+
+/// (EDG-165) A package in the form that a build of Cloudflare leaves it: the
+/// configuration next to the server, the public files and the migrations apart.
+fn built() -> (Version, Value) {
+    let version = Version::new();
+    for dir in ["dist/server/chunks", "dist/client"] {
+        fs::create_dir_all(version.dir().join(dir)).unwrap();
+    }
+    fs::write(version.dir().join("dist/server/index.js"), "").unwrap();
+    fs::write(version.dir().join("migrations/0001.sql"), "SELECT 1").unwrap();
+    let config = json!({
+        "configPath": "/build/of/someone/wrangler.jsonc",
+        "userConfigPath": "/build/of/someone/wrangler.jsonc",
+        "topLevelName": "shop",
+        "definedEnvironments": ["staging"],
+        "targetEnvironment": "staging",
+        "jsx_factory": "React.createElement",
+        "jsx_fragment": "React.Fragment",
+        "dev": { "ip": "localhost", "enable_containers": true, "generate_types": false },
+        "python_modules": { "exclude": ["**/*.pyc"] },
+        "rules": [{ "type": "ESModule", "globs": ["**/*.js", "**/*.mjs"] }],
+        "name": "shop",
+        "main": "index.js",
+        "compatibility_date": "2026-12-01",
+        "compatibility_flags": ["nodejs_compat"],
+        "no_bundle": true,
+        "assets": { "directory": "../client" },
+        "vars": { "STAGE": "test" },
+        "triggers": { "crons": ["0 3 * * *"] },
+        "d1_databases": [{
+            "binding": "DB", "database_name": "shop", "database_id": "main",
+            "migrations_dir": "../../migrations",
+        }],
+        "r2_buckets": [{ "binding": "FILES", "bucket_name": "shop" }],
+        "durable_objects": { "bindings": [] },
+        "queues": { "producers": [], "consumers": [] },
+        "workflows": [],
+        "migrations": [],
+        "exports": {},
+        "cloudchamber": {},
+        "hyperdrive": [],
+        "services": [],
+        "logfwdr": { "bindings": [] },
+    });
+    (version, config)
+}
+
+const PLACE: &str = "dist/server/wrangler.json";
+
+impl Version {
+    fn write(&self, place: &str, config: &Value) {
+        let path = self.dir().join(place);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, config.to_string()).unwrap();
+    }
+
+    fn check_at(&self, place: Value, files: WorkerdFiles) -> Result<Option<WorkerdApp>, String> {
+        let mut manifest = manifest();
+        manifest["wranglerConfig"] = place;
+        self.check(manifest, files)
+    }
+
+    fn check_built(&self, config: &Value) -> Result<WorkerdApp, String> {
+        self.write(PLACE, config);
+        self.check_at(json!(PLACE), WorkerdFiles::Present)
+            .map(Option::unwrap)
+    }
+}
+
+#[test]
+fn the_package_of_a_build_is_the_same_app_as_one_with_its_file_in_the_root() {
+    let (version, config) = built();
+    let app = version.check_built(&config).unwrap();
+    assert_eq!(app.ignored, [""; 0], "nothing to warn about");
+    let data = app.data_use();
+    assert!(data.stores && data.crons && !data.wakes, "{data:?}");
+
+    let mut rooted = config;
+    rooted["main"] = json!("dist/server/index.js");
+    rooted["assets"]["directory"] = json!("dist/client");
+    rooted["d1_databases"][0]["migrations_dir"] = json!("migrations");
+    assert_eq!(version.check_config(&rooted).unwrap(), app);
+}
+
+#[test]
+fn the_declared_configuration_is_the_only_one_that_is_read() {
+    let (version, config) = built();
+    // The one in the root would be refused, and so would two of them.
+    version.write("wrangler.json", &json!({ "main": "none" }));
+    version.write("wrangler.jsonc", &json!({}));
+    version.check_built(&config).unwrap();
+    version.write("dist/server/wrangler.jsonc", &config);
+    let jsonc = json!("./dist/client/../server/wrangler.jsonc");
+    version.check_at(jsonc, WorkerdFiles::Present).unwrap();
+
+    // A good one in the root does not stand for the one that is missing.
+    let version = Version::new();
+    version.write(
+        "wrangler.json",
+        &json!({ "main": "dist/worker.js", "compatibility_date": "2026-12-01", "no_bundle": true }),
+    );
+    version.check(manifest(), WorkerdFiles::Present).unwrap();
+    let missing = version.check_at(json!(PLACE), WorkerdFiles::Present);
+    let message = missing.unwrap_err();
+    assert!(
+        message.contains("wranglerConfig is not a file") && message.contains(PLACE),
+        "{message}"
+    );
+    // The release may still write it.
+    let before = |place: &str| version.check_at(json!(place), WorkerdFiles::BeforeRelease);
+    assert_eq!(before(PLACE), Ok(None));
+    before("../wrangler.json").unwrap_err();
+    before("dist/server/other.json").unwrap_err();
+}
+
+#[test]
+fn the_declared_configuration_is_a_file_of_the_version_with_its_name() {
+    let (version, config) = built();
+    version.check_built(&config).unwrap();
+    let volume = version.0.path().to_path_buf();
+    fs::write(volume.join("neighbor/wrangler.json"), config.to_string()).unwrap();
+    symlink("../neighbor", version.dir().join("linked")).unwrap();
+    version.write("dist/server/other.json", &config);
+    let link = |name: &str, to: &str| {
+        fs::create_dir(version.dir().join(name)).unwrap();
+        symlink(to, version.dir().join(name).join("wrangler.json")).unwrap();
+    };
+    link("inner", "../dist/server/wrangler.json");
+    link("renamed", "../dist/server/other.json");
+    link("outer", "../../neighbor/wrangler.json");
+    link("broken", "nothing");
+    fs::create_dir_all(version.dir().join("folder/wrangler.json")).unwrap();
+    rustix::fs::mknodat(
+        rustix::fs::CWD,
+        version.dir().join("folder/wrangler.jsonc"),
+        rustix::fs::FileType::Fifo,
+        rustix::fs::Mode::RWXU,
+        0,
+    )
+    .unwrap();
+
+    let absolute = version.dir().join(PLACE).display().to_string();
+    let outside = "has to be a relative path inside";
+    let name = "has to be the path of a wrangler.json";
+    for (place, reason) in [
+        (json!(""), outside),
+        (json!("../neighbor/wrangler.json"), outside),
+        (json!("../version/dist/server/wrangler.json"), outside),
+        (json!("dist/../../neighbor/wrangler.json"), outside),
+        (json!(absolute), outside),
+        (json!("."), name),
+        (json!("dist/server"), name),
+        (json!("dist/server/other.json"), name),
+        (json!("dist/server/a-wrangler.json"), name),
+        (json!("dist/server/wrangler.toml"), name),
+        // Not a text: refused here, and nothing for another engine.
+        (json!(1), name),
+        (json!([PLACE]), name),
+        (json!({ "path": PLACE }), name),
+        (json!("inner/wrangler.json"), "is a link"),
+        (json!("renamed/wrangler.json"), "is a link"),
+        (json!("outer/wrangler.json"), "is a link"),
+        (json!("broken/wrangler.json"), "is a link"),
+        (json!("linked/wrangler.json"), "inside the version"),
+        (json!("folder/wrangler.json"), "is not a file"),
+        (json!("folder/wrangler.jsonc"), "is not a file"),
+    ] {
+        let message = version
+            .check_at(place.clone(), WorkerdFiles::Present)
+            .expect_err(&place.to_string());
+        assert!(message.contains(reason), "{place}: {message}");
+        if place != json!(absolute) {
+            let volume = volume.display().to_string();
+            assert!(!message.contains(&volume), "{message}");
+        }
+    }
+    // `null` declares nothing: the root, which has none.
+    let message = version.check_at(Value::Null, WorkerdFiles::Present);
+    assert!(message.unwrap_err().contains("in its root"));
+}
+
+#[test]
+fn a_path_of_the_configuration_starts_in_its_folder_and_stays_in_the_version() {
+    let (version, config) = built();
+    let volume = version.0.path().to_path_buf();
+    fs::write(volume.join("neighbor/0001.sql"), "SELECT 1").unwrap();
+    symlink("../neighbor", version.dir().join("linked")).unwrap();
+    symlink(
+        volume.join("neighbor/worker.js"),
+        version.dir().join("dist/server/linked.js"),
+    )
+    .unwrap();
+    let absolute = volume.join("neighbor").display().to_string();
+    let outside = "has to be a relative path";
+    for (field, name, path, reason) in [
+        ("/main", "main", "../../../neighbor/worker.js", outside),
+        (
+            "/main",
+            "main",
+            "../../../version/dist/server/index.js",
+            outside,
+        ),
+        ("/main", "main", "linked.js", "is not a file"),
+        ("/main", "main", "../../linked/worker.js", "is not a file"),
+        // The path as if it started in the root.
+        ("/main", "main", "dist/server/index.js", "is not a file"),
+        (
+            "/assets/directory",
+            "assets.directory",
+            "../../../neighbor",
+            outside,
+        ),
+        ("/assets/directory", "assets.directory", &absolute, outside),
+        (
+            "/assets/directory",
+            "assets.directory",
+            "../../linked",
+            "is not a folder",
+        ),
+        (
+            "/d1_databases/0/migrations_dir",
+            "migrations_dir",
+            "../../../neighbor",
+            outside,
+        ),
+        (
+            "/d1_databases/0/migrations_dir",
+            "migrations_dir",
+            "../../linked",
+            "is not a folder",
+        ),
+        (
+            "/d1_databases/0/migrations_dir",
+            "migrations_dir",
+            &absolute,
+            outside,
+        ),
+    ] {
+        let mut config = config.clone();
+        *config.pointer_mut(field).unwrap() = json!(path);
+        let message = version.check_built(&config).expect_err(path);
+        assert!(
+            message.contains(name) && message.contains(reason) && message.contains(path),
+            "{path}: {message}"
+        );
+        let shown = volume.display().to_string();
+        assert!(path == absolute || !message.contains(&shown), "{message}");
+    }
+    // Before the release too, when nothing is there to be followed.
+    for (field, path) in [
+        ("/main", "../../../later.js"),
+        ("/assets/directory", "../../../later"),
+        ("/d1_databases/0/migrations_dir", "../../../later"),
+    ] {
+        let mut config = config.clone();
+        *config.pointer_mut(field).unwrap() = json!(path);
+        version.write(PLACE, &config);
+        let before = version.check_at(json!(PLACE), WorkerdFiles::BeforeRelease);
+        assert!(before.unwrap_err().contains(outside), "{path}");
+        *config.pointer_mut(field).unwrap() = json!("../later");
+        version.write(PLACE, &config);
+        let before = version.check_at(json!(PLACE), WorkerdFiles::BeforeRelease);
+        assert_eq!(before, Ok(None), "{field}");
+    }
+}
+
+#[test]
+fn the_public_folder_does_not_have_the_configuration_wherever_it_is() {
+    let (version, mut config) = built();
+    let place = "dist/config/wrangler.json";
+    config["main"] = json!("../server/index.js");
+    version.write(place, &config);
+    let check = |config: &Value| {
+        version.write(place, config);
+        version.check_at(json!(place), WorkerdFiles::Present)
+    };
+    check(&config).unwrap();
+    let refused = |config: &Value| {
+        let message = check(config).unwrap_err();
+        assert!(
+            message.contains("assets.directory contains the wrangler configuration"),
+            "{message}"
+        );
+    };
+    let mut around = config.clone();
+    around["assets"]["directory"] = json!(".");
+    refused(&around);
+    symlink("../config", version.dir().join("dist/client/link")).unwrap();
+    refused(&config);
+    fs::remove_file(version.dir().join("dist/client/link")).unwrap();
+    // The other files of the app, as before.
+    config["assets"]["directory"] = json!("../server");
+    let message = check(&config).unwrap_err();
+    assert!(message.contains("contains the main file"), "{message}");
+    config["assets"]["directory"] = json!("../../migrations");
+    let message = check(&config).unwrap_err();
+    assert!(message.contains("contains a migration"), "{message}");
+}
+
+/// The fields of the schema of Wrangler 4.177.0 that EdgeR does not take, but the
+/// ones that only publish on Cloudflare or that a build writes about itself.
+const NOT_TAKEN: [&str; 68] = [
+    "access",
+    "addresses",
+    "agent_memory",
+    "ai",
+    "ai_search",
+    "ai_search_namespaces",
+    "alias",
+    "analytics",
+    "analytics_engine_datasets",
+    "artifacts",
+    "base_dir",
+    "browser",
+    "build",
+    "cache",
+    "cloudchamber",
+    "compliance_region",
+    "connect",
+    "containers",
+    "data_blobs",
+    "define",
+    "dependencies_instrumentation",
+    "dispatch_namespaces",
+    "env",
+    "exports",
+    "federated_credentials",
+    "find_additional_modules",
+    "first_party_worker",
+    "flagship",
+    "hyperdrive",
+    "images",
+    "k2",
+    "keep_names",
+    "keep_vars",
+    "logfwdr",
+    "logpush",
+    "media",
+    "minify",
+    "mtls_certificates",
+    "oidc_tokens",
+    "otlp",
+    "pages_build_output_dir",
+    "pipelines",
+    "preserve_file_names",
+    "previews",
+    "ratelimits",
+    "realtimekit",
+    "secrets_store_secrets",
+    "send_email",
+    "send_metrics",
+    "services",
+    "site",
+    "stream",
+    "streaming_tail_consumers",
+    "tail_consumers",
+    "text_blobs",
+    "tsconfig",
+    "unsafe",
+    "unsafe_hello_world",
+    "upload_source_maps",
+    "vectorize",
+    "version_metadata",
+    "vpc_networks",
+    "vpc_services",
+    "wasm_modules",
+    "worker_loaders",
+    "workflows",
+    // Of no schema.
+    "legacy_env",
+    "anything_else",
+];
+
+#[test]
+fn an_empty_field_asks_for_nothing_and_any_content_is_refused_by_name() {
+    let (version, config) = built();
+    let clean = version.check_built(&config).unwrap();
+    let empty = [
+        json!(null),
+        json!([]),
+        json!({}),
+        json!({ "a": null, "b": [], "c": { "d": { "e": [] } } }),
+    ];
+    let content = [
+        json!(false),
+        json!(true),
+        json!(0),
+        json!(""),
+        json!("text"),
+        json!([null]),
+        json!([{}]),
+        json!([{ "binding": "X" }]),
+        json!({ "binding": "X" }),
+        json!({ "a": [], "b": { "c": false } }),
+    ];
+    let mut places: Vec<_> = NOT_TAKEN.map(|field| (String::new(), field)).to_vec();
+    // The ones inside of the fields that EdgeR takes.
+    for (parent, fields) in [
+        ("/assets", &["base_path"][..]),
+        ("/durable_objects", &["code_update_strategy"]),
+        (
+            "/durable_objects/bindings/0",
+            &["script_name", "environment"],
+        ),
+        ("/kv_namespaces/0", &["preview_id", "remote"]),
+        (
+            "/r2_buckets/0",
+            &["preview_bucket_name", "jurisdiction", "remote", "local_dev"],
+        ),
+        (
+            "/d1_databases/0",
+            &[
+                "jurisdiction",
+                "preview_database_id",
+                "migrations_pattern",
+                "database_internal_env",
+                "remote",
+            ],
+        ),
+        ("/migrations/0", &["transferred_classes"]),
+        ("/queues", &["other"]),
+        ("/queues/producers/0", &["delivery_delay", "remote"]),
+        ("/queues/consumers/0", &["type", "visibility_timeout_ms"]),
+        ("/triggers", &["events"]),
+        ("/secrets", &["optional"]),
+    ] {
+        places.extend(fields.iter().map(|field| (parent.to_owned(), *field)));
+    }
+    let mut full = config.clone();
+    full.as_object_mut().unwrap().remove("d1_databases");
+    for (field, value) in with_data().as_object().unwrap() {
+        if !["main", "assets"].contains(&field.as_str()) {
+            full[field] = value.clone();
+        }
+    }
+    full["d1_databases"][0]["migrations_dir"] = json!("../../migrations");
+    full["secrets"] = json!({ "required": ["TOKEN"] });
+    let full_app = version.check_built(&full).unwrap();
+    for (parent, field) in places {
+        let (config, app) = if parent.is_empty() {
+            (&config, &clean)
+        } else {
+            (&full, &full_app)
+        };
+        let with = |value: &Value| {
+            let mut config = config.clone();
+            config.pointer_mut(&parent).unwrap()[field] = value.clone();
+            config
+        };
+        for value in &empty {
+            // Nothing of it goes on to workerd either.
+            assert_eq!(
+                version.check_built(&with(value)).as_ref(),
+                Ok(app),
+                "{parent}/{field}: {value}"
+            );
+        }
+        for value in &content {
+            let message = version
+                .check_built(&with(value))
+                .expect_err(&format!("{parent}/{field}: {value}"));
+            assert!(
+                message.contains(field) && message.contains("is not accepted"),
+                "{parent}/{field}: {message}"
+            );
+        }
+    }
+    // An empty one of the fields that EdgeR needs is still an error.
+    for field in ["main", "compatibility_date", "no_bundle"] {
+        let mut config = config.clone();
+        config[field] = Value::Null;
+        version.check_built(&config).expect_err(field);
+    }
+}
+
+#[test]
+fn what_a_build_says_about_itself_has_no_effect_and_is_never_repeated() {
+    let (version, config) = built();
+    let app = version.check_built(&config).unwrap();
+    for field in [
+        "configPath",
+        "userConfigPath",
+        "topLevelName",
+        "definedEnvironments",
+        "targetEnvironment",
+        "jsx_factory",
+        "jsx_fragment",
+        "dev",
+        "python_modules",
+    ] {
+        for value in [
+            json!("/a/private/place"),
+            json!(["/a/private/place"]),
+            json!({ "of": "/a/private/place" }),
+            json!(false),
+        ] {
+            let mut config = config.clone();
+            config[field] = value;
+            assert_eq!(version.check_built(&config).as_ref(), Ok(&app), "{field}");
+            config["minify"] = json!(true);
+            let message = version.check_built(&config).unwrap_err();
+            assert!(message.contains("minify"), "{message}");
+            assert!(!message.contains("private"), "{message}");
+        }
+    }
+}
+
+#[test]
+fn only_the_rules_that_workerd_has_anyway_are_accepted() {
+    let (version, config) = built();
+    let app = version.check_built(&config).unwrap();
+    let check = |rules: Value| {
+        let mut config = config.clone();
+        config["rules"] = rules;
+        version.check_built(&config)
+    };
+    let esm = json!({ "type": "ESModule", "globs": ["**/*.js", "**/*.mjs"] });
+    for rules in [json!([]), json!(null), json!([esm])] {
+        assert_eq!(check(rules).as_ref(), Ok(&app));
+    }
+    for rules in [
+        json!([esm, { "type": "Text", "globs": ["**/*.md"] }]),
+        json!([{ "type": "CommonJS", "globs": ["**/*.js", "**/*.mjs"] }]),
+        json!([{ "type": "ESModule", "globs": ["**/*.js"] }]),
+        json!([{ "type": "ESModule", "globs": ["**/*.js", "**/*.mjs", "**/*.ts"] }]),
+        json!([{ "type": "ESModule", "globs": ["**/*.js", "**/*.mjs"], "fallthrough": true }]),
+        json!(esm),
+        json!([{}]),
+        json!(false),
+    ] {
+        let message = check(rules.clone()).expect_err(&rules.to_string());
+        assert!(
+            message.contains("rules is accepted only") && message.contains("already built"),
+            "{rules}: {message}"
+        );
+    }
 }
