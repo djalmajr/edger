@@ -48,6 +48,9 @@
 //! - `EDGER_WORKERD_BIN` — the workerd binary, used only with
 //!   `EDGER_JS_RUNTIME=workerd` (default: `workerd` on `PATH`); one that does
 //!   not run aborts the boot (EDG-152)
+//! - `EDGER_SPARE` — `on` keeps a second process loaded, which takes the place
+//!   of the first one when it ends or hangs (default `off`; Linux only)
+//!   (EDG-164)
 //! - `EDGER_APP_SECRETS_DB` — SQLite do cofre de segredos de app (EDG-38;
 //!   default `<primeiro diretório de workers>/.edger/app-secrets.db`) — o
 //!   valor dos segredos fica cifrado (ChaCha20-Poly1305) com a chave mestra
@@ -90,17 +93,19 @@ use edger_orchestrator::deploy::{
     stop_boot,
 };
 use edger_orchestrator::handover::{BootRole, Handover, LoadedState};
+use edger_orchestrator::instance::{InstanceLink, ToGuardian};
 use edger_orchestrator::log_writer;
 use edger_orchestrator::observability::{
     OperationalEventInput, OperationalEventLevel, OperationalEventSource, OperationalStore,
 };
+use edger_orchestrator::spare::{self, SpareSetting};
 use edger_orchestrator::tenant_identity::TenantIdentityClient;
 use edger_orchestrator::workerd_data::{give_data_back, DataFolders, DefaultVersionOwner, Keeper};
 use edger_orchestrator::{
     absolute_program, assemble_wasm_isolate, bind_ip_from_env, build_pipeline,
     init_tracing_from_env, load_manifests_at_boot_with_engine, parse_runtime_worker_dirs,
-    port_from_env, serve, ControlAuth, CronSchedulerConfig, JsEngine, OrchestratorState,
-    ReservedHosts, ServerConfig, ServerState,
+    port_from_env, serve, server::serve_on, ControlAuth, CronSchedulerConfig, JsEngine,
+    OrchestratorState, ReservedHosts, ServerConfig, ServerState,
 };
 use edger_worker::{
     IsolateFactory, LifecycleEventSender, PoolConfig, WorkerLifecycleEvent,
@@ -526,8 +531,25 @@ impl Drop for FinishLogOnExit {
 }
 
 fn main() -> ExitCode {
+    // First, and before any other thread: see `instance.rs`.
+    let instance = InstanceLink::from_args();
     let _finish_log = FinishLogOnExit;
-    match run() {
+    let setting = SpareSetting::from_env();
+    let ended = match instance {
+        Err(error) => Err(anyhow::anyhow!("cannot reach the guardian: {error}")),
+        Ok(None) if setting == SpareSetting::On => match spare::guard() {
+            Ok(code) => return ExitCode::from(code),
+            Err(error) => Err(error),
+        },
+        Ok(instance) => {
+            if let Some(link) = &instance {
+                log_writer::label_lines(&link.number().to_string());
+                edger_isolation::end_processes_with_edger();
+            }
+            run(instance, setting)
+        }
+    };
+    match ended {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             log_writer::stderr_line(&format!("Error: {error:?}"));
@@ -537,8 +559,17 @@ fn main() -> ExitCode {
 }
 
 #[tokio::main]
-async fn run() -> anyhow::Result<()> {
+async fn run(instance: Option<InstanceLink>, setting: SpareSetting) -> anyhow::Result<()> {
     let _tracing = init_tracing_from_env()?;
+    if let Some(link) = &instance {
+        link.listen()?;
+    }
+    if setting == SpareSetting::Invalid {
+        tracing::warn!(
+            var = SpareSetting::VAR,
+            "invalid value (expected on or off); using the default (off)"
+        );
+    }
     let _stop_bundling = StopBundlingOnExit;
     let shutdown = listen_for_shutdown();
     // Read now so an invalid value is reported at boot, not at the first bundle.
@@ -564,6 +595,9 @@ async fn run() -> anyhow::Result<()> {
     let port = port_from_env();
     let config = ServerConfig::from_bind(bind_ip_from_env().map_err(anyhow::Error::msg)?, port);
     let server = ServerState::new_unready();
+    if let Some(link) = &instance {
+        server.set_instance(link.clone());
+    }
     // EDG-6: data-plane compression settings are read once at boot and
     // mounted by `build_pipeline` (the first `set_compression_config` wins).
     server.set_compression_config(compression_config_from_env());
@@ -594,7 +628,10 @@ async fn run() -> anyhow::Result<()> {
     }
     // (EDG-115) Before anything is written to the volume. An error from here on
     // ends the process, and the kernel releases the lock.
-    let role = BootRole::take(&worker_dirs, &server.leadership());
+    let role = match instance.as_ref().filter(|link| link.starts_as_spare()) {
+        Some(link) => BootRole::spare(&worker_dirs, &server.leadership(), link.takeover().clone()),
+        None => BootRole::take(&worker_dirs, &server.leadership()),
+    };
     let boot_wait = BootWait::new(BOOT_STORES_WAIT);
     let mut master_evidence = None;
     let app_secrets: Option<std::sync::Arc<edger_orchestrator::app_secrets::AppSecretVault>> = {
@@ -775,7 +812,7 @@ async fn run() -> anyhow::Result<()> {
         app_secrets,
         Arc::new(egress_guard),
         managed,
-        start_memory_guard(&server, ContainerMemory::default()),
+        start_memory_guard(&server, ContainerMemory::default(), instance.as_ref()),
         workerd_data,
     );
     // Only the process backends (Deno and workerd) use the detach pipeline
@@ -991,11 +1028,27 @@ async fn run() -> anyhow::Result<()> {
         given_back.store(true, std::sync::atomic::Ordering::Release);
         let _ = stepped_down_tx.send(());
     });
-    let serve_future = serve(config, app, async move {
+    let stepped_down_rx = async move {
         if stepped_down_rx.await.is_err() {
             std::future::pending::<()>().await;
         }
-    });
+    };
+    let events = server.operational_events();
+    let serve_future = async move {
+        let Some(link) = instance else {
+            return serve(config, app, stepped_down_rx).await;
+        };
+        let listener = tokio::net::TcpListener::from_std(link.listener()?)?;
+        if link.starts_as_spare() {
+            link.say(ToGuardian::Ready);
+        }
+        let mut stepped_down_rx = Box::pin(stepped_down_rx);
+        tokio::select! {
+            () = &mut stepped_down_rx => return Ok(()),
+            () = link.wait_to_accept(&events) => {}
+        }
+        serve_on(config.addr, listener, app, stepped_down_rx).await
+    };
     tokio::pin!(serve_future);
     let serve_result = match drain_limit {
         None => serve_future.await,
@@ -1142,11 +1195,18 @@ fn reserved_hosts_from_env() -> anyhow::Result<ReservedHosts> {
 
 /// (EDG-111) Without a memory limit in the container only the limit of each
 /// app (`memoryMb`) applies.
-fn start_memory_guard(server: &ServerState, container: ContainerMemory) -> Arc<MemoryGuard> {
+fn start_memory_guard(
+    server: &ServerState,
+    container: ContainerMemory,
+    instance: Option<&InstanceLink>,
+) -> Arc<MemoryGuard> {
     let events = server.operational_events();
     let guard = MemoryGuard::new(container, move |kill| {
         events.record_memory_kill(kill);
     });
+    if let Some(link) = instance {
+        guard.share_with(Arc::new(link.clone()));
+    }
     match guard.start() {
         Ok(true) => tracing::info!("watching the memory of the container"),
         Ok(false) => tracing::info!("the container has no memory limit to watch"),
@@ -1485,7 +1545,7 @@ mod tests {
         )
         .unwrap();
         let server = ServerState::new_unready();
-        let guard = start_memory_guard(&server, ContainerMemory::at(dir.path()));
+        let guard = start_memory_guard(&server, ContainerMemory::at(dir.path()), None);
         let mut config = edger_core::parse_worker_config(&edger_core::WorkerManifest::default());
         config.worker_dir = Some(dir.path().to_path_buf());
         let mut app = DenoProcessIsolate::new()

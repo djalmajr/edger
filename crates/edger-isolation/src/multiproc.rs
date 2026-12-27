@@ -1105,7 +1105,7 @@ impl DenoWorkerProcess {
         {
             command.arg(origin);
         }
-        let mut child = command
+        command
             .current_dir(&worker_dir)
             .stdin(Stdio::null())
             .stdout(if console_sender.is_some() {
@@ -1114,11 +1114,15 @@ impl DenoWorkerProcess {
                 Stdio::null()
             })
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|err| {
-                IsolationError::new("UDS_SPAWN", format!("spawn {executable}: {err}"))
-            })?;
+            .kill_on_drop(true);
+        let spawned = if crate::lifetime::processes_end_with_edger() {
+            crate::workerd::spawn_tied_to_edger(command).await
+        } else {
+            command.spawn()
+        };
+        let mut child = spawned.map_err(|err| {
+            IsolationError::new("UDS_SPAWN", format!("spawn {executable}: {err}"))
+        })?;
 
         let process_id = format!(
             "{}-{}",

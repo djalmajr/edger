@@ -380,6 +380,19 @@ pub fn leadership_metrics_prometheus(leadership: &crate::leadership::Leadership)
     out
 }
 
+/// (EDG-164) Only behind a guardian.
+pub fn spare_metrics_prometheus(ready: bool) -> String {
+    let mut out = String::new();
+    push_metric(
+        &mut out,
+        "edger_spare_ready",
+        "gauge",
+        "1 when another process is loaded and can take the place of this one, 0 otherwise",
+        u64::from(ready),
+    );
+    out
+}
+
 /// (EDG-123) Lines of the log that never reached the standard output.
 pub fn log_metrics_prometheus() -> String {
     let mut out = String::new();

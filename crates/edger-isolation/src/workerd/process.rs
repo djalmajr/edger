@@ -638,7 +638,7 @@ async fn answers(socket: &Path, deadline: Instant) -> bool {
 /// it when its parent dies, but what counts as the parent is the THREAD that
 /// started it, and the threads of the async runtime can end before EdgeR does:
 /// one thread that lives as long as EdgeR starts them all.
-async fn spawn_tied_to_edger(command: Command) -> std::io::Result<Child> {
+pub(crate) async fn spawn_tied_to_edger(command: Command) -> std::io::Result<Child> {
     type Job = (
         Command,
         tokio::runtime::Handle,

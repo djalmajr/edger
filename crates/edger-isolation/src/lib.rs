@@ -16,6 +16,8 @@ pub mod fullstack;
 pub mod guard_env;
 pub mod isolate;
 pub mod kinds;
+#[cfg(any(feature = "deno", feature = "multiproc"))]
+mod lifetime;
 pub mod limits;
 #[cfg(feature = "multiproc")]
 pub mod memory_guard;
@@ -63,6 +65,8 @@ pub use fullstack::{
 };
 pub use isolate::Isolate;
 pub use kinds::dispatch_execution;
+#[cfg(any(feature = "deno", feature = "multiproc"))]
+pub use lifetime::end_processes_with_edger;
 pub use limits::{execute_with_limits, CpuTimer, LimitGuard, ResourceLimits};
 pub use mock::MockIsolate;
 pub use outside_links::refuse_outside_links;
@@ -80,7 +84,7 @@ pub use egress::{
 pub use guard_env::{is_reserved_guard_env, EGRESS_HOST_ENV, EGRESS_SOCKET_ENV};
 
 #[cfg(feature = "multiproc")]
-pub use memory_guard::{MemoryGuard, MemoryKill, MemoryKillCause};
+pub use memory_guard::{MemoryGuard, MemoryKill, MemoryKillCause, SpareMemory};
 #[cfg(feature = "multiproc")]
 pub use multiproc::{
     AbandonDrain, ConsoleLogContext, ConsoleLogRecord, ConsoleLogSender, ConsoleStream,

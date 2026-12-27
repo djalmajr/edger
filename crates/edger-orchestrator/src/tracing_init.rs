@@ -123,11 +123,7 @@ pub fn init_tracing_from_env() -> anyhow::Result<TracingGuard> {
         stderr_line("OTEL configuration detected; continuing locally because this build excludes the `otel` feature");
     }
 
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_new(&config.env_filter)?)
-        .with_writer(log_writer::stdout_writer()?)
-        .try_init()
-        .map_err(|err| anyhow::anyhow!("failed to initialize tracing subscriber: {err}"))?;
+    init_local_subscriber(&config)?;
 
     Ok(TracingGuard {
         config,
@@ -136,6 +132,19 @@ pub fn init_tracing_from_env() -> anyhow::Result<TracingGuard> {
         #[cfg(feature = "otel")]
         logger_provider: None,
     })
+}
+
+/// The log of the guardian (EDG-164): only the standard output.
+pub fn init_local_tracing_from_env() -> anyhow::Result<()> {
+    init_local_subscriber(&TracingInitConfig::from_env())
+}
+
+fn init_local_subscriber(config: &TracingInitConfig) -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::try_new(&config.env_filter)?)
+        .with_writer(log_writer::stdout_writer()?)
+        .try_init()
+        .map_err(|err| anyhow::anyhow!("failed to initialize tracing subscriber: {err}"))
 }
 
 #[cfg(feature = "otel")]

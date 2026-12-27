@@ -658,6 +658,7 @@ pub(super) fn run_bounded(command: &mut Command, run: &BundleRun) -> Result<Outp
         // bundle, with the same output.
         command.env("GOMEMLIMIT", (run.limits.memory_bytes / 4).to_string());
     }
+    crate::lifetime::end_with_this_thread(command);
     let child = command
         .process_group(0)
         .stdin(Stdio::null())

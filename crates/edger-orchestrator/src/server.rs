@@ -98,6 +98,8 @@ struct ServerStateInner {
     data_folders: std::sync::OnceLock<crate::workerd_data::DataFolders>,
     /// (EDG-163) The engine itself, for the operations on those data.
     workerd: std::sync::OnceLock<std::sync::Arc<edger_isolation::workerd::WorkerdRuntime>>,
+    /// (EDG-164) Only behind a guardian (`EDGER_SPARE=on`).
+    instance: std::sync::OnceLock<crate::instance::InstanceLink>,
     /// (EDG-115) Whether this instance may change the shared state.
     leadership: crate::leadership::Leadership,
     /// (EDG-136) When each version last had a refused script recorded.
@@ -136,6 +138,7 @@ impl ServerState {
                 sse_broker: std::sync::OnceLock::new(),
                 data_folders: std::sync::OnceLock::new(),
                 workerd: std::sync::OnceLock::new(),
+                instance: std::sync::OnceLock::new(),
                 leadership: crate::leadership::Leadership::default(),
                 service_worker_refusals: crate::service_worker::RefusalLimit::default(),
                 invalid_hosts: crate::request_host::InvalidHostLog::default(),
@@ -179,6 +182,18 @@ impl ServerState {
             .egress_metrics
             .get()
             .map(crate::metrics::egress_metrics_prometheus)
+    }
+
+    /// (EDG-164) Set once, at boot.
+    pub fn set_instance(&self, link: crate::instance::InstanceLink) {
+        let _ = self.inner.instance.set(link);
+    }
+
+    /// Nothing without a guardian.
+    pub(crate) fn spare_metrics_prometheus(&self) -> String {
+        self.inner.instance.get().map_or_else(String::new, |link| {
+            crate::metrics::spare_metrics_prometheus(link.spare_ready())
+        })
     }
 
     /// (EDG-153) Set once, at boot.
@@ -420,6 +435,7 @@ async fn metrics(State(state): State<ServerState>) -> impl IntoResponse {
     let metrics = state.pool_metrics().unwrap_or_default();
     let mut body = pool_metrics_prometheus(&metrics);
     body.push_str(&leadership_metrics_prometheus(&state.leadership()));
+    body.push_str(&state.spare_metrics_prometheus());
     body.push_str(&crate::metrics::log_metrics_prometheus());
     body.push_str(&cron_metrics_prometheus(&state.cron_metrics()));
     body.push_str(&http_metrics_prometheus(&state.http_metrics()));
@@ -518,7 +534,20 @@ where
     S: Future<Output = ()> + Send + 'static,
 {
     let listener = tokio::net::TcpListener::bind(config.addr).await?;
-    info!(%config.addr, "edger listening");
+    serve_on(config.addr, listener, app, shutdown_signal).await
+}
+
+/// [`serve`] on a port that is already open.
+pub async fn serve_on<S>(
+    addr: SocketAddr,
+    listener: tokio::net::TcpListener,
+    app: Router,
+    shutdown_signal: S,
+) -> anyhow::Result<()>
+where
+    S: Future<Output = ()> + Send + 'static,
+{
+    info!(config.addr = %addr, "edger listening");
     let make_service = app.into_make_service_with_connect_info::<SocketAddr>();
     axum::serve(listener, make_service)
         .with_graceful_shutdown(shutdown_signal)
