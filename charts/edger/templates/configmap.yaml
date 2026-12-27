@@ -19,7 +19,11 @@ data:
   # mestra vem do Secret montado no Deployment (EDGER_SECRETS_KEY_FILE).
   EDGER_APP_SECRETS_DB: {{ .Values.appSecrets.dbPath | default (printf "%s/.edger/app-secrets.db" .Values.runtime.workerDirs) | quote }}
   {{- end }}
-  EDGER_JS_RUNTIME: {{ .Values.runtime.jsRuntime | quote }}
+  {{- $engine := .Values.runtime.jsRuntime | default "process" | toString | trim | lower }}
+  {{- if not (has $engine (list "process" "deno" "bridge" "workerd")) }}
+  {{- fail "runtime.jsRuntime must be process (or deno), bridge or workerd" }}
+  {{- end }}
+  EDGER_JS_RUNTIME: {{ $engine | quote }}
   # Flags de roteamento independentes, desligadas por padrão; o binário trata
   # "true"/"false"/ausência como opt-in. Com tenantRouting.enabled=true a
   # URL do endpoint /v1/identify passa a ser obrigatória.

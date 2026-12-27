@@ -89,7 +89,7 @@ pub use egress_guard::{
 pub use egress_wasm_bridge::{
     assemble_wasm_isolate, assemble_wasm_isolate_with_database, EgressWasmBridge,
 };
-pub use js_engine::JsEngine;
+pub use js_engine::{absolute_program, JsEngine};
 pub use manifest_index_stub::{
     versions_to_retire, ManifestEntry, ManifestIndex, ReservedHosts, RetentionCandidate,
 };

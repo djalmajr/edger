@@ -1,7 +1,9 @@
 //! Which engine runs the JS apps of this installation (EDG-152).
 
 use edger_core::{parse_worker_config, IsolationError, WorkerManifest, WorkerRef};
-use std::path::Path;
+use std::ffi::OsStr;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 
 use edger_isolation::workerd::{
     check_workerd_app, has_wrangler_file, runs_on_workerd, WorkerdFiles,
@@ -47,7 +49,8 @@ impl JsEngine {
     /// `None` for a value that is none of the engines.
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
-            "" | "deno" => Some(Self::Deno),
+            // The image and the chart have always set `process`.
+            "" | "deno" | "process" => Some(Self::Deno),
             "bridge" => Some(Self::Bridge),
             "workerd" => Some(Self::Workerd),
             _ => None,
@@ -137,6 +140,25 @@ impl JsEngine {
     }
 }
 
+/// Where `program` is, looked for in the directories of `path` when it is only
+/// a name. workerd starts without the environment of EdgeR, `PATH` included, and
+/// in another directory, so neither a name nor a relative path would find it.
+/// What is not found stays as it is, for the error to name it.
+pub fn absolute_program(program: &Path, path: &OsStr) -> PathBuf {
+    if program.components().count() > 1 {
+        return std::path::absolute(program).unwrap_or_else(|_| program.to_owned());
+    }
+    std::env::split_paths(path)
+        .filter(|directory| directory.is_absolute())
+        .map(|directory| directory.join(program))
+        .find(|candidate| {
+            // As a shell does: a file that cannot run does not hide the next one.
+            std::fs::metadata(candidate)
+                .is_ok_and(|found| found.is_file() && found.permissions().mode() & 0o111 != 0)
+        })
+        .unwrap_or_else(|| program.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,6 +168,7 @@ mod tests {
         for (value, engine) in [
             ("", Some(JsEngine::Deno)),
             ("deno", Some(JsEngine::Deno)),
+            ("process", Some(JsEngine::Deno)),
             (" Bridge ", Some(JsEngine::Bridge)),
             ("workerd", Some(JsEngine::Workerd)),
             ("WORKERD", Some(JsEngine::Workerd)),
@@ -155,5 +178,30 @@ mod tests {
             assert_eq!(JsEngine::parse(value), engine, "{value:?}");
         }
         assert_eq!(JsEngine::default(), JsEngine::Deno);
+    }
+
+    #[test]
+    fn a_program_is_found_without_the_path_of_the_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let [first, second, third] = ["1", "2", "3"].map(|name| dir.path().join(name));
+        for directory in [&first, &second, &third] {
+            std::fs::create_dir(directory).unwrap();
+        }
+        // Neither a directory with the name of the program nor a file that
+        // cannot run is the program.
+        std::fs::create_dir(first.join("engine")).unwrap();
+        for (directory, mode) in [(&second, 0o644), (&third, 0o755)] {
+            let file = directory.join("engine");
+            std::fs::write(&file, "").unwrap();
+            std::fs::set_permissions(&file, PermissionsExt::from_mode(mode)).unwrap();
+        }
+        let path = std::env::join_paths([Path::new("relative"), &first, &second, &third]).unwrap();
+        let found = |program: &str| absolute_program(Path::new(program), &path);
+
+        assert_eq!(found("engine"), third.join("engine"));
+        assert_eq!(found("missing"), Path::new("missing"));
+        assert_eq!(found("/opt/engine"), Path::new("/opt/engine"));
+        let here = std::env::current_dir().unwrap();
+        assert_eq!(found("bin/engine"), here.join("bin/engine"));
     }
 }
