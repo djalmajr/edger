@@ -5,6 +5,7 @@ All notable changes to EdgeR will be documented here.
 ## [Unreleased]
 
 - The image has workerd (`/usr/local/bin/workerd`), and the chart accepts `runtime.jsRuntime: workerd` for a release of its own; any other unknown engine fails the render. `EDGER_JS_RUNTIME=process`, which the image and the chart set, is the Deno engine without a warning. `workerd` is found on `PATH` without `EDGER_WORKERD_BIN`, which did not work before (EDG-154).
+- `EDGER_SPARE=on` (off by default, Linux only) keeps a second EdgeR process loaded in the same container. When the first one ends, or does not answer for 10 seconds, the second one takes its place after it reads the state again: new connections wait instead of being refused, and only the requests that were in the dead process are lost. The processes that the dead one had started are stopped first, and under memory pressure the second process gives way before any app of the first one. Metric `edger_spare_ready`, event `instance.takeover`; guide in `planning/edger/docs/spare-instance.md` (EDG-164, EDG-155).
 
 - When the database of the console cannot be read in time, a session, a key, a user or the current password is no longer taken for an invalid one: the answer is 503 `CONSOLE_STORE_UNAVAILABLE`, on the Admin API, on `/api/mcp`, on `invoke` and on a request marked as internal, and the same credential works again afterwards. For an API key the code was `STORE_ERROR` (EDG-157).
 

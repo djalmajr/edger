@@ -1,0 +1,915 @@
+//! A second `edger`, loaded, for when the first one ends or hangs (EDG-164).
+//!
+//! With `EDGER_SPARE=on` the process that the operator starts is only the
+//! guardian. It opens the port and starts two instances of the same binary
+//! (`instance.rs`): the active one, and then the spare one. It reads nothing
+//! from the volume and takes no connection. The port stays open whatever happens
+//! to the instances: the connections that come without an active one wait in the
+//! queue of the kernel for the next one.
+//!
+//! What the instances leave behind comes to the guardian, which is the parent of
+//! every orphan below it. It kills the processes of a dead instance before the
+//! spare takes its place. A PID is given back to the system only when the
+//! guardian reaps it, and one thread does both: no signal reaches a stranger.
+
+/// `EDGER_SPARE`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpareSetting {
+    Off,
+    On,
+    /// Warned about, once there is a log, and taken as `Off`.
+    Invalid,
+}
+
+impl SpareSetting {
+    pub const VAR: &'static str = "EDGER_SPARE";
+
+    pub fn from_env() -> Self {
+        std::env::var_os(Self::VAR).map_or(Self::Off, |value| {
+            value.to_str().map_or(Self::Invalid, Self::parse)
+        })
+    }
+
+    fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "" | "off" => Self::Off,
+            "on" => Self::On,
+            _ => Self::Invalid,
+        }
+    }
+}
+
+/// Run as the guardian until the end; the exit code of the process.
+#[cfg(not(target_os = "linux"))]
+pub fn guard() -> anyhow::Result<u8> {
+    anyhow::bail!("EDGER_SPARE=on works only on Linux; unset it or use off")
+}
+
+#[cfg(target_os = "linux")]
+pub use linux::guard;
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::io;
+    use std::mem::ManuallyDrop;
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+    use std::os::unix::process::CommandExt;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    use rustix::process::{Pid, Signal, WaitOptions, WaitStatus};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::unix::OwnedWriteHalf;
+    use tokio::signal::unix::{signal, SignalKind};
+    use tokio::sync::mpsc;
+
+    use crate::instance::{
+        Reason, SpareState, Start, ToGuardian, ToInstance, CHANNEL_FD, INSTANCE_ARG, LISTENER_FD,
+        MEMORY_EXIT_CODE,
+    };
+
+    /// Connections that wait for an instance. The kernel cuts it to
+    /// `net.core.somaxconn`.
+    const BACKLOG: u32 = 4096;
+
+    /// How often the guardian looks at its instances, and asks the active one
+    /// whether it lives.
+    const LOOK_EVERY: Duration = Duration::from_millis(500);
+    const ASK_EVERY: Duration = Duration::from_secs(1);
+    /// Without an answer for this long, the active one hangs.
+    const HUNG_AFTER: Duration = Duration::from_secs(10);
+    /// A machine that is only slow must not end one instance after the other.
+    const ONE_HANG_EACH: Duration = Duration::from_secs(5 * 60);
+    /// The guardian itself did not run for this long: the silence of the others
+    /// says nothing.
+    const LATE_LOOK: Duration = Duration::from_secs(2);
+    /// A spare that did not answer for this long does not count as ready, and
+    /// after the second limit it starts again.
+    const SPARE_MUTE: Duration = Duration::from_secs(3);
+    const SPARE_LOST: Duration = Duration::from_secs(60);
+
+    /// How long the processes of a dead instance may take to disappear.
+    const SWEEP_LIMIT: Duration = Duration::from_secs(1);
+
+    pub fn guard() -> anyhow::Result<u8> {
+        reserve_descriptors()?;
+        crate::log_writer::label_lines("guardian");
+        crate::tracing_init::init_local_tracing_from_env()?;
+        let ip = crate::server::bind_ip_from_env().map_err(anyhow::Error::msg)?;
+        let address = SocketAddr::new(ip, crate::server::port_from_env());
+        // One thread: the instances end with the thread that started them.
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(Guardian::run(address))
+    }
+
+    /// Keep the two numbers that a child gets used in this process, so that
+    /// nothing the start of a child needs has one of them.
+    fn reserve_descriptors() -> io::Result<()> {
+        loop {
+            let file = std::fs::File::open("/dev/null")?;
+            if file.as_raw_fd() > CHANNEL_FD.max(LISTENER_FD) {
+                return Ok(());
+            }
+            std::mem::forget(file);
+        }
+    }
+
+    fn open_port(address: SocketAddr) -> io::Result<TcpListener> {
+        let socket = match address {
+            SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4()?,
+            SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6()?,
+        };
+        socket.set_reuseaddr(true)?;
+        socket.bind(address)?;
+        socket.listen(BACKLOG)?.into_std()
+    }
+
+    /// One instance, as its parent sees it.
+    struct Process {
+        number: u32,
+        pid: Pid,
+        channel: OwnedWriteHalf,
+        /// Loaded.
+        ready: bool,
+        born: Instant,
+        /// Its last answer to a ping. Only a spare is asked.
+        ponged: Instant,
+    }
+
+    impl Process {
+        fn tell(&self, message: ToInstance) {
+            // A full channel is the one of an instance that does not read: it
+            // will not live long.
+            let _ = self.channel.try_write(message.line().as_bytes());
+        }
+
+        /// `self` was not reaped, so the PID is still its own.
+        fn signal(&self, signal: Signal) {
+            let _ = rustix::process::kill_process(self.pid, signal);
+        }
+    }
+
+    struct Guardian {
+        listener: TcpListener,
+        messages: mpsc::UnboundedSender<(u32, ToGuardian)>,
+        answers: mpsc::UnboundedSender<u32>,
+        /// Where the active one is asked whether it lives.
+        address: SocketAddr,
+        active: Option<Process>,
+        spare: Option<Process>,
+        /// What the active one was last told about the spare.
+        told: (u32, SpareState),
+        /// The active one ended, and no spare was ready to take its place.
+        vacant: Option<(Reason, Instant)>,
+        started: u32,
+        start_at: Option<Instant>,
+        failures: Wait,
+        memory: Wait,
+        /// The spare was stopped to give its memory back.
+        evicted: bool,
+        hang: HangWatch,
+        asked_at: Option<Instant>,
+        /// The active one that is being killed because it hangs.
+        hung: Option<u32>,
+        stopping: Option<Signal>,
+    }
+
+    impl Guardian {
+        async fn run(address: SocketAddr) -> anyhow::Result<u8> {
+            let mut terminate = signal(SignalKind::terminate())?;
+            let mut interrupt = signal(SignalKind::interrupt())?;
+            let mut child = signal(SignalKind::child())?;
+            rustix::process::set_child_subreaper(Some(rustix::process::getpid()))?;
+            let listener = open_port(address)?;
+            let (messages, mut heard) = mpsc::unbounded_channel();
+            let (answers, mut answered) = mpsc::unbounded_channel();
+            let mut guardian = Self {
+                address: reachable(listener.local_addr()?),
+                listener,
+                messages,
+                answers,
+                active: None,
+                spare: None,
+                told: (0, SpareState::None),
+                vacant: None,
+                started: 0,
+                start_at: None,
+                failures: Wait::after_failure(),
+                memory: Wait::after_memory(),
+                evicted: false,
+                hang: HangWatch::new(Instant::now()),
+                asked_at: None,
+                hung: None,
+                stopping: None,
+            };
+            tracing::info!(
+                config.addr = %address,
+                "keeping the port open for two instances of edger"
+            );
+            guardian.active = Some(guardian.spawn(Start::Active)?);
+            let mut look = tokio::time::interval(LOOK_EVERY);
+            look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                let start_at = guardian.start_at;
+                tokio::select! {
+                    biased;
+                    _ = terminate.recv() => guardian.stop(Signal::TERM),
+                    _ = interrupt.recv() => guardian.stop(Signal::INT),
+                    _ = child.recv() => {}
+                    Some((number, message)) = heard.recv() => guardian.hear(number, message),
+                    Some(number) = answered.recv() => guardian.answered(number),
+                    () = until(start_at) => guardian.start_next()?,
+                    _ = look.tick() => guardian.look(),
+                }
+                if let Some(code) = guardian.reap() {
+                    guardian.leave_nobody();
+                    return Ok(code);
+                }
+                guardian.publish();
+            }
+        }
+
+        fn spawn(&mut self, start: Start) -> io::Result<Process> {
+            self.started += 1;
+            let number = self.started;
+            let (ours, theirs) = std::os::unix::net::UnixStream::pair()?;
+            ours.set_nonblocking(true)?;
+            let above = CHANNEL_FD.max(LISTENER_FD) + 1;
+            let channel = rustix::io::fcntl_dupfd_cloexec(&theirs, above)?;
+            let port = rustix::io::fcntl_dupfd_cloexec(&self.listener, above)?;
+            let guardian = rustix::process::getpid();
+            let mut command = Command::new(std::env::current_exe()?);
+            command
+                .arg0("edger")
+                .args([INSTANCE_ARG, &number.to_string(), start.as_str()]);
+            // SAFETY: between `fork` and `exec` it only makes system calls, and
+            // allocates nothing.
+            unsafe {
+                command.pre_exec(move || {
+                    // The session tells its orphans from the ones of the other
+                    // instance, and keeps the signals of a terminal away: they
+                    // come through the guardian.
+                    rustix::process::setsid()?;
+                    rustix::process::set_parent_process_death_signal(Some(Signal::KILL))?;
+                    // The guardian ended before the call above.
+                    if rustix::process::getppid() != Some(guardian) {
+                        return Err(rustix::io::Errno::SRCH.into());
+                    }
+                    give(&channel, CHANNEL_FD)?;
+                    give(&port, LISTENER_FD)
+                });
+            }
+            let child = command.spawn()?;
+            let (reader, writer) = tokio::net::UnixStream::from_std(ours)?.into_split();
+            let messages = self.messages.clone();
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(reader).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if let Some(message) = ToGuardian::parse(&line) {
+                        let _ = messages.send((number, message));
+                    }
+                }
+            });
+            let now = Instant::now();
+            tracing::info!(
+                number,
+                pid = child.id(),
+                start = start.as_str(),
+                "instance started"
+            );
+            Ok(Process {
+                number,
+                pid: Pid::from_child(&child),
+                channel: writer,
+                ready: false,
+                born: now,
+                ponged: now,
+            })
+        }
+
+        /// The time of the next instance has come.
+        fn start_next(&mut self) -> anyhow::Result<()> {
+            self.start_at = None;
+            if self.active.is_none() {
+                // Nobody is there to take the place of, and nobody else uses the
+                // state: it starts as the first one did.
+                self.vacant = None;
+                self.active = Some(self.spawn(Start::Active)?);
+                return Ok(());
+            }
+            match self.spawn(Start::Spare) {
+                Ok(spare) => self.spare = Some(spare),
+                Err(error) => {
+                    tracing::warn!(%error, "the spare instance could not be started");
+                    self.start_later(false);
+                }
+            }
+            Ok(())
+        }
+
+        fn start_later(&mut self, memory: bool) {
+            let wait = if memory {
+                self.memory.next()
+            } else {
+                self.failures.next()
+            };
+            tracing::info!(
+                wait_ms = wait.as_millis() as u64,
+                "the next instance starts after a wait"
+            );
+            self.start_at = Some(Instant::now() + wait);
+        }
+
+        fn hear(&mut self, number: u32, message: ToGuardian) {
+            let now = Instant::now();
+            if self.active.as_ref().is_some_and(|it| it.number == number) {
+                match message {
+                    ToGuardian::Ready => {
+                        self.active.as_mut().expect("just seen").ready = true;
+                        self.failures.reset();
+                        self.hang.restart(now);
+                        if self.stopping.is_none() {
+                            self.start_at = Some(now);
+                        }
+                    }
+                    ToGuardian::Accepting => self.hang.restart(now),
+                    ToGuardian::Memory => {
+                        if let Some(spare) = &self.spare {
+                            self.evicted = true;
+                            spare.signal(Signal::KILL);
+                        }
+                    }
+                    ToGuardian::Pong => {}
+                }
+            } else if let Some(spare) = self.spare.as_mut().filter(|it| it.number == number) {
+                spare.ponged = now;
+                if message == ToGuardian::Ready {
+                    spare.ready = true;
+                    self.failures.reset();
+                    tracing::info!(number, "the spare instance is ready");
+                    self.fill_the_vacancy();
+                }
+            }
+        }
+
+        fn answered(&mut self, number: u32) {
+            if self.active.as_ref().is_some_and(|it| it.number == number) {
+                self.hang.answered(Instant::now());
+            }
+        }
+
+        /// The spare takes the place of the active one, once it is ready.
+        fn fill_the_vacancy(&mut self) {
+            if self.stopping.is_some() || !self.spare.as_ref().is_some_and(|spare| spare.ready) {
+                return;
+            }
+            let Some((reason, since)) = self.vacant.take() else {
+                return;
+            };
+            let spare = self.spare.take().expect("just seen");
+            spare.tell(ToInstance::Promote(reason, since.elapsed()));
+            tracing::warn!(
+                number = spare.number,
+                reason = reason.as_str(),
+                "the spare instance takes the place of the active one"
+            );
+            self.active = Some(spare);
+            self.hang.restart(Instant::now());
+            self.start_later(false);
+        }
+
+        /// The periodic look at both.
+        fn look(&mut self) {
+            let now = Instant::now();
+            let spare_answers = self.spare_state(now) == SpareState::Ready;
+            if let Some(spare) = self.spare.as_ref().filter(|spare| spare.ready) {
+                if now.duration_since(spare.ponged) >= SPARE_LOST {
+                    tracing::warn!(
+                        number = spare.number,
+                        "the spare instance does not answer; it starts again"
+                    );
+                    spare.signal(Signal::KILL);
+                } else {
+                    spare.tell(ToInstance::Ping);
+                }
+            }
+            let Some(active) = self.active.as_ref().filter(|active| active.ready) else {
+                return;
+            };
+            if self.stopping.is_some() || self.hung.is_some() {
+                return;
+            }
+            if self
+                .asked_at
+                .is_none_or(|asked| now.duration_since(asked) >= ASK_EVERY)
+            {
+                self.asked_at = Some(now);
+                let (address, number) = (self.address, active.number);
+                let answers = self.answers.clone();
+                tokio::spawn(async move {
+                    if lives(address).await {
+                        let _ = answers.send(number);
+                    }
+                });
+            }
+            match self.hang.look(now, spare_answers) {
+                Verdict::Lives => {}
+                Verdict::Alone => tracing::warn!(
+                    number = active.number,
+                    "the active instance does not answer, and nothing can take its place now"
+                ),
+                Verdict::Replace => {
+                    tracing::warn!(
+                        number = active.number,
+                        silent_s = HUNG_AFTER.as_secs(),
+                        "the active instance does not answer; it is stopped"
+                    );
+                    self.hung = Some(active.number);
+                    active.signal(Signal::KILL);
+                }
+            }
+        }
+
+        fn spare_state(&self, now: Instant) -> SpareState {
+            match &self.spare {
+                None => SpareState::None,
+                Some(spare) if spare.ready && now.duration_since(spare.ponged) < SPARE_MUTE => {
+                    SpareState::Ready
+                }
+                Some(_) => SpareState::Loading,
+            }
+        }
+
+        /// Keep the active one informed.
+        fn publish(&mut self) {
+            let state = self.spare_state(Instant::now());
+            if let Some(active) = &self.active {
+                if self.told != (active.number, state) {
+                    self.told = (active.number, state);
+                    active.tell(ToInstance::Spare(state));
+                }
+            }
+        }
+
+        /// The signal of the operator: the spare ends now, the active one as an
+        /// `edger` alone does.
+        fn stop(&mut self, signal: Signal) {
+            if self.stopping.is_some() {
+                return;
+            }
+            tracing::info!(signal = signal.as_raw(), "stopping both instances");
+            self.stopping = Some(signal);
+            self.start_at = None;
+            if let Some(spare) = &self.spare {
+                spare.signal(Signal::KILL);
+            }
+            if let Some(active) = &self.active {
+                active.signal(signal);
+            }
+        }
+
+        /// Everything that ended since the last time. The answer is the exit
+        /// code, when there is nothing left to guard.
+        fn reap(&mut self) -> Option<u8> {
+            while let Ok(Some((pid, status))) = rustix::process::wait(WaitOptions::NOHANG) {
+                if self.active.as_ref().is_some_and(|it| it.pid == pid) {
+                    let ended = self.active.take().expect("just seen");
+                    if let Some(code) = self.active_ended(&ended, status) {
+                        return Some(code);
+                    }
+                } else if self.spare.as_ref().is_some_and(|it| it.pid == pid) {
+                    let ended = self.spare.take().expect("just seen");
+                    if let Some(code) = self.spare_ended(&ended, status) {
+                        return Some(code);
+                    }
+                }
+            }
+            let stopped = self.stopping?;
+            (self.active.is_none() && self.spare.is_none()).then(|| 128 + stopped.as_raw() as u8)
+        }
+
+        fn active_ended(&mut self, ended: &Process, status: WaitStatus) -> Option<u8> {
+            let since = Instant::now();
+            let spare = self.spare.as_ref().map(|spare| spare.pid);
+            // Before another instance runs the same apps.
+            sweep(&self.instances(), |session| Some(session) != spare);
+            let code = exit_code(status);
+            if self.stopping.is_some() {
+                return Some(code);
+            }
+            let reason = match self.hung.take() {
+                Some(number) if number == ended.number => Reason::Hang,
+                _ => Reason::Crash,
+            };
+            tracing::warn!(
+                number = ended.number,
+                code,
+                reason = reason.as_str(),
+                "the active instance ended"
+            );
+            if !ended.ready {
+                return Some(code);
+            }
+            self.vacant = Some((reason, since));
+            if self.spare.is_none() && self.start_at.is_none() {
+                self.start_later(false);
+            }
+            self.fill_the_vacancy();
+            None
+        }
+
+        fn spare_ended(&mut self, ended: &Process, status: WaitStatus) -> Option<u8> {
+            // Only its own: the active one may have left something to the guardian
+            // that is still doing its work.
+            sweep(&self.instances(), |session| session == ended.pid);
+            let code = exit_code(status);
+            let memory = std::mem::take(&mut self.evicted) || i32::from(code) == MEMORY_EXIT_CODE;
+            if self.stopping.is_some() {
+                return None;
+            }
+            tracing::warn!(
+                number = ended.number,
+                code,
+                memory,
+                "the spare instance ended"
+            );
+            if self.active.is_none() {
+                tracing::error!("both instances ended and none was ready");
+                return Some(code.max(1));
+            }
+            if memory && ended.born.elapsed() >= MEMORY_WAIT_FORGET {
+                self.memory.reset();
+            }
+            self.start_later(memory);
+            None
+        }
+
+        fn instances(&self) -> Vec<Pid> {
+            let both = [&self.active, &self.spare];
+            both.into_iter().flatten().map(|it| it.pid).collect()
+        }
+
+        /// The last act: nothing that this process started outlives it.
+        fn leave_nobody(&mut self) {
+            for process in [self.active.take(), self.spare.take()]
+                .into_iter()
+                .flatten()
+            {
+                process.signal(Signal::KILL);
+            }
+            sweep(&[], |_| true);
+        }
+    }
+
+    /// Give a child its copy of a descriptor, under a number it knows.
+    fn give(descriptor: &OwnedFd, number: RawFd) -> io::Result<()> {
+        // SAFETY: the number is in use (`reserve_descriptors`), and the child
+        // never closes it here.
+        let mut place = ManuallyDrop::new(unsafe { OwnedFd::from_raw_fd(number) });
+        // Unlike the original, the copy goes through `exec`.
+        rustix::io::dup2(descriptor, &mut place)?;
+        Ok(())
+    }
+
+    async fn until(at: Option<Instant>) {
+        match at {
+            Some(at) => tokio::time::sleep_until(at.into()).await,
+            None => std::future::pending().await,
+        }
+    }
+
+    fn reachable(bound: SocketAddr) -> SocketAddr {
+        let mut address = bound;
+        if bound.ip().is_unspecified() {
+            address.set_ip(match bound {
+                SocketAddr::V4(_) => Ipv4Addr::LOCALHOST.into(),
+                SocketAddr::V6(_) => Ipv6Addr::LOCALHOST.into(),
+            });
+        }
+        address
+    }
+
+    /// Whether anything answers `GET /livez`. A slow answer is one too.
+    async fn lives(address: SocketAddr) -> bool {
+        let ask = async {
+            let mut stream = tokio::net::TcpStream::connect(address).await?;
+            stream
+                .write_all(b"GET /livez HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n")
+                .await?;
+            stream.read(&mut [0; 16]).await
+        };
+        matches!(tokio::time::timeout(HUNG_AFTER, ask).await, Ok(Ok(read)) if read > 0)
+    }
+
+    fn exit_code(status: WaitStatus) -> u8 {
+        let signal = status.terminating_signal().map(|signal| 128 + signal);
+        let code = status.exit_status().or(signal);
+        code.and_then(|code| u8::try_from(code).ok()).unwrap_or(1)
+    }
+
+    /// The memory of a machine does not come back in seconds.
+    const MEMORY_WAIT_FORGET: Duration = Duration::from_secs(10 * 60);
+
+    /// A wait that doubles each time.
+    #[derive(Debug)]
+    struct Wait {
+        first: Duration,
+        max: Duration,
+        next: Duration,
+    }
+
+    impl Wait {
+        fn new(first: Duration, max: Duration) -> Self {
+            Self {
+                first,
+                max,
+                next: first,
+            }
+        }
+
+        fn after_failure() -> Self {
+            Self::new(Duration::from_secs(1), Duration::from_secs(30))
+        }
+
+        fn after_memory() -> Self {
+            Self::new(Duration::from_secs(30), Duration::from_secs(5 * 60))
+        }
+
+        fn next(&mut self) -> Duration {
+            let wait = self.next;
+            self.next = (wait * 2).min(self.max);
+            wait
+        }
+
+        fn reset(&mut self) {
+            self.next = self.first;
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Verdict {
+        Lives,
+        /// It hangs and nothing is done about it. Said once.
+        Alone,
+        Replace,
+    }
+
+    /// Whether the active instance hangs.
+    #[derive(Debug)]
+    struct HangWatch {
+        answered: Instant,
+        looked: Instant,
+        replaced: Option<Instant>,
+        said: bool,
+    }
+
+    impl HangWatch {
+        fn new(now: Instant) -> Self {
+            Self {
+                answered: now,
+                looked: now,
+                replaced: None,
+                said: false,
+            }
+        }
+
+        /// Another instance, or the first time that it can answer.
+        fn restart(&mut self, now: Instant) {
+            self.answered(now);
+            self.looked = now;
+        }
+
+        fn answered(&mut self, now: Instant) {
+            self.answered = now;
+            self.said = false;
+        }
+
+        fn look(&mut self, now: Instant, spare_ready: bool) -> Verdict {
+            if now.duration_since(std::mem::replace(&mut self.looked, now)) > LATE_LOOK {
+                self.answered = now;
+            }
+            if now.duration_since(self.answered) < HUNG_AFTER {
+                return Verdict::Lives;
+            }
+            let recent = self
+                .replaced
+                .is_some_and(|replaced| now.duration_since(replaced) < ONE_HANG_EACH);
+            if spare_ready && !recent {
+                self.replaced = Some(now);
+                return Verdict::Replace;
+            }
+            if std::mem::replace(&mut self.said, true) {
+                Verdict::Lives
+            } else {
+                Verdict::Alone
+            }
+        }
+    }
+
+    /// Kill the children of this process that are no instance and whose session
+    /// is `of_the_dead`, and what they leave behind. The end of a child gives its
+    /// own children to this process before it can be reaped, so a look that finds
+    /// nobody is the end of all of them.
+    fn sweep(instances: &[Pid], of_the_dead: impl Fn(Pid) -> bool) {
+        let deadline = Instant::now() + SWEEP_LIMIT;
+        let mut killed = 0;
+        loop {
+            let left: Vec<_> = children()
+                .into_iter()
+                .filter(|child| !instances.contains(&child.pid) && of_the_dead(child.session))
+                .collect();
+            if left.is_empty() {
+                break;
+            }
+            if Instant::now() >= deadline {
+                tracing::warn!(
+                    left = left.len(),
+                    "processes of the instance that ended are still there"
+                );
+                break;
+            }
+            for child in &left {
+                if !child.ended {
+                    killed += 1;
+                    let _ = rustix::process::kill_process(child.pid, Signal::KILL);
+                }
+                let _ = rustix::process::waitpid(Some(child.pid), WaitOptions::NOHANG);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        if killed > 0 {
+            tracing::info!(killed, "stopped what the instance that ended had left");
+        }
+    }
+
+    struct Child {
+        pid: Pid,
+        session: Pid,
+        ended: bool,
+    }
+
+    /// The children of this process, the ones it inherited included.
+    fn children() -> Vec<Child> {
+        let me = rustix::process::getpid().as_raw_pid();
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return Vec::new();
+        };
+        entries
+            .flatten()
+            .filter_map(|entry| {
+                let pid: i32 = entry.file_name().to_str()?.parse().ok()?;
+                let stat = std::fs::read_to_string(entry.path().join("stat")).ok()?;
+                let (ended, parent, session) = parent_and_session(&stat)?;
+                (parent == me).then_some(Child {
+                    pid: Pid::from_raw(pid)?,
+                    session: Pid::from_raw(session)?,
+                    ended,
+                })
+            })
+            .collect()
+    }
+
+    /// `pid (name) state ppid pgrp session …`; the name may have anything in it.
+    fn parent_and_session(stat: &str) -> Option<(bool, i32, i32)> {
+        let (_, rest) = stat.rsplit_once(')')?;
+        let mut fields = rest.split_ascii_whitespace();
+        let ended = matches!(fields.next()?, "Z" | "X");
+        let parent = fields.next()?.parse().ok()?;
+        let session = fields.nth(1)?.parse().ok()?;
+        Some((ended, parent, session))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        const SECOND: Duration = Duration::from_secs(1);
+
+        /// One look a second. An answer comes in the seconds of `answers`.
+        fn verdicts(
+            watch: &mut HangWatch,
+            from: &mut Instant,
+            seconds: u32,
+            answers: impl Fn(u32) -> bool,
+            spare: bool,
+        ) -> Vec<(u32, Verdict)> {
+            (1..=seconds)
+                .filter_map(|second| {
+                    *from += SECOND;
+                    if answers(second) {
+                        watch.answered(*from);
+                    }
+                    let verdict = watch.look(*from, spare);
+                    (verdict != Verdict::Lives).then_some((second, verdict))
+                })
+                .collect()
+        }
+
+        #[test]
+        fn a_hang_is_ten_seconds_without_an_answer() {
+            let mut now = Instant::now();
+            let mut watch = HangWatch::new(now);
+            assert_eq!(verdicts(&mut watch, &mut now, 60, |s| s % 9 == 0, true), []);
+            watch.answered(now);
+            assert_eq!(
+                verdicts(&mut watch, &mut now, 10, |_| false, true),
+                [(10, Verdict::Replace)]
+            );
+        }
+
+        #[test]
+        fn one_replacement_in_five_minutes() {
+            let mut now = Instant::now();
+            let mut watch = HangWatch::new(now);
+            verdicts(&mut watch, &mut now, 10, |_| false, true);
+            watch.restart(now);
+            // The next one hangs too. It is said once, and it is replaced when the
+            // five minutes end.
+            assert_eq!(
+                verdicts(&mut watch, &mut now, 301, |_| false, true),
+                [(10, Verdict::Alone), (300, Verdict::Replace)]
+            );
+        }
+
+        #[test]
+        fn nothing_is_stopped_without_a_spare() {
+            let mut now = Instant::now();
+            let mut watch = HangWatch::new(now);
+            assert_eq!(
+                verdicts(&mut watch, &mut now, 100, |_| false, false),
+                [(10, Verdict::Alone)]
+            );
+            // It did not count as a replacement.
+            now += SECOND;
+            assert_eq!(watch.look(now, true), Verdict::Replace);
+        }
+
+        #[test]
+        fn a_machine_that_slept_starts_the_count_again() {
+            let mut now = Instant::now();
+            let mut watch = HangWatch::new(now);
+            verdicts(&mut watch, &mut now, 9, |_| false, true);
+            now += Duration::from_secs(3600);
+            assert_eq!(watch.look(now, true), Verdict::Lives);
+            assert_eq!(
+                verdicts(&mut watch, &mut now, 10, |_| false, true),
+                [(10, Verdict::Replace)]
+            );
+        }
+
+        #[test]
+        fn the_wait_doubles_up_to_its_limit() {
+            let mut wait = Wait::after_failure();
+            let seconds: Vec<_> = (0..7).map(|_| wait.next().as_secs()).collect();
+            assert_eq!(seconds, [1, 2, 4, 8, 16, 30, 30]);
+            wait.reset();
+            assert_eq!(wait.next(), SECOND);
+        }
+
+        #[test]
+        fn the_name_of_a_process_does_not_confuse() {
+            assert_eq!(
+                parent_and_session("7 (a) S 1 (b)) Z 42 7 9 0 -1"),
+                Some((true, 42, 9))
+            );
+            assert_eq!(
+                parent_and_session("7 (sleep) S 42 7 9 0"),
+                Some((false, 42, 9))
+            );
+            assert_eq!(parent_and_session("7 (sleep) S"), None);
+        }
+
+        #[test]
+        fn a_port_on_every_address_is_asked_at_the_loopback() {
+            let at = |text: &str| reachable(text.parse().unwrap()).to_string();
+            assert_eq!(at("0.0.0.0:80"), "127.0.0.1:80");
+            assert_eq!(at("[::]:80"), "[::1]:80");
+            assert_eq!(at("10.0.0.7:80"), "10.0.0.7:80");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_on_turns_it_on() {
+        for value in ["on", " ON "] {
+            assert_eq!(SpareSetting::parse(value), SpareSetting::On, "{value:?}");
+        }
+        for value in ["", "off", "Off"] {
+            assert_eq!(SpareSetting::parse(value), SpareSetting::Off, "{value:?}");
+        }
+        for value in ["1", "true", "yes", "onn"] {
+            assert_eq!(
+                SpareSetting::parse(value),
+                SpareSetting::Invalid,
+                "{value:?}"
+            );
+        }
+    }
+}

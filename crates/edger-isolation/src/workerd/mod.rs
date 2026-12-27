@@ -53,6 +53,7 @@ pub use data::{
     DataAccess, DataOwner, WorkerdData, WorkerdDataSize, WORKERD_DATA_BUSY,
     WORKERD_DATA_OTHER_VERSION, WORKERD_NOT_DELIVERED,
 };
+pub(crate) use process::spawn_tied_to_edger;
 pub use process::ProcessEnd;
 use process::{DataHeld, ProcessData, ProcessIdentity, Visit, WorkerdProcess};
 pub use still::{DataRemoval, StillData};

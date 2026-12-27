@@ -17,12 +17,22 @@ pub struct ContainerUsage {
 impl ContainerUsage {
     /// More than 90% of the limit is in use. Exactly 90% is not above.
     pub fn above_threshold(self) -> bool {
-        above_threshold(self.used_bytes, self.limit_bytes)
+        above(self.used_bytes, self.limit_bytes, THRESHOLD)
+    }
+
+    /// (EDG-164) The threshold of a spare `edger`, which gives way before the
+    /// active one has to act.
+    pub fn above_spare_threshold(self) -> bool {
+        above(self.used_bytes, self.limit_bytes, SPARE_THRESHOLD)
     }
 }
 
-fn above_threshold(used: u64, limit: u64) -> bool {
-    u128::from(used) * 10 > u128::from(limit) * 9
+/// Percent of the limit.
+const THRESHOLD: u64 = 90;
+const SPARE_THRESHOLD: u64 = 85;
+
+fn above(used: u64, limit: u64, percent: u64) -> bool {
+    u128::from(used) * 100 > u128::from(limit) * u128::from(percent)
 }
 
 /// Where the memory files of the cgroup are.
@@ -64,8 +74,8 @@ impl ContainerMemory {
             .parse()
             .ok()?;
         // The cache only lowers the number, and `memory.stat` is the most
-        // expensive file to read: below the threshold it changes nothing.
-        if above_threshold(used_bytes, limit_bytes) {
+        // expensive file to read: below both thresholds it changes nothing.
+        if above(used_bytes, limit_bytes, SPARE_THRESHOLD) {
             let stat = ["memory.stat", "memory/memory.stat"]
                 .iter()
                 .find_map(|file| self.read(file))?;

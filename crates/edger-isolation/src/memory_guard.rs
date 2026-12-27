@@ -331,9 +331,25 @@ impl WatchedChild {
     }
 }
 
+/// (EDG-164) Another `edger` in the same container: the spare one gives its
+/// memory back before the active one stops an app.
+pub trait SpareMemory: Send + Sync {
+    /// Whether this process is the spare one now.
+    fn is_spare(&self) -> bool;
+    /// End this spare process. Without any app it still holds memory.
+    fn leave(&self);
+    /// On the active one: whether a spare is there and on its way out. Asks for
+    /// it the first time.
+    fn spare_leaves(&self) -> bool;
+}
+
 /// Watches the memory of the container: one per `edger` process.
 pub struct MemoryGuard {
     container: ContainerMemory,
+    spare: std::sync::OnceLock<Arc<dyn SpareMemory>>,
+    /// Stops the bundle of this process, whoever asked for it: a unit test must
+    /// not stop the one of another test.
+    evict_bundle: fn() -> Option<EvictedBundle>,
     observer: KillObserver,
     /// `Weak`: the guard never keeps a process, or its isolate, alive.
     processes: Mutex<Vec<Weak<WatchedProcess>>>,
@@ -350,10 +366,17 @@ impl MemoryGuard {
     ) -> Arc<Self> {
         Arc::new(Self {
             container,
+            spare: std::sync::OnceLock::new(),
+            evict_bundle: evict_running_bundle,
             observer: Arc::new(observer),
             processes: Mutex::new(Vec::new()),
             pressure: Mutex::default(),
         })
+    }
+
+    /// Share the container with another `edger`. Before [`Self::start`].
+    pub fn share_with(&self, spare: Arc<dyn SpareMemory>) {
+        let _ = self.spare.set(spare);
     }
 
     /// Start watching the container, on a thread of its own: a busy async
@@ -409,6 +432,12 @@ impl MemoryGuard {
         let Some(usage) = self.container.usage() else {
             return;
         };
+        if let Some(spare) = self.spare.get().filter(|spare| spare.is_spare()) {
+            if usage.above_spare_threshold() {
+                pressure.victim = self.give_way(usage, spare.as_ref(), now);
+            }
+            return;
+        }
         if !usage.above_threshold() {
             if let Some(history) = &mut pressure.history {
                 history.relieved = true;
@@ -416,7 +445,10 @@ impl MemoryGuard {
             pressure.warned = false;
             return;
         }
-        if let Some(bundle) = evict_running_bundle() {
+        if self.spare.get().is_some_and(|spare| spare.spare_leaves()) {
+            return;
+        }
+        if let Some(bundle) = (self.evict_bundle)() {
             pressure.victim = Some((Victim::Bundle(bundle), now));
             return;
         }
@@ -453,6 +485,28 @@ impl MemoryGuard {
             // It ended by itself: the window opens with a kill.
             pressure.history = None;
         }
+    }
+
+    /// A spare process has no visit to protect: its apps go, the largest first,
+    /// and then the process itself.
+    fn give_way(
+        &self,
+        usage: ContainerUsage,
+        spare: &dyn SpareMemory,
+        now: Instant,
+    ) -> Option<(Victim, Instant)> {
+        if let Some(bundle) = (self.evict_bundle)() {
+            return Some((Victim::Bundle(bundle), now));
+        }
+        let candidates = self.candidates();
+        let Some(largest) = candidates.iter().max_by_key(|candidate| candidate.frees) else {
+            spare.leave();
+            return None;
+        };
+        largest
+            .process
+            .kill(Some((largest.used, MemoryKillCause::Container(usage))));
+        Some((Victim::App(Arc::clone(&largest.process)), now))
     }
 
     /// The running processes that have a limit, with what they use now.
@@ -825,6 +879,114 @@ mod tests {
         assert!(!neighbor.was_killed());
         let pressure = guard.pressure.lock().unwrap();
         assert!(pressure.victim.is_none(), "the next round may choose");
+    }
+
+    #[derive(Default)]
+    struct Neighbor {
+        is_spare: std::sync::atomic::AtomicBool,
+        left: AtomicUsize,
+        there: std::sync::atomic::AtomicBool,
+        asked: AtomicUsize,
+    }
+
+    impl SpareMemory for Neighbor {
+        fn is_spare(&self) -> bool {
+            self.is_spare.load(Ordering::SeqCst)
+        }
+        fn leave(&self) {
+            self.left.fetch_add(1, Ordering::SeqCst);
+        }
+        fn spare_leaves(&self) -> bool {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            self.there.load(Ordering::SeqCst)
+        }
+    }
+
+    /// EDG-164: a container of 10 GB with `used` MB in use, shared with another
+    /// `edger`.
+    fn shared(used: u64) -> (tempfile::TempDir, Arc<MemoryGuard>, Arc<Neighbor>) {
+        let cgroup = tempfile::tempdir().unwrap();
+        std::fs::write(cgroup.path().join("memory.max"), (10_000 * MIB).to_string()).unwrap();
+        std::fs::write(cgroup.path().join("memory.stat"), "").unwrap();
+        in_use(&cgroup, used);
+        let mut guard = MemoryGuard::new(ContainerMemory::at(cgroup.path()), |_| {});
+        Arc::get_mut(&mut guard).unwrap().evict_bundle = || None;
+        let neighbor = Arc::new(Neighbor::default());
+        guard.share_with(Arc::clone(&neighbor) as Arc<dyn SpareMemory>);
+        (cgroup, guard, neighbor)
+    }
+
+    fn in_use(cgroup: &tempfile::TempDir, used: u64) {
+        std::fs::write(
+            cgroup.path().join("memory.current"),
+            (used * MIB).to_string(),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_spare_gives_way_below_the_threshold_of_the_active_one() {
+        let (cgroup, guard, neighbor) = shared(8_500);
+        neighbor.is_spare.store(true, Ordering::SeqCst);
+        let app = watched("exec sleep 60", |_| {});
+        guard.register(&process(&app));
+        let now = Instant::now();
+        guard.check(now);
+        assert!(!app.was_killed(), "exactly 85% is not above");
+        in_use(&cgroup, 8_600);
+        guard.check(now);
+        assert!(app.was_killed());
+        assert_eq!(
+            neighbor.left.load(Ordering::SeqCst),
+            0,
+            "the app was enough"
+        );
+        while !process(&app).is_gone() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // One round sees the app gone; the next one finds nothing else to stop.
+        guard.check(now);
+        assert_eq!(neighbor.left.load(Ordering::SeqCst), 0);
+        guard.check(now);
+        assert_eq!(neighbor.left.load(Ordering::SeqCst), 1);
+        assert_eq!(neighbor.asked.load(Ordering::SeqCst), 0);
+        // Of the disk cache that the kernel frees, nothing counts.
+        std::fs::write(
+            cgroup.path().join("memory.stat"),
+            format!("inactive_file {}\n", 200 * MIB),
+        )
+        .unwrap();
+        guard.check(now);
+        assert_eq!(neighbor.left.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn the_active_one_stops_no_app_while_the_spare_leaves() {
+        let (cgroup, guard, neighbor) = shared(9_000);
+        neighbor.there.store(true, Ordering::SeqCst);
+        let app = watched("exec sleep 60", |_| {});
+        guard.register(&process(&app));
+        while anonymous_bytes(process(&app).pid).unwrap_or(0) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let now = Instant::now();
+        guard.check(now);
+        assert_eq!(neighbor.asked.load(Ordering::SeqCst), 0, "not above 90%");
+        // One byte above: the end of this app is enough.
+        std::fs::write(
+            cgroup.path().join("memory.current"),
+            (9_000 * MIB + 1).to_string(),
+        )
+        .unwrap();
+        for _ in 0..3 {
+            guard.check(now);
+        }
+        assert_eq!(neighbor.asked.load(Ordering::SeqCst), 3);
+        assert!(!app.was_killed(), "the spare goes first");
+        assert_eq!(neighbor.left.load(Ordering::SeqCst), 0);
+        neighbor.there.store(false, Ordering::SeqCst);
+        guard.check(now);
+        assert!(app.was_killed(), "the spare is gone and it was not enough");
     }
 
     #[tokio::test]

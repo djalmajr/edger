@@ -37,6 +37,21 @@ pub fn stdout_writer() -> io::Result<LogWriter> {
     Ok(LogWriter(&STDOUT))
 }
 
+static LABEL: OnceLock<String> = OnceLock::new();
+
+/// (EDG-164) Say in every line of the standard output which of the processes
+/// that share it wrote the line.
+pub fn label_lines(instance: &str) {
+    let _ = LABEL.set(format!(" instance={instance}\n"));
+}
+
+fn labeled<'a>(line: &'a [u8], label: Option<&str>) -> std::borrow::Cow<'a, [u8]> {
+    match (label, line.strip_suffix(b"\n")) {
+        (Some(label), Some(text)) => [text, label.as_bytes()].concat().into(),
+        _ => line.into(),
+    }
+}
+
 /// Leave one line for the standard error, without waiting for its reader.
 pub fn stderr_line(text: &str) {
     let line = format!("{text}\n");
@@ -83,7 +98,8 @@ pub struct LogWriter(&'static LogQueue);
 
 impl Write for LogWriter {
     fn write(&mut self, line: &[u8]) -> io::Result<usize> {
-        self.0.push(line);
+        let label = LABEL.get().map(String::as_str);
+        self.0.push(&labeled(line, label));
         Ok(line.len())
     }
 
@@ -218,7 +234,8 @@ impl LogQueue {
                     }
                 }
                 Work::Notice(count) => {
-                    let written = output.write_line(&notice(count));
+                    let written = output
+                        .write_line(&labeled(&notice(count), LABEL.get().map(String::as_str)));
                     let mut state = self.state();
                     state.reporting = false;
                     state.output_failed = !written;
@@ -344,6 +361,15 @@ fn notice(count: u64) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_label_is_in_the_line_and_only_when_there_is_one() {
+        assert_eq!(*labeled(b"a line\n", None), *b"a line\n");
+        assert_eq!(
+            *labeled(b"a line\n", Some(" instance=2\n")),
+            *b"a line instance=2\n"
+        );
+    }
 
     /// An output that the test closes, breaks and reads.
     #[derive(Clone, Default)]

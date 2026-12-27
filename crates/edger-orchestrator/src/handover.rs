@@ -26,8 +26,9 @@ use tokio::time::Instant;
 use crate::app_secrets::SecretMarks;
 use crate::cron::{CronScheduler, CronSchedulerConfig};
 use crate::deploy;
+use crate::instance::Takeover;
 use crate::leadership::{
-    HeldLock, LeaderLock, Leadership, LeadershipRole, LockAttempt, StandbyAttempt,
+    HeldLock, LeaderLock, Leadership, LeadershipRole, LockAttempt, StandbyAttempt, TakeoverLock,
 };
 use crate::manifest_index_stub::ManifestIndex;
 use crate::manifest_loader::load_manifests_at_takeover;
@@ -69,6 +70,9 @@ pub enum BootRole {
     /// `None` when the lock does not work here.
     Leader(Option<HeldLock>),
     Standby(LeaderLock),
+    /// (EDG-164) Neither tries the lock nor takes a connection until its guardian
+    /// asks for it. `None` without a worker root to keep the lock in.
+    Spare(Option<LeaderLock>, Takeover),
 }
 
 impl BootRole {
@@ -123,8 +127,15 @@ impl BootRole {
         }
     }
 
+    /// The role of a spare instance: it touches no lock.
+    pub fn spare(worker_roots: &[PathBuf], leadership: &Leadership, takeover: Takeover) -> Self {
+        leadership.set_role(LeadershipRole::Standby);
+        Self::Spare(LeaderLock::for_worker_roots(worker_roots), takeover)
+    }
+
+    /// Whether it starts without leading: what it loads may be old when it does.
     pub fn is_standby(&self) -> bool {
-        matches!(self, Self::Standby(_))
+        matches!(self, Self::Standby(_) | Self::Spare(..))
     }
 }
 
@@ -322,7 +333,12 @@ impl Handover {
             }),
             BootRole::Standby(lock) => {
                 let (stop, stopped) = watch::channel(false);
-                let task = tokio::spawn(successor.lead_when_free(lock, stopped));
+                let task = tokio::spawn(successor.lead_when_free(lock, stopped, None));
+                Held::Waiting(Waiting { stop, task })
+            }
+            BootRole::Spare(lock, takeover) => {
+                let (stop, stopped) = watch::channel(false);
+                let task = tokio::spawn(successor.lead_when_promoted(lock, stopped, takeover));
                 Held::Waiting(Waiting { stop, task })
             }
         };
@@ -408,9 +424,105 @@ impl Successor {
         )
     }
 
+    /// (EDG-164) A spare: nothing until the guardian asks for it. Then the lock
+    /// is most likely free, and the connections wait for the takeover.
+    async fn lead_when_promoted(
+        self,
+        lock: Option<LeaderLock>,
+        mut stop: watch::Receiver<bool>,
+        takeover: Takeover,
+    ) -> Duty {
+        tokio::select! {
+            _ = stop.changed() => return Duty::default(),
+            _ = takeover.promoted() => {}
+        }
+        match lock {
+            Some(lock) => self.lead_when_free(lock, stop, Some(takeover)).await,
+            None => {
+                tracing::warn!("no worker root to keep the leader lock in; leading without it");
+                self.lead_without_lock(stop, takeover).await
+            }
+        }
+    }
+
+    /// Where the lock does not work: the active one led without it too, and it is
+    /// gone. As [`BootRole::take`] does.
+    async fn lead_without_lock(&self, mut stop: watch::Receiver<bool>, takeover: Takeover) -> Duty {
+        let mut retry = RETRY_MIN;
+        let mut unread_since = None;
+        loop {
+            tokio::select! {
+                biased;
+                _ = stop.changed() => return Duty::default(),
+                taken = self.take_over(&mut unread_since, Some(&takeover)) => match taken {
+                    Ok(unread) => {
+                        return self.lead(None, unread, Some(&takeover)).await;
+                    }
+                    Err(error) => tracing::warn!(
+                        code = %error.code,
+                        error = ?error.message,
+                        "cannot read the state again; still on standby with the apps already loaded"
+                    ),
+                }
+            }
+            tokio::select! {
+                _ = stop.changed() => return Duty::default(),
+                () = tokio::time::sleep(retry) => {}
+            }
+            retry = (retry * 2).min(RETRY_MAX);
+        }
+    }
+
+    /// The last step of a takeover: accept changes, then connections, and start
+    /// the cron. No duty when the instance is stopping.
+    async fn lead(
+        &self,
+        held: Option<TakeoverLock>,
+        unread: Option<CoreError>,
+        takeover: Option<&Takeover>,
+    ) -> Duty {
+        if !self
+            .state
+            .server
+            .leadership()
+            .set_role(LeadershipRole::Leader)
+        {
+            return Duty::default();
+        }
+        if let Some(takeover) = takeover {
+            takeover.open();
+        }
+        if let Some(error) = unread {
+            tracing::warn!(
+                code = %error.code,
+                error = ?error.message,
+                waited_s = OUTSIDE_STATE_WAIT.as_secs(),
+                "the app secrets or the database records still cannot be read; leading without them, and every app process starts again: restore the file of the vault (EDGER_APP_SECRETS_DB) or of the database registry (EDGER_SQLD_REGISTRY_DB); this instance uses it from then on, and the apps that need it start with it after a recycle"
+            );
+        }
+        let duty = Duty {
+            cron: self.start_cron().await,
+            lock: held.map(TakeoverLock::lead),
+        };
+        deploy::prewarm_in_background(
+            &self.state.index,
+            &self.state.pool,
+            &self.state.server.operational_events(),
+        );
+        duty
+    }
+
     /// Wait for the lock, take over and return the duties. Told to stop, it
-    /// returns none, except after the last step of the takeover.
-    async fn lead_when_free(self, lock: LeaderLock, mut stop: watch::Receiver<bool>) -> Duty {
+    /// returns none, except after the last step of the takeover. With `takeover`
+    /// the first try is at once, and what it finds decides when the connections
+    /// are accepted.
+    async fn lead_when_free(
+        self,
+        lock: LeaderLock,
+        mut stop: watch::Receiver<bool>,
+        takeover: Option<Takeover>,
+    ) -> Duty {
+        let mut looks = takeover.as_ref().map_or(0, |_| LOOKS_AGAIN + 1);
         let mut retry = RETRY_MIN;
         let mut warned = false;
         // Since when the outside state cannot be read, without a leader.
@@ -418,11 +530,40 @@ impl Successor {
         // The boot already said it.
         let mut warn_denied_at = Instant::now() + DENIED_WARN_EVERY;
         loop {
+            let pause = match looks {
+                0 => LOCK_POLL,
+                _ if looks > LOOKS_AGAIN => Duration::ZERO,
+                _ => LOOK_AGAIN,
+            };
             tokio::select! {
+                biased;
                 _ = stop.changed() => return Duty::default(),
-                () = tokio::time::sleep(LOCK_POLL) => {}
+                () = tokio::time::sleep(pause) => {}
             }
-            let held = match lock.try_from_standby() {
+            let attempt = lock.try_from_standby();
+            if let Some(takeover) = takeover.as_ref().filter(|_| looks > 0) {
+                looks -= 1;
+                match &attempt {
+                    Ok(StandbyAttempt::Held(_)) => {}
+                    // As at the start: most likely only a look, of another
+                    // instance on standby.
+                    Ok(StandbyAttempt::Trying) if looks > 0 => continue,
+                    Ok(_) => {
+                        tracing::info!("another instance has the leader lock; on standby");
+                        looks = 0;
+                        takeover.open();
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            lock = ?lock.path(),
+                            %error,
+                            "the leader lock does not work here; leading without it: never run two instances on this volume"
+                        );
+                        return self.lead_without_lock(stop, takeover.clone()).await;
+                    }
+                }
+            }
+            let held = match attempt {
                 Ok(StandbyAttempt::Held(held)) => held,
                 Ok(StandbyAttempt::Leader) => {
                     // There is a leader again.
@@ -464,37 +605,10 @@ impl Successor {
                     }
                     return Duty::default();
                 }
-                taken = self.take_over(&mut unread_since) => taken,
+                taken = self.take_over(&mut unread_since, takeover.as_ref()) => taken,
             };
             match taken {
-                Ok(unread) => {
-                    if !self
-                        .state
-                        .server
-                        .leadership()
-                        .set_role(LeadershipRole::Leader)
-                    {
-                        return Duty::default();
-                    }
-                    if let Some(error) = unread {
-                        tracing::warn!(
-                            code = %error.code,
-                            error = ?error.message,
-                            waited_s = OUTSIDE_STATE_WAIT.as_secs(),
-                            "the app secrets or the database records still cannot be read; leading without them, and every app process starts again: restore the file of the vault (EDGER_APP_SECRETS_DB) or of the database registry (EDGER_SQLD_REGISTRY_DB); this instance uses it from then on, and the apps that need it start with it after a recycle"
-                        );
-                    }
-                    let duty = Duty {
-                        cron: self.start_cron().await,
-                        lock: Some(held.lead()),
-                    };
-                    deploy::prewarm_in_background(
-                        &self.state.index,
-                        &self.state.pool,
-                        &self.state.server.operational_events(),
-                    );
-                    return duty;
-                }
+                Ok(unread) => return self.lead(Some(held), unread, takeover.as_ref()).await,
                 Err(error) => {
                     drop(held);
                     // The try that leads without the outside state is not later
@@ -527,6 +641,7 @@ impl Successor {
     async fn take_over(
         &self,
         unread_since: &mut Option<Instant>,
+        takeover: Option<&Takeover>,
     ) -> Result<Option<CoreError>, CoreError> {
         let started = Instant::now();
         let live = &self.state.index;
@@ -562,14 +677,24 @@ impl Successor {
         let releases = deploy::hold_versions_to_release(&first);
         live.replace_with(&first)?;
         self.recycle(stale).await;
+        self.clear_key_cache();
         if releases {
+            // What is served from here on is up to date, and the versions that
+            // wait for their release are not served.
+            if let Some(takeover) = takeover {
+                takeover.open();
+            }
             deploy::run_releases_at_takeover(&fresh, &self.state.server.operational_events()).await;
             live.replace_with(&fresh)?;
+            self.clear_key_cache();
         }
+        Ok(unread)
+    }
+
+    fn clear_key_cache(&self) {
         if let Some(keys) = self.state.auth.key_service() {
             keys.clear_cache();
         }
-        Ok(unread)
     }
 
     /// Take the processes of `versions` out of service now, and let them end
@@ -997,7 +1122,7 @@ mod tests {
                 let waiting = lock.clone();
                 let task = tokio::spawn(async move {
                     let _ = gone.await;
-                    successor.lead_when_free(waiting, stopped).await
+                    successor.lead_when_free(waiting, stopped, None).await
                 });
                 let standby = Self {
                     root,
@@ -1183,12 +1308,12 @@ mod tests {
                 .execute_batch("DROP TABLE app_secrets")
                 .unwrap();
             let mut since = None;
-            assert!(successor.take_over(&mut since).await.is_err());
+            assert!(successor.take_over(&mut since, None).await.is_err());
             assert!(since.is_some());
             tokio::time::advance(OUTSIDE_STATE_WAIT - Duration::from_millis(1)).await;
-            assert!(successor.take_over(&mut since).await.is_err());
+            assert!(successor.take_over(&mut since, None).await.is_err());
             tokio::time::advance(Duration::from_millis(1)).await;
-            let unread = successor.take_over(&mut since).await.unwrap();
+            let unread = successor.take_over(&mut since, None).await.unwrap();
             assert!(unread.is_some());
         }
 

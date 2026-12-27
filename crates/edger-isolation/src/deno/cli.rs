@@ -160,6 +160,7 @@ impl DenoCliRunner {
         if let Some(config_path) = deno_config_path(run.worker_dir) {
             command.arg("--config").arg(config_path);
         }
+        crate::lifetime::end_with_this_thread(&mut command);
         let mut child = command
             .arg(script_file.path())
             .current_dir(run.worker_dir)
