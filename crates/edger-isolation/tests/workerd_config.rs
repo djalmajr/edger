@@ -18,7 +18,12 @@ impl Version {
     /// `volume/version`, with a neighbor next to it.
     fn new() -> Self {
         let volume = tempfile::tempdir().unwrap();
-        for dir in ["version/dist", "version/public", "neighbor"] {
+        for dir in [
+            "version/dist",
+            "version/public",
+            "version/migrations",
+            "neighbor",
+        ] {
             fs::create_dir_all(volume.path().join(dir)).unwrap();
         }
         fs::write(volume.path().join("neighbor/worker.js"), "").unwrap();
@@ -657,8 +662,23 @@ fn what_workerd_does_not_apply_to_the_data_is_refused_by_name() {
         ),
         (
             "/d1_databases/0/migrations_table",
-            json!("x"),
+            json!("SQLite_x"),
             "migrations_table",
+        ),
+        (
+            "/d1_databases/0/migrations_table",
+            json!("_cf_KV"),
+            "migrations_table",
+        ),
+        (
+            "/d1_databases/0/migrations_table",
+            json!(""),
+            "migrations_table",
+        ),
+        (
+            "/d1_databases/0/migrations_pattern",
+            json!("migrations/*/x.sql"),
+            "migrations_pattern",
         ),
         ("/d1_databases/0/migrations_dir", json!(1), "migrations_dir"),
         ("/d1_databases/0/database_id", json!(""), "database_id"),
@@ -794,4 +814,99 @@ fn a_health_check_on_deploy_cannot_open_the_data() {
     assert!(refused.contains("healthCheck"), "{refused}");
     check(&with_data(), "manual").unwrap();
     check(&config(), "on-deploy").unwrap();
+}
+
+fn with_migrations(directory: &str) -> Value {
+    with(
+        "d1_databases",
+        json!([{ "binding": "DB", "database_id": "one", "migrations_dir": directory }]),
+    )
+}
+
+#[test]
+fn the_folder_of_the_migrations_stays_in_the_version() {
+    let version = Version::new();
+    fs::write(version.0.path().join("neighbor/0001.sql"), "SELECT 1").unwrap();
+    symlink("../neighbor", version.dir().join("linked")).unwrap();
+    let field = "migrations_dir";
+    for directory in [
+        "",
+        "..",
+        "../neighbor",
+        "/etc",
+        "a/../../neighbor",
+        "linked",
+        "none",
+    ] {
+        refused(&version, &with_migrations(directory), field);
+    }
+    refused(&version, &with_migrations("dist/worker.js"), "a folder");
+    for directory in ["migrations", "./migrations", "."] {
+        version.check_config(&with_migrations(directory)).unwrap();
+    }
+    // The release may still write it, and a wrong one is refused at once.
+    let before = |directory: &str| {
+        fs::write(
+            version.dir().join("wrangler.json"),
+            with_migrations(directory).to_string(),
+        )
+        .unwrap();
+        version.check(manifest(), WorkerdFiles::BeforeRelease)
+    };
+    assert_eq!(before("none").unwrap(), None);
+    assert!(before("migrations").unwrap().is_some());
+    before("../neighbor").unwrap_err();
+}
+
+#[test]
+fn a_migration_that_would_not_run_as_it_is_is_refused() {
+    let version = Version::new();
+    let directory = version.dir().join("migrations");
+    let config = with_migrations("migrations");
+    let neighbor = version.0.path().join("neighbor/0001.sql");
+    fs::write(&neighbor, "SELECT 1").unwrap();
+    // What Cloudflare does not take for a migration is not looked at.
+    fs::create_dir(directory.join("folder.sql")).unwrap();
+    fs::write(directory.join(".hidden.sql"), [0xff]).unwrap();
+    fs::write(directory.join("readme.md"), [0xff]).unwrap();
+    for good in ["0001_a.sql", "0002_b.sql", "0010_c.sql", "later.sql"] {
+        fs::write(directory.join(good), "SELECT 1; -- \u{e9}").unwrap();
+    }
+    version.check_config(&config).unwrap();
+
+    let bad = directory.join("0003.sql");
+    for (content, reason) in [
+        (vec![b'-', 0xff], "UTF-8"),
+        (b"SELECT 1;\0SELECT 2".to_vec(), "NUL"),
+        (vec![b' '; 10 * 1024 * 1024 + 1], "10 MiB"),
+    ] {
+        fs::write(&bad, content).unwrap();
+        refused(&version, &config, reason);
+    }
+    fs::remove_file(&bad).unwrap();
+    symlink(&neighbor, &bad).unwrap();
+    refused(&version, &config, "0003.sql");
+    fs::remove_file(&bad).unwrap();
+    symlink("0001_a.sql", &bad).unwrap();
+    version.check_config(&config).unwrap();
+    rustix::fs::mknodat(
+        rustix::fs::CWD,
+        directory.join("0004.sql"),
+        rustix::fs::FileType::Fifo,
+        rustix::fs::Mode::RWXU,
+        0,
+    )
+    .unwrap();
+    refused(&version, &config, "not a file");
+    fs::remove_file(directory.join("0004.sql")).unwrap();
+
+    let odd = directory.join("0005\n.sql");
+    fs::write(&odd, "").unwrap();
+    refused(&version, &config, "control characters");
+    fs::remove_file(&odd).unwrap();
+    // By name `11` comes before `2`, and Cloudflare goes by the number.
+    for name in ["11_x.sql", "9_y.sql"] {
+        fs::write(directory.join(name), "").unwrap();
+    }
+    refused(&version, &config, "same length");
 }

@@ -63,6 +63,7 @@ mod version_dir;
 mod version_dir_tests;
 pub mod wire;
 pub mod worker_errors;
+mod workerd_backup;
 pub mod workerd_data;
 
 pub use admin_api::router as admin_router;

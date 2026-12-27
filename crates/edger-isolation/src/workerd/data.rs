@@ -22,6 +22,8 @@ use std::os::fd::OwnedFd;
 use edger_core::IsolationError;
 use sha2::{Digest, Sha256};
 
+use super::d1::MigrationReport;
+
 /// Another process has the data of the app, and did not leave in time.
 pub const WORKERD_DATA_BUSY: &str = "WORKERD_DATA_BUSY";
 /// The version has data, and it is not the one that may open them.
@@ -32,7 +34,12 @@ pub const WORKERD_NOT_DELIVERED: &str = "WORKERD_NOT_DELIVERED";
 
 const STATE_DIR: &str = ".edger";
 const DATA_DIR: &str = "workerd-data";
+/// (EDG-163) What was deleted, until its files are gone.
+const REMOVED_DIR: &str = "workerd-removed";
 const LOCK_FILE: &str = ".edger-lock";
+/// (EDG-163) The migrations that the databases have, see `d1`.
+const NOTE_FILE: &str = ".edger-migrations";
+const NEW_NOTE_FILE: &str = ".edger-migrations.new";
 /// Above it a file system may refuse the name.
 const MAX_KEY: usize = 200;
 
@@ -51,6 +58,9 @@ pub enum DataAccess {
 /// while a process waits, and it must not block.
 pub trait DataOwner: Send + Sync {
     fn access(&self, name: &str, version: &str) -> DataAccess;
+
+    /// (EDG-163) The migrations of a version ran, or stopped.
+    fn migrated(&self, _report: &MigrationReport) {}
 }
 
 /// The data of all the apps of one installation.
@@ -76,12 +86,56 @@ impl WorkerdData {
     pub(super) fn open(&self, namespace: Option<&str>, name: &str) -> io::Result<DataFolder> {
         DataFolder::open(&self.state_root, &data_key(namespace, name))
     }
+
+    /// The folder of the app, when it has one.
+    pub(super) fn existing(&self, namespace: Option<&str>, name: &str) -> Option<PathBuf> {
+        has_workerd_data(&self.state_root, namespace, name).then(|| {
+            self.state_root
+                .join(STATE_DIR)
+                .join(DATA_DIR)
+                .join(data_key(namespace, name))
+        })
+    }
+
+    /// Delete the folder that `locked` is, and say how much it took.
+    #[cfg(unix)]
+    pub(super) fn remove(
+        &self,
+        namespace: Option<&str>,
+        name: &str,
+        locked: LockedFolder,
+    ) -> io::Result<u64> {
+        use std::os::unix::fs::DirBuilderExt;
+
+        let gone = || io::Error::from(io::ErrorKind::NotFound);
+        let path = self.existing(namespace, name).ok_or_else(gone)?;
+        let removed = self.state_root.join(STATE_DIR).join(REMOVED_DIR);
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700).create(&removed)?;
+        let place = tempfile::Builder::new().tempdir_in(&removed)?;
+        let bytes = tree_bytes(path.clone());
+        std::fs::rename(&path, place.path().join("data"))?;
+        // Neither end of the move may come back after a power cut.
+        for directory in [path.parent().ok_or_else(gone)?, place.path()] {
+            std::fs::File::open(directory)?.sync_all()?;
+        }
+        place.close()?;
+        drop(locked);
+        Ok(bytes)
+    }
 }
 
 pub(super) fn busy() -> IsolationError {
     IsolationError::new(
         WORKERD_DATA_BUSY,
         "another process still has the data of this app: a version that is ending, or another EdgeR; try again shortly",
+    )
+}
+
+pub(super) fn migrating() -> IsolationError {
+    IsolationError::new(
+        WORKERD_DATA_BUSY,
+        "the migrations of the databases of this app are still running; try again shortly",
     )
 }
 
@@ -191,6 +245,20 @@ pub fn workerd_data_sizes(state_root: &Path) -> Vec<WorkerdDataSize> {
     }
     sizes.sort_by(|a, b| (&a.name, &a.namespace).cmp(&(&b.name, &b.namespace)));
     sizes
+}
+
+/// Delete what a deletion that was interrupted left. Nothing there is of an app
+/// any more.
+pub fn clear_removed_workerd_data(state_root: &Path) {
+    let removed = state_root.join(STATE_DIR).join(REMOVED_DIR);
+    for entry in std::fs::read_dir(removed).into_iter().flatten().flatten() {
+        let _ = std::fs::remove_dir_all(entry.path());
+    }
+}
+
+/// The space that the files below `root` take on the disk.
+pub fn workerd_tree_bytes(root: &Path) -> u64 {
+    tree_bytes(root.to_path_buf())
 }
 
 /// Without following a link. A file that goes away meanwhile counts zero.
@@ -315,6 +383,47 @@ fn refuse_links(dir: &OwnedFd, levels: u32) -> io::Result<()> {
 
 #[cfg(unix)]
 impl LockedFolder {
+    /// Both have the lock, which is free when neither has it.
+    pub(super) fn try_clone(&self) -> io::Result<Self> {
+        Ok(Self {
+            dir: self.dir.try_clone()?,
+            lock: self.lock.try_clone()?,
+        })
+    }
+
+    /// What [`Self::write_note`] wrote; empty without one.
+    pub(super) fn read_note(&self) -> io::Result<Vec<u8>> {
+        use rustix::fs::{openat, Mode, OFlags};
+
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+        let mut note = Vec::new();
+        match openat(&self.dir, NOTE_FILE, flags, Mode::empty()) {
+            Ok(file) => io::Read::read_to_end(&mut std::fs::File::from(file), &mut note)?,
+            Err(rustix::io::Errno::NOENT) => 0,
+            Err(err) => return Err(err.into()),
+        };
+        Ok(note)
+    }
+
+    /// After a power cut the note must not know of a migration that the database
+    /// lost: everything written before it goes to the disk first.
+    pub(super) fn write_note(&self, note: &[u8]) -> io::Result<()> {
+        use rustix::fs::{fsync, openat, renameat, Mode, OFlags};
+
+        #[cfg(target_os = "linux")]
+        rustix::fs::syncfs(&self.dir)?;
+        #[cfg(not(target_os = "linux"))]
+        rustix::fs::sync();
+        let flags =
+            OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let file = openat(&self.dir, NEW_NOTE_FILE, flags, Mode::from_raw_mode(0o600))?;
+        let mut file = std::fs::File::from(file);
+        io::Write::write_all(&mut file, note)?;
+        file.sync_all()?;
+        renameat(&self.dir, NEW_NOTE_FILE, &self.dir, NOTE_FILE)?;
+        Ok(fsync(&self.dir)?)
+    }
+
     /// Where the folder is, to keep it out of what a visitor reads.
     pub(super) fn location(&self) -> Option<String> {
         use std::os::fd::AsRawFd;

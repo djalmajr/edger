@@ -6,10 +6,11 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use edger_core::{Isolate, IsolationError, WorkerRef};
+use edger_core::{CoreError, Isolate, IsolationError, WorkerRef};
 use edger_isolation::workerd::{
-    has_workerd_data, workerd_data_sizes, DataAccess, DataOwner, KeptProcess, ProcessEnd,
-    WorkerdDataSize, WorkerdRuntime, WORKERD_DATA_BUSY, WORKERD_DATA_OTHER_VERSION,
+    clear_removed_workerd_data, has_workerd_data, workerd_data_sizes, DataAccess, DataOwner,
+    DataRemoval, KeptProcess, MigrationOutcome, MigrationReport, ProcessEnd, WorkerdDataSize,
+    WorkerdRuntime, WORKERD_DATA_BUSY, WORKERD_DATA_OTHER_VERSION, WORKERD_MIGRATION_FAILED,
     WORKERD_NOT_DELIVERED,
 };
 use edger_worker::IsolateFactory;
@@ -18,6 +19,10 @@ use tokio::time::Instant;
 
 use crate::leadership::{Leadership, LeadershipRole};
 use crate::manifest_index_stub::ManifestIndex;
+use crate::observability::{
+    OperationalEventInput, OperationalEventLevel, OperationalEventSource, OperationalStore,
+};
+use crate::workerd_backup::{Copies, CopyError, DataCopy};
 
 /// How often the apps that need a process are looked at: how late one starts
 /// again after it died, and how late a new default version starts by itself.
@@ -51,11 +56,16 @@ const GIVE_BACK_LIMIT: Duration = Duration::from_secs(12);
 pub struct DefaultVersionOwner {
     index: ManifestIndex,
     leadership: Leadership,
+    events: OperationalStore,
 }
 
 impl DefaultVersionOwner {
-    pub fn new(index: ManifestIndex, leadership: Leadership) -> Self {
-        Self { index, leadership }
+    pub fn new(index: ManifestIndex, leadership: Leadership, events: OperationalStore) -> Self {
+        Self {
+            index,
+            leadership,
+            events,
+        }
     }
 }
 
@@ -72,6 +82,64 @@ impl DataOwner for DefaultVersionOwner {
             DataAccess::OtherVersion
         }
     }
+
+    fn migrated(&self, report: &MigrationReport) {
+        let (level, outcome, code) = match report.outcome {
+            MigrationOutcome::Applied => (OperationalEventLevel::Info, "ok", None),
+            MigrationOutcome::Cancelled => (OperationalEventLevel::Info, "cancelled", None),
+            MigrationOutcome::Failed => (
+                OperationalEventLevel::Warn,
+                "failed",
+                Some(WORKERD_MIGRATION_FAILED.to_owned()),
+            ),
+        };
+        self.events.record(OperationalEventInput {
+            version: Some(report.version.clone()),
+            code,
+            ..data_event(
+                "workerd.migrations",
+                level,
+                &report.worker,
+                outcome,
+                report.duration,
+                format!("{} files applied", report.applied),
+            )
+        });
+    }
+}
+
+/// An operational event about the data of an app: how much and how long, and
+/// nothing of what they are.
+pub(crate) fn data_event(
+    kind: &str,
+    level: OperationalEventLevel,
+    worker: &str,
+    outcome: &str,
+    duration: Duration,
+    message: String,
+) -> OperationalEventInput {
+    OperationalEventInput {
+        source: OperationalEventSource::Orchestrator,
+        kind: kind.into(),
+        level,
+        namespace: edger_core::parse_namespaced_name(worker).0,
+        worker: Some(worker.into()),
+        version: None,
+        process_id: None,
+        request_id: None,
+        trace_id: None,
+        outcome: Some(outcome.into()),
+        status: None,
+        duration_ms: Some(duration.as_millis() as u64),
+        timeout_ms: None,
+        code: None,
+        message: Some(message),
+        truncated: None,
+        dropped_count: None,
+        method: None,
+        path: None,
+        content_type: None,
+    }
 }
 
 /// Where the data are and how large they were at the last look.
@@ -79,6 +147,8 @@ impl DataOwner for DefaultVersionOwner {
 pub struct DataFolders {
     state_root: PathBuf,
     sizes: Arc<Mutex<Vec<WorkerdDataSize>>>,
+    /// (EDG-163) One copy or deletion at a time.
+    turn: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl DataFolders {
@@ -86,6 +156,7 @@ impl DataFolders {
         Self {
             state_root,
             sizes: Arc::default(),
+            turn: Arc::default(),
         }
     }
 
@@ -103,6 +174,8 @@ impl DataFolders {
 
     /// Look at the folders now and then, away from the threads of the visits.
     pub async fn measure(self) {
+        let root = self.state_root.clone();
+        let _ = tokio::task::spawn_blocking(move || clear_removed_workerd_data(&root)).await;
         loop {
             let root = self.state_root.clone();
             match tokio::task::spawn_blocking(move || workerd_data_sizes(&root)).await {
@@ -112,6 +185,131 @@ impl DataFolders {
                 Err(error) => tracing::warn!(%error, "the data of the apps were not measured"),
             }
             tokio::time::sleep(MEASURE_EVERY).await;
+        }
+    }
+}
+
+/// (EDG-163) The other copy or deletion has not ended.
+pub(crate) const DATA_OPERATION_IN_PROGRESS: &str = "WORKERD_DATA_OPERATION_IN_PROGRESS";
+/// The volume has no room for the copy.
+pub(crate) const BACKUP_NO_SPACE: &str = "WORKERD_BACKUP_NO_SPACE";
+/// The copy or the deletion failed, or this EdgeR has no workerd.
+pub(crate) const DATA_UNAVAILABLE: &str = "WORKERD_DATA_UNAVAILABLE";
+/// The app is installed, so its data may be in use.
+pub(crate) const DATA_IN_USE: &str = "WORKERD_DATA_IN_USE";
+
+pub(crate) struct RemovedData {
+    pub bytes: u64,
+    pub backups: usize,
+}
+
+fn no_data() -> CoreError {
+    CoreError::new("NOT_FOUND", "this app has no data")
+}
+
+/// A failure whose reason is only for the log.
+fn unavailable(name: &str, operation: &str, reason: &dyn std::fmt::Display) -> CoreError {
+    let reason = reason.to_string();
+    tracing::warn!(
+        worker = name,
+        operation,
+        ?reason,
+        "an operation on the data of an app failed"
+    );
+    CoreError::new(
+        DATA_UNAVAILABLE,
+        "the operation on the data of the app failed; the log of EdgeR has the reason",
+    )
+}
+
+fn isolation(name: &str, operation: &str, err: &IsolationError) -> CoreError {
+    if err.code == WORKERD_DATA_BUSY {
+        CoreError::new(&err.code, &err.message)
+    } else {
+        unavailable(name, operation, &err.message)
+    }
+}
+
+impl DataFolders {
+    fn begin(&self) -> Result<tokio::sync::OwnedMutexGuard<()>, CoreError> {
+        Arc::clone(&self.turn).try_lock_owned().map_err(|_| {
+            CoreError::new(
+                DATA_OPERATION_IN_PROGRESS,
+                "another copy or deletion of the data of an app is in progress",
+            )
+        })
+    }
+
+    /// Copy the data of the app `name`, which goes on running. It ends early when
+    /// this EdgeR does not lead any more.
+    pub(crate) async fn back_up(
+        &self,
+        runtime: Arc<WorkerdRuntime>,
+        leadership: Leadership,
+        name: &str,
+    ) -> Result<DataCopy, CoreError> {
+        const OPERATION: &str = "backup";
+        let turn = self.begin()?;
+        let (namespace, _) = edger_core::parse_namespaced_name(name);
+        let data = runtime
+            .data_path(namespace.as_deref(), name)
+            .ok_or_else(no_data)?;
+        let copies = Copies::of(&self.state_root, data.file_name().ok_or_else(no_data)?);
+        let app = name.to_owned();
+        let handle = tokio::runtime::Handle::current();
+        let copied = tokio::task::spawn_blocking(move || {
+            let _turn = turn;
+            let still = || {
+                handle
+                    .block_on(runtime.still_data(namespace.as_deref(), &app))
+                    .map_err(|err| match err.code.as_str() {
+                        WORKERD_DATA_BUSY => CopyError::Busy,
+                        _ => CopyError::Io(std::io::Error::other(err.message)),
+                    })
+            };
+            copies.make(&data, still, &|| !leadership.is_leader())
+        });
+        match copied.await {
+            Ok(Ok(copy)) => copy.ok_or_else(no_data),
+            Ok(Err(CopyError::NoSpace)) => Err(CoreError::new(
+                BACKUP_NO_SPACE,
+                "the volume has no room for a copy of the data of this app",
+            )),
+            Ok(Err(CopyError::Busy | CopyError::Stopped)) => Err(CoreError::new(
+                WORKERD_DATA_BUSY,
+                "the data of this app cannot be copied now; try again shortly",
+            )),
+            Ok(Err(err)) => Err(unavailable(name, OPERATION, &err)),
+            Err(err) => Err(unavailable(name, OPERATION, &err)),
+        }
+    }
+
+    /// Delete the data of the app `name`, which no version may use.
+    pub(crate) async fn remove(
+        &self,
+        runtime: &WorkerdRuntime,
+        index: &ManifestIndex,
+        name: &str,
+    ) -> Result<RemovedData, CoreError> {
+        const OPERATION: &str = "delete";
+        let _turn = self.begin()?;
+        let (namespace, _) = edger_core::parse_namespaced_name(name);
+        let removed = runtime
+            .remove_data(namespace.as_deref(), name, || !index.has_installed(name))
+            .await
+            .map_err(|err| isolation(name, OPERATION, &err))?;
+        match removed {
+            DataRemoval::Removed(bytes) => Ok(RemovedData {
+                bytes,
+                backups: Copies::of(&self.state_root, &runtime.data_key(name))
+                    .list()
+                    .len(),
+            }),
+            DataRemoval::Nothing => Err(no_data()),
+            DataRemoval::InUse => Err(CoreError::new(
+                DATA_IN_USE,
+                "a version of this app is installed; delete the app before its data",
+            )),
         }
     }
 }

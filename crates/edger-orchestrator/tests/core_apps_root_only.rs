@@ -511,7 +511,10 @@ fn uri_for(path: &str, name: &str) -> String {
         .replace("{name}", name)
         .replace("{secret}", "API_TOKEN");
     assert!(!path.contains('{'), "unknown parameter in {path}");
-    let versioned = !path.contains("/database") && !path.contains("/secrets");
+    if path.ends_with("/data") {
+        return format!("{path}?confirm={name}");
+    }
+    let versioned = !path.contains("/data") && !path.contains("/secrets");
     format!("{path}{}", if versioned { "?version=1.0.0" } else { "" })
 }
 
@@ -524,6 +527,8 @@ fn body_for(path: &str) -> Vec<u8> {
         json!({ "paths": ["index.ts"] })
     } else if path.contains("/secrets/") {
         json!({ "value": "v" })
+    } else if path.contains("/data") && !path.contains("/database") {
+        return Vec::new();
     } else if path.ends_with("/database") {
         json!({ "quotaBytes": 16 * 1024 * 1024 })
     } else {
@@ -548,7 +553,9 @@ fn every_declared_write_route_is_classified() {
     found.sort();
     let known = [
         "DELETE {name}",
+        "DELETE {name}/data",
         "DELETE {name}/secrets/{secret}",
+        "POST {name}/data/backup",
         "POST {name}/database/backup",
         "POST {name}/disable",
         "POST {name}/enable",
@@ -612,10 +619,10 @@ async fn the_rule_leaves_root_and_the_other_apps_alone() {
             let (status, body) =
                 call(&fixture.app, token, method, &uri, &[], body_for(&path)).await;
             assert_ne!(body["code"], "CORE_REQUIRES_ROOT", "{method} {uri}: {body}");
-            // Not wired in this fixture (sqld), or refused for a core app
+            // Not wired in this fixture (sqld, workerd), or refused for a core app
             // whoever asks (files, delete); the others succeed.
             let core = CORE_APPS.contains(&name);
-            let database = path.contains("/database");
+            let database = path.contains("/data");
             let read_only = core && (path.contains("/files") || path.ends_with("{name}"));
             let last_version = core && path.ends_with("/disable");
             // The secret was never written.
