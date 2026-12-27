@@ -1,7 +1,11 @@
 //! Which engine runs the JS apps of this installation (EDG-152).
 
 use edger_core::{parse_worker_config, IsolationError, WorkerManifest, WorkerRef};
-use edger_isolation::workerd::{check_workerd_app, runs_on_workerd, WorkerdFiles};
+use std::path::Path;
+
+use edger_isolation::workerd::{
+    check_workerd_app, has_wrangler_file, runs_on_workerd, WorkerdFiles,
+};
 
 use crate::deploy::has_pending_release;
 
@@ -55,6 +59,21 @@ impl JsEngine {
         self == Self::Workerd && runs_on_workerd(&worker.kind)
     }
 
+    /// (EDG-152) A version with a wrangler configuration is an app of Cloudflare
+    /// Workers unless its manifest declares a kind or an entrypoint: nothing is
+    /// inferred from an `index.*` or from `package.json`, as the load just did.
+    pub(crate) fn settle_kind(
+        self,
+        worker_dir: &Path,
+        declares_what_runs: bool,
+        manifest: &mut WorkerManifest,
+    ) {
+        if self == Self::Workerd && !declares_what_runs && has_wrangler_file(worker_dir) {
+            manifest.kind = Some("fetch".into());
+            manifest.entrypoint = None;
+        }
+    }
+
     /// Refuse a version that this engine cannot run. While its `release` did
     /// not run, a missing file is not a refusal: the command may create it.
     pub(crate) fn refuse_unsupported(self, worker: &WorkerRef) -> Result<(), IsolationError> {
@@ -63,23 +82,34 @@ impl JsEngine {
 
     /// What the index has to know of a version and its manifest does not say:
     /// the limits in effect, which the pool and the console read there, and the
-    /// secrets, wherever they are declared, which an instance that takes over
-    /// compares. A version that cannot be read keeps the declared ones, and
-    /// does not start.
+    /// secrets that it asks for.
     pub(crate) fn complete(self, worker: &mut WorkerRef, manifest: &WorkerManifest) {
-        let declared = manifest.max_processes.or(manifest.concurrency);
-        if self.uses_wrangler_config(worker) && declared.is_none() {
-            // The other two are cut to this one.
-            let config = parse_worker_config(&WorkerManifest {
-                max_processes: Some(WORKERD_MAX_PROCESSES),
-                ..manifest.clone()
-            });
-            worker.config.max_processes = config.max_processes;
-            worker.config.concurrency = config.concurrency;
-            worker.config.min_processes = config.min_processes;
+        if !self.uses_wrangler_config(worker) {
+            return;
         }
+        let config = parse_worker_config(&WorkerManifest {
+            // An app without a `ttl` is a permanent one. The default depends on
+            // a kind or an entrypoint, which the wrangler file makes needless.
+            kind: manifest.kind.clone().or_else(|| Some("fetch".into())),
+            max_processes: manifest
+                .max_processes
+                .or(manifest.concurrency)
+                .or(Some(WORKERD_MAX_PROCESSES)),
+            ..manifest.clone()
+        });
+        worker.config.ttl_ms = config.ttl_ms;
+        worker.config.max_processes = config.max_processes;
+        worker.config.concurrency = config.concurrency;
+        worker.config.min_processes = config.min_processes;
+        self.read_secrets(worker);
+    }
+
+    /// The secrets of the version as its files are now: an instance that takes
+    /// over compares them. A version that cannot be read does not start, and
+    /// keeps what was known.
+    pub(crate) fn read_secrets(self, worker: &mut WorkerRef) {
         if let Ok(Some(app)) = self.read_app(worker) {
-            worker.config.secrets = app.secrets;
+            worker.config.workerd_secrets = app.secrets;
         }
     }
 

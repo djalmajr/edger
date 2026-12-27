@@ -55,14 +55,20 @@ const NOT_YET_FIELDS: [&str; 8] = [
     "triggers",
 ];
 
-/// Names that the workerd process, its C library or its loader read from the
+/// Names that the workerd process, its libraries or its loader read from the
 /// environment. The value of a secret goes there, so with one of these names it
-/// would change the process itself: load a library, or send the calls of the
-/// app through a proxy that reaches private addresses.
-const PROCESS_ENV_NAMES: [&str; 20] = [
+/// would change the process itself: load a library, send the calls of the app
+/// through a proxy, or send traces to a private address. A variable (`vars`, or
+/// `env` of the manifest) never goes to the environment and may have any name.
+const PROCESS_ENV_NAMES: [&str; 27] = [
     "PATH",
+    "PWD",
     "HOME",
     "TMPDIR",
+    "TMP",
+    "SQLITE_TMPDIR",
+    "NO_COLOR",
+    "LLVM_SYMBOLIZER",
     "ALL_PROXY",
     "HTTP_PROXY",
     "HTTPS_PROXY",
@@ -72,6 +78,8 @@ const PROCESS_ENV_NAMES: [&str; 20] = [
     "GCONV_PATH",
     "GETCONF_DIR",
     "HOSTALIASES",
+    "LANG",
+    "LANGUAGE",
     "LOCALDOMAIN",
     "LOCPATH",
     "NIS_PATH",
@@ -81,7 +89,22 @@ const PROCESS_ENV_NAMES: [&str; 20] = [
     "TZDIR",
     "TZ",
 ];
-const PROCESS_ENV_PREFIXES: [&str; 5] = ["LD_", "DYLD_", "GLIBC_", "MALLOC_", "WORKERD_"];
+const PROCESS_ENV_PREFIXES: [&str; 14] = [
+    "LD_",
+    "LC_",
+    "DYLD_",
+    "GLIBC_",
+    "MALLOC_",
+    "OPENSSL_",
+    "RUST_",
+    "TOKIO_",
+    "WORKERD_",
+    "OTEL_",
+    "KJ_",
+    "SIMDUTF_",
+    "ICU_",
+    "TCMALLOC_",
+];
 
 /// Whether the files of the version are already in place.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -119,6 +142,13 @@ pub struct WorkerdApp {
 
 fn invalid(message: impl Into<String>) -> IsolationError {
     IsolationError::new(WORKERD_CONFIG_INVALID, message)
+}
+
+/// Whether the version has a wrangler configuration, readable or not.
+pub fn has_wrangler_file(worker_dir: &Path) -> bool {
+    CONFIG_FILES
+        .iter()
+        .any(|name| worker_dir.join(name).symlink_metadata().is_ok())
 }
 
 /// Whether the engine applies to this kind of app: a static SPA and a WASM app
@@ -640,7 +670,7 @@ fn agreed_secrets(
                 .any(|prefix| name.starts_with(prefix))
         {
             return Err(invalid(format!(
-                "the secret {name} has a name that the workerd process itself reads; give it another one"
+                "the secret name {name} is reserved, because the workerd process itself reads it; use another name"
             )));
         }
     }

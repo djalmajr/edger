@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
-use edger_core::{Isolate, WorkerRef};
+use edger_core::{ExecutionKind, Isolate, WorkerRef};
 use edger_isolation::MockIsolate;
 use edger_orchestrator::{
     build_pipeline, load_manifests_at_boot_with_engine, ApiKeyService, ControlAuth, JsEngine,
@@ -306,14 +306,76 @@ async fn the_index_knows_the_secrets_of_the_wrangler_file() {
         let config = changed("secrets", json!({ "required": ["TOKEN"] }));
         write(apps, "demo", &package("", config));
     });
-    assert_eq!(lab.index.worker_refs()[0].config.secrets, ["TOKEN"]);
+    let config = &lab.index.worker_refs()[0].config;
+    assert_eq!(config.workerd_secrets, ["TOKEN"]);
+    assert_eq!(config.secrets, [""; 0], "the manifest declares none");
     let config = changed("secrets", json!({ "required": ["B", "A"] }));
     let mut other = package("", config);
     other[0].1 = other[0].1.replace("demo", "other");
     let (status, body) = lab.install(zip(&other)).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     let other = lab.index.resolve_worker("other", None).unwrap();
-    assert_eq!(other.config.secrets, ["A", "B"]);
+    assert_eq!(other.config.workerd_secrets, ["A", "B"]);
+}
+
+#[tokio::test]
+async fn a_package_with_a_wrangler_file_is_a_worker_whatever_its_root_has() {
+    let ttl = |engine, files: &Files| {
+        let lab = Lab::new(engine, |apps| write(apps, "demo", files));
+        let worker = lab.index.worker_refs().remove(0);
+        (worker.kind, worker.config.ttl_ms, worker.config.entrypoint)
+    };
+    let guide = |manifest: &str, more: Files| {
+        let mut files = package(manifest, Some(wrangler()));
+        files.extend(more);
+        files
+    };
+    let page = || ("index.html", "<h1>hi</h1>".to_owned());
+    let worker = (ExecutionKind::FetchHandler, 300_000, None);
+    for more in [
+        vec![],
+        vec![page()],
+        vec![("index.js", String::new())],
+        vec![("index.wasm", String::new())],
+        vec![
+            ("package.json", r#"{"main":"index.html"}"#.to_owned()),
+            page(),
+        ],
+        vec![("package.json", r#"{"module":"src/index.ts"}"#.to_owned())],
+    ] {
+        assert_eq!(
+            ttl(JsEngine::Workerd, &guide("", more.clone())),
+            worker,
+            "{more:?}"
+        );
+    }
+    // Without a manifest `package.json` gives the name, and no more than that.
+    let mut unnamed = guide(
+        "",
+        vec![page(), ("package.json", r#"{"name":"demo"}"#.into())],
+    );
+    unnamed.remove(0);
+    assert_eq!(ttl(JsEngine::Workerd, &unnamed), worker);
+    // A release may still write the configuration.
+    let later = package("release: make\n", None);
+    assert_eq!(ttl(JsEngine::Workerd, &later), worker);
+
+    // What the manifest declares wins.
+    assert_eq!(ttl(JsEngine::Workerd, &guide("ttl: 0\n", vec![])).1, 0);
+    assert_eq!(ttl(JsEngine::Workerd, &guide("ttl: 9s\n", vec![])).1, 9_000);
+    for manifest in ["kind: static\n", "entrypoint: index.html\n"] {
+        let (kind, ..) = ttl(JsEngine::Workerd, &guide(manifest, vec![page()]));
+        assert!(
+            matches!(kind, ExecutionKind::StaticSpa { .. }),
+            "{manifest}"
+        );
+    }
+
+    // Nothing of this is for Deno.
+    assert_eq!(ttl(JsEngine::Deno, &guide("", vec![])).1, 0);
+    let (kind, _, entrypoint) = ttl(JsEngine::Deno, &guide("", vec![page()]));
+    assert!(matches!(kind, ExecutionKind::StaticSpa { .. }));
+    assert_eq!(entrypoint.as_deref(), Some("index.html"));
 }
 
 /// `maxProcesses` and `minProcesses` in effect for a manifest, at the boot and

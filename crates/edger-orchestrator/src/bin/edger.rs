@@ -430,6 +430,10 @@ impl IsolateFactory for RuntimeIsolateFactory {
             && !uses_wasm_assembly(&worker_ref.kind)
             && workerd_slot_survives(err)
     }
+
+    fn shares_start(&self, worker_ref: &edger_core::WorkerRef) -> bool {
+        self.workerd.is_some() && !uses_wasm_assembly(&worker_ref.kind)
+    }
 }
 
 /// `EDGER_WORKERD_BIN`, or `workerd` on `PATH`.

@@ -1474,10 +1474,11 @@ fn publish_atomic(directory: &Path, file_name: &str, bytes: &[u8]) -> Result<(),
 /// touching an index. Shared by boot loading and runtime rescan.
 pub fn scan_worker_manifests(
     paths: &[PathBuf],
+    engine: JsEngine,
 ) -> Result<Vec<(PathBuf, WorkerManifest)>, CoreError> {
     let mut manifests = Vec::new();
     for worker_dir in discover_worker_dirs(paths)? {
-        if let Some(manifest) = scan_worker_dir(&worker_dir)? {
+        if let Some(manifest) = scan_worker_dir(&worker_dir, engine)? {
             manifests.push((worker_dir, manifest));
         }
     }
@@ -1491,7 +1492,7 @@ fn scan_checked_worker_dir(
     origin: WorkerOrigin,
     engine: JsEngine,
 ) -> Result<Option<WorkerManifest>, CoreError> {
-    let manifest = scan_worker_dir(worker_dir)?;
+    let manifest = scan_worker_dir(worker_dir, engine)?;
     if let Some(manifest) = &manifest {
         refuse_outside_links(worker_dir, manifest, origin)?;
         refuse_unsupported(engine, worker_dir, manifest)?;
@@ -1539,8 +1540,11 @@ pub(crate) fn refuse_unsupported(
 }
 
 /// The manifest of one worker directory, or `None` when it is disabled.
-fn scan_worker_dir(worker_dir: &Path) -> Result<Option<WorkerManifest>, CoreError> {
-    let manifest = load_worker_manifest(worker_dir)?;
+fn scan_worker_dir(
+    worker_dir: &Path,
+    engine: JsEngine,
+) -> Result<Option<WorkerManifest>, CoreError> {
+    let manifest = load_worker_manifest(worker_dir, engine)?;
     // EDG-21: a persisted `enabled=true` beats the manifest's
     // `enabled: false` — keep the dir and let `insert_with_origin`
     // apply the marker; only a dir without such a marker (or with
@@ -1609,8 +1613,11 @@ fn is_worker_dir(path: &Path) -> bool {
             .any(|entry| path.join(entry).is_file())
 }
 
-pub(crate) fn load_worker_manifest(worker_dir: &Path) -> Result<WorkerManifest, CoreError> {
-    load_worker_manifest_with_name_fallback(worker_dir, None)
+pub(crate) fn load_worker_manifest(
+    worker_dir: &Path,
+    engine: JsEngine,
+) -> Result<WorkerManifest, CoreError> {
+    load_worker_manifest_with_name_fallback(worker_dir, None, engine)
 }
 
 /// serde-saphyr options that keep the historical `serde_yaml` 0.9 semantics
@@ -1631,6 +1638,7 @@ pub(crate) fn manifest_yaml_options() -> serde_saphyr::Options {
 pub(crate) fn load_worker_manifest_with_name_fallback(
     worker_dir: &Path,
     name_fallback: Option<&str>,
+    engine: JsEngine,
 ) -> Result<WorkerManifest, CoreError> {
     for manifest_name in MANIFEST_CANDIDATES {
         let path = worker_dir.join(manifest_name);
@@ -1641,22 +1649,24 @@ pub(crate) fn load_worker_manifest_with_name_fallback(
                     format!("failed to read {}: {e}", path.display()),
                 )
             })?;
-            let manifest = serde_saphyr::from_str_with_options(&text, manifest_yaml_options())
-                .map_err(|e| CoreError::parse(format!("failed to parse {}: {e}", path.display())));
-            return manifest
-                .and_then(|manifest| complete_manifest(worker_dir, manifest, name_fallback));
+            let declared: WorkerManifest =
+                serde_saphyr::from_str_with_options(&text, manifest_yaml_options()).map_err(
+                    |e| CoreError::parse(format!("failed to parse {}: {e}", path.display())),
+                )?;
+            let declares_what_runs = declared.kind.is_some() || declared.entrypoint.is_some();
+            let mut manifest = complete_manifest(worker_dir, declared, name_fallback)?;
+            engine.settle_kind(worker_dir, declares_what_runs, &mut manifest);
+            return Ok(manifest);
         }
     }
 
-    if worker_dir.join("package.json").is_file() {
-        return load_package_json_manifest(worker_dir, name_fallback);
-    }
-
-    Ok(default_manifest(
-        worker_dir,
-        name_fallback.map(str::to_owned),
-        None,
-    ))
+    let mut manifest = if worker_dir.join("package.json").is_file() {
+        load_package_json_manifest(worker_dir, name_fallback)?
+    } else {
+        default_manifest(worker_dir, name_fallback.map(str::to_owned), None)
+    };
+    engine.settle_kind(worker_dir, false, &mut manifest);
+    Ok(manifest)
 }
 
 fn complete_manifest(
@@ -2088,11 +2098,12 @@ mod tests {
             .unwrap();
         }
 
-        let names: Vec<String> = scan_worker_manifests(&[root.path().to_path_buf()])
-            .unwrap()
-            .into_iter()
-            .map(|(_, manifest)| manifest.name)
-            .collect();
+        let names: Vec<String> =
+            scan_worker_manifests(&[root.path().to_path_buf()], JsEngine::Deno)
+                .unwrap()
+                .into_iter()
+                .map(|(_, manifest)| manifest.name)
+                .collect();
         assert!(names.contains(&"control-app".to_string()), "{names:?}");
         assert!(!names.contains(&"ghost-app".to_string()), "{names:?}");
     }

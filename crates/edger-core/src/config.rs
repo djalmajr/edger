@@ -46,6 +46,11 @@ pub struct WorkerConfig {
     /// App secret names (EDG-38), from the manifest `secrets`; the values
     /// are injected from the EdgeR vault into the worker's `env` at spawn.
     pub secrets: Vec<String>,
+    /// (EDG-152) The secrets that a version on workerd asks for, from the
+    /// manifest or from its wrangler configuration; always empty for the other
+    /// engines. Only to know what a process got: the start of one reads the
+    /// files again and judges them against `secrets`, the declared ones.
+    pub workerd_secrets: Vec<String>,
     pub ttl_ms: u64,
     /// Optional maximum response-stream body duration; `Some(0)` disables it.
     pub stream_max_duration_ms: Option<u64>,
@@ -897,6 +902,7 @@ pub fn parse_worker_config(manifest: &WorkerManifest) -> WorkerConfig {
         egress: manifest.egress.as_ref().and_then(normalize_egress),
         sse: manifest.sse.as_ref().map(normalize_sse),
         secrets: manifest.secrets.clone().unwrap_or_default(),
+        workerd_secrets: Vec::new(),
         ttl_ms,
         stream_max_duration_ms,
         timeout_ms,

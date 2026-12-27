@@ -328,6 +328,7 @@ type WorkerEnabledPredicate = Arc<dyn Fn(&WorkerRef) -> bool + Send + Sync>;
 struct CircuitBreakerState {
     consecutive_failures: u32,
     first_failure_at: Option<Instant>,
+    last_failure_at: Option<Instant>,
     open_until: Option<Instant>,
 }
 
@@ -551,7 +552,8 @@ impl WorkerPool {
             .remove(&key);
     }
 
-    fn record_spawn_failure(&self, worker_ref: &WorkerRef) {
+    /// `started` is when the spawn that failed began.
+    fn record_spawn_failure(&self, worker_ref: &WorkerRef, started: Instant) {
         let threshold = worker_ref.config.circuit_breaker_failures;
         if threshold == 0 {
             return;
@@ -562,6 +564,13 @@ impl WorkerPool {
         let now = Instant::now();
         let mut circuit_breakers = self.inner.circuit_breakers.lock().expect("breaker lock");
         let state = circuit_breakers.entry(key).or_default();
+        // It began before a failure that already counted: the same start.
+        if self.inner.factory.shares_start(worker_ref)
+            && state.last_failure_at.is_some_and(|last| started <= last)
+        {
+            return;
+        }
+        state.last_failure_at = Some(now);
         let starts_new_window = state
             .first_failure_at
             .is_none_or(|first| now.duration_since(first) > cooldown);
@@ -602,7 +611,7 @@ impl WorkerPool {
             }
             Err(err) => {
                 if !is_not_about_the_app(&err) {
-                    self.record_spawn_failure(&instance.worker_ref);
+                    self.record_spawn_failure(&instance.worker_ref, spawn_start);
                 }
                 // (EDG-10 review P2 #1) a placeholder whose SPAWN failed is
                 // removed with the explicit `SpawnFailed` policy: it never
