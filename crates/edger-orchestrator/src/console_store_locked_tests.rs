@@ -72,11 +72,15 @@ fn root() -> ConsoleActor {
     }
 }
 
+fn lives(store: &SqliteConsoleStore, token: &str) -> bool {
+    matches!(store.session_user(token).unwrap(), SessionUser::Live(_))
+}
+
 #[test]
 fn a_login_waits_for_the_other_writer() {
     let (fixture, id) = Fixture::new();
     while_another_writes(&fixture.path, || fixture.session("ses-new", id, 600)).unwrap();
-    assert!(fixture.store.lookup_session("ses-new").unwrap().is_some());
+    assert!(lives(&fixture.store, "ses-new"));
 }
 
 #[test]
@@ -87,8 +91,8 @@ fn a_password_change_waits_for_the_other_writer() {
         store.change_password_and_reissue("ses-op", HASH, "another", "ses-new", now)
     })
     .unwrap();
-    assert!(fixture.store.lookup_session("ses-op").unwrap().is_none());
-    assert!(fixture.store.lookup_session("ses-new").unwrap().is_some());
+    assert!(!lives(&fixture.store, "ses-op"));
+    assert!(lives(&fixture.store, "ses-new"));
 }
 
 #[test]
@@ -103,16 +107,11 @@ fn a_revocation_waits_for_the_other_writer() {
 }
 
 #[test]
-fn an_expired_session_leaves_after_the_other_writer() {
-    let (fixture, id) = Fixture::new();
-    fixture.session("ses-old", id, -1).unwrap();
-    let found = while_another_writes(&fixture.path, || {
-        fixture
-            .store
-            .lookup_session("ses-old")
-            .map(|it| it.is_some())
-    });
-    assert!(!found.unwrap());
+fn a_session_is_removed_after_the_other_writer() {
+    let (fixture, _) = Fixture::new();
+    let removed = while_another_writes(&fixture.path, || fixture.store.delete_session("ses-op"));
+    assert!(removed.unwrap());
+    assert!(!lives(&fixture.store, "ses-op"));
 }
 
 #[test]
@@ -160,7 +159,7 @@ fn a_password_reset_waits_for_the_other_writer() {
         store.reset_user_password_tx(&root(), id, "another", now)
     })
     .unwrap();
-    assert!(store.lookup_session("ses-op").unwrap().is_none());
+    assert!(!lives(store, "ses-op"));
 }
 
 #[test]

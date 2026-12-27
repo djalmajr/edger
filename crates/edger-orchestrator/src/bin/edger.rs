@@ -472,6 +472,7 @@ fn workerd_binary_from_env() -> PathBuf {
 const BOOT_STORES_WAIT: Duration = Duration::from_secs(60);
 const VAULT: &str = "app secrets vault";
 const CONSOLE: &str = "console database";
+const REGISTRY: &str = "managed database registry";
 
 /// Without a store that is only busy this instance would run with less than it
 /// has: it ends instead, for the next start to try again.
@@ -732,15 +733,16 @@ async fn run(instance: Option<InstanceLink>, setting: SpareSetting) -> anyhow::R
             &core_overlay_dir,
             &index,
         )?;
-        match edger_orchestrator::sqld_managed_config::load_sqld_managed_at_boot(
+        let loaded = edger_orchestrator::sqld_managed_config::load_sqld_managed_at_boot(
             managed_settings,
             Arc::clone(vault),
             evidence,
             roots,
             Some(boot_wait.clone()),
         )
-        .await?
-        {
+        .await;
+        still_in_time(&boot_wait, REGISTRY)?;
+        match loaded? {
             edger_orchestrator::sqld_managed_config::SqldManagedRuntime::Enabled(enabled) => {
                 Some(enabled)
             }
@@ -871,9 +873,11 @@ async fn run(instance: Option<InstanceLink>, setting: SpareSetting) -> anyhow::R
     let auth = if auth.is_open_without_console() {
         // Open mode (sem root key/OIDC): a senha é credencial — o wiring do
         // console decide seed/adoção/falha (nunca degrada para open).
-        boot_wait.on(CONSOLE, || {
+        let wired = boot_wait.on(CONSOLE, || {
             wire_console_open_mode(auth, &db_path, console_seed.as_deref())
-        })?
+        });
+        still_in_time(&boot_wait, CONSOLE)?;
+        wired?
     } else {
         let opened = boot_wait.on(CONSOLE, || {
             edger_orchestrator::api_keys::ApiKeyService::open(&db_path)
@@ -898,6 +902,7 @@ async fn run(instance: Option<InstanceLink>, setting: SpareSetting) -> anyhow::R
                 let seeded = boot_wait.on(CONSOLE, || {
                     service.seed_root_if_empty(console_seed.as_deref())
                 });
+                still_in_time(&boot_wait, CONSOLE)?;
                 match seeded {
                     Ok(true) => {
                         tracing::info!(path = %db_path.display(), "console root user seeded from EDGER_ROOT_PASSWORD_FILE");
