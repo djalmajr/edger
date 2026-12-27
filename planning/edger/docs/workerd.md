@@ -183,7 +183,16 @@ de ser líder solta os dados na hora.
 
 Um app com Durable Object, consumidor de fila ou cron tem sempre um processo, na
 versão padrão, mesmo sem `minProcesses`. Ele não sai por `ttl` e volta em cerca de um
-segundo quando morre. Se morrer várias vezes seguidas, a espera dobra até 1 min.
+segundo quando morre. Se morrer várias vezes seguidas, a espera dobra até 1 min. Quando
+é o EdgeR que o fecha, como num recycle, o próximo inicia na hora.
+
+O `timeout` não vale para um alarme, um lote de fila ou um cron. O EdgeR pergunta a cada
+30 s se esse processo ainda responde, e o mata quando não há resposta em 5 s, com um
+`warn` que diz o app e a versão. Um cálculo de até 5 s não é cortado. O laço roda outra
+vez no processo seguinte, então a espera começa em 10 s e dobra até 20 vezes o tempo que
+o laço ocupou, e durante uma hora a pergunta é feita a cada segundo. Assim, um laço que
+sempre volta fica com menos de 5% de um núcleo, depois dos primeiros minutos. Nesse
+intervalo os crons, alarmes e filas do app esperam; uma visita inicia o processo na hora.
 
 `triggers.crons` usa o dialeto da Cloudflare, em UTC, com os dias da semana de 1
 (domingo) a 7. Uma expressão inválida é recusada. O workerd guarda na pasta o que já
@@ -199,8 +208,9 @@ crons também. O `cron[]` do manifesto não muda.
   `edger_workerd_data_bytes{worker,namespace}` em `/metrics`, medido no máximo uma vez
   por minuto.
 - **Rota para apagar.** Apagar o app não apaga os dados: a resposta do delete da última
-  versão traz `"data": "kept"`, e reinstalar o app com o mesmo nome os encontra. Para
-  apagar, remova a pasta com o app fora do ar.
+  versão traz `"data": "kept"`. Os dados ficam com o nome do app: quem instalar esse
+  nome depois os encontra, inclusive com outra chave de API, como já ocorre com os
+  segredos. Para apagar, remova a pasta com o app fora do ar.
 
 ## Processos, prazo e memória
 

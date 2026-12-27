@@ -1,7 +1,6 @@
 //! The cron expressions that workerd runs (EDG-153): five fields in UTC, in the
 //! dialect of Cloudflare, where the weekdays go from 1 (Sunday) to 7. workerd
-//! only writes a line in its log about one that it cannot read and serves the
-//! app without any schedule, so EdgeR refuses it first.
+//! ends at its start when it cannot read one, so EdgeR refuses it first.
 
 struct Field {
     name: &'static str,

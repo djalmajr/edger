@@ -49,6 +49,7 @@ pub use data::{
     has_workerd_data, workerd_data_sizes, DataAccess, DataOwner, WorkerdData, WorkerdDataSize,
     WORKERD_DATA_BUSY, WORKERD_DATA_OTHER_VERSION, WORKERD_NOT_DELIVERED,
 };
+pub use process::ProcessEnd;
 use process::{DataHeld, ProcessData, ProcessIdentity, Visit, WorkerdProcess};
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -178,14 +179,14 @@ impl WorkerdRuntime {
     }
 
     /// The process that new slots of the version get, while it runs.
-    pub fn running(&self, name: &str, version: &str) -> Option<String> {
+    pub fn running(&self, name: &str, version: &str) -> Option<KeptProcess> {
         let key = (name.to_owned(), version.to_owned());
         let current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
         let shared = current.get(&key).and_then(Weak::upgrade)?;
         drop(current);
         let members = shared.members();
         let process = members.process.as_ref().filter(|_| !members.closed)?;
-        process.is_alive().then(|| process.id().to_owned())
+        process.is_alive().then(|| KeptProcess(Arc::clone(process)))
     }
 
     /// Close the processes that have data of an app and may not have them any
@@ -197,7 +198,8 @@ impl WorkerdRuntime {
         self.close_data(|name, version, _| data.owner.access(name, version) != DataAccess::Open);
     }
 
-    /// Wait until no process of this EdgeR has data; whether that came in time.
+    /// Wait until no process of this EdgeR has data, because it ended and left
+    /// their lock free; whether that came in time.
     pub async fn data_given_back(&self, limit: Duration) -> bool {
         let mut held = self.data_held.subscribe();
         let none = held.wait_for(|held| *held == 0);
@@ -308,6 +310,22 @@ impl WorkerdRuntime {
                 "fields of the wrangler configuration that only say how to publish on Cloudflare are ignored"
             );
         }
+    }
+}
+
+/// A process that has to be there without any visit.
+pub struct KeptProcess(Arc<WorkerdProcess>);
+
+impl KeptProcess {
+    /// `None` while it runs.
+    pub fn end(&self) -> Option<ProcessEnd> {
+        self.0.end()
+    }
+
+    /// Kill it unless it answers. A visit that ends badly asks the same, but an
+    /// app in a loop may have none.
+    pub fn ask(&self) {
+        self.0.suspect();
     }
 }
 

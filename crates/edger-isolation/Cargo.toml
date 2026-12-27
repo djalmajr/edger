@@ -44,6 +44,7 @@ libc = "0.2"
 rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
+rustix = { version = "1", features = ["fs", "process"] }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time", "net", "io-util", "process"] }
 tempfile = "3"
 bytes.workspace = true

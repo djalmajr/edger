@@ -8,8 +8,9 @@ use std::time::Duration;
 
 use edger_core::{Isolate, IsolationError, WorkerRef};
 use edger_isolation::workerd::{
-    has_workerd_data, workerd_data_sizes, DataAccess, DataOwner, WorkerdDataSize, WorkerdRuntime,
-    WORKERD_DATA_BUSY, WORKERD_DATA_OTHER_VERSION, WORKERD_NOT_DELIVERED,
+    has_workerd_data, workerd_data_sizes, DataAccess, DataOwner, KeptProcess, ProcessEnd,
+    WorkerdDataSize, WorkerdRuntime, WORKERD_DATA_BUSY, WORKERD_DATA_OTHER_VERSION,
+    WORKERD_NOT_DELIVERED,
 };
 use edger_worker::IsolateFactory;
 use tokio::task::JoinHandle;
@@ -26,6 +27,19 @@ const RETRY_MIN: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(60);
 /// A process that ends before this counts as a start that failed.
 const STEADY: Duration = Duration::from_secs(60);
+/// How often each of these processes is asked whether it still answers. An app in
+/// a loop has no visit that would notice it.
+const ASK_EVERY: Duration = Duration::from_secs(30);
+/// The same for an app that was in a loop, for [`HUNG_STEADY`]: it is found out
+/// as soon as it does it again.
+const ASK_HUNG_EVERY: Duration = Duration::from_secs(1);
+const HUNG_STEADY: Duration = Duration::from_secs(60 * 60);
+/// The first wait of an app that was in a loop, and how many times longer than
+/// the loop the wait becomes: it then has less than 5% of one core.
+const HUNG_RETRY_MIN: Duration = Duration::from_secs(10);
+const HUNG_REST: u32 = 20;
+/// A start that failed after this may have been in a loop as well.
+const SLOW_START: Duration = Duration::from_secs(5);
 const MEASURE_EVERY: Duration = Duration::from_secs(60);
 /// How long this EdgeR waits for its processes to leave the data when it ends:
 /// the 10 s of the visits, the 1 s of the process, and a margin.
@@ -114,24 +128,74 @@ pub struct Keeper {
     apps: HashMap<String, App>,
 }
 
-type Started = (Box<dyn Isolate>, Result<(), IsolationError>);
+/// The slot, the process, and how the start went.
+type Started = (
+    Box<dyn Isolate>,
+    Option<KeptProcess>,
+    Result<(), IsolationError>,
+);
 
 struct App {
     version: String,
-    /// Starts in a row that did not last.
-    failures: u32,
+    failures: Failures,
     state: State,
+}
+
+/// The processes of an app that failed one after the other, and how long the
+/// next one waits.
+#[derive(Clone, Copy, Debug, Default)]
+struct Failures {
+    in_a_row: u32,
+    /// One of them kept the CPU for itself.
+    hung: bool,
+}
+
+impl Failures {
+    fn wait(&mut self, first: Duration, longest: Duration) -> Duration {
+        let wait = first * 2u32.saturating_pow(self.in_a_row.min(16));
+        self.in_a_row += 1;
+        wait.min(longest)
+    }
+
+    /// It ended, or did not start.
+    fn next_wait(&mut self) -> Duration {
+        self.wait(RETRY_MIN, RETRY_MAX)
+    }
+
+    /// It kept the CPU for up to `busy`. The app may do that again at each start,
+    /// so the wait grows until it is [`HUNG_REST`] times as long.
+    fn next_wait_after(&mut self, busy: Duration) -> Duration {
+        self.hung = true;
+        self.wait(HUNG_RETRY_MIN, (busy * HUNG_REST).max(RETRY_MIN))
+    }
+
+    /// The process runs since `up`. One that hung may have to wait for the next
+    /// time of its cron to do it again, so that is not forgotten soon.
+    fn after_running(&mut self, up: Duration) {
+        if up >= if self.hung { HUNG_STEADY } else { STEADY } {
+            *self = Self::default();
+        }
+    }
+
+    fn ask_every(&self) -> Duration {
+        if self.hung {
+            ASK_HUNG_EVERY
+        } else {
+            ASK_EVERY
+        }
+    }
 }
 
 enum State {
     /// Until then nothing is tried.
     Waiting(Instant),
-    Starting(JoinHandle<Started>),
+    Starting(JoinHandle<Started>, Instant),
     Up {
         /// A slot of the process that no request uses.
         _slot: Box<dyn Isolate>,
-        process: String,
+        process: KeptProcess,
         since: Instant,
+        asked: Instant,
     },
 }
 
@@ -180,7 +244,7 @@ impl Keeper {
         for (name, worker) in wanted {
             let mut app = self.apps.remove(&name).unwrap_or_else(|| App {
                 version: worker.version.clone(),
-                failures: 0,
+                failures: Failures::default(),
                 state: State::Waiting(Instant::now()),
             });
             app.state = self.next(&worker, app.state, &mut app.failures).await;
@@ -188,26 +252,25 @@ impl Keeper {
         }
     }
 
-    async fn next(&self, worker: &WorkerRef, state: State, failures: &mut u32) -> State {
-        let running = || self.runtime.running(&worker.name, &worker.version);
+    async fn next(&self, worker: &WorkerRef, state: State, failures: &mut Failures) -> State {
         match state {
             State::Waiting(until) if Instant::now() < until => State::Waiting(until),
             State::Waiting(_) => self.start(worker),
-            State::Starting(start) if !start.is_finished() => State::Starting(start),
-            State::Starting(start) => {
+            State::Starting(start, since) if !start.is_finished() => State::Starting(start, since),
+            State::Starting(start, since) => {
                 let error = match start.await {
-                    Ok((slot, Ok(()))) => {
-                        return match running() {
-                            Some(process) => State::Up {
-                                _slot: slot,
-                                process,
-                                since: Instant::now(),
-                            },
-                            // It ended, or was closed, right after the start.
-                            None => again(failures),
+                    Ok((slot, Some(process), Ok(()))) => {
+                        let now = Instant::now();
+                        return State::Up {
+                            _slot: slot,
+                            process,
+                            since: now,
+                            asked: now,
                         };
                     }
-                    Ok((_, Err(error))) => error,
+                    // Closed right after the start.
+                    Ok((_, None, Ok(()))) => return State::Waiting(Instant::now()),
+                    Ok((_, _, Err(error))) => error,
                     Err(error) => IsolationError::new("DEPLOY_INTERNAL", error.to_string()),
                 };
                 let others = [
@@ -218,37 +281,69 @@ impl Keeper {
                 if others.contains(&error.code.as_str()) {
                     return State::Waiting(Instant::now());
                 }
-                let state = again(failures);
+                let took = since.elapsed();
+                let wait = if took >= SLOW_START {
+                    failures.next_wait_after(took)
+                } else {
+                    failures.next_wait()
+                };
                 tracing::warn!(
                     worker = %worker.name,
                     version = %worker.version,
                     code = %error.code,
                     error = ?error.message,
-                    failures = *failures,
+                    failures = failures.in_a_row,
+                    retry_ms = wait.as_millis() as u64,
                     "an app with a cron, a queue or a Durable Object has no process; trying again later"
                 );
-                state
+                State::Waiting(Instant::now() + wait)
             }
             State::Up {
                 _slot,
                 process,
                 since,
-            } => match running() {
-                Some(now) if now == process => {
-                    if since.elapsed() >= STEADY {
-                        *failures = 0;
+                mut asked,
+            } => {
+                let wait = match process.end() {
+                    None => {
+                        failures.after_running(since.elapsed());
+                        if asked.elapsed() >= failures.ask_every() {
+                            process.ask();
+                            asked = Instant::now();
+                        }
+                        return State::Up {
+                            _slot,
+                            process,
+                            since,
+                            asked,
+                        };
                     }
-                    State::Up {
-                        _slot,
-                        process,
-                        since,
+                    // For the next one, which starts now.
+                    Some(ProcessEnd::Closed) => return self.start(worker),
+                    Some(ProcessEnd::Died) if since.elapsed() >= STEADY => Duration::ZERO,
+                    Some(ProcessEnd::Died) => failures.next_wait(),
+                    Some(ProcessEnd::Hung(busy)) => {
+                        let wait = failures.next_wait_after(busy);
+                        tracing::warn!(
+                            worker = %worker.name,
+                            version = %worker.version,
+                            failures = failures.in_a_row,
+                            retry_ms = wait.as_millis() as u64,
+                            "an app that works without visits kept the CPU for itself; its next process waits"
+                        );
+                        wait
                     }
-                }
+                };
                 // A visit already started the next one: keep that.
-                Some(_) => self.start(worker),
-                None if since.elapsed() >= STEADY => self.start(worker),
-                None => again(failures),
-            },
+                if self
+                    .runtime
+                    .running(&worker.name, &worker.version)
+                    .is_some()
+                {
+                    return self.start(worker);
+                }
+                State::Waiting(Instant::now() + wait)
+            }
         }
     }
 
@@ -256,17 +351,14 @@ impl Keeper {
         let mut slot = self.factory.create_isolate(worker);
         let mut config = worker.config.clone();
         config.worker_dir = Some(worker.dir.clone());
-        State::Starting(tokio::spawn(async move {
+        let (runtime, worker) = (Arc::clone(&self.runtime), worker.clone());
+        let start = tokio::spawn(async move {
             let started = slot.prepare(&config).await;
-            (slot, started)
-        }))
+            let process = runtime.running(&worker.name, &worker.version);
+            (slot, process, started)
+        });
+        State::Starting(start, Instant::now())
     }
-}
-
-fn again(failures: &mut u32) -> State {
-    let wait = RETRY_MIN * 2u32.saturating_pow((*failures).min(6));
-    *failures += 1;
-    State::Waiting(Instant::now() + wait.min(RETRY_MAX))
 }
 
 /// This EdgeR does not lead any more: its processes leave the data now, and
@@ -275,5 +367,43 @@ pub async fn give_data_back(runtime: &WorkerdRuntime) {
     runtime.close_stale_data();
     if !runtime.data_given_back(GIVE_BACK_LIMIT).await {
         tracing::warn!("a process still has the data of its app; it ends with this EdgeR");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seconds(waits: impl IntoIterator<Item = Duration>) -> Vec<u64> {
+        waits.into_iter().map(|wait| wait.as_secs()).collect()
+    }
+
+    #[test]
+    fn a_process_that_ends_again_and_again_waits_up_to_a_minute() {
+        let mut failures = Failures::default();
+        let waits = (0..9).map(|_| failures.next_wait());
+        assert_eq!(seconds(waits), [1, 2, 4, 8, 16, 32, 60, 60, 60]);
+        failures.after_running(Duration::from_secs(59));
+        assert_eq!(failures.next_wait(), RETRY_MAX);
+        failures.after_running(Duration::from_secs(60));
+        assert_eq!(failures.next_wait(), RETRY_MIN);
+    }
+
+    #[test]
+    fn a_loop_that_comes_back_waits_twenty_times_as_long_as_it_ran() {
+        let mut failures = Failures::default();
+        assert_eq!(failures.ask_every(), ASK_EVERY);
+        let busy = Duration::from_secs(6);
+        let waits = (0..7).map(|_| {
+            let wait = failures.next_wait_after(busy);
+            // The next process, for as long as it runs before a cron comes back.
+            failures.after_running(Duration::from_secs(120));
+            wait
+        });
+        assert_eq!(seconds(waits), [10, 20, 40, 80, 120, 120, 120]);
+        assert_eq!(failures.ask_every(), ASK_HUNG_EVERY);
+        failures.after_running(HUNG_STEADY);
+        assert_eq!(failures.ask_every(), ASK_EVERY);
+        assert_eq!(failures.next_wait(), RETRY_MIN);
     }
 }
