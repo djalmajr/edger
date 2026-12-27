@@ -42,9 +42,9 @@
 //!   (default `2048`, or half of the container memory limit when that is
 //!   less; zero is invalid; Linux only) (EDG-108)
 //! - `EDGER_JS_RUNTIME` — engine of the JS apps of the whole installation:
-//!   `deno` (default), `bridge` (emergency fallback, one Deno process per
-//!   request) or `workerd` (experimental: apps built for Cloudflare Workers,
-//!   without data) (EDG-152)
+//!   `deno` (default; `process`, the value of the image, is the same),
+//!   `bridge` (emergency fallback, one Deno process per request) or
+//!   `workerd` (experimental: apps built for Cloudflare Workers) (EDG-152)
 //! - `EDGER_WORKERD_BIN` — the workerd binary, used only with
 //!   `EDGER_JS_RUNTIME=workerd` (default: `workerd` on `PATH`); one that does
 //!   not run aborts the boot (EDG-152)
@@ -97,10 +97,10 @@ use edger_orchestrator::observability::{
 use edger_orchestrator::tenant_identity::TenantIdentityClient;
 use edger_orchestrator::workerd_data::{give_data_back, DataFolders, DefaultVersionOwner, Keeper};
 use edger_orchestrator::{
-    assemble_wasm_isolate, bind_ip_from_env, build_pipeline, init_tracing_from_env,
-    load_manifests_at_boot_with_engine, parse_runtime_worker_dirs, port_from_env, serve,
-    ControlAuth, CronSchedulerConfig, JsEngine, OrchestratorState, ReservedHosts, ServerConfig,
-    ServerState,
+    absolute_program, assemble_wasm_isolate, bind_ip_from_env, build_pipeline,
+    init_tracing_from_env, load_manifests_at_boot_with_engine, parse_runtime_worker_dirs,
+    port_from_env, serve, ControlAuth, CronSchedulerConfig, JsEngine, OrchestratorState,
+    ReservedHosts, ServerConfig, ServerState,
 };
 use edger_worker::{
     IsolateFactory, LifecycleEventSender, PoolConfig, WorkerLifecycleEvent,
@@ -455,7 +455,11 @@ impl IsolateFactory for RuntimeIsolateFactory {
 
 /// `EDGER_WORKERD_BIN`, or `workerd` on `PATH`.
 fn workerd_binary_from_env() -> PathBuf {
-    non_empty_env("EDGER_WORKERD_BIN").map_or_else(|| PathBuf::from("workerd"), PathBuf::from)
+    let binary = non_empty_env("EDGER_WORKERD_BIN").unwrap_or_else(|| "workerd".into());
+    absolute_program(
+        Path::new(&binary),
+        &std::env::var_os("PATH").unwrap_or_default(),
+    )
 }
 
 /// (EDG-160) How long the start waits, in all, for another instance that uses

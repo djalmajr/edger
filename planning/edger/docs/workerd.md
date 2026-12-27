@@ -9,7 +9,7 @@ instalação inteira, e não para um app; SPA estática e WASM não mudam.
 
 | Variável | O que faz |
 |---|---|
-| `EDGER_JS_RUNTIME` | `deno` (padrão), `bridge` ou `workerd`. Outro valor gera um `warn` e usa o padrão. |
+| `EDGER_JS_RUNTIME` | `deno` (padrão; `process`, o valor da imagem, é o mesmo), `bridge` ou `workerd`. Outro valor gera um `warn` e usa o padrão. |
 | `EDGER_WORKERD_BIN` | Caminho do binário. Padrão: `workerd` no `PATH`. |
 
 No boot, o EdgeR executa o binário com `--version`, por no máximo 10 s, antes de
@@ -18,7 +18,17 @@ escrever qualquer coisa. Se isso falhar, o boot termina com erro. As variáveis
 `EDGER_STREAM_MAX_DURATION_MS` valem como no Deno.
 
 O binário testado no CI é o do pacote npm `@cloudflare/workerd-linux-64`
-1.20261223.1 (`workerd 2026-12-23`). A imagem e o chart ainda não o incluem.
+1.20261223.1 (`workerd 2026-12-23`). A imagem traz o mesmo, em `/usr/local/bin/workerd`.
+
+No chart, use um release só para este motor:
+
+```yaml
+runtime:
+  jsRuntime: workerd
+```
+
+Os apps feitos para o Deno não rodam nele. Não divida o volume com outro release do
+EdgeR. O console e o WebIDE são estáticos e funcionam nos dois.
 
 ## O pacote
 

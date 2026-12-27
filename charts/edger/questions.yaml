@@ -8,12 +8,13 @@ questions:
 
   - variable: runtime.jsRuntime
     label: JS Runtime Mode
-    description: Persistent process mode is the supported default; bridge is the legacy emergency fallback.
+    description: Persistent process mode is the supported default; bridge is the legacy emergency fallback; workerd (experimental) runs apps built for Cloudflare Workers and needs a release of its own.
     type: enum
     default: process
     options:
       - process
       - bridge
+      - workerd
     group: Runtime
 
   - variable: userWorkers.persistence.enabled

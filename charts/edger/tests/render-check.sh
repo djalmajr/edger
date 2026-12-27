@@ -25,6 +25,17 @@ if grep -E 'EDGER_SQLD_|EDGER_SSE_|EDGER_HTTP_DRAIN_MS|EDGER_BUNDLE_' "$tmp/defa
 fi
 require 'terminationGracePeriodSeconds: 45' "$tmp/default.yaml"
 require 'EDGER_AUTO_DISABLE_OLD_VERSIONS: "on"' "$tmp/default.yaml"
+require 'EDGER_JS_RUNTIME: "process"' "$tmp/default.yaml"
+render --set runtime.jsRuntime=workerd >"$tmp/workerd.yaml"
+require 'EDGER_JS_RUNTIME: "workerd"' "$tmp/workerd.yaml"
+render --set-string runtime.jsRuntime= >"$tmp/engine-empty.yaml"
+require 'EDGER_JS_RUNTIME: "process"' "$tmp/engine-empty.yaml"
+render --set runtime.jsRuntime=BRIDGE >"$tmp/engine-case.yaml"
+require 'EDGER_JS_RUNTIME: "bridge"' "$tmp/engine-case.yaml"
+if render --set runtime.jsRuntime=node >"$tmp/engine.yaml" 2>&1; then
+  echo 'FAIL: an unknown engine was rendered' >&2
+  exit 1
+fi
 render --set autoDisableOldVersions=false >"$tmp/keep-versions.yaml"
 require 'EDGER_AUTO_DISABLE_OLD_VERSIONS: "off"' "$tmp/keep-versions.yaml"
 render --set-string reservedHosts= >"$tmp/reserved-empty.yaml"

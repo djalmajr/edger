@@ -219,10 +219,13 @@ jobs:
         with:
           context: .
           push: false
+          load: true
           tags: edger:ci
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.licenses=O'Saasy-1.0
+      - name: Visit an app on each JS engine of the image
+        run: scripts/image-smoke.sh edger:ci
 
   # Publica a imagem no ghcr em tag SemVer e, em seguida, o chart como OCI em
   # oci://ghcr.io/<owner>/charts/edger com o digest dessa imagem gravado em

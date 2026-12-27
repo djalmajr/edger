@@ -4,6 +4,8 @@ All notable changes to EdgeR will be documented here.
 
 ## [Unreleased]
 
+- The image has workerd (`/usr/local/bin/workerd`), and the chart accepts `runtime.jsRuntime: workerd` for a release of its own; any other unknown engine fails the render. `EDGER_JS_RUNTIME=process`, which the image and the chart set, is the Deno engine without a warning. `workerd` is found on `PATH` without `EDGER_WORKERD_BIN`, which did not work before (EDG-154).
+
 - When the database of the console cannot be read in time, a session, a key, a user or the current password is no longer taken for an invalid one: the answer is 503 `CONSOLE_STORE_UNAVAILABLE`, on the Admin API, on `/api/mcp`, on `invoke` and on a request marked as internal, and the same credential works again afterwards. For an API key the code was `STORE_ERROR` (EDG-157).
 
 - An instance that starts while another one uses the database of the console, the app secrets vault or the managed database registry waits for them, for up to 60 seconds in all, and one `warn` for each says which one it waits for. After that the start fails, also for the vault and the keys, which were left out before. What it waited is taken from the 240 seconds of the apps at the start (EDG-160).

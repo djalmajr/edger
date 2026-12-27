@@ -109,6 +109,10 @@ egress:
 
 runtime:
   workerDirs: "/app/workers"
+  # Motor JS da instalação inteira: process (Deno, o padrão), bridge (Deno, um
+  # processo por requisição, só emergência) ou workerd (experimental, para apps
+  # feitos para a Cloudflare Workers; ver planning/edger/docs/workerd.md).
+  # Instale-o num release próprio: os apps feitos para o Deno não rodam nele.
   jsRuntime: "process"
   coreWorkerDir: "/opt/edger/core-workers"
   coreWorkerOverlayDir: "/app/core-worker-overlays"

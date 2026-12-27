@@ -80,9 +80,9 @@
 | Caminho do binário Deno usado pela Deno CLI bridge. Default: `deno`.
 
 | `EDGER_JS_RUNTIME`
-| Motor dos apps JS da instalação inteira: `deno` (default), `bridge` (fallback
-  de emergência, um processo por request) ou `workerd` (experimental, para apps
-  da Cloudflare Workers). Outro valor gera `warn` e usa o default. Ver
+| Motor dos apps JS da instalação inteira: `deno` (default; `process`, o valor
+  da imagem, é o mesmo), `bridge` (fallback de emergência, um processo por
+  request) ou `workerd` (experimental, para apps da Cloudflare Workers). Outro valor gera `warn` e usa o default. Ver
   `planning/edger/docs/workerd.md`.
 
 | `EDGER_WORKERD_BIN`
