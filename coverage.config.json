@@ -1,0 +1,294 @@
+{
+  "version": 1,
+  "roots": {
+    "app": {
+      "path": "."
+    }
+  },
+  "platforms": {
+    "server": {
+      "title": "server (Rust)",
+      "format": "lcov",
+      "files": [
+        "crates/*/src/**/*.rs"
+      ],
+      "ignore": [
+        "crates/*/src/**/*_tests.rs"
+      ]
+    },
+    "console": {
+      "title": "console (TypeScript)",
+      "format": "istanbul",
+      "files": [
+        "workers/core/cpanel/src/**/*.{ts,tsx}"
+      ],
+      "ignore": [
+        "workers/core/cpanel/src/**/*.test.{ts,tsx}",
+        "workers/core/cpanel/src/**/*.dom.ts",
+        "workers/core/cpanel/src/components/bun-ui-mocks.tsx"
+      ]
+    },
+    "webide": {
+      "title": "WebIDE (TypeScript)",
+      "format": "none",
+      "files": [
+        "workers/core/webide/src/**/*.{ts,tsx}"
+      ],
+      "ignore": [
+        "workers/core/webide/src/**/*.test.{ts,tsx}",
+        "workers/core/webide/src/**/*.d.ts"
+      ]
+    }
+  },
+  "surfaces": {
+    "operation": {
+      "title": "operations of the Admin API",
+      "outcomes": {
+        "ok": "[23]\\d\\d",
+        "refused": "4\\d\\d",
+        "failed": "5\\d\\d"
+      },
+      "list": {
+        "command": [
+          "node",
+          "tools/coverage/operations.mjs"
+        ]
+      }
+    },
+    "environment": {
+      "title": "environments",
+      "list": {
+        "items": [
+          "macos-and-windows",
+          "feature-otel",
+          "real-name-resolution",
+          "large-database-tests",
+          "console-unit-tests",
+          "shared-ui-kit",
+          "release-build"
+        ]
+      }
+    }
+  },
+  "sources": {
+    "rust": {
+      "title": "cargo test --workspace",
+      "command": [
+        "node",
+        "tools/coverage/server.mjs",
+        "suite"
+      ],
+      "inputs": [
+        {
+          "platform": "server",
+          "files": "product.lcov"
+        }
+      ],
+      "surfaces": [
+        "operation"
+      ],
+      "built": false
+    },
+    "runtime": {
+      "title": "real tests with Deno",
+      "command": [
+        "node",
+        "tools/coverage/server.mjs",
+        "group",
+        "runtime"
+      ],
+      "optional": true,
+      "requires": [
+        "target/coverage-tools/EDGER_DENO_BIN"
+      ],
+      "inputs": [
+        {
+          "platform": "server",
+          "files": "product.lcov"
+        }
+      ],
+      "surfaces": [
+        "operation"
+      ],
+      "built": false
+    },
+    "sqld": {
+      "title": "real tests with sqld",
+      "command": [
+        "node",
+        "tools/coverage/server.mjs",
+        "group",
+        "sqld"
+      ],
+      "optional": true,
+      "requires": [
+        "target/coverage-tools/EDGER_DENO_BIN",
+        "target/coverage-tools/EDGER_SQLD_BIN",
+        "target/coverage-tools/EDGER_GO_WASM_FIXTURE",
+        "target/coverage-tools/EDGER_GO_WASM_CRUD_FIXTURE"
+      ],
+      "inputs": [
+        {
+          "platform": "server",
+          "files": "product.lcov"
+        }
+      ],
+      "surfaces": [
+        "operation"
+      ],
+      "built": false
+    },
+    "wasm": {
+      "title": "real tests with the Go modules",
+      "command": [
+        "node",
+        "tools/coverage/server.mjs",
+        "group",
+        "wasm"
+      ],
+      "optional": true,
+      "requires": [
+        "target/coverage-tools/EDGER_DENO_BIN",
+        "target/coverage-tools/EDGER_SQLD_BIN",
+        "target/coverage-tools/EDGER_GO_WASM_FIXTURE",
+        "target/coverage-tools/EDGER_GO_WASM_SSE_FIXTURE",
+        "target/coverage-tools/EDGER_GO_WASM_FULLSTACK_ZIP"
+      ],
+      "inputs": [
+        {
+          "platform": "server",
+          "files": "product.lcov"
+        }
+      ],
+      "surfaces": [
+        "operation"
+      ],
+      "built": false
+    },
+    "workerd": {
+      "title": "real tests with workerd",
+      "command": [
+        "node",
+        "tools/coverage/server.mjs",
+        "group",
+        "workerd"
+      ],
+      "optional": true,
+      "requires": [
+        "target/coverage-tools/EDGER_DENO_BIN",
+        "target/coverage-tools/EDGER_WORKERD_BIN"
+      ],
+      "inputs": [
+        {
+          "platform": "server",
+          "files": "product.lcov"
+        }
+      ],
+      "surfaces": [
+        "operation"
+      ],
+      "built": false
+    },
+    "console": {
+      "title": "browser tests of the console",
+      "command": [
+        "node",
+        "tools/coverage/server.mjs",
+        "run",
+        "node",
+        "tests/browser/measured/run.mjs"
+      ],
+      "optional": true,
+      "requires": [
+        "target/coverage-tools/EDGER_DENO_BIN",
+        "tests/browser/node_modules/playwright-core/package.json",
+        "tests/browser/node_modules/istanbul-lib-instrument/package.json",
+        "workers/core/cpanel/node_modules/.bin/vite"
+      ],
+      "inputs": [
+        {
+          "platform": "console",
+          "files": "browser-*.json"
+        },
+        {
+          "platform": "server",
+          "files": "product.lcov"
+        }
+      ],
+      "surfaces": [
+        "operation"
+      ],
+      "built": false
+    }
+  },
+  "notMeasured": [
+    {
+      "platform": "webide",
+      "reason": "the owner of the project left the WebIDE out of this measurement; its journeys still run in the CI job Browser tests"
+    },
+    {
+      "platform": "server",
+      "files": [
+        "crates/edger-core/src/api_key_store.rs",
+        "crates/edger-isolation/src/isolate.rs",
+        "crates/edger-isolation/src/lib.rs",
+        "crates/edger-orchestrator/src/lib.rs",
+        "crates/edger-worker/src/error.rs",
+        "crates/edger-worker/src/lib.rs"
+      ],
+      "reason": "it only declares modules, types or traits: it has no function to run"
+    },
+    {
+      "surface": "environment",
+      "ids": [
+        "macos-and-windows"
+      ],
+      "reason": "the measurement runs on Linux: the code built only for another system is in no total and in no list of what never ran"
+    },
+    {
+      "surface": "environment",
+      "ids": [
+        "feature-otel"
+      ],
+      "reason": "no source turns the feature `otel` on, so its code is not built here; the CI job Optional OTLP integration tests it"
+    },
+    {
+      "surface": "environment",
+      "ids": [
+        "real-name-resolution"
+      ],
+      "reason": "the tests of the egress guard bring their own resolver: a real one needs the network, and an address outside this machine"
+    },
+    {
+      "surface": "environment",
+      "ids": [
+        "large-database-tests"
+      ],
+      "reason": "the tests in EXCLUDED of scripts/real-tests.sh write about 1 GiB each or are measurements of time, and are run by hand"
+    },
+    {
+      "surface": "environment",
+      "ids": [
+        "console-unit-tests"
+      ],
+      "reason": "the unit tests of the console run in a simulated page and are not a source: the platform `console` has only what the browser tests ran"
+    },
+    {
+      "surface": "environment",
+      "ids": [
+        "shared-ui-kit"
+      ],
+      "reason": "workers/ui is shared by the console and the WebIDE, and has no counters"
+    },
+    {
+      "surface": "environment",
+      "ids": [
+        "release-build"
+      ],
+      "reason": "the counters are of a debug build; scripts/image-smoke.sh visits the release one, in the CI job Container image"
+    }
+  ],
+  "journeys": {
+    "path": "workers/core/cpanel/e2e/flows"
+  }
+}

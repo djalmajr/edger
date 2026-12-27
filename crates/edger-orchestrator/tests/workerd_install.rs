@@ -3,6 +3,9 @@
 //! a version out of the boot. No workerd is needed: nothing runs here.
 #![cfg(unix)]
 
+#[path = "support/clean_env.rs"]
+mod clean_env;
+use clean_env::CleanEnv;
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write;
@@ -438,7 +441,7 @@ fn boot_with(binary: &str) -> (bool, String) {
         fs::create_dir(volume.path().join(dir)).unwrap();
     }
     let mut edger = Command::new(env!("CARGO_BIN_EXE_edger"))
-        .env_clear()
+        .clean_env()
         .env("PATH", volume.path().join("empty"))
         .env("HOME", volume.path())
         .env("TMPDIR", volume.path())

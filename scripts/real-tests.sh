@@ -7,7 +7,8 @@
 # --check only compares the lists below with the tests that exist.
 #
 # Variables: EDGER_SQLD_BIN, EDGER_WORKERD_BIN and the four EDGER_GO_WASM_* that
-# build-wasm-fixtures.sh prints; EDGER_DENO_BIN (default: the deno on PATH);
+# build-wasm-fixtures.sh prints, each one only for the groups that use it (TOOLS);
+# EDGER_DENO_BIN (default: the deno on PATH);
 # REAL_TESTS_OUT, the directory of the logs (default: target/real-tests);
 # REAL_TESTS_THREADS (default 3).
 #
@@ -59,6 +60,18 @@ workerd  edger-orchestrator/workerd_ops_e2e
 workerd  edger-orchestrator/spare_workerd_e2e
 '
 
+# <group> <variable that names a file>. EDGER_DENO_BIN is of every group.
+TOOLS='
+sqld     EDGER_SQLD_BIN
+sqld     EDGER_GO_WASM_FIXTURE
+sqld     EDGER_GO_WASM_CRUD_FIXTURE
+wasm     EDGER_SQLD_BIN
+wasm     EDGER_GO_WASM_FIXTURE
+wasm     EDGER_GO_WASM_SSE_FIXTURE
+wasm     EDGER_GO_WASM_FULLSTACK_ZIP
+workerd  EDGER_WORKERD_BIN
+'
+
 # <crate>/<test target> <test>: <why it does not run here>
 EXCLUDED='
 edger-isolation/outside_links cost_of_the_check_with_20_thousand_files: measurement, by hand in release
@@ -71,6 +84,7 @@ edger-orchestrator/sqld_managed_cli_e2e one_gib_backup_completes_restores_and_ke
 edger-orchestrator/edger_orchestrator sqld_registry::tests::r38::child_full_path_file_prefix: child process of another test
 edger-orchestrator/edger_orchestrator sqld_registry::tests::r38::child_relative_special_names: child process of another test
 edger-orchestrator/edger_orchestrator sqld_registry::tests::r38::child_try_write_lock: child process of another test
+edger-orchestrator/clean_env child_prints_a_clean_environment: child process of other tests
 edger-orchestrator/egress_e2e bind_failure_child: child process of another test
 edger-orchestrator/sqld_admin child_no_proxy_helper: child process of another test
 edger-orchestrator/sqld_managed_binary subreaper_helper_process: child process of other tests
@@ -145,8 +159,8 @@ if "$check_only"; then exit 0; fi
 
 # ── Tools ──
 EDGER_DENO_BIN="${EDGER_DENO_BIN:-$(command -v deno || true)}"
-for name in EDGER_DENO_BIN EDGER_SQLD_BIN EDGER_WORKERD_BIN EDGER_GO_WASM_FIXTURE EDGER_GO_WASM_SSE_FIXTURE \
-  EDGER_GO_WASM_CRUD_FIXTURE EDGER_GO_WASM_FULLSTACK_ZIP; do
+tools="$(for group in $groups; do awk -v group="$group" '$1 == group { print $2 }' <<<"$TOOLS"; done | sort -u)"
+for name in EDGER_DENO_BIN $tools; do
   [ -f "${!name:-}" ] || fail "$name does not name a file"
   export "$name=$(realpath "${!name}")"
 done
@@ -154,8 +168,9 @@ done
 PATH="$(dirname "$EDGER_DENO_BIN"):$PATH"
 export PATH
 "$EDGER_DENO_BIN" --version | head -1
-"$EDGER_SQLD_BIN" --version
-"$EDGER_WORKERD_BIN" --version | head -1
+for name in $tools; do
+  case "$name" in *_BIN) "${!name}" --version | head -1 ;; esac
+done
 
 # ── Run ──
 failed=()

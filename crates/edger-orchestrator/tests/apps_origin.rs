@@ -5,9 +5,12 @@
 //! must refuse is compared with the answer of an EdgeR that has no user app,
 //! and what must not change with an EdgeR without the option.
 
+#[path = "support/clean_env.rs"]
+mod clean_env;
 #[path = "support/edger_port.rs"]
 mod edger_port;
 
+use clean_env::CleanEnv;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
@@ -1094,7 +1097,7 @@ impl Edger {
             fs::create_dir_all(dir.join(name)).unwrap();
         }
         let child = Command::new(env!("CARGO_BIN_EXE_edger"))
-            .env_clear()
+            .clean_env()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", dir.join("home"))
             .env("TMPDIR", dir)

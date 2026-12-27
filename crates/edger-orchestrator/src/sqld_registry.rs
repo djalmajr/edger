@@ -2688,6 +2688,7 @@ mod tests {
     // R38-BEGIN (só API pública + helpers antigos: roda também contra a fonte antiga)
     #[cfg(unix)]
     mod r38 {
+        use super::super::clean_env::CleanEnv;
         use super::*;
         use std::process::{Command, Stdio};
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -2714,7 +2715,7 @@ mod tests {
             );
             let mut child = Command::new(std::env::current_exe().unwrap())
                 .args([full.as_str(), "--exact", "--ignored", "--test-threads=1"])
-                .env_clear()
+                .clean_env()
                 .env(CHILD_DIR, dir)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -3375,3 +3376,7 @@ mod tests {
 #[cfg(all(test, unix))]
 #[path = "sqld_registry_replaced_tests.rs"]
 mod replaced_tests;
+
+#[cfg(all(test, unix))]
+#[path = "../tests/support/clean_env.rs"]
+mod clean_env;

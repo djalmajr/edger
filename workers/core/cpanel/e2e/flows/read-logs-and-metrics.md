@@ -6,6 +6,22 @@ preconditions:
   - EdgeR em execução no entry point
   - Sessão aberta com a chave root
   - Um app que responde bem em `/` e falha em `/fail`, e outro app sem nenhuma visita
+goal: "Achar as visitas de um app, com e sem erro, e entender uma falha."
+start: "Um app que responde bem em `/` e falha em `/fail`, e outro app sem nenhuma visita."
+result: "Logs e Observabilidade contam as mesmas visitas, só do app escolhido, e a tela diz se está carregando, se deu erro ou se o dado é velho."
+files:
+  - workers/core/cpanel/src/main.tsx
+  - workers/core/cpanel/src/components/first-load-error.tsx
+  - workers/core/cpanel/src/components/live-state.tsx
+  - workers/core/cpanel/src/components/metric-card.tsx
+  - workers/core/cpanel/src/components/overview.tsx
+  - workers/core/cpanel/src/lib/api.ts
+  - workers/core/cpanel/src/lib/live-query.ts
+  - workers/core/cpanel/src/lib/overview.ts
+surfaces:
+  - "operation:GET /api/admin/workers"
+  - "operation:GET /api/admin/observability/events"
+  - "operation:GET /api/admin/observability/series"
 ---
 
 ## User goal

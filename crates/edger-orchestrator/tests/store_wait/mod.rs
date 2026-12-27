@@ -2,9 +2,12 @@
 //! something else keeps one of its SQLite files.
 #![allow(dead_code)] // Each test target uses a part of it.
 
+#[path = "../support/clean_env.rs"]
+mod clean_env;
 #[path = "../support/edger_port.rs"]
 mod edger_port;
 
+use clean_env::CleanEnv;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
@@ -126,7 +129,7 @@ impl Edger {
         // Not `launch`: some tests keep the instance from listening for a while.
         let port = Port::free();
         let child = Command::new(env!("CARGO_BIN_EXE_edger"))
-            .env_clear()
+            .clean_env()
             .env("PATH", std::env::var("PATH").unwrap())
             .env("HOME", path("home"))
             .env("NO_COLOR", "1")

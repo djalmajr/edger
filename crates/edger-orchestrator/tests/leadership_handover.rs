@@ -5,9 +5,12 @@
 //! `EDGER_DENO_BIN=... cargo test -p edger-orchestrator --test leadership_handover -- --include-ignored`
 #![cfg(target_os = "linux")]
 
+#[path = "support/clean_env.rs"]
+mod clean_env;
 #[path = "support/edger_port.rs"]
 mod edger_port;
 
+use clean_env::CleanEnv;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
@@ -129,7 +132,7 @@ impl Edger {
         let output = fs::File::create(&log).unwrap();
         let port = held.number();
         let child = Command::new(env!("CARGO_BIN_EXE_edger"))
-            .env_clear()
+            .clean_env()
             .env("PATH", std::env::var("PATH").unwrap())
             .env("HOME", state.path())
             .env("TMPDIR", state.path())

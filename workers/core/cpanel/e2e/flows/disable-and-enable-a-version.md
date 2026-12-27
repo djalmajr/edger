@@ -6,6 +6,19 @@ preconditions:
   - EdgeR em execução no entry point
   - Sessão aberta com a chave root
   - Um app com as versões 1.0.0 e 1.1.0 habilitadas, a 1.1.0 como padrão
+goal: "Tirar uma versão do ar sem apagar nada e colocá-la de volta."
+start: "Um app com as versões 1.0.0 e 1.1.0 habilitadas, a 1.1.0 como padrão."
+result: "A versão desabilitada não responde em endereço nenhum, e volta a responder quando é habilitada."
+files:
+  - workers/core/cpanel/src/main.tsx
+  - workers/core/cpanel/src/components/confirm-dialog.tsx
+  - workers/core/cpanel/src/lib/api.ts
+  - workers/core/cpanel/src/lib/versions.ts
+surfaces:
+  - "operation:GET /api/admin/workers"
+  - "operation:POST /api/admin/workers/{name}/disable"
+  - "operation:POST /api/admin/workers/{name}/enable"
+  - "operation:DELETE /api/admin/workers/{name}"
 ---
 
 ## User goal

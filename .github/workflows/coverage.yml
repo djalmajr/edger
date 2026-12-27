@@ -1,0 +1,108 @@
+name: Coverage
+
+# What the tests never use, once a week and by hand. It says a number and blocks
+# nothing: no pull request waits for it. How to read it: planning/edger/docs/coverage.md
+on:
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: coverage-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  coverage:
+    name: Measured coverage
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    env:
+      E2E_TELEMETRY_DISABLED: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.99
+        with:
+          components: llvm-tools
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: 2.9.8
+      - uses: actions/setup-go@v7
+        with:
+          go-version: 1.27.4
+          cache: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.3
+      - name: Install cargo-llvm-cov
+        run: cargo install cargo-llvm-cov --version 0.9.4 --locked
+      # The same versions and hashes as in ci.yml: change both.
+      - name: Install sqld
+        env:
+          SQLD_VERSION: libsql-server-v0.24.32
+          SQLD_SHA256: 71720fc8648c19efef416efebd47145ef59b62e198770533530a858e1336879f
+        run: |
+          archive=libsql-server-x86_64-unknown-linux-gnu
+          mkdir -p "$RUNNER_TEMP/sqld"
+          cd "$RUNNER_TEMP/sqld"
+          curl --fail --silent --show-error --location --retry 3 --remote-name \
+            "https://github.com/tursodatabase/libsql/releases/download/${SQLD_VERSION}/${archive}.tar.xz"
+          echo "${SQLD_SHA256}  ${archive}.tar.xz" | sha256sum --check
+          tar --extract --file "${archive}.tar.xz" --strip-components=1
+          echo "EDGER_SQLD_BIN=$PWD/sqld" >>"$GITHUB_ENV"
+      - name: Install workerd
+        env:
+          WORKERD_VERSION: 1.20261223.1
+          WORKERD_SHA256: b0504de2040bb5abfd552f88cfb60b7965bf5aef67dd013202c39aa7054e9285
+        run: |
+          archive="workerd-linux-64-${WORKERD_VERSION}.tgz"
+          mkdir -p "$RUNNER_TEMP/workerd"
+          cd "$RUNNER_TEMP/workerd"
+          curl --fail --silent --show-error --location --retry 3 --remote-name \
+            "https://registry.npmjs.org/@cloudflare/workerd-linux-64/-/${archive}"
+          echo "${WORKERD_SHA256}  ${archive}" | sha256sum --check
+          tar --extract --file "$archive" --strip-components=2 package/bin/workerd
+          echo "EDGER_WORKERD_BIN=$PWD/workerd" >>"$GITHUB_ENV"
+      - name: Build the Go modules and the fullstack package
+        run: |
+          scripts/build-wasm-fixtures.sh "$RUNNER_TEMP/wasm-fixtures" >"$RUNNER_TEMP/wasm-fixtures.env"
+          cat "$RUNNER_TEMP/wasm-fixtures.env" >>"$GITHUB_ENV"
+      - name: Install the console and the browser
+        run: |
+          (cd workers && bun install --frozen-lockfile)
+          cd tests/browser
+          bun install --frozen-lockfile
+          npx e2e-web install chromium --with-deps
+      - name: Test the collectors
+        run: node --test tools/coverage/*.test.mjs
+      - name: Link the external programs
+        run: |
+          EDGER_DENO_BIN="$(command -v deno)" node tools/coverage/external-tools.mjs
+      # A source that fails does not hide the others: the report says which one.
+      - name: Measure
+        run: node tools/coverage/coverage.mjs run
+      - name: Report
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/coverage"
+          status=0
+          node tools/coverage/coverage.mjs report --missing >"$RUNNER_TEMP/coverage/report.txt" || status=$?
+          node tools/coverage/coverage.mjs report --missing --json >"$RUNNER_TEMP/coverage/report.json" || true
+          node tools/coverage/summary.mjs >"$RUNNER_TEMP/coverage/summary.md"
+          cat "$RUNNER_TEMP/coverage/summary.md" >>"$GITHUB_STEP_SUMMARY"
+          # 3: something is not measured, and the report says what.
+          test "$status" -eq 0 || test "$status" -eq 3
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: coverage
+          path: ${{ runner.temp }}/coverage
+          if-no-files-found: error
+          retention-days: 90

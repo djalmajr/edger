@@ -6,11 +6,14 @@
 
 #![cfg(unix)]
 
+#[path = "support/clean_env.rs"]
+mod clean_env;
 #[path = "support/edger_port.rs"]
 mod edger_port;
 #[path = "support/deep_tree.rs"]
 mod support;
 
+use clean_env::CleanEnv;
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
@@ -443,7 +446,7 @@ async fn a_deep_tree_in_one_app_does_not_stop_the_others() {
     let mut port = edger_port::Port::free();
     let mut command = Command::new(env!("CARGO_BIN_EXE_edger"));
     command
-        .env_clear()
+        .clean_env()
         .env("PATH", std::env::var("PATH").unwrap())
         .env("HOME", path("home"))
         .env("TMPDIR", tmp.path())

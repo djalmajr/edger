@@ -2,6 +2,9 @@
 //! um servidor controlado (sem SQLD real, sem produção). Todo servidor é
 //! abortado no `Drop` (inclusive em falha) e todo filho é limitado e morto.
 
+#[path = "support/clean_env.rs"]
+mod clean_env;
+use clean_env::CleanEnv;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -968,7 +971,7 @@ async fn run_child(origin: &str, proxy_port: u16, mode: &str) -> bool {
         "--ignored",
         "--test-threads=1",
     ])
-    .env_clear()
+    .clean_env()
     .env("SQLD_TEST_ORIGIN", origin)
     .env("SQLD_TEST_MODE", mode)
     .kill_on_drop(true);
@@ -1218,7 +1221,7 @@ async fn real_observe(
         .arg("--disable-default-namespace")
         .arg("--auth-jwt-key-file")
         .arg(&pub_path)
-        .env_clear()
+        .clean_env()
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", dir.path())
         .env("RUST_LOG", "error")
