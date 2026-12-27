@@ -20,6 +20,7 @@ use edger_core::{
     ApiKeyPrincipal, CoreError, CreateApiKeyRequest, SerializedRequest, WorkerManifest,
     WorkerOrigin, WorkerVisibility,
 };
+use edger_isolation::workerd::{WORKERD_DATA_BUSY, WORKERD_DATA_OTHER_VERSION};
 use rustix::fs::FileType;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -1656,12 +1657,23 @@ async fn delete_worker_route(
             .pool
             .recycle_worker(&name, query.version.as_deref())
             .await;
-        Ok(json!({
+        let mut body = json!({
             "name": deleted.name,
             "versions": deleted.versions,
             "recycledProcesses": recycled,
             "status": "deleted",
-        }))
+        });
+        // (EDG-153) The versions are gone; the data are not.
+        let folders = state.server.data_folders();
+        let left = state
+            .index
+            .worker_refs()
+            .iter()
+            .any(|worker| worker.name == name);
+        if !left && folders.is_some_and(|data| data.has_data(&name)) {
+            body["data"] = json!("kept");
+        }
+        Ok(body)
     }
     .await;
     match result {
@@ -3612,6 +3624,9 @@ fn write_worker_files(
     if !manifests.is_empty() {
         settle_claims(&state.index, &worker.name, &worker.version, &base);
     }
+    state
+        .index
+        .settle_workerd_data(&worker.name, &worker.version);
     applied?;
     // Arquivos mudaram: a revisão CAS avança, senão um autosave force com a
     // revisão antiga passaria por cima da edição sem conflito.
@@ -4389,6 +4404,9 @@ fn delete_worker_file_paths(
     if reserved {
         settle_claims(&state.index, &worker.name, &worker.version, &base);
     }
+    state
+        .index
+        .settle_workerd_data(&worker.name, &worker.version);
     let deleted_any = !deleted.is_empty();
     let revision = if deleted_any {
         crate::deploy::bump_worker_revision(&root)?
@@ -4984,7 +5002,7 @@ pub(crate) fn map_error_status(err: &CoreError) -> StatusCode {
         | "CORE_REQUIRES_ROOT"
         | "RELEASE_REQUIRES_ROOT"
         | "SERVICE_WORKER_SCOPE" => StatusCode::FORBIDDEN,
-        "STATE_EXPORT_IN_PROGRESS" => StatusCode::CONFLICT,
+        "STATE_EXPORT_IN_PROGRESS" | WORKERD_DATA_OTHER_VERSION => StatusCode::CONFLICT,
         "CONSOLE_STORE_UNAVAILABLE"
         | "KEYS_STORE_UNAVAILABLE"
         | "SECRETS_UNAVAILABLE"
@@ -4992,6 +5010,7 @@ pub(crate) fn map_error_status(err: &CoreError) -> StatusCode {
         | "STORE_ERROR"
         | "STATE_BUSY"
         | "LOCK_ERROR"
+        | WORKERD_DATA_BUSY
         | "CONSOLE_BUSY" => StatusCode::SERVICE_UNAVAILABLE,
         "RATE_LIMITED" => StatusCode::TOO_MANY_REQUESTS,
         "DOWNLOAD_TOO_LARGE" | "PAYLOAD_TOO_LARGE" => StatusCode::PAYLOAD_TOO_LARGE,
@@ -5021,14 +5040,16 @@ pub(crate) fn map_error_status(err: &CoreError) -> StatusCode {
 pub(crate) fn admin_error(status: StatusCode, err: &CoreError, headers: &HeaderMap) -> Response {
     let request_id = request_id_from_headers(headers);
     log_operational_error("admin_api", request_id.as_deref(), status, err);
-    (
+    let mut response = (
         status,
         Json(AdminErrorResponse {
             code: err.code.clone(),
             message: err.message.clone(),
         }),
     )
-        .into_response()
+        .into_response();
+    crate::pipeline::set_retry_after(&mut response, err);
+    response
 }
 
 #[cfg(test)]

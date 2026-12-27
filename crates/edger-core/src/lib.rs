@@ -37,7 +37,8 @@ pub use config::{
     effective_max_body_size_bytes, effective_max_body_size_bytes_usize, ignored_manifest_values,
     infer_execution_kind, parse_duration_string_to_ms, parse_duration_to_ms, parse_size_to_bytes,
     parse_worker_config, EgressSettings, FullstackBasePath, FullstackConfig, IgnoredValue,
-    WorkerConfig, WorkerHealthCheckConfig, WorkerWarmupConfig, DEFAULT_MAX_BODY_BYTES,
+    WorkerConfig, WorkerHealthCheckConfig, WorkerWarmupConfig, WorkerdDataUse,
+    DEFAULT_MAX_BODY_BYTES,
 };
 pub use egress::{classify_egress_ip, parse_egress_host, EgressBlock, EgressCidr, EgressHost};
 pub use error::{CoreError, IsolationError};

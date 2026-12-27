@@ -14,6 +14,12 @@ pub trait IsolateFactory: Send + Sync {
     /// must not block.
     fn retire(&self, _name: &str, _version: Option<&str>) {}
 
+    /// (EDG-153) Whether a process of `worker_ref` could start now. The pool asks
+    /// before it starts one that no request needs; a request always tries.
+    fn may_start(&self, _worker_ref: &WorkerRef) -> bool {
+        true
+    }
+
     /// (EDG-152) Whether an isolate of `worker_ref` can take another request
     /// after it failed one with `err`. Without it the pool replaces the isolate.
     fn survives(&self, _worker_ref: &WorkerRef, _err: &IsolationError) -> bool {

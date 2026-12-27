@@ -62,6 +62,7 @@ mod version_dir;
 mod version_dir_tests;
 pub mod wire;
 pub mod worker_errors;
+pub mod workerd_data;
 
 pub use admin_api::router as admin_router;
 pub use api_keys::{ApiKeyService, API_KEY_PREFIX};

@@ -16,7 +16,6 @@ use tokio::process::{Child, Command};
 use tokio::sync::watch;
 use tokio::time::Instant;
 
-use super::config::WorkerdApp;
 use super::{WORKERD_IO, WORKERD_SPAWN_FAILED};
 use crate::memory_guard::WatchedChild;
 use crate::multiproc::{
@@ -37,6 +36,10 @@ const MALFORMED_REQUEST: &[u8] = b"X\r\n\r\n";
 /// Added to `shutdownGrace`, which may be zero: an idle workerd takes a few
 /// milliseconds to end.
 const STOP_MARGIN: Duration = Duration::from_millis(500);
+/// (EDG-153) How long the requests of a process that has to give the data of its
+/// app back may take to end, and then the process itself.
+const DATA_VISITS_LIMIT: Duration = Duration::from_secs(10);
+const DATA_STOP_LIMIT: Duration = Duration::from_secs(1);
 /// Between two looks at a process that is starting or ending.
 const LOOK_AGAIN: Duration = Duration::from_millis(5);
 
@@ -54,11 +57,53 @@ enum Health {
     Dead,
 }
 
+/// The requests that a process serves, and whether it takes others.
+#[derive(Clone, Copy, Default)]
+struct Visits {
+    open: usize,
+    closed: bool,
+}
+
+/// One request that a process serves.
+pub(super) struct Visit(Arc<WorkerdProcess>);
+
+impl Drop for Visit {
+    fn drop(&mut self) {
+        self.0.visits.send_modify(|visits| visits.open -= 1);
+    }
+}
+
+/// (EDG-153) Counts the processes that have data, see `WorkerdRuntime`.
+pub(super) struct DataHeld(watch::Sender<usize>);
+
+impl DataHeld {
+    pub(super) fn new(held: &watch::Sender<usize>) -> Self {
+        held.send_modify(|held| *held += 1);
+        Self(held.clone())
+    }
+}
+
+impl Drop for DataHeld {
+    fn drop(&mut self) {
+        self.0.send_modify(|held| *held -= 1);
+    }
+}
+
+/// The data that a process starts with, and what keeps count of it.
+pub(super) struct ProcessData {
+    #[cfg(unix)]
+    pub folder: super::data::LockedFolder,
+    pub held: DataHeld,
+}
+
 pub(super) struct WorkerdProcess {
     child: WatchedChild,
     id: String,
     socket: PathBuf,
     health: watch::Sender<Health>,
+    visits: watch::Sender<Visits>,
+    /// After the child, whose drop kills it.
+    _data: Option<DataHeld>,
     /// The socket, the configuration and what workerd stores.
     _workdir: TempDir,
 }
@@ -68,24 +113,24 @@ fn spawn_failed(message: impl Into<String>) -> IsolationError {
 }
 
 impl WorkerdProcess {
-    /// Start workerd for `app` and wait until it serves. Dropping the future
-    /// kills what it started.
+    /// Start workerd with `configuration` and wait until it serves. Dropping the
+    /// future kills what it started.
     pub(super) async fn start(
         binary: &Path,
-        app: &WorkerdApp,
+        configuration: String,
         secrets: Vec<(String, String)>,
         config: &WorkerConfig,
         identity: ProcessIdentity,
+        data: Option<ProcessData>,
+        deadline: Instant,
     ) -> Result<Self, IsolationError> {
-        let deadline = Instant::now() + Duration::from_millis(config.timeout_ms.max(1));
         // 0700, and removed with the process.
         let workdir = tempfile::Builder::new()
             .prefix("edger-workerd-")
             .tempdir()
             .map_err(|err| spawn_failed(format!("no working directory: {err}")))?;
         let socket = workdir.path().join("w.sock");
-        let names: Vec<_> = secrets.iter().map(|(name, _)| name.as_str()).collect();
-        std::fs::write(workdir.path().join("wrangler.json"), app.render(&names))
+        std::fs::write(workdir.path().join("wrangler.json"), configuration)
             .map_err(|err| spawn_failed(format!("the configuration was not written: {err}")))?;
 
         let mut command = Command::new(binary);
@@ -95,10 +140,10 @@ impl WorkerdProcess {
             .arg("--experimental")
             .arg("-s")
             .arg(format!("http=unix:{}", socket.display()))
-            .arg("--data-dir")
-            .arg(workdir.path().join("data"))
-            .arg("./wrangler.json")
-            .current_dir(workdir.path())
+            // Where it starts: the folder of the app, opened and locked, or
+            // the one below.
+            .args(["--data-dir", "."])
+            .arg(workdir.path().join("wrangler.json"))
             // Nothing of EdgeR goes to the process: only the secrets of the app.
             .env_clear()
             .envs(secrets)
@@ -109,6 +154,28 @@ impl WorkerdProcess {
             // A signal of the terminal is for EdgeR, which ends its apps after
             // the requests.
             .process_group(0);
+        // Neither place is for who reads the reason of a failure.
+        let mut places = vec![(workdir.path().display().to_string(), "the configuration")];
+        let held = match data {
+            Some(ProcessData {
+                #[cfg(unix)]
+                folder,
+                held,
+            }) => {
+                #[cfg(unix)]
+                places.extend(folder.location().map(|path| (path, "the data")));
+                #[cfg(unix)]
+                folder.give_to(&mut command);
+                Some(held)
+            }
+            None => {
+                let empty = workdir.path().join("data");
+                std::fs::create_dir(&empty)
+                    .map_err(|err| spawn_failed(format!("no working directory: {err}")))?;
+                command.current_dir(empty);
+                None
+            }
+        };
         let mut child = spawn_tied_to_edger(command)
             .await
             .map_err(|err| spawn_failed(format!("{} did not start: {err}", binary.display())))?;
@@ -164,6 +231,8 @@ impl WorkerdProcess {
                     id,
                     socket,
                     health: watch::Sender::new(Health::Answers),
+                    visits: watch::Sender::new(Visits::default()),
+                    _data: held,
                     _workdir: workdir,
                 });
             }
@@ -178,14 +247,46 @@ impl WorkerdProcess {
         }
         // What it wrote last is still on its way.
         tokio::time::sleep(Duration::from_millis(20)).await;
-        Err(spawn_failed(format!(
-            "{reason}: {}",
-            stderr_tail_text(&stderr_tail)
-        )))
+        let mut said = stderr_tail_text(&stderr_tail);
+        for (place, name) in places {
+            said = said.replace(&place, name);
+        }
+        Err(spawn_failed(format!("{reason}: {said}")))
     }
 
     pub(super) fn id(&self) -> &str {
         &self.id
+    }
+
+    /// Count one more request. `None` when the process takes no more.
+    pub(super) fn begin_visit(self: &Arc<Self>) -> Option<Visit> {
+        let begun = self.visits.send_if_modified(|visits| {
+            if !visits.closed {
+                visits.open += 1;
+            }
+            !visits.closed
+        });
+        begun.then(|| Visit(Arc::clone(self)))
+    }
+
+    /// (EDG-153) Take no more requests, let the ones in progress end within
+    /// [`DATA_VISITS_LIMIT`], and end the process, by force if it has to be. The
+    /// data of the app is free when it is gone.
+    pub(super) fn give_data_back(self: &Arc<Self>) {
+        self.visits.send_modify(|visits| visits.closed = true);
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            self.child.kill_now();
+            return;
+        };
+        let process = Arc::clone(self);
+        runtime.spawn(async move {
+            let mut visits = process.visits.subscribe();
+            let ended = visits.wait_for(|visits| visits.open == 0);
+            let _ = tokio::time::timeout(DATA_VISITS_LIMIT, ended).await;
+            if !process.stop_within(DATA_STOP_LIMIT).await {
+                process.child.kill_now();
+            }
+        });
     }
 
     pub(super) async fn connect(&self) -> Result<UnixStream, IsolationError> {
@@ -252,7 +353,11 @@ impl WorkerdProcess {
     /// Ask the process to end, and wait for about `grace`. It is killed with its
     /// last reference, so `false` only says that it did not end by itself.
     pub(super) async fn stop(&self, grace: Duration) -> bool {
-        let deadline = Instant::now() + grace + STOP_MARGIN;
+        self.stop_within(grace + STOP_MARGIN).await
+    }
+
+    async fn stop_within(&self, limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
         self.child.ask_to_end();
         while !self.child.has_ended() {
             if Instant::now() >= deadline {
@@ -297,6 +402,9 @@ async fn spawn_tied_to_edger(command: Command) -> std::io::Result<Child> {
                     kill_with_parent(&mut command);
                     // A panic would end this thread, and every workerd with it.
                     let child = catch_unwind(AssertUnwindSafe(|| command.spawn()));
+                    // With the copies of the descriptors that it gave to the
+                    // child: from here on only the child has them.
+                    drop(command);
                     // Nobody waiting: the child is dropped here, which kills it.
                     let _ = reply.send(child.unwrap_or_else(|_| {
                         Err(std::io::Error::other("the start of the process failed"))

@@ -18,6 +18,8 @@ struct Backend {
     /// What the pool asked for, in order.
     calls: Arc<Mutex<Vec<String>>>,
     created: Arc<AtomicUsize>,
+    /// What a process would need is with somebody else.
+    taken: Arc<AtomicBool>,
 }
 
 struct Slot(usize);
@@ -76,6 +78,10 @@ impl IsolateFactory for Backend {
     fn retire(&self, name: &str, version: Option<&str>) {
         let call = format!("retire {name}@{}", version.unwrap_or("*"));
         self.calls.lock().unwrap().push(call);
+    }
+
+    fn may_start(&self, _worker: &WorkerRef) -> bool {
+        !self.taken.load(Ordering::SeqCst)
     }
 
     fn survives(&self, _worker: &WorkerRef, err: &IsolationError) -> bool {
@@ -171,6 +177,8 @@ struct Starts {
     takes: Duration,
     works: Arc<AtomicBool>,
     begun: Arc<AtomicUsize>,
+    /// Of the failure.
+    code: &'static str,
 }
 
 struct Starting(Starts);
@@ -183,7 +191,7 @@ impl Isolate for Starting {
         if self.0.works.load(Ordering::SeqCst) {
             return Ok(());
         }
-        Err(IsolationError::new("HANGS", "it never loads"))
+        Err(IsolationError::new(self.0.code, "it never loads"))
     }
 
     async fn execute_fetch(
@@ -245,6 +253,7 @@ impl Breaker {
             takes,
             works: Arc::default(),
             begun: Arc::default(),
+            code: "HANGS",
         };
         let pool = WorkerPool::with_factory(PoolConfig::default(), Arc::new(starts.clone()));
         Self { starts, pool }
@@ -355,4 +364,65 @@ async fn without_a_shared_start_the_window_is_still_the_one_of_the_first_failure
     let app = Breaker::new(false, COOLDOWN);
     assert_eq!(app.round("app", 3, "").await, ["HANGS"]);
     assert_eq!(app.round("app", 3, "").await, ["open"]);
+}
+
+/// (EDG-153) The process was closed before it received the request.
+#[tokio::test]
+async fn a_request_that_no_process_received_is_resolved_again() {
+    let backend = Backend::default();
+    let pool = pool(&backend, 8);
+    let app = worker("app");
+    let request = SerializedRequest {
+        method: "POST".into(),
+        uri: "/WORKERD_NOT_DELIVERED".into(),
+        headers: vec![],
+        body: None,
+        request_id: "r".into(),
+        base_href: None,
+    };
+    for _ in 0..5 {
+        let buffered = pool.fetch_worker(&app, request.clone(), None).await;
+        assert!(matches!(buffered, Err(WorkerError::Recycled)));
+        let streamed = pool.fetch_worker_stream(&app, request.clone(), None).await;
+        assert!(matches!(streamed, Err(WorkerError::Recycled)));
+    }
+    // It is not a result of the app, and its slot was replaced.
+    for group in pool.get_metrics().worker_groups {
+        let counted = (
+            group.request_total,
+            group.requests_error_total,
+            group.requests_cancelled_total,
+        );
+        assert_eq!(counted, (0, 0, 0));
+    }
+    assert_eq!(ask(&pool, &app, "").await.unwrap(), "10");
+}
+
+#[tokio::test]
+async fn nothing_starts_ahead_of_a_visit_when_it_could_not_run() {
+    let backend = Backend::default();
+    let pool = pool(&backend, 8);
+    let mut app = worker("app");
+    app.config.min_processes = 2;
+    app.config.max_processes = 2;
+    backend.taken.store(true, Ordering::SeqCst);
+    assert_eq!(pool.prewarm_worker(&app).await.unwrap(), 0);
+    assert_eq!(backend.created.load(Ordering::SeqCst), 0);
+    // A visit always tries: it may wait.
+    ask(&pool, &app, "").await.unwrap();
+    backend.taken.store(false, Ordering::SeqCst);
+    assert!(pool.prewarm_worker(&app).await.unwrap() > 0);
+}
+
+/// Data that are with another process say nothing about the app.
+#[tokio::test(start_paused = true)]
+async fn data_that_are_taken_never_open_the_breaker() {
+    for code in ["WORKERD_DATA_BUSY", "WORKERD_DATA_OTHER_VERSION"] {
+        let mut app = Breaker::new(true, TICK);
+        app.starts.code = code;
+        app.pool = WorkerPool::with_factory(PoolConfig::default(), Arc::new(app.starts.clone()));
+        for _ in 0..6 {
+            assert_eq!(app.round("app", 4, "").await, [code]);
+        }
+    }
 }

@@ -1,5 +1,5 @@
 //! workerd as the engine of the JS apps of an installation (EDG-152,
-//! experimental): apps built for Cloudflare Workers, without data yet.
+//! experimental): apps built for Cloudflare Workers.
 //!
 //! One process per version, shared by all of its slots. Each [`WorkerdIsolate`]
 //! is a slot of the pool and serves one request at a time, so `maxProcesses` is
@@ -13,8 +13,18 @@
 //! client left or that the time ended. A closed connection says nothing about
 //! the process, which may be in a loop: it is then asked for an answer, and
 //! killed when it gives none ([`process::WorkerdProcess::suspect`]).
+//!
+//! An app that keeps data (EDG-153) has one folder for all of its versions, and
+//! one process at a time may have it open ([`data`]). Only the default version
+//! opens it, which [`DataOwner`] tells. When it is the turn of another process,
+//! the one that has the folder is closed: it takes no more requests, ends the
+//! ones it has and leaves ([`process::WorkerdProcess::give_data_back`]). The next
+//! one waits for the lock of the folder, which is what decides.
 
+mod bindings;
 mod config;
+mod cron;
+mod data;
 mod process;
 mod visit;
 
@@ -35,7 +45,11 @@ pub use config::{
     check_workerd_app, has_wrangler_file, runs_on_workerd, WorkerdApp, WorkerdFiles,
     WORKERD_CONFIG_INVALID,
 };
-use process::{ProcessIdentity, WorkerdProcess};
+pub use data::{
+    has_workerd_data, workerd_data_sizes, DataAccess, DataOwner, WorkerdData, WorkerdDataSize,
+    WORKERD_DATA_BUSY, WORKERD_DATA_OTHER_VERSION, WORKERD_NOT_DELIVERED,
+};
+use process::{DataHeld, ProcessData, ProcessIdentity, Visit, WorkerdProcess};
 use tokio::sync::watch;
 use tokio::time::Instant;
 
@@ -50,6 +64,8 @@ pub const WORKERD_IO: &str = "WORKERD_IO";
 const TIMEOUT_CODE: &str = "UDS_TIMEOUT";
 
 const VERSION_TIMEOUT: Duration = Duration::from_secs(10);
+/// Between two tries to get the data of an app.
+const DATA_POLL: Duration = Duration::from_millis(5);
 
 /// The limits of a response body, as the Deno process has them.
 #[derive(Clone, Debug)]
@@ -120,6 +136,11 @@ pub struct WorkerdRuntime {
     /// By name (with its namespace) and version. `Weak`: the slots own it.
     current: Mutex<HashMap<(String, String), Weak<SharedProcess>>>,
     warned: Mutex<HashSet<(String, String)>>,
+    /// Without it, an app that keeps data does not start.
+    data: Option<WorkerdData>,
+    /// Who has the data of an app, or waits for them.
+    data_users: Mutex<Vec<(String, String, Weak<SharedProcess>)>>,
+    data_held: watch::Sender<usize>,
 }
 
 impl WorkerdRuntime {
@@ -132,7 +153,89 @@ impl WorkerdRuntime {
             memory_guard: None,
             current: Mutex::default(),
             warned: Mutex::default(),
+            data: None,
+            data_users: Mutex::default(),
+            data_held: watch::Sender::new(0),
         }
+    }
+
+    pub fn with_data(mut self, data: WorkerdData) -> Self {
+        self.data = Some(data);
+        self
+    }
+
+    fn crons(&self) -> bool {
+        self.data.as_ref().is_some_and(|data| data.crons)
+    }
+
+    /// Whether `worker` could open the data of its app now, or keeps none. The
+    /// pool asks before it starts a process that no visit needs.
+    pub fn may_start(&self, worker: &WorkerRef) -> bool {
+        !worker.config.workerd_data.opens_folder(self.crons())
+            || self.data.as_ref().is_some_and(|data| {
+                data.owner.access(&worker.name, &worker.version) == DataAccess::Open
+            })
+    }
+
+    /// The process that new slots of the version get, while it runs.
+    pub fn running(&self, name: &str, version: &str) -> Option<String> {
+        let key = (name.to_owned(), version.to_owned());
+        let current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
+        let shared = current.get(&key).and_then(Weak::upgrade)?;
+        drop(current);
+        let members = shared.members();
+        let process = members.process.as_ref().filter(|_| !members.closed)?;
+        process.is_alive().then(|| process.id().to_owned())
+    }
+
+    /// Close the processes that have data of an app and may not have them any
+    /// more: another version is the default one, or this EdgeR is ending.
+    pub fn close_stale_data(&self) {
+        let Some(data) = &self.data else {
+            return;
+        };
+        self.close_data(|name, version, _| data.owner.access(name, version) != DataAccess::Open);
+    }
+
+    /// Wait until no process of this EdgeR has data; whether that came in time.
+    pub async fn data_given_back(&self, limit: Duration) -> bool {
+        let mut held = self.data_held.subscribe();
+        let none = held.wait_for(|held| *held == 0);
+        let given_back = tokio::time::timeout(limit, none).await.is_ok();
+        given_back
+    }
+
+    fn close_data(&self, stale: impl Fn(&str, &str, &Arc<SharedProcess>) -> bool) {
+        let users = {
+            let mut users = self
+                .data_users
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            users.retain(|(_, _, shared)| shared.strong_count() > 0);
+            users.clone()
+        };
+        for (name, version, shared) in users {
+            if let Some(shared) = shared.upgrade() {
+                if stale(&name, &version, &shared) {
+                    shared.close();
+                }
+            }
+        }
+    }
+
+    /// The process that slots of the version share from now on.
+    fn shared(&self, name: &str, version: &str) -> Arc<SharedProcess> {
+        let key = (name.to_owned(), version.to_owned());
+        let mut current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
+        let shared = current.get(&key).and_then(Weak::upgrade);
+        shared
+            .filter(|shared| !shared.members().closed)
+            .unwrap_or_else(|| {
+                let shared = Arc::new(SharedProcess::default());
+                current.retain(|_, shared| shared.strong_count() > 0);
+                current.insert(key, Arc::downgrade(&shared));
+                shared
+            })
     }
 
     pub fn with_console(mut self, sender: Option<ConsoleLogSender>) -> Self {
@@ -153,15 +256,6 @@ impl WorkerdRuntime {
     /// A slot for `worker`, in the process that its version uses now. Nothing
     /// starts yet.
     pub fn isolate(self: &Arc<Self>, worker: &WorkerRef) -> WorkerdIsolate {
-        let key = (worker.name.clone(), worker.version.clone());
-        let mut current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
-        let shared = current.get(&key).and_then(Weak::upgrade);
-        let shared = shared.unwrap_or_else(|| {
-            let shared = Arc::new(SharedProcess::default());
-            current.retain(|_, shared| shared.strong_count() > 0);
-            current.insert(key, Arc::downgrade(&shared));
-            shared
-        });
         WorkerdIsolate {
             runtime: Arc::clone(self),
             worker: ConsoleLogContext {
@@ -169,7 +263,7 @@ impl WorkerdRuntime {
                 worker: worker.name.clone(),
                 version: worker.version.clone(),
             },
-            shared,
+            shared: self.shared(&worker.name, &worker.version),
             joined: false,
             grace: Duration::ZERO,
             truncated: false,
@@ -177,23 +271,40 @@ impl WorkerdRuntime {
     }
 
     /// No slot created from here on uses the process that `name` (one version,
-    /// or all) uses now. The slots that have it keep it until they leave.
+    /// or all) uses now. The slots that have it keep it until they leave, except
+    /// when it has data, which the next process needs.
     pub fn retire(&self, name: &str, version: Option<&str>) {
-        self.current
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .retain(|(app, at), _| app != name || version.is_some_and(|version| version != at));
+        let mut current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
+        current.retain(|(app, at), shared| {
+            if app != name || version.is_some_and(|version| version != at) {
+                return true;
+            }
+            if let Some(shared) = shared.upgrade() {
+                shared.retire();
+            }
+            false
+        });
     }
 
-    /// One `warn` per version for the fields that only matter on Cloudflare.
-    fn warn_ignored(&self, worker: &ConsoleLogContext, ignored: &[&'static str]) {
+    /// One `warn` per version for what is accepted and not applied.
+    fn warn_ignored(&self, worker: &ConsoleLogContext, app: &WorkerdApp) {
         let version = (worker.worker.clone(), worker.version.clone());
         let mut warned = self.warned.lock().unwrap_or_else(PoisonError::into_inner);
-        if !ignored.is_empty() && warned.insert(version) {
+        if !warned.insert(version) {
+            return;
+        }
+        if app.has_d1_migrations() {
             tracing::warn!(
                 worker = %worker.worker,
                 version = %worker.version,
-                fields = ?ignored,
+                "EdgeR does not apply the migrations of migrations_dir yet; the app has to create its tables"
+            );
+        }
+        if !app.ignored.is_empty() {
+            tracing::warn!(
+                worker = %worker.worker,
+                version = %worker.version,
+                fields = ?app.ignored,
                 "fields of the wrangler configuration that only say how to publish on Cloudflare are ignored"
             );
         }
@@ -206,19 +317,52 @@ struct Members {
     process: Option<Arc<WorkerdProcess>>,
     /// The start in progress. It says why it failed to the slots that wait for
     /// it, and to nobody else: the next one that needs the process tries again.
-    starting: Option<watch::Receiver<Option<IsolationError>>>,
+    starting: Option<watch::Receiver<Start>>,
+    /// The pool gave the version up: nothing starts from here again.
+    retired: bool,
+    /// The process has the data of the app, or waits for them.
+    data: bool,
+    /// (EDG-153) The data are for another process now. Unless it was retired
+    /// too, a slot goes on with the next one.
+    closed: bool,
+}
+
+/// How the start in progress goes, for the slots that wait for it.
+#[derive(Clone, Default)]
+enum Start {
+    #[default]
+    Loading,
+    /// Another process had the data of the app, and maybe still has.
+    WaitingForData,
+    Failed(IsolationError),
+}
+
+impl Start {
+    /// The error of a slot whose time ended while it waited. The start has about
+    /// the same deadline, so it may have failed in the meantime.
+    fn out_of_time(&self) -> IsolationError {
+        match self {
+            Self::Loading => {
+                IsolationError::new(WORKERD_SPAWN_FAILED, "the process was not ready in time")
+            }
+            Self::WaitingForData => data::busy(),
+            Self::Failed(err) => err.clone(),
+        }
+    }
 }
 
 /// The process that the slots of a version share, with who uses it.
 #[derive(Default)]
 struct SharedProcess {
     members: Mutex<Members>,
+    /// Changes with `Members::closed`.
+    closing: watch::Sender<bool>,
 }
 
 /// What a slot does when no process runs.
 enum Turn {
     /// Another slot starts one: wait for the end of that.
-    Wait(watch::Receiver<Option<IsolationError>>),
+    Wait(watch::Receiver<Start>),
     Start(Starting),
     /// One was started in the meantime.
     Running,
@@ -228,14 +372,14 @@ enum Turn {
 /// it was cancelled, it lets one of the slots that wait start again.
 struct Starting {
     shared: Arc<SharedProcess>,
-    result: watch::Sender<Option<IsolationError>>,
+    result: watch::Sender<Start>,
 }
 
 impl Starting {
     fn failed(self, err: IsolationError) {
         // Out of the members first, so that nobody who comes later sees it.
         self.shared.members().starting = None;
-        self.result.send_replace(Some(err));
+        self.result.send_replace(Start::Failed(err));
     }
 }
 
@@ -252,6 +396,43 @@ impl Drop for Starting {
 impl SharedProcess {
     fn members(&self) -> std::sync::MutexGuard<'_, Members> {
         self.members.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn retire(&self) {
+        let mut members = self.members();
+        members.retired = true;
+        let data = members.data;
+        drop(members);
+        if data {
+            self.close();
+        }
+    }
+
+    /// The data of the app are for another process: end this one, or its start.
+    fn close(&self) {
+        let mut members = self.members();
+        if std::mem::replace(&mut members.closed, true) {
+            return;
+        }
+        let process = members.process.clone();
+        drop(members);
+        self.closing.send_replace(true);
+        if let Some(process) = process {
+            process.give_data_back();
+        }
+    }
+
+    /// From here on [`Self::retire`] closes it. `false` when it already did.
+    fn uses_data(&self) -> bool {
+        let mut members = self.members();
+        members.data = true;
+        !members.retired && !members.closed
+    }
+
+    async fn closed(&self) {
+        let mut closing = self.closing.subscribe();
+        // An error means that the sender is gone, and `self` holds it.
+        let _ = closing.wait_for(|closing| *closing).await;
     }
 
     /// The running process, with this slot as a member. It waits while the
@@ -288,7 +469,7 @@ impl SharedProcess {
         if let Some(starting) = &members.starting {
             return Turn::Wait(starting.clone());
         }
-        let (result, starting) = watch::channel(None);
+        let (result, starting) = watch::channel(Start::default());
         members.starting = Some(starting);
         Turn::Start(Starting {
             shared: Arc::clone(self),
@@ -296,12 +477,17 @@ impl SharedProcess {
         })
     }
 
-    fn started(&self, process: &Arc<WorkerdProcess>, joined: &mut bool) {
+    /// `false` when it was closed meanwhile, and the process is not needed.
+    fn started(&self, process: &Arc<WorkerdProcess>, joined: &mut bool) -> bool {
         let mut members = self.members();
+        if members.closed {
+            return false;
+        }
         members.process = Some(Arc::clone(process));
         if !std::mem::replace(joined, true) {
             members.slots += 1;
         }
+        true
     }
 
     /// This slot leaves. The process comes back when it was the last one.
@@ -338,30 +524,43 @@ impl WorkerdIsolate {
         self.grace = Duration::from_millis(config.shutdown_grace_ms);
         let deadline = Instant::now() + Duration::from_millis(config.timeout_ms.max(1));
         loop {
+            self.follow_data()?;
             if let Some(process) = self.shared.running(&mut self.joined).await {
                 return Ok(process);
             }
             match self.shared.turn() {
                 Turn::Running => {}
                 Turn::Wait(mut result) => {
-                    let result = result.wait_for(Option::is_some);
-                    match tokio::time::timeout_at(deadline, result).await {
-                        Ok(Ok(err)) => return Err(err.clone().expect("a failed start")),
-                        // It started, or nobody starts it any more.
-                        Ok(Err(_)) => {}
-                        Err(_) => {
-                            return Err(IsolationError::new(
-                                WORKERD_SPAWN_FAILED,
-                                "the process was not ready in time",
-                            ))
+                    let failed = async {
+                        loop {
+                            if let Start::Failed(err) = &*result.borrow_and_update() {
+                                return Some(err.clone());
+                            }
+                            result.changed().await.ok()?;
                         }
+                    };
+                    let outcome = tokio::time::timeout_at(deadline, failed).await;
+                    match outcome {
+                        Ok(Some(err)) => return Err(err),
+                        // It started, or nobody starts it any more.
+                        Ok(None) => {}
+                        Err(_) => return Err(result.borrow().out_of_time()),
                     }
                 }
                 Turn::Start(starting) => {
-                    return match self.start(config).await {
+                    let shared = Arc::clone(&self.shared);
+                    let started = tokio::select! {
+                        biased;
+                        // The drop of the start kills what it started.
+                        () = shared.closed() => continue,
+                        started = self.start(config, &starting, deadline) => started,
+                    };
+                    return match started {
                         Ok(process) => {
                             let process = Arc::new(process);
-                            self.shared.started(&process, &mut self.joined);
+                            if !self.shared.started(&process, &mut self.joined) {
+                                continue;
+                            }
                             Ok(process)
                         }
                         Err(err) => {
@@ -374,7 +573,123 @@ impl WorkerdIsolate {
         }
     }
 
-    async fn start(&self, config: &WorkerConfig) -> Result<WorkerdProcess, IsolationError> {
+    /// Leave a process that was closed for its data. The next one is for this
+    /// slot too, unless the pool gave the version up.
+    fn follow_data(&mut self) -> Result<(), IsolationError> {
+        let (closed, retired) = {
+            let members = self.shared.members();
+            (members.closed, members.retired)
+        };
+        if !closed {
+            return Ok(());
+        }
+        if retired {
+            return Err(data::not_delivered());
+        }
+        // It ends on its own.
+        drop(self.shared.leave(&mut self.joined));
+        self.shared = self
+            .runtime
+            .shared(&self.worker.worker, &self.worker.version);
+        Ok(())
+    }
+
+    /// The data of the app, once no other process has them. Whoever asks for the
+    /// version that is not the default one gets nothing, and whoever has the data
+    /// for another version, or for the last configuration of this one, is closed.
+    #[cfg(unix)]
+    async fn take_data(
+        &self,
+        starting: &Starting,
+        deadline: Instant,
+    ) -> Result<(ProcessData, bool), IsolationError> {
+        let failed = |err: &dyn std::fmt::Display| {
+            IsolationError::new(
+                WORKERD_SPAWN_FAILED,
+                format!("the data folder of the app cannot be used: {err}"),
+            )
+        };
+        let runtime = &self.runtime;
+        let data = runtime
+            .data
+            .clone()
+            .ok_or_else(|| failed(&"this EdgeR has none"))?;
+        let (name, version) = (&self.worker.worker, &self.worker.version);
+        let mut waited = false;
+        let mut folder = None;
+        {
+            let mine = Arc::downgrade(&self.shared);
+            let mut users = runtime
+                .data_users
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !users.iter().any(|(_, _, user)| user.ptr_eq(&mine)) {
+                users.push((name.clone(), version.clone(), mine));
+            }
+        }
+        if !self.shared.uses_data() {
+            // Seen again as closed, by the caller or by the next slot.
+            self.shared.close();
+            return Err(data::not_delivered());
+        }
+        loop {
+            let access = data.owner.access(name, version);
+            match access {
+                DataAccess::OtherVersion => return Err(data::other_version()),
+                DataAccess::Never => return Err(data::busy()),
+                DataAccess::NotYet => {}
+                DataAccess::Open => {
+                    runtime.close_data(|other, _, shared| {
+                        other == name && !Arc::ptr_eq(shared, &self.shared)
+                    });
+                    if folder.is_none() {
+                        let (data, namespace) = (data.clone(), self.worker.namespace.clone());
+                        let name = name.clone();
+                        let opened = tokio::task::spawn_blocking(move || {
+                            data.open(namespace.as_deref(), &name)
+                        });
+                        folder = Some(
+                            opened
+                                .await
+                                .map_err(|err| failed(&err))?
+                                .map_err(|err| failed(&err))?,
+                        );
+                    }
+                    let locked = folder.as_ref().expect("just opened").try_lock();
+                    if let Some(folder) = locked.map_err(|err| failed(&err))? {
+                        let held = DataHeld::new(&runtime.data_held);
+                        return Ok((ProcessData { folder, held }, waited));
+                    }
+                }
+            }
+            if !std::mem::replace(&mut waited, true) {
+                starting.result.send_replace(Start::WaitingForData);
+            }
+            if Instant::now() >= deadline {
+                return Err(data::busy());
+            }
+            tokio::time::sleep(DATA_POLL).await;
+        }
+    }
+
+    #[cfg(not(unix))]
+    async fn take_data(
+        &self,
+        _starting: &Starting,
+        _deadline: Instant,
+    ) -> Result<(ProcessData, bool), IsolationError> {
+        Err(IsolationError::new(
+            WORKERD_SPAWN_FAILED,
+            "an app with data needs Unix",
+        ))
+    }
+
+    async fn start(
+        &self,
+        config: &WorkerConfig,
+        starting: &Starting,
+        deadline: Instant,
+    ) -> Result<WorkerdProcess, IsolationError> {
         let worker_dir = config.worker_dir.clone().ok_or_else(|| {
             IsolationError::new(WORKERD_SPAWN_FAILED, "the version has no directory")
         })?;
@@ -394,11 +709,20 @@ impl WorkerdIsolate {
         .ok_or_else(|| {
             IsolationError::new(WORKERD_CONFIG_INVALID, "the version is not complete")
         })?;
-        self.runtime.warn_ignored(&self.worker, &app.ignored);
+        self.runtime.warn_ignored(&self.worker, &app);
         let secrets = self.resolve_secrets(&app).await;
-        WorkerdProcess::start(
+        let crons = self.runtime.crons();
+        let (data, waited) = if app.data_use().opens_folder(crons) {
+            let (data, waited) = self.take_data(starting, deadline).await?;
+            (Some(data), waited)
+        } else {
+            (None, false)
+        };
+        let names: Vec<_> = secrets.iter().map(|(name, _)| name.as_str()).collect();
+        let configuration = app.render(&names, crons);
+        let started = WorkerdProcess::start(
             &self.runtime.binary,
-            &app,
+            configuration,
             secrets,
             config,
             ProcessIdentity {
@@ -406,8 +730,31 @@ impl WorkerdIsolate {
                 console: self.runtime.console.clone(),
                 memory_guard: self.runtime.memory_guard.clone(),
             },
+            data,
+            deadline,
         )
-        .await
+        .await;
+        // The wait for the data took the time that the app had to load.
+        started.map_err(|err| {
+            if waited && Instant::now() >= deadline {
+                data::busy()
+            } else {
+                err
+            }
+        })
+    }
+
+    /// The process, with this request counted in it.
+    async fn begin_visit(
+        &mut self,
+        config: &WorkerConfig,
+    ) -> Result<(Arc<WorkerdProcess>, Visit), IsolationError> {
+        loop {
+            let process = self.process(config).await?;
+            if let Some(visit) = process.begin_visit() {
+                return Ok((process, visit));
+            }
+        }
     }
 
     async fn resolve_secrets(&self, app: &WorkerdApp) -> Vec<(String, String)> {
@@ -434,8 +781,8 @@ impl WorkerdIsolate {
         req: SerializedRequest,
         config: &WorkerConfig,
     ) -> Result<edger_core::StreamedResponse, IsolationError> {
-        let process = self.process(config).await?;
-        visit::run(process, req, config, &self.runtime.streams).await
+        let (process, visit) = self.begin_visit(config).await?;
+        visit::run(process, visit, req, config, &self.runtime.streams).await
     }
 
     async fn buffered(
@@ -569,5 +916,20 @@ impl Isolate for WorkerdIsolate {
             process_id,
             drained_count: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The data of another process say nothing about the app, and an error of the
+    /// start would count in its circuit breaker.
+    #[test]
+    fn a_slot_out_of_time_says_what_it_waited_for() {
+        let code = |start: Start| start.out_of_time().code;
+        assert_eq!(code(Start::Loading), WORKERD_SPAWN_FAILED);
+        assert_eq!(code(Start::WaitingForData), WORKERD_DATA_BUSY);
+        assert_eq!(code(Start::Failed(data::busy())), WORKERD_DATA_BUSY);
     }
 }

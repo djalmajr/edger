@@ -1065,6 +1065,58 @@ impl ManifestIndex {
             .and_then(|state| resolve_version_locked(&state, name, None).ok())
     }
 
+    /// (EDG-153) The version that answers for the app when nobody names one. An
+    /// app with only internal versions has the one of its internal callers.
+    pub(crate) fn served_version(&self, name: &str) -> Option<String> {
+        let state = self.inner.read().ok()?;
+        served_version_locked(&state, name)
+    }
+
+    /// (EDG-153) The served versions that need a process without any visit.
+    /// `crons` is `EDGER_CRON_ENABLED`.
+    pub(crate) fn workerd_apps_without_visits(&self, crons: bool) -> Vec<WorkerRef> {
+        let Ok(state) = self.inner.read() else {
+            return Vec::new();
+        };
+        let mut apps = Vec::new();
+        for (name, entries) in &state.entries {
+            let needs = |worker: &WorkerRef| worker.config.workerd_data.needs_process(crons);
+            if !entries.iter().any(|entry| needs(&entry.worker)) {
+                continue;
+            }
+            let served = served_version_locked(&state, name);
+            apps.extend(
+                entries
+                    .iter()
+                    .map(|entry| &entry.worker)
+                    .find(|worker| Some(&worker.version) == served.as_ref())
+                    .filter(|worker| needs(worker))
+                    .cloned(),
+            );
+        }
+        apps
+    }
+
+    /// (EDG-153) What the version keeps, as its files are now.
+    pub(crate) fn settle_workerd_data(&self, name: &str, version: &str) {
+        let engine = self.js_engine();
+        let worker = {
+            let Ok(mut state) = self.inner.write() else {
+                return;
+            };
+            version_entry(&mut state, name, version).map(|entry| entry.worker.clone())
+        };
+        let Some(mut worker) = worker.filter(|worker| engine.uses_wrangler_config(worker)) else {
+            return;
+        };
+        engine.read_data(&mut worker);
+        if let Ok(mut state) = self.inner.write() {
+            if let Some(entry) = version_entry(&mut state, name, version) {
+                entry.worker.config.workerd_data = worker.config.workerd_data;
+            }
+        }
+    }
+
     /// (EDG-98) The version the public unversioned route serves right now.
     pub(crate) fn public_default_version(&self, name: &str) -> Option<String> {
         let state = self.inner.read().ok()?;
@@ -2595,6 +2647,12 @@ fn check_routing_policy_eligibility(
 /// public, non-staged versions, the promoted default when it is one of them,
 /// otherwise the highest semver. An internal draft never counts, whatever
 /// its semver. `resolve_public_worker` and the retention (EDG-98) share it.
+fn served_version_locked(state: &ManifestIndexState, name: &str) -> Option<String> {
+    public_default_locked(state, name)
+        .or_else(|_| resolve_version_locked(state, name, None))
+        .ok()
+}
+
 fn public_default_locked(state: &ManifestIndexState, name: &str) -> Result<String, CoreError> {
     #[cfg(test)]
     tests::DEFAULT_LOOKUPS.set(tests::DEFAULT_LOOKUPS.get() + 1);

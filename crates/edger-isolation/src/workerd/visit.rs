@@ -24,7 +24,7 @@ use hyper_util::rt::TokioIo;
 use tokio::sync::{mpsc, oneshot, watch, Semaphore};
 use tokio::time::Instant;
 
-use super::process::WorkerdProcess;
+use super::process::{Visit, WorkerdProcess};
 use super::{WorkerdStreams, TIMEOUT_CODE, WORKERD_IO};
 use crate::multiproc::{
     reserve_chunk, AbandonDrain, DenoWorkerProcess, DetachPipeline, DrainOrigin, QueueItem,
@@ -60,6 +60,7 @@ struct Connection {
     process: Arc<WorkerdProcess>,
     task: tokio::task::JoinHandle<()>,
     finished: bool,
+    _visit: Visit,
 }
 
 impl Drop for Connection {
@@ -73,13 +74,14 @@ impl Drop for Connection {
 
 pub(super) async fn run(
     process: Arc<WorkerdProcess>,
+    visit: Visit,
     req: SerializedRequest,
     config: &WorkerConfig,
     streams: &WorkerdStreams,
 ) -> Result<StreamedResponse, IsolationError> {
     let timeout = Duration::from_millis(config.timeout_ms.max(1));
     let request = build_request(req)?;
-    let exchange = exchange(&process, request);
+    let exchange = exchange(&process, visit, request);
     let (connection, response) = match tokio::time::timeout(timeout, exchange).await {
         Ok(result) => result?,
         // The connection is already closed: it was inside `exchange`.
@@ -211,6 +213,7 @@ fn response_headers(headers: &HeaderMap, max_bytes: u64) -> Vec<(String, String)
 
 async fn exchange(
     process: &Arc<WorkerdProcess>,
+    visit: Visit,
     request: Request<Full<Bytes>>,
 ) -> Result<(Connection, Response<Incoming>), IsolationError> {
     let stream = process.connect().await?;
@@ -227,6 +230,7 @@ async fn exchange(
             let _ = connection.await;
         }),
         finished: false,
+        _visit: visit,
     };
     let response = sender.send_request(request).await.map_err(failed)?;
     Ok((connection, response))
