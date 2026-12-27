@@ -120,7 +120,7 @@ fn a_new_user_waits_for_the_other_writer() {
     // An admin with a session: its grants are read before the user is written.
     let id = fixture.create_as(&root(), "admin", "admin").unwrap();
     let chosen = "UPDATE console_users SET must_change_password = 0";
-    let conn = fixture.store.conn.lock().unwrap();
+    let conn = fixture.store.conn.write().unwrap();
     conn.execute(chosen, []).unwrap();
     drop(conn);
     fixture.session("ses-admin", id, 600).unwrap();
@@ -232,4 +232,84 @@ fn a_list_does_not_wait_for_a_writer() {
     other
         .execute_batch("COMMIT; BEGIN EXCLUSIVE; COMMIT")
         .unwrap();
+}
+
+fn service(fixture: &Fixture) -> Arc<ConsoleAuthService> {
+    Arc::new(ConsoleAuthService::open(&fixture.path).unwrap())
+}
+
+/// Reads and writes use different connections: a session that was closed is
+/// refused by the next request, even with others reading it all the time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_closed_session_is_refused_by_the_next_request() {
+    let (fixture, id) = Fixture::new();
+    let service = service(&fixture);
+    for round in 0..30 {
+        let token = format!("ses-{round}");
+        fixture.session(&token, id, 600).unwrap();
+        assert!(service.authenticate_session_async(&token).await.is_some());
+        let readers: Vec<_> = (0..4)
+            .map(|_| {
+                let (service, token) = (Arc::clone(&service), token.clone());
+                tokio::spawn(async move {
+                    while service.authenticate_session_async(&token).await.is_some() {}
+                })
+            })
+            .collect();
+        let closed = token.clone();
+        service
+            .writing(move |console| console.logout(&closed))
+            .await
+            .unwrap();
+        assert!(service.authenticate_session_async(&token).await.is_none());
+        for reader in readers {
+            reader.await.unwrap();
+        }
+    }
+}
+
+/// An expired session is refused at once, without waiting for the other writer,
+/// and leaves the file when nobody writes.
+#[tokio::test]
+async fn an_expired_session_is_refused_without_a_wait() {
+    let (fixture, id) = Fixture::new();
+    fixture.session("ses-old", id, -1).unwrap();
+    let service = service(&fixture);
+    let other = Connection::open(&fixture.path).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let asked = Instant::now();
+    assert!(service
+        .authenticate_session_async("ses-old")
+        .await
+        .is_none());
+    assert!(asked.elapsed() < Duration::from_secs(1));
+    other.execute_batch("COMMIT").unwrap();
+    let count = || {
+        let sql = "SELECT count(*) FROM console_sessions";
+        other.query_row(sql, [], |row| row.get::<_, i64>(0))
+    };
+    while count().unwrap() == 2 {
+        assert!(asked.elapsed() < Duration::from_secs(5));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// A wrong password has nothing to write: it is refused and counted while the
+/// other one keeps the file, and the limit of attempts still holds.
+#[tokio::test]
+async fn a_wrong_password_is_refused_and_counted_without_a_wait() {
+    let (fixture, _) = Fixture::new();
+    let service = service(&fixture);
+    let other = Connection::open(&fixture.path).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let _queue = service.store.conn.write_turn().await.unwrap();
+    let ip = IpAddr::from([10, 0, 0, 1]);
+    for _ in 0..LOGIN_MAX_FAILURES {
+        let refused = service.login_async(ip, "op", "wrong").await.unwrap_err();
+        let expected = matches!(refused, ConsoleAuthError::InvalidCredentials);
+        assert!(expected, "{refused:?}");
+    }
+    let limited = service.login_async(ip, "op", "wrong").await.unwrap_err();
+    let expected = matches!(limited, ConsoleAuthError::RateLimited(_));
+    assert!(expected, "{limited:?}");
 }

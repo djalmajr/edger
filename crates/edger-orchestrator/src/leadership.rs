@@ -241,7 +241,7 @@ where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
-    let work = work.in_current_span();
+    let work = crate::sqlite_store::same_request(work).in_current_span();
     let task = match current_change() {
         Some(change) => tokio::spawn(CURRENT_CHANGE.scope(change, work)),
         None => tokio::spawn(work),

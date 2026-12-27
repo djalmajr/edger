@@ -14,7 +14,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use edger_core::{
@@ -49,7 +49,7 @@ impl SqliteApiKeyStore {
         conn.busy_timeout(WAIT).map_err(db_err)?;
         Self::init_schema(&mut conn)?;
         Ok(Self {
-            conn: StoreConnection::new(conn),
+            conn: StoreConnection::with_reader(conn, path).map_err(db_err)?,
             path: Some(path.to_path_buf()),
         })
     }
@@ -58,7 +58,7 @@ impl SqliteApiKeyStore {
         let mut conn = Connection::open_in_memory().map_err(db_err)?;
         Self::init_schema(&mut conn)?;
         Ok(Self {
-            conn: StoreConnection::new(conn),
+            conn: StoreConnection::in_memory(conn),
             path: None,
         })
     }
@@ -73,7 +73,7 @@ impl SqliteApiKeyStore {
     /// pela própria conexão (segurando o Mutex do store). O destino deve
     /// ainda não existir; o caller usa um caminho temporário.
     pub fn export_to(&self, target: &Path) -> Result<(), CoreError> {
-        let conn = self.conn.lock()?;
+        let conn = self.conn.write()?;
         conn.execute(
             "VACUUM INTO ?1",
             params![target.to_string_lossy().into_owned()],
@@ -297,7 +297,7 @@ fn info_from_row(row: KeyRow) -> Result<AdminApiKeyInfo, CoreError> {
 impl ApiKeyStore for SqliteApiKeyStore {
     fn lookup_by_key(&self, raw_key: &str) -> Result<Option<ApiKeyPrincipal>, CoreError> {
         let hash = Self::hash_key(raw_key);
-        let conn = self.conn.lock()?;
+        let conn = self.conn.read()?;
         let mut stmt = conn
             .prepare(&format!(
                 "SELECT {KEY_COLUMNS} FROM api_keys WHERE key_hash = ?1 AND revoked_at IS NULL"
@@ -328,7 +328,7 @@ impl ApiKeyStore for SqliteApiKeyStore {
     }
 
     fn list_keys(&self) -> Result<Vec<AdminApiKeyInfo>, CoreError> {
-        let conn = self.conn.lock()?;
+        let conn = self.conn.read()?;
         let mut stmt = conn
             .prepare(&format!(
                 "SELECT {KEY_COLUMNS} FROM api_keys ORDER BY id ASC"
@@ -343,7 +343,7 @@ impl ApiKeyStore for SqliteApiKeyStore {
     }
 
     fn get_key(&self, id: u64) -> Result<Option<AdminApiKeyInfo>, CoreError> {
-        let conn = self.conn.lock()?;
+        let conn = self.conn.read()?;
         let mut stmt = conn
             .prepare(&format!("SELECT {KEY_COLUMNS} FROM api_keys WHERE id = ?1"))
             .map_err(db_err)?;
@@ -360,7 +360,7 @@ impl ApiKeyStore for SqliteApiKeyStore {
         permissions: &[String],
     ) -> Result<AdminApiKeyInfo, CoreError> {
         let permissions_json = serde_json::to_string(permissions).map_err(json_err)?;
-        let mut conn = self.conn.lock()?;
+        let mut conn = self.conn.write()?;
         let tx = conn.write().map_err(db_err)?;
         let revoked_at: Option<i64> = tx
             .query_row(
@@ -404,7 +404,7 @@ impl ApiKeyStore for SqliteApiKeyStore {
             .map(serde_json::to_string)
             .transpose()
             .map_err(json_err)?;
-        let conn = self.conn.lock()?;
+        let conn = self.conn.write()?;
         conn.execute(
             "INSERT INTO api_keys (name, key_hash, key_prefix, role, permissions, namespaces, workers, expires_at, hosts)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -426,7 +426,7 @@ impl ApiKeyStore for SqliteApiKeyStore {
 
     fn revoke_key(&self, id: u64) -> Result<bool, CoreError> {
         let now = now_epoch()? as i64;
-        let conn = self.conn.lock()?;
+        let conn = self.conn.write()?;
         // Idempotente: revogar de novo não reescreve o timestamp original.
         let changed = conn
             .execute(
@@ -444,7 +444,7 @@ impl ApiKeyStore for SqliteApiKeyStore {
     }
 
     fn delete_key(&self, id: u64) -> Result<bool, CoreError> {
-        let mut conn = self.conn.lock()?;
+        let mut conn = self.conn.write()?;
         let tx = conn.write().map_err(db_err)?;
         let found: Option<Option<i64>> = tx
             .query_row(
@@ -471,7 +471,7 @@ impl ApiKeyStore for SqliteApiKeyStore {
 
     fn touch_last_used(&self, id: u64) -> Result<(), CoreError> {
         let now = now_epoch()? as i64;
-        let conn = self.conn.lock()?;
+        let conn = self.conn.write()?;
         conn.execute(
             "UPDATE api_keys SET last_used_at = ?2 WHERE id = ?1",
             params![id, now],
@@ -515,7 +515,18 @@ impl ApiKeyService {
     /// Principal vivo para a credencial, ou None (inexistente/revogada/
     /// expirada — indistinguíveis de propósito: 401 é 401).
     pub fn authenticate(&self, raw_key: &str) -> Option<ApiKeyPrincipal> {
-        match self.try_authenticate(raw_key) {
+        Self::live(self.try_authenticate(raw_key))
+    }
+
+    pub(crate) async fn authenticate_async(
+        self: &Arc<Self>,
+        raw_key: &str,
+    ) -> Option<ApiKeyPrincipal> {
+        Self::live(self.try_authenticate_async(raw_key).await)
+    }
+
+    fn live(found: Result<Option<ApiKeyPrincipal>, CoreError>) -> Option<ApiKeyPrincipal> {
+        match found {
             Ok(principal) => principal,
             Err(err) => {
                 tracing::warn!(code = %err.code, "api key lookup failed: {}", err.message);
@@ -527,6 +538,67 @@ impl ApiKeyService {
     /// Authenticate while preserving store failures for HTTP control-plane
     /// callers that must distinguish database errors from invalid keys.
     pub fn try_authenticate(&self, raw_key: &str) -> Result<Option<ApiKeyPrincipal>, CoreError> {
+        let principal = match self.cached(raw_key)? {
+            Some(known) => known,
+            None => self.look_up(raw_key)?,
+        };
+        if let Some(principal) = &principal {
+            if self.touch_is_due(principal.id) {
+                self.touch(principal.id);
+            }
+        }
+        Ok(principal)
+    }
+
+    /// [`Self::try_authenticate`] for asynchronous code. The date of the last use
+    /// never holds the answer: it is written when nothing else is.
+    pub(crate) async fn try_authenticate_async(
+        self: &Arc<Self>,
+        raw_key: &str,
+    ) -> Result<Option<ApiKeyPrincipal>, CoreError> {
+        let principal = match self.cached(raw_key)? {
+            Some(known) => known,
+            None => {
+                let raw_key = raw_key.to_owned();
+                self.reading(move |keys| keys.look_up(&raw_key)).await?
+            }
+        };
+        if let Some(id) = principal.as_ref().map(|principal| principal.id) {
+            if self.touch_is_due(id) {
+                if let Some(turn) = self.store.conn.free_write_turn() {
+                    let keys = Arc::clone(self);
+                    turn.run_aside(move || {
+                        keys.touch(id);
+                        Ok(())
+                    })
+                    .await;
+                }
+            }
+        }
+        Ok(principal)
+    }
+
+    /// Run `work`, which only reads, away from the threads of the runtime.
+    pub(crate) async fn reading<T: Send + 'static>(
+        self: &Arc<Self>,
+        work: impl FnOnce(&Self) -> Result<T, CoreError> + Send + 'static,
+    ) -> Result<T, CoreError> {
+        let (turn, keys) = (self.store.conn.read_turn().await?, Arc::clone(self));
+        turn.run(move || work(&keys)).await
+    }
+
+    /// The same for `work` that writes.
+    pub(crate) async fn writing<T: Send + 'static>(
+        self: &Arc<Self>,
+        work: impl FnOnce(&Self) -> Result<T, CoreError> + Send + 'static,
+    ) -> Result<T, CoreError> {
+        let (turn, keys) = (self.store.conn.write_turn().await?, Arc::clone(self));
+        turn.run(move || work(&keys)).await
+    }
+
+    /// What the memory says about the key: `Some(None)` is a key that expired,
+    /// and `None` that the store has to say.
+    fn cached(&self, raw_key: &str) -> Result<Option<Option<ApiKeyPrincipal>>, CoreError> {
         let cache_key = SqliteApiKeyStore::hash_key(raw_key);
         let lookup_generation = self.cache_generation.load(Ordering::SeqCst);
         if let Ok(cache) = self.cache.read() {
@@ -546,18 +618,23 @@ impl ApiKeyService {
                             if let Ok(mut cache) = self.cache.write() {
                                 cache.remove(&cache_key);
                             }
-                            return Ok(None);
+                            return Ok(Some(None));
                         }
                     }
                     let principal = principal.clone();
                     drop(cache);
                     if self.cache_generation.load(Ordering::SeqCst) == lookup_generation {
-                        self.touch(principal.id);
-                        return Ok(Some(principal));
+                        return Ok(Some(Some(principal)));
                     }
                 }
             }
         }
+        Ok(None)
+    }
+
+    fn look_up(&self, raw_key: &str) -> Result<Option<ApiKeyPrincipal>, CoreError> {
+        let cache_key = SqliteApiKeyStore::hash_key(raw_key);
+        let lookup_generation = self.cache_generation.load(Ordering::SeqCst);
         let Some(principal) = self.store.lookup_by_key(raw_key)? else {
             return Ok(None);
         };
@@ -578,18 +655,20 @@ impl ApiKeyService {
                 );
             }
         }
-        self.touch(principal.id);
         Ok(Some(principal))
+    }
+
+    fn touch_is_due(&self, id: u64) -> bool {
+        self.last_touch.read().map_or(true, |touched| {
+            touched
+                .get(&id)
+                .is_none_or(|at| at.elapsed() >= TOUCH_THROTTLE)
+        })
     }
 
     fn touch(&self, id: u64) {
         if let Ok(mut touched) = self.last_touch.write() {
-            match touched.get(&id) {
-                Some(at) if at.elapsed() < TOUCH_THROTTLE => return,
-                _ => {
-                    touched.insert(id, Instant::now());
-                }
-            }
+            touched.insert(id, Instant::now());
         }
         if let Err(err) = self.store.touch_last_used(id) {
             tracing::warn!(code = %err.code, "api key touch failed: {}", err.message);
@@ -811,7 +890,7 @@ mod tests {
             // Simula a base legacy: linhas antigas com user_version zerado.
             store
                 .conn
-                .lock()
+                .write()
                 .unwrap()
                 .execute_batch("PRAGMA user_version = 0")
                 .unwrap();
@@ -963,7 +1042,7 @@ mod tests {
         service
             .store
             .conn
-            .lock()
+            .write()
             .unwrap()
             .execute("UPDATE api_keys SET expires_at = 1", [])
             .unwrap();
@@ -1169,7 +1248,7 @@ mod tests {
         let created = service
             .create(&root_principal(), request("k", &["workers:install"]))
             .unwrap();
-        let conn = service.store.conn.lock().unwrap();
+        let conn = service.store.conn.write().unwrap();
         conn.execute("UPDATE api_keys SET hosts = '[\"loja'", [])
             .unwrap();
         drop(conn);
@@ -1227,5 +1306,31 @@ mod tests {
         while_another_writes(&path, || SqliteApiKeyStore::migrate_permissions(&mut conn)).unwrap();
         let key = &store.list_keys().unwrap()[0];
         assert_eq!(key.permissions, ["workers:read", "files:read"]);
+    }
+
+    /// The date of the last use is written apart: a key works while another
+    /// instance writes, and stops working with the answer of its revocation.
+    #[tokio::test]
+    async fn a_key_works_while_another_instance_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keys.db");
+        let service = Arc::new(ApiKeyService::open(&path).unwrap());
+        let created = service
+            .create(&root_principal(), request("k", &["workers:read"]))
+            .unwrap();
+        let other = Connection::open(&path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        for _ in 0..3 {
+            let asked = Instant::now();
+            let found = service.try_authenticate_async(&created.raw_key).await;
+            assert!(found.unwrap().is_some());
+            assert!(asked.elapsed() < Duration::from_secs(1));
+            service.clear_cache();
+        }
+        other.execute_batch("COMMIT").unwrap();
+        let id = created.key.id;
+        assert!(service.writing(move |keys| keys.revoke(id)).await.unwrap());
+        let found = service.try_authenticate_async(&created.raw_key).await;
+        assert!(found.unwrap().is_none());
     }
 }

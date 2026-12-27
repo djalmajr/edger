@@ -424,6 +424,12 @@ pub enum ConsoleAuthError {
     Store(CoreError),
 }
 
+enum SessionUser {
+    Live(Box<UserRecord>),
+    Expired,
+    None,
+}
+
 struct SessionRecord {
     user_id: i64,
 }
@@ -553,7 +559,7 @@ impl SqliteConsoleStore {
         Self::init_schema(&mut conn)?;
         Self::purge_expired(&mut conn)?;
         Ok(Self {
-            conn: StoreConnection::new(conn),
+            conn: StoreConnection::with_reader(conn, path).map_err(store_err)?,
             path: Some(path.to_path_buf()),
         })
     }
@@ -562,7 +568,7 @@ impl SqliteConsoleStore {
         let mut conn = Connection::open_in_memory().map_err(store_err)?;
         Self::init_schema(&mut conn)?;
         Ok(Self {
-            conn: StoreConnection::new(conn),
+            conn: StoreConnection::in_memory(conn),
             path: None,
         })
     }
@@ -717,7 +723,7 @@ impl SqliteConsoleStore {
 
     /// Linha do root, se existir: `(id, password_hash, active)`.
     fn root_user(&self) -> Result<Option<(i64, String, bool)>, CoreError> {
-        let conn = self.conn.lock()?;
+        let conn = self.conn.read()?;
         let mut stmt = conn
             .prepare("SELECT id, password_hash, active FROM console_users WHERE username = ?1")
             .map_err(store_err)?;
@@ -735,7 +741,7 @@ impl SqliteConsoleStore {
     /// Linha do usuário pelo nome (case-insensitive via COLLATE NOCASE):
     /// `(id, password_hash, active)` — a âncora da prova de senha.
     fn user_by_username(&self, username: &str) -> Result<Option<(i64, String, bool)>, CoreError> {
-        let conn = self.conn.lock()?;
+        let conn = self.conn.read()?;
         let mut stmt = conn
             .prepare("SELECT id, password_hash, active FROM console_users WHERE username = ?1")
             .map_err(store_err)?;
@@ -754,7 +760,7 @@ impl SqliteConsoleStore {
     /// principal da sessão é resolvido em cada request. Erro de parse do
     /// JSON de escopos é STORE_ERROR (falha fechada), nunca `Ok` parcial.
     fn user_by_id(&self, id: i64) -> Result<Option<UserRecord>, CoreError> {
-        let conn = self.conn.lock()?;
+        let conn = self.conn.read()?;
         Self::user_by_id_locked(&conn, id)
     }
 
@@ -866,7 +872,7 @@ impl SqliteConsoleStore {
     }
 
     fn list_users(&self, actor: &ConsoleActor) -> Result<Vec<ConsoleUserInfo>, CoreError> {
-        let mut conn = self.conn.lock()?;
+        let mut conn = self.conn.read()?;
         let tx = conn.transaction().map_err(store_err)?;
         let actor = Self::revalidate_actor(&tx, actor)?;
         let conn = &tx;
@@ -934,7 +940,7 @@ impl SqliteConsoleStore {
         let hash = hash_password(password)?;
         let now = now_epoch()? as i64;
         let all = json_array(&["*".to_string()])?;
-        let conn = self.conn.lock()?;
+        let conn = self.conn.write()?;
         let inserted = conn
             .execute(
                 "INSERT INTO console_users
@@ -958,7 +964,7 @@ impl SqliteConsoleStore {
         password_hash: &str,
         now: i64,
     ) -> Result<ConsoleUserInfo, CoreError> {
-        let mut conn = self.conn.lock()?;
+        let mut conn = self.conn.write()?;
         let tx = conn.write().map_err(store_err)?;
         let actor = Self::revalidate_actor(&tx, actor)?;
         validate_console_role(&actor, request.role.as_deref(), false)?;
@@ -1012,7 +1018,7 @@ impl SqliteConsoleStore {
         patch: &ConsoleUserPatch,
         now: i64,
     ) -> Result<ConsoleUserInfo, CoreError> {
-        let mut conn = self.conn.lock()?;
+        let mut conn = self.conn.write()?;
         let tx = conn.write().map_err(store_err)?;
         let actor = Self::revalidate_actor(&tx, actor)?;
         validate_console_role(&actor, patch.role.as_deref(), true)?;
@@ -1080,7 +1086,7 @@ impl SqliteConsoleStore {
         new_hash: &str,
         now: i64,
     ) -> Result<ConsoleUserInfo, CoreError> {
-        let mut conn = self.conn.lock()?;
+        let mut conn = self.conn.write()?;
         let tx = conn.write().map_err(store_err)?;
         let actor = Self::revalidate_actor(&tx, actor)?;
         Self::require_target(&tx, &actor, id)?;
@@ -1107,7 +1113,7 @@ impl SqliteConsoleStore {
     /// ordem garante que não sobra sessão órfã; mesmo assim o lookup de
     /// sessão falha fechado para `user_id` sem usuário.
     fn delete_user_tx(&self, actor: &ConsoleActor, id: i64) -> Result<(), CoreError> {
-        let mut conn = self.conn.lock()?;
+        let mut conn = self.conn.write()?;
         let tx = conn.write().map_err(store_err)?;
         let actor = Self::revalidate_actor(&tx, actor)?;
         Self::require_target(&tx, &actor, id)?;
@@ -1134,67 +1140,35 @@ impl SqliteConsoleStore {
         username: &str,
         password: &str,
     ) -> Result<Option<(i64, String)>, CoreError> {
-        match self.user_by_username(username)? {
-            Some((id, hash, true)) => Ok(verify_password(password, &hash).then_some((id, hash))),
-            _ => {
-                dummy_verify(password);
-                Ok(None)
-            }
-        }
+        let found = self.user_by_username(username)?;
+        Ok(prove_login_password(found, password))
     }
 
     /// PROVA da senha atual do DONO da sessão (troca de senha por qualquer
     /// usuário de sessão, não só root): a sessão precisa existir, estar viva
     /// e o usuário ativo. Demais caminhos rodam o dummy e devolvem `None`
-    /// (genérico, sem oráculo); sessão expirada é limpa como no lookup.
+    /// (genérico, sem oráculo). O Argon2 roda sem a conexão, para não segurar as
+    /// outras operações.
     fn prove_session_user_password(
         &self,
         session_token: &str,
         current: &str,
     ) -> Result<Option<String>, CoreError> {
-        let hash = hash_token(session_token);
-        let conn = self.conn.lock()?;
-        let session: Option<(i64, i64)> = conn
-            .query_row(
-                "SELECT user_id, expires_at FROM console_sessions WHERE token_hash = ?1",
-                params![hash],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
-            )
-            .ok();
-        let Some((user_id, expires_at)) = session else {
-            drop(conn);
-            dummy_verify(current);
-            return Ok(None);
-        };
-        let now = now_epoch()?;
-        if (expires_at as u64) <= now {
-            conn.execute(
-                "DELETE FROM console_sessions WHERE token_hash = ?1",
-                params![hash],
-            )
-            .map_err(store_err)?;
-            drop(conn);
-            dummy_verify(current);
-            return Ok(None);
-        }
-        let user: Option<(bool, String)> = conn
-            .query_row(
-                "SELECT active, password_hash FROM console_users WHERE id = ?1",
-                params![user_id],
-                |row| Ok((row.get::<_, i64>(0)? == 1, row.get::<_, String>(1)?)),
-            )
-            .ok();
-        // O Argon2 roda sem a conexão, para não segurar as outras operações.
-        drop(conn);
-        let Some((active, stored)) = user else {
-            dummy_verify(current);
-            return Ok(None);
-        };
-        if !active {
-            dummy_verify(current);
-            return Ok(None);
-        }
-        Ok(verify_password(current, &stored).then_some(stored))
+        let stored = self.session_password(session_token)?;
+        Ok(prove_current_password(stored, current))
+    }
+
+    /// O hash da senha do dono da sessão, quando ela está viva e ele, ativo.
+    fn session_password(&self, session_token: &str) -> Result<Option<String>, CoreError> {
+        let conn = self.conn.read()?;
+        conn.query_row(
+            "SELECT u.password_hash FROM console_sessions s JOIN console_users u ON u.id = s.user_id
+             WHERE s.token_hash = ?1 AND s.expires_at > ?2 AND u.active = 1",
+            params![hash_token(session_token), now_epoch()? as i64],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(store_err)
     }
 
     /// Emissão da sessão DENTRO de uma transação que RECONFIRMA a prova:
@@ -1209,7 +1183,7 @@ impl SqliteConsoleStore {
         created_at: u64,
         expires_at: u64,
     ) -> Result<(), CoreError> {
-        let mut conn = self.conn.lock()?;
+        let mut conn = self.conn.write()?;
         let tx = conn.write().map_err(store_err)?;
         let (hash, active): (String, bool) = tx
             .query_row(
@@ -1243,7 +1217,7 @@ impl SqliteConsoleStore {
     /// de "não existe": o caller falha fechado.
     fn lookup_session(&self, raw_token: &str) -> Result<Option<SessionRecord>, CoreError> {
         let hash = hash_token(raw_token);
-        let conn = self.conn.lock()?;
+        let conn = self.conn.write()?;
         // The read ends here: with it open, the DELETE below would not wait for
         // another writer.
         let row = conn
@@ -1269,10 +1243,31 @@ impl SqliteConsoleStore {
         Ok(Some(SessionRecord { user_id }))
     }
 
+    /// The session and its user as they are now, in one read.
+    fn session_user(&self, raw_token: &str) -> Result<SessionUser, CoreError> {
+        let conn = self.conn.read()?;
+        let row: Option<(i64, i64)> = conn
+            .query_row(
+                "SELECT user_id, expires_at FROM console_sessions WHERE token_hash = ?1",
+                params![hash_token(raw_token)],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(store_err)?;
+        let Some((user_id, expires_at)) = row else {
+            return Ok(SessionUser::None);
+        };
+        if expires_at as u64 <= now_epoch()? {
+            return Ok(SessionUser::Expired);
+        }
+        Ok(Self::user_by_id_locked(&conn, user_id)?
+            .map_or(SessionUser::None, |user| SessionUser::Live(Box::new(user))))
+    }
+
     /// `true` quando a sessão existia e foi removida (revogação é terminal).
     fn delete_session(&self, raw_token: &str) -> Result<bool, CoreError> {
         let hash = hash_token(raw_token);
-        let conn = self.conn.lock()?;
+        let conn = self.conn.write()?;
         let removed = conn
             .execute(
                 "DELETE FROM console_sessions WHERE token_hash = ?1",
@@ -1292,7 +1287,7 @@ impl SqliteConsoleStore {
         actor: &ConsoleActor,
         now: i64,
     ) -> Result<(Vec<SessionInfo>, bool), CoreError> {
-        let mut conn = self.conn.lock()?;
+        let mut conn = self.conn.read()?;
         let tx = conn.transaction().map_err(store_err)?;
         let current = Self::revalidate_actor(&tx, actor)?;
         let caller_token_hash = actor.session_hash.as_deref();
@@ -1385,7 +1380,7 @@ impl SqliteConsoleStore {
         actor: &ConsoleActor,
         session_id: &str,
     ) -> Result<RevokeSessionOutcome, CoreError> {
-        let mut conn = self.conn.lock()?;
+        let mut conn = self.conn.write()?;
         let tx = conn.write().map_err(store_err)?;
         let current = Self::revalidate_actor(&tx, actor)?;
         let caller_token_hash = actor.session_hash.as_deref();
@@ -1436,7 +1431,7 @@ impl SqliteConsoleStore {
         raw_token: &str,
         now: i64,
     ) -> Result<(), CoreError> {
-        let mut conn = self.conn.lock()?;
+        let mut conn = self.conn.write()?;
         let tx = conn.write().map_err(store_err)?;
         // (1) A sessão que pediu a troca continua viva (não saiu por logout,
         // revogação ou expiração entre a prova e o commit).
@@ -1497,6 +1492,27 @@ impl SqliteConsoleStore {
     }
 }
 
+fn prove_login_password(
+    found: Option<(i64, String, bool)>,
+    password: &str,
+) -> Option<(i64, String)> {
+    match found {
+        Some((id, hash, true)) => verify_password(password, &hash).then_some((id, hash)),
+        _ => {
+            dummy_verify(password);
+            None
+        }
+    }
+}
+
+fn prove_current_password(stored: Option<String>, current: &str) -> Option<String> {
+    let Some(stored) = stored else {
+        dummy_verify(current);
+        return None;
+    };
+    verify_password(current, &stored).then_some(stored)
+}
+
 /// Serviço que o `ControlAuth` e os handlers enxergam: login/logout/troca de
 /// senha + autenticação de sessão + gestão de usuários adicionais
 /// (root-only) + disponibilidade (sem segredos). Os cálculos Argon2 têm um
@@ -1552,6 +1568,26 @@ impl ConsoleAuthService {
             hash_in_flight: Arc::new(AtomicUsize::new(0)),
             hash_peak: Arc::new(AtomicUsize::new(0)),
         })
+    }
+
+    /// Run `work`, which only reads the store, away from the threads of the
+    /// runtime. The methods of this service that are not `async` block the
+    /// thread: asynchronous code calls them only here or in [`Self::writing`].
+    pub(crate) async fn reading<T: Send + 'static>(
+        self: &Arc<Self>,
+        work: impl FnOnce(&Self) -> Result<T, CoreError> + Send + 'static,
+    ) -> Result<T, CoreError> {
+        let (turn, console) = (self.store.conn.read_turn().await?, Arc::clone(self));
+        turn.run(move || work(&console)).await
+    }
+
+    /// The same for `work` that writes.
+    pub(crate) async fn writing<T: Send + 'static>(
+        self: &Arc<Self>,
+        work: impl FnOnce(&Self) -> Result<T, CoreError> + Send + 'static,
+    ) -> Result<T, CoreError> {
+        let (turn, console) = (self.store.conn.write_turn().await?, Arc::clone(self));
+        turn.run(move || work(&console)).await
     }
 
     /// Concorrência máxima de cálculos de senha (testes do limite).
@@ -1648,7 +1684,7 @@ impl ConsoleAuthService {
     /// runtime, nunca sem limite. Sem slot no tempo do timeout: `Busy`
     /// (503 no handler — falha fechada, o cálculo não anda).
     pub async fn login_async(
-        &self,
+        self: &Arc<Self>,
         client_ip: IpAddr,
         username: &str,
         password: &str,
@@ -1662,7 +1698,10 @@ impl ConsoleAuthService {
         }
         let username = username.to_string();
         let password = password.to_string();
-        let store = Arc::clone(&self.store);
+        let found = self
+            .reading(move |console| console.store.user_by_username(&username))
+            .await
+            .map_err(ConsoleAuthError::Store)?;
         let permit = match self.acquire_hash_slot().await {
             Ok(permit) => permit,
             Err(_) => return Err(ConsoleAuthError::Busy),
@@ -1670,13 +1709,18 @@ impl ConsoleAuthService {
         // O slot vai junto com o cálculo (solto no closure, no fim do
         // Argon2): futuro descartado não libera o slot antes do cálculo.
         let proof = self
-            .spawn_password_calculation(permit, move || store.prove_password(&username, &password))
+            .spawn_password_calculation(permit, move || prove_login_password(found, &password))
             .await
             .map_err(|err| {
                 CoreError::new("STORE_ERROR", format!("password proof task failed: {err}"))
             });
-        let proof = proof.map_err(ConsoleAuthError::Store)?;
-        self.finish_login(client_ip, proof)
+        if !matches!(proof, Ok(Some(_))) {
+            // Nothing to write: the refusal does not wait, and always counts.
+            return self.finish_login(client_ip, proof);
+        }
+        self.writing(move |console| Ok(console.finish_login(client_ip, proof)))
+            .await
+            .map_err(ConsoleAuthError::Store)?
     }
 
     /// Fase 2 do login: token novo + emissão reconfirmando a prova (usuário
@@ -1749,8 +1793,43 @@ impl ConsoleAuthService {
         Some(user_principal(&user))
     }
 
+    /// [`Self::authenticate_session`] for asynchronous code. An expired session is
+    /// removed when nothing else is being written, and otherwise at the next
+    /// start: it is refused either way.
+    pub(crate) async fn authenticate_session_async(
+        self: &Arc<Self>,
+        raw_token: &str,
+    ) -> Option<ApiKeyPrincipal> {
+        if !raw_token.starts_with(SESSION_PREFIX) {
+            return None;
+        }
+        let token = raw_token.to_owned();
+        match self
+            .reading(move |console| console.store.session_user(&token))
+            .await
+        {
+            Ok(SessionUser::Live(user)) => user.active.then(|| user_principal(&user)),
+            Ok(SessionUser::None) => None,
+            Ok(SessionUser::Expired) => {
+                if let Some(turn) = self.store.conn.free_write_turn() {
+                    let (console, token) = (Arc::clone(self), raw_token.to_owned());
+                    turn.run_aside(move || console.store.delete_session(&token).map(drop))
+                        .await;
+                }
+                None
+            }
+            Err(err) => {
+                tracing::warn!(
+                    code = %err.code,
+                    "console session lookup failed: {}", err.message
+                );
+                None
+            }
+        }
+    }
+
     pub fn session_must_change_password(&self, raw_token: &str) -> Result<bool, CoreError> {
-        let conn = self.store.conn.lock()?;
+        let conn = self.store.conn.read()?;
         conn.query_row(
             "SELECT u.must_change_password FROM console_sessions s JOIN console_users u ON u.id = s.user_id
              WHERE s.token_hash = ?1 AND s.expires_at > ?2 AND u.active = 1",
@@ -1772,7 +1851,7 @@ impl ConsoleAuthService {
                 .filter(|token| token.starts_with(SESSION_PREFIX))
                 .map(hash_token),
         };
-        let conn = self.store.conn.lock()?;
+        let conn = self.store.conn.read()?;
         SqliteConsoleStore::revalidate_actor(&conn, &actor)?;
         Ok(actor)
     }
@@ -1864,7 +1943,7 @@ impl ConsoleAuthService {
     /// blocking sob UM slot do limite compartilhado; o commit final (levo)
     /// fica fora do slot. Sem slot no tempo do timeout: `Busy`.
     pub async fn change_password_async(
-        &self,
+        self: &Arc<Self>,
         client_ip: IpAddr,
         session_token: &str,
         current: &str,
@@ -1885,7 +1964,10 @@ impl ConsoleAuthService {
         let current = current.to_string();
         let new = new.to_string();
         let session_owned = session_token.to_string();
-        let store = Arc::clone(&self.store);
+        let stored = self
+            .reading(move |console| console.store.session_password(&session_owned))
+            .await
+            .map_err(ConsoleAuthError::Store)?;
         let permit = match self.acquire_hash_slot().await {
             Ok(permit) => permit,
             Err(_) => return Err(ConsoleAuthError::Busy),
@@ -1896,11 +1978,9 @@ impl ConsoleAuthService {
             .spawn_password_calculation(
                 permit,
                 move || -> Result<Option<(String, String)>, CoreError> {
-                    let expected_hash =
-                        match store.prove_session_user_password(&session_owned, &current)? {
-                            Some(hash) => hash,
-                            None => return Ok(None),
-                        };
+                    let Some(expected_hash) = prove_current_password(stored, &current) else {
+                        return Ok(None);
+                    };
                     Ok(Some((
                         expected_hash,
                         if same_password {
@@ -1925,7 +2005,11 @@ impl ConsoleAuthService {
                 "new password must differ from the current one".into(),
             ));
         }
-        self.change_password_finalize(&session_token, &expected_hash, &new_hash)
+        self.writing(move |console| {
+            Ok(console.change_password_finalize(&session_token, &expected_hash, &new_hash))
+        })
+        .await
+        .map_err(ConsoleAuthError::Store)?
     }
 
     /// Fase 2 da troca: token novo + transação que revalida a sessão
@@ -1967,12 +2051,15 @@ impl ConsoleAuthService {
     /// faz o hash sob o limite compartilhado e insere; username duplicado é
     /// `USERNAME_TAKEN` (409). O papel padrão é `operator`.
     pub async fn create_user(
-        &self,
+        self: &Arc<Self>,
         actor: &ConsoleActor,
         request: &ConsoleUserCreate,
     ) -> Result<ConsoleUserInfo, CoreError> {
-        {
-            let conn = self.store.conn.lock()?;
+        let (actor, request) = (actor.clone(), request.clone());
+        let (by, asked) = (actor.clone(), request.clone());
+        self.reading(move |console| {
+            let (actor, request) = (&by, &asked);
+            let conn = console.store.conn.read()?;
             let current = SqliteConsoleStore::revalidate_actor(&conn, actor)?;
             validate_console_role(&current, request.role.as_deref(), false)?;
             validate_user_grant(
@@ -1981,13 +2068,18 @@ impl ConsoleAuthService {
                 &request.permissions,
                 &request.namespaces,
                 &request.workers,
-            )?;
-        }
+            )
+        })
+        .await?;
         validate_password_policy(&request.password)?;
         let password_hash = self.hash_password_limited(&request.password).await?;
         let now = now_epoch()? as i64;
-        self.store
-            .create_user_record(actor, request, &password_hash, now)
+        self.writing(move |console| {
+            console
+                .store
+                .create_user_record(&actor, &request, &password_hash, now)
+        })
+        .await
     }
 
     pub fn update_user(
@@ -2001,20 +2093,28 @@ impl ConsoleAuthService {
     }
 
     pub async fn reset_user_password(
-        &self,
+        self: &Arc<Self>,
         actor: &ConsoleActor,
         id: i64,
         password: &str,
     ) -> Result<ConsoleUserInfo, CoreError> {
-        {
-            let conn = self.store.conn.lock()?;
-            let current = SqliteConsoleStore::revalidate_actor(&conn, actor)?;
-            SqliteConsoleStore::require_target(&conn, &current, id)?;
-        }
+        let actor = actor.clone();
+        let by = actor.clone();
+        self.reading(move |console| {
+            let conn = console.store.conn.read()?;
+            let current = SqliteConsoleStore::revalidate_actor(&conn, &by)?;
+            SqliteConsoleStore::require_target(&conn, &current, id).map(drop)
+        })
+        .await?;
         validate_password_policy(password)?;
         let new_hash = self.hash_password_limited(password).await?;
         let now = now_epoch()? as i64;
-        self.store.reset_user_password_tx(actor, id, &new_hash, now)
+        self.writing(move |console| {
+            console
+                .store
+                .reset_user_password_tx(&actor, id, &new_hash, now)
+        })
+        .await
     }
 
     pub fn delete_user(&self, actor: &ConsoleActor, id: i64) -> Result<(), CoreError> {
@@ -2198,6 +2298,9 @@ mod tests {
         IpAddr::from([10u8, 0, 0, 2])
     }
 
+    /// Enough for the first read of a call that then waits for the hash slot.
+    const READ_AND_WAITING: Duration = Duration::from_millis(500);
+
     fn seeded() -> ConsoleAuthService {
         let service = ConsoleAuthService::in_memory().unwrap();
         service.seed_root_if_empty(Some(STRONG)).unwrap();
@@ -2220,7 +2323,7 @@ mod tests {
 
     #[tokio::test]
     async fn console_admin_store_revalidates_actor_after_hash_and_target_before_write() {
-        let service = seeded();
+        let service = Arc::new(seeded());
         let root = root_actor();
         let request = ConsoleUserCreate {
             username: "manager".into(),
@@ -2351,8 +2454,6 @@ mod tests {
 
     #[tokio::test]
     async fn reset_rechecks_actor_and_target_across_async_hash_boundary() {
-        use std::future::Future;
-        use std::task::Poll;
         for change in [
             "session",
             "role",
@@ -2365,7 +2466,7 @@ mod tests {
             "target_scope",
             "control",
         ] {
-            let service = seeded().with_hash_concurrency(1);
+            let service = Arc::new(seeded().with_hash_concurrency(1));
             let request = ConsoleUserCreate {
                 username: "manager".into(),
                 password: OP_PASSWORD.into(),
@@ -2398,13 +2499,10 @@ mod tests {
             let reset = service.reset_user_password(&actor, target.id, STRONG);
             let mut reset = std::pin::pin!(reset);
             // A chamada já leu ator/alvo e parou no slot, antes do hash.
-            std::future::poll_fn(|cx| {
-                assert!(reset.as_mut().poll(cx).is_pending());
-                Poll::Ready(())
-            })
-            .await;
+            let early = tokio::time::timeout(READ_AND_WAITING, reset.as_mut()).await;
+            assert!(early.is_err(), "{early:?}");
             {
-                let conn = service.store.conn.lock().unwrap();
+                let conn = service.store.conn.write().unwrap();
                 let sql = match change {
                     "session" => "DELETE FROM console_sessions WHERE user_id = ?1",
                     "role" => "UPDATE console_users SET role = 'operator' WHERE id = ?1",
@@ -2492,10 +2590,8 @@ mod tests {
 
     #[tokio::test]
     async fn create_rechecks_revoked_actor_and_current_grants_after_hash() {
-        use std::future::Future;
-        use std::task::Poll;
         for change in ["session", "grants"] {
-            let service = seeded().with_hash_concurrency(1);
+            let service = Arc::new(seeded().with_hash_concurrency(1));
             let request = ConsoleUserCreate {
                 username: "manager".into(),
                 password: OP_PASSWORD.into(),
@@ -2520,15 +2616,12 @@ mod tests {
             let permit = service.hash_slots.clone().acquire_owned().await.unwrap();
             let create = service.create_user(&actor, &request);
             let mut create = std::pin::pin!(create);
-            std::future::poll_fn(|cx| {
-                assert!(create.as_mut().poll(cx).is_pending());
-                Poll::Ready(())
-            })
-            .await;
+            let early = tokio::time::timeout(READ_AND_WAITING, create.as_mut()).await;
+            assert!(early.is_err(), "{early:?}");
             if change == "session" {
                 service.logout(&token).unwrap();
             } else {
-                service.store.conn.lock().unwrap().execute("UPDATE console_users SET permissions = '[\"workers:install\"]' WHERE username = 'manager'", []).unwrap();
+                service.store.conn.write().unwrap().execute("UPDATE console_users SET permissions = '[\"workers:install\"]' WHERE username = 'manager'", []).unwrap();
             }
             drop(permit);
             assert_eq!(create.await.unwrap_err().code, "FORBIDDEN", "{change}");
@@ -2784,7 +2877,7 @@ mod tests {
             .iter()
             .any(|user| user.is_root && user.role == "admin"));
         // O banco guarda hash lento (Argon2id), nunca a senha.
-        let conn = service.store.conn.lock().unwrap();
+        let conn = service.store.conn.write().unwrap();
         let hash: String = conn
             .query_row(
                 "SELECT password_hash FROM console_users WHERE username = 'alice'",
@@ -2801,7 +2894,7 @@ mod tests {
         let service = seeded();
         // `ALICE` (case distinto) inserido por SQL direto para controlar a
         // case gravada no banco.
-        let conn = service.store.conn.lock().unwrap();
+        let conn = service.store.conn.write().unwrap();
         conn.execute(
             "INSERT INTO console_users
              (username, password_hash, active, role, is_root, permissions, namespaces, workers,
@@ -3223,7 +3316,7 @@ mod tests {
             .expect("prova válida com a senha certa");
         // Troca de senha CONCORRENTE entre a prova e a emissão: um writer
         // externo muda o hash (ordem de corrida determinística).
-        let conn = service.store.conn.lock().unwrap();
+        let conn = service.store.conn.write().unwrap();
         conn.execute(
             "UPDATE console_users SET password_hash = ?1 WHERE id = ?2",
             raw_params![hash_password(STRONG_2).unwrap(), user_id],
@@ -3239,7 +3332,7 @@ mod tests {
         let sessions: i64 = service
             .store
             .conn
-            .lock()
+            .write()
             .unwrap()
             .query_row("SELECT COUNT(*) FROM console_sessions", [], |row| {
                 row.get(0)
@@ -3282,7 +3375,7 @@ mod tests {
             .unwrap();
         // Writer concorrente muda o hash entre a prova e o commit.
         let hash2 = hash_password(STRONG_2).unwrap();
-        let conn = service.store.conn.lock().unwrap();
+        let conn = service.store.conn.write().unwrap();
         conn.execute(
             "UPDATE console_users SET password_hash = ?1 WHERE id = ?2",
             raw_params![hash2, user_id],

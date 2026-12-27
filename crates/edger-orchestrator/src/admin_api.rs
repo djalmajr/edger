@@ -191,6 +191,11 @@ pub fn router(state: OrchestratorState) -> Router<OrchestratorState> {
             state,
             guard_leadership,
         ))
+        .route_layer(axum::middleware::from_fn(
+            |request: Request<axum::body::Body>, next: axum::middleware::Next| {
+                crate::sqlite_store::one_request(next.run(request))
+            },
+        ))
 }
 
 /// Routes with a write method that an instance on standby answers, besides
@@ -403,7 +408,7 @@ async fn list_api_keys(State(state): State<OrchestratorState>, headers: HeaderMa
     let result = async {
         let principal = authenticate(&state, &headers).await?;
         require_permission(&principal, "keys:manage")?;
-        key_service(&state)?.list()
+        key_service(&state)?.reading(|keys| keys.list()).await
     }
     .await;
     match result {
@@ -428,7 +433,9 @@ async fn create_api_key(
             .map_err(|err| CoreError::new("VALIDATION_ERROR", format!("invalid body: {err}")))?;
         // A anti-escalada mora no validate_key_grant do create: o principal
         // criador só concede subconjunto do que TEM.
-        service.create(&principal, request)
+        service
+            .writing(move |keys| keys.create(&principal, request))
+            .await
     }
     .await;
     match result {
@@ -446,7 +453,10 @@ async fn revoke_api_key(
         let principal = authenticate(&state, &headers).await?;
         require_permission(&principal, "keys:manage")?;
         validate_admin_mutation_security("POST", &headers, &principal)?;
-        if !key_service(&state)?.revoke(id)? {
+        if !key_service(&state)?
+            .writing(move |keys| keys.revoke(id))
+            .await?
+        {
             return Err(CoreError::new(
                 "NOT_FOUND",
                 format!("api key {id} not found"),
@@ -474,7 +484,9 @@ async fn update_api_key_permissions(
         let service = key_service(&state)?;
         let request: UpdateApiKeyPermissionsRequest = serde_json::from_slice(&body)
             .map_err(|err| CoreError::new("VALIDATION_ERROR", format!("invalid body: {err}")))?;
-        service.update_permissions(&principal, id, request.permissions)
+        service
+            .writing(move |keys| keys.update_permissions(&principal, id, request.permissions))
+            .await
     }
     .await;
     match result {
@@ -492,7 +504,10 @@ async fn delete_api_key(
         let principal = authenticate(&state, &headers).await?;
         require_permission(&principal, "keys:manage")?;
         validate_admin_mutation_security("DELETE", &headers, &principal)?;
-        if !key_service(&state)?.delete(id)? {
+        if !key_service(&state)?
+            .writing(move |keys| keys.delete(id))
+            .await?
+        {
             return Err(CoreError::new(
                 "NOT_FOUND",
                 format!("api key {id} not found"),
@@ -513,7 +528,7 @@ async fn session(State(state): State<OrchestratorState>, headers: HeaderMap) -> 
         Ok::<_, CoreError>(AdminSessionResponse {
             apps_url: state.index.apps_url(),
             principal,
-            must_change_password: state.auth.must_change_password(&headers)?,
+            must_change_password: state.auth.must_change_password(&headers).await?,
             tenant_routing_enabled: state.server.tenant_routing_enabled(),
             weighted_routing_enabled: state.server.weighted_routing_enabled(),
         })
@@ -603,15 +618,16 @@ fn console_busy_response() -> Response {
 /// banco, não apenas a presença do env de semente).
 async fn login_options(State(state): State<OrchestratorState>, headers: HeaderMap) -> Response {
     match state.auth.console_service() {
-        Some(console) => match (console.password_enabled(), console.has_root_user()) {
-            (Ok(password_enabled), Ok(root_seeded)) => Json(json!({
+        Some(console) => match console
+            .reading(|console| Ok((console.password_enabled()?, console.has_root_user()?)))
+            .await
+        {
+            Ok((password_enabled, root_seeded)) => Json(json!({
                 "passwordEnabled": password_enabled,
                 "rootSeeded": root_seeded,
             }))
             .into_response(),
-            (Err(err), _) | (_, Err(err)) => {
-                admin_error(StatusCode::SERVICE_UNAVAILABLE, &err, &headers)
-            }
+            Err(err) => admin_error(StatusCode::SERVICE_UNAVAILABLE, &err, &headers),
         },
         None => Json(json!({ "passwordEnabled": false, "rootSeeded": false })).into_response(),
     }
@@ -656,7 +672,11 @@ async fn login_route(
         .await
     {
         Ok(token) => {
-            let pending = match console.session_must_change_password(&token) {
+            let issued = token.clone();
+            let pending = match console
+                .reading(move |console| console.session_must_change_password(&issued))
+                .await
+            {
                 Ok(pending) => pending,
                 Err(err) => return admin_error(map_error_status(&err), &err, &headers),
             };
@@ -714,7 +734,10 @@ async fn logout_route(State(state): State<OrchestratorState>, headers: HeaderMap
         // to revoke, so logout remains an idempotent no-op.
         return StatusCode::NO_CONTENT.into_response();
     };
-    match console.logout(&credential) {
+    match console
+        .writing(move |console| console.logout(&credential))
+        .await
+    {
         Ok(_) => {
             tracing::info!(username = %principal.name, "console session revoked (logout)");
             StatusCode::NO_CONTENT.into_response()
@@ -766,7 +789,7 @@ async fn me_password(
         let error = CoreError::new("FORBIDDEN", "password change requires a console session");
         return admin_error(map_error_status(&error), &error, &headers);
     }
-    let principal = match console.authenticate_session(&credential) {
+    let principal = match console.authenticate_session_async(&credential).await {
         Some(principal) => principal,
         None => {
             let error = CoreError::new("UNAUTHORIZED", "missing or invalid API key");
@@ -873,7 +896,9 @@ fn admin_console_user(user: &ConsoleUserInfo) -> AdminConsoleUser {
 async fn list_users_route(State(state): State<OrchestratorState>, headers: HeaderMap) -> Response {
     let result = async {
         let (_, actor) = require_user_manager(&state, &headers).await?;
-        let users = console_store(&state)?.list_users(&actor)?;
+        let users = console_store(&state)?
+            .reading(move |console| console.list_users(&actor))
+            .await?;
         Ok::<_, CoreError>(
             users
                 .into_iter()
@@ -945,17 +970,16 @@ async fn update_user_route(
         }
         let request: UpdateUserRequest = serde_json::from_value(raw)
             .map_err(|err| CoreError::new("VALIDATION_ERROR", format!("invalid body: {err}")))?;
-        service.update_user(
-            &actor,
-            id,
-            &ConsoleUserPatch {
-                role: request.role,
-                disabled: request.disabled,
-                permissions: request.permissions,
-                namespaces: request.namespaces,
-                workers: request.workers,
-            },
-        )
+        let patch = ConsoleUserPatch {
+            role: request.role,
+            disabled: request.disabled,
+            permissions: request.permissions,
+            namespaces: request.namespaces,
+            workers: request.workers,
+        };
+        service
+            .writing(move |console| console.update_user(&actor, id, &patch))
+            .await
     }
     .await;
     match result {
@@ -1005,7 +1029,9 @@ async fn delete_user_route(
     let result = async {
         let (principal, actor) = require_user_manager(&state, &headers).await?;
         validate_admin_mutation_security("DELETE", &headers, &principal)?;
-        console_store(&state)?.delete_user(&actor, id)?;
+        console_store(&state)?
+            .writing(move |console| console.delete_user(&actor, id))
+            .await?;
         Ok::<_, CoreError>(json!({ "id": id, "deleted": true }))
     }
     .await;
@@ -1035,7 +1061,9 @@ async fn list_sessions_route(
     let result = async {
         let (_, actor) = require_user_manager(&state, &headers).await?;
         let service = console_store(&state)?;
-        service.list_sessions(&actor)
+        service
+            .reading(move |console| console.list_sessions(&actor))
+            .await
     }
     .await;
     match result {
@@ -1079,7 +1107,9 @@ async fn revoke_session_route(
             ));
         }
         let service = console_store(&state)?;
-        service.revoke_session_by_id(&actor, &id)
+        service
+            .writing(move |console| console.revoke_session_by_id(&actor, &id))
+            .await
     }
     .await;
     match result {
@@ -1111,7 +1141,7 @@ async fn settings_route(State(state): State<OrchestratorState>, headers: HeaderM
         return admin_error(map_error_status(&err), &err, &headers);
     }
     let password_enabled = match state.auth.console_service() {
-        Some(console) => match console.password_enabled() {
+        Some(console) => match console.reading(|console| console.password_enabled()).await {
             Ok(enabled) => enabled,
             Err(err) => return admin_error(StatusCode::SERVICE_UNAVAILABLE, &err, &headers),
         },
@@ -2114,7 +2144,7 @@ async fn sqld_require_real_root(
         .authenticate_headers(headers)
         .await
         .ok_or_else(|| CoreError::new("UNAUTHORIZED", "missing or invalid API key"))?;
-    state.auth.require_password_changed(headers)?;
+    state.auth.require_password_changed(headers).await?;
     if !principal.is_root {
         return Err(CoreError::new("FORBIDDEN", "admin API requires root credentials").into());
     }
@@ -4683,7 +4713,7 @@ async fn authenticate_invoke(
     // Authorization também pode ser a credencial opaca do próprio worker.
     // Só uma sessão real pendente aciona o gate por esse header; a
     // credencial de controle abaixo mantém sua autenticação estrita.
-    if matches!(state.auth.must_change_password(headers), Ok(true)) {
+    if matches!(state.auth.must_change_password(headers).await, Ok(true)) {
         return Err(CoreError::new(
             "PASSWORD_CHANGE_REQUIRED",
             "password change required",
@@ -4721,7 +4751,7 @@ pub(crate) async fn authenticate(
     headers: &HeaderMap,
 ) -> Result<ApiKeyPrincipal, CoreError> {
     let principal = authenticate_unrestricted(state, headers).await?;
-    state.auth.require_password_changed(headers)?;
+    state.auth.require_password_changed(headers).await?;
     Ok(principal)
 }
 
@@ -4747,7 +4777,8 @@ async fn authenticate_unrestricted(
             return Err(CoreError::new("UNAUTHORIZED", "missing or invalid API key"));
         };
         return keys
-            .try_authenticate(&credential)?
+            .try_authenticate_async(&credential)
+            .await?
             .ok_or_else(|| CoreError::new("UNAUTHORIZED", "missing or invalid API key"));
     }
 
@@ -4888,14 +4919,12 @@ async fn require_user_manager(
             .root_key_for_internal_clients()
             .is_some_and(|root| root == *token)
     });
-    let actor = console_store(state)?.verified_actor(
-        &principal,
-        if is_root_key {
-            None
-        } else {
-            credential.as_deref()
-        },
-    )?;
+    let by = principal.clone();
+    let actor = console_store(state)?
+        .reading(move |console| {
+            console.verified_actor(&by, credential.as_deref().filter(|_| !is_root_key))
+        })
+        .await?;
     Ok((principal, actor))
 }
 

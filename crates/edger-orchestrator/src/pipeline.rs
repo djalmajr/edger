@@ -1177,6 +1177,9 @@ async fn dispatch_to_worker(
     // callers can present the header only when their control credential is root.
     let internal_principal = match principal {
         Some(principal) => Some(principal),
+        // Any other visit does not depend on the store of the console, whatever
+        // credential it carries for the app.
+        None if !header_is_true(req.headers(), INTERNAL_REQUEST_HEADER) => None,
         None => state.auth.authenticate_headers(req.headers()).await,
     };
     sanitize_internal_headers(&mut req, internal_principal.as_ref());
