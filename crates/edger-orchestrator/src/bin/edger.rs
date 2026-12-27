@@ -425,6 +425,12 @@ impl IsolateFactory for RuntimeIsolateFactory {
         }
     }
 
+    fn renew(&self, name: &str, version: Option<&str>) {
+        if let Some(workerd) = &self.workerd {
+            workerd.renew(name, version);
+        }
+    }
+
     fn may_start(&self, worker_ref: &edger_core::WorkerRef) -> bool {
         self.workerd
             .as_ref()

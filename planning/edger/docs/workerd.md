@@ -186,13 +186,35 @@ versão padrão, mesmo sem `minProcesses`. Ele não sai por `ttl` e volta em cer
 segundo quando morre. Se morrer várias vezes seguidas, a espera dobra até 1 min. Quando
 é o EdgeR que o fecha, como num recycle, o próximo inicia na hora.
 
-O `timeout` não vale para um alarme, um lote de fila ou um cron. O EdgeR pergunta a cada
-30 s se esse processo ainda responde, e o mata quando não há resposta em 5 s, com um
-`warn` que diz o app e a versão. Um cálculo de até 5 s não é cortado. O laço roda outra
-vez no processo seguinte, então a espera começa em 10 s e dobra até 20 vezes o tempo que
-o laço ocupou, e durante uma hora a pergunta é feita a cada segundo. Assim, um laço que
-sempre volta fica com menos de 5% de um núcleo, depois dos primeiros minutos. Nesse
-intervalo os crons, alarmes e filas do app esperam; uma visita inicia o processo na hora.
+O que limita um cálculo sem pausa depende de quem o pediu:
+
+- **Uma visita** pode ocupar o processo até o `timeout` dela (30 s, se o manifesto não
+  disser outro).
+- **Um alarme, um lote de fila ou um cron** não tem `timeout`: pode ocupar o processo por
+  até 5 s. O mesmo vale para o que uma visita deixa em `waitUntil` depois da resposta.
+
+Para isso, o EdgeR pergunta a cada 30 s se esse processo ainda responde, e o mata quando
+não há resposta em 5 s, com um `warn` que diz o app e a versão. Só pergunta quando não há
+visita aberta, e uma visita que começa durante a pergunta a anula. Então um laço é
+cortado:
+
+- sem visitas, em até 35 s;
+- com visitas chegando, quando a primeira delas que o encontrou esgota o `timeout` e mais
+  5 s passam sem resposta: também 35 s, com o `timeout` padrão. Uma visita que desiste
+  antes adianta esse prazo.
+
+Uma resposta grande que o cliente parou de ler também é uma visita aberta. Enquanto ela
+durar, e se não houver outra, o laço não é cortado.
+
+O laço roda outra vez no processo seguinte, então a espera começa em 10 s e dobra até 20
+vezes o tempo que o laço ocupou. Se ele foi achado sem visita, a pergunta passa a ser
+feita a cada segundo, durante uma hora. Assim, um laço que sempre volta fica com cerca de
+5% de um núcleo, depois dos primeiros minutos. Nesse intervalo os crons, alarmes e filas
+do app esperam; uma visita inicia o processo na hora.
+
+Para acabar com a espera de um app já corrigido, basta instalar ou enviar os arquivos da
+versão, fazer um recycle ou um enable dela: a conta das falhas volta a zero, e o processo
+inicia na hora.
 
 `triggers.crons` usa o dialeto da Cloudflare, em UTC, com os dias da semana de 1
 (domingo) a 7. Uma expressão inválida é recusada. O workerd guarda na pasta o que já

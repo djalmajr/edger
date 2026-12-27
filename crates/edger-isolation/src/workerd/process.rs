@@ -61,6 +61,8 @@ enum Health {
 #[derive(Clone, Copy, Default)]
 struct Visits {
     open: usize,
+    /// How many there were so far.
+    begun: u64,
     closed: bool,
 }
 
@@ -148,8 +150,13 @@ pub enum ProcessEnd {
     Closed,
     /// By itself, or killed for its memory.
     Died,
-    /// Killed because it gave no answer, which it did not do for this long.
-    Hung(Duration),
+    /// Killed because it gave no answer.
+    Hung {
+        /// How long ago the last one was.
+        silent: Duration,
+        /// A visit noticed it, so the work of a visit may be what took so long.
+        visited: bool,
+    },
 }
 
 pub(super) struct WorkerdProcess {
@@ -160,9 +167,12 @@ pub(super) struct WorkerdProcess {
     socket: PathBuf,
     health: watch::Sender<Health>,
     visits: watch::Sender<Visits>,
-    /// When it answered last.
+    /// When it answered last, a visit or a question.
     answered: Mutex<Instant>,
-    hung: OnceLock<Duration>,
+    /// The question of [`Self::ask_at_rest`] is on its way.
+    asked: AtomicBool,
+    /// Set by the one that killed it, see [`ProcessEnd::Hung`].
+    hung: OnceLock<ProcessEnd>,
     /// EdgeR closed it, and it was still running.
     closed: AtomicBool,
     /// The socket, the configuration and what workerd stores.
@@ -300,6 +310,7 @@ impl WorkerdProcess {
                     health: watch::Sender::new(Health::Answers),
                     visits: watch::Sender::new(Visits::default()),
                     answered: Mutex::new(Instant::now()),
+                    asked: AtomicBool::new(false),
                     hung: OnceLock::new(),
                     closed: AtomicBool::new(false),
                     _workdir: workdir,
@@ -332,6 +343,7 @@ impl WorkerdProcess {
         let begun = self.visits.send_if_modified(|visits| {
             if !visits.closed {
                 visits.open += 1;
+                visits.begun += 1;
             }
             !visits.closed
         });
@@ -370,8 +382,8 @@ impl WorkerdProcess {
 
     /// `None` while it runs.
     pub(super) fn end(&self) -> Option<ProcessEnd> {
-        if let Some(silent) = self.hung.get() {
-            Some(ProcessEnd::Hung(*silent))
+        if let Some(hung) = self.hung.get() {
+            Some(*hung)
         } else if self.closed.load(Ordering::Acquire) {
             Some(ProcessEnd::Closed)
         } else if !self.is_alive() {
@@ -410,10 +422,9 @@ impl WorkerdProcess {
         let _ = health.wait_for(|health| *health != Health::Suspect).await;
     }
 
-    /// Ask the process for an answer, and kill it when it gives none: after a
-    /// request that ended without its own, and now and then when the process
-    /// also works without requests. A process that never lets go of the CPU
-    /// serves nobody, and all of its requests fail with it. One question at a
+    /// Ask the process for an answer, and kill it when it gives none, after a
+    /// request that ended without its own. A process that never lets go of the
+    /// CPU serves nobody, and all of its requests fail with it. One question at a
     /// time for the whole process, whoever asks.
     pub(super) fn suspect(self: &Arc<Self>) {
         let asks = self.health.send_if_modified(|health| {
@@ -431,33 +442,91 @@ impl WorkerdProcess {
             let health = if process.answers().await {
                 Health::Answers
             } else {
+                process.kill_silent(true);
                 Health::Dead
             };
             process.health.send_replace(health);
         });
     }
 
-    /// `false` when it ended, or was killed here.
+    /// (EDG-153) The same question for a process that also works without
+    /// requests, while it has none: a request may compute for longer than an
+    /// answer takes, and its own time limit says when that is too long. One that
+    /// begins before the answer does not wait for it, and ends the question.
+    /// `false` when there was nothing to ask now.
+    pub(super) fn ask_at_rest(self: &Arc<Self>) -> bool {
+        let visits = *self.visits.borrow();
+        if visits.open > 0
+            || visits.closed
+            || *self.health.borrow() != Health::Answers
+            || self.asked.swap(true, Ordering::AcqRel)
+        {
+            return false;
+        }
+        let process = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut now = process.visits.subscribe();
+            let crossed = now.wait_for(|now| now.begun != visits.begun || now.closed);
+            let answers = tokio::select! {
+                biased;
+                _ = crossed => true,
+                answers = process.answers() => answers,
+            };
+            if !answers && process.close_at_rest(visits.begun) {
+                process.kill_silent(false);
+            }
+            process.asked.store(false, Ordering::Release);
+        });
+        true
+    }
+
+    /// Take no more requests, unless one began after the first `begun`: in one
+    /// step, so that no request gets a process that is about to be killed. The
+    /// next one starts another process.
+    fn close_at_rest(&self, begun: u64) -> bool {
+        self.visits.send_if_modified(|visits| {
+            let at_rest = visits.begun == begun && !visits.closed;
+            if at_rest {
+                visits.closed = true;
+                self.note_silence(false);
+                self.health.send_replace(Health::Dead);
+            }
+            at_rest
+        })
+    }
+
+    /// `false` when it ended, or gave no answer in time.
     async fn answers(&self) -> bool {
         let deadline = Instant::now() + ANSWER_LIMIT;
         loop {
             // Only silence counts: a connection may fail for a reason that is not
             // in the process.
             if answers(&self.socket, deadline).await {
-                *self.answered() = Instant::now();
+                self.heard();
                 return true;
             }
             if self.child().was_killed() || self.child().has_ended() {
                 return false;
             }
             if Instant::now() >= deadline {
-                break;
+                return false;
             }
             tokio::time::sleep(LOOK_AGAIN).await;
         }
-        let silent = self.answered().elapsed();
-        if self.child().kill_now() {
-            let _ = self.hung.set(silent);
+    }
+
+    /// Before the kill, so that nobody sees an end without its reason.
+    fn note_silence(&self, visited: bool) -> bool {
+        let runs = !self.child().was_killed() && !self.child().has_ended();
+        if runs {
+            let silent = self.answered().elapsed();
+            let _ = self.hung.set(ProcessEnd::Hung { silent, visited });
+        }
+        runs
+    }
+
+    fn kill_silent(&self, visited: bool) {
+        if self.note_silence(visited) && self.child().kill_now() {
             tracing::warn!(
                 worker = %self.worker.worker,
                 version = %self.worker.version,
@@ -466,7 +535,11 @@ impl WorkerdProcess {
                 ANSWER_LIMIT.as_millis()
             );
         }
-        false
+    }
+
+    /// It just answered.
+    pub(super) fn heard(&self) {
+        *self.answered() = Instant::now();
     }
 
     fn answered(&self) -> std::sync::MutexGuard<'_, Instant> {

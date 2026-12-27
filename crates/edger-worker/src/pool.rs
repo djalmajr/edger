@@ -2476,6 +2476,12 @@ impl WorkerPool {
         );
     }
 
+    /// (EDG-153) The version was turned on, even if it already was: see
+    /// [`IsolateFactory::renew`], which a recycle calls too.
+    pub fn renew(&self, name: &str, version: Option<&str>) {
+        self.inner.factory.renew(name, version);
+    }
+
     /// Evict and gracefully terminate every cached process for one worker
     /// identity. Removing the groups first guarantees that the next dispatch
     /// cold-starts from the current files while in-flight work drains.
@@ -2503,6 +2509,7 @@ impl WorkerPool {
             self.inner.factory.retire(name, version);
             instances
         };
+        self.renew(name, version);
         self.inner
             .circuit_breakers
             .lock()
