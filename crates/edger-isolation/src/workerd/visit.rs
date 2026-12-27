@@ -233,6 +233,7 @@ async fn exchange(
         _visit: visit,
     };
     let response = sender.send_request(request).await.map_err(failed)?;
+    process.heard();
     Ok((connection, response))
 }
 
@@ -262,7 +263,10 @@ impl Pump {
         let mut sent = 0u64;
         loop {
             let mut chunk = match self.next().await {
-                Next::Chunk(chunk) => chunk,
+                Next::Chunk(chunk) => {
+                    self.connection.process.heard();
+                    chunk
+                }
                 Next::End => return self.complete(),
                 Next::Cut(origin) => return self.cut(origin),
                 Next::Failed(err) => {
@@ -336,6 +340,7 @@ impl Pump {
     /// The whole response is in the queue: the slot is free.
     fn complete(mut self) {
         self.connection.finished = true;
+        self.connection.process.heard();
         self.production.mark_complete();
         self.pipeline.budget.record_detached();
         let _ = self.queue.send(QueueItem::End(Ok(())));

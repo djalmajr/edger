@@ -15,7 +15,7 @@ use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
@@ -25,6 +25,7 @@ const APP: &str = r#"
 import { DurableObject } from "cloudflare:workers";
 const VERSION = "@VERSION@";
 const id = { value: undefined };
+const GOAL = 3000;
 const line = async (env, what) => {
   await env.DB.exec("CREATE TABLE IF NOT EXISTS lines (what TEXT)");
   await env.DB.prepare("INSERT INTO lines VALUES (?)").bind(what).run();
@@ -53,10 +54,24 @@ export class Room extends DurableObject {
   async alarm() {
     const does = this.ctx.storage.kv.get("does");
     if (does === "loop") for (;;) {}
+    if (does === "loop once" && !(await lines(this.env)).includes("looped")) {
+      await line(this.env, "looped");
+      for (;;) {}
+    }
     if (does === "compute") {
-      // One after the other, with nothing in between.
-      const x = compute(this.ctx.storage.kv.get("steps"));
+      // One after the other, with nothing in between, and each one about as
+      // long as GOAL: half way from the last one to it, because the machine is
+      // not always as fast. The clock stands still while the app computes, and
+      // moves with the write.
+      const kv = this.ctx.storage.kv;
+      const steps = kv.get("steps");
+      await line(this.env, "starts " + Date.now());
+      const started = Date.now();
+      const x = compute(steps);
       await line(this.env, "computed " + x);
+      const took = Date.now() - started;
+      await line(this.env, "took " + took);
+      kv.put("steps", Math.round(steps * Math.sqrt(GOAL / Math.max(took, 1))));
       await this.ctx.storage.setAlarm(Date.now());
       return;
     }
@@ -971,33 +986,235 @@ async fn a_cron_in_a_loop_is_cut_without_any_visit() {
     a_loop_is_cut(&volume, 2, Duration::from_secs(200)).await;
 }
 
+/// Steps that take the app about `goal` to compute, at the speed it has now:
+/// measured again until one measure is right.
+async fn steps_for(edger: &Edger, goal: Duration) -> u64 {
+    let mut steps = 50_000_000u64;
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        let started = Instant::now();
+        edger.text(&format!("/w/compute?v={steps}")).await;
+        let of_goal = started.elapsed().as_secs_f64() / goal.as_secs_f64();
+        if (0.8..1.2).contains(&of_goal) {
+            return steps;
+        }
+        assert!(Instant::now() < deadline, "{steps}: {of_goal}");
+        steps = (steps as f64 / of_goal) as u64;
+    }
+}
+
 /// Not a loop: 3 s of work, again and again, for longer than it takes until the
-/// process is asked.
+/// process is asked. On a busy machine one of them may take 5 s, and to cut that
+/// one is right: then it was not the work that this test is about, which starts
+/// again.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs workerd"]
 async fn an_alarm_that_computes_for_three_seconds_is_not_cut() {
+    for _ in 0..6 {
+        if alarms_of_three_seconds_are_not_cut().await {
+            return;
+        }
+    }
+    panic!("the machine is too busy: one of the alarms always took 5 s");
+}
+
+/// `false` when one of them took too long.
+async fn alarms_of_three_seconds_are_not_cut() -> bool {
     let volume = Volume::new();
     add_version(&volume, "w", "1.0.0", "", &stores());
     let edger = Edger::start(&volume).await;
-    let mut steps = 50_000_000u64;
-    let mut took = Duration::ZERO;
-    for _ in 0..2 {
-        let started = Instant::now();
-        edger.text(&format!("/w/compute?v={steps}")).await;
-        took = started.elapsed();
-        steps = (steps as f64 * 3.0 / took.as_secs_f64()) as u64;
-    }
-    assert!(took > Duration::from_secs(2), "{took:?}");
+    let steps = steps_for(&edger, Duration::from_secs(3)).await;
     let process = owners(&volume, "w");
     edger
         .text(&format!("/w/wake?v=0&does=compute&steps={steps}"))
         .await;
-    tokio::time::sleep(Duration::from_secs(45)).await;
+    let numbers = |lines: &[String], what: &str| -> Vec<u64> {
+        let numbers = lines.iter().filter_map(|line| line.strip_prefix(what));
+        numbers.map(|number| number.parse().unwrap()).collect()
+    };
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(45) {
+        if !is_running(process[0]) {
+            let cut = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+            let cut = cut.as_millis() as u64;
+            let starts = numbers(&lines(&edger, "w").await, "starts ");
+            let ran = cut - starts.iter().filter(|at| **at <= cut).max().unwrap();
+            assert!(ran >= 4900, "cut after {ran} ms");
+            eprintln!("cut after {ran} ms, which is too long for this test");
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let mut took = numbers(&lines(&edger, "w").await, "took ");
+    eprintln!("each one took, in ms: {took:?}");
+    assert_eq!(kills(&volume), 0);
     assert_eq!(owners(&volume, "w"), process);
+    // There was no pause.
+    assert!(took.iter().sum::<u64>() > 30_000, "{took:?}");
+    took.sort_unstable();
+    (2000..4500).contains(&took[took.len() / 2])
+}
+
+/// [`eventually`] with more, or less, patience.
+async fn eventually_within(limit: Duration, what: &str, mut reached: impl FnMut() -> bool) {
+    let deadline = Instant::now() + limit;
+    while !reached() {
+        assert!(Instant::now() < deadline, "no {what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// The kills that the log has so far.
+fn kills(volume: &Volume) -> usize {
     let log = fs::read_to_string(volume.path("edger.log")).unwrap();
-    assert!(!log.contains("gave no answer"), "{log}");
-    let done = lines(&edger, "w").await.len();
-    assert!((9..20).contains(&done), "{done}");
+    log.matches("gave no answer in 5000 ms; killed").count()
+}
+
+/// The app was in a loop, once. From then on it is asked every second, and has
+/// visits that compute for longer than an answer may take.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs workerd"]
+async fn visits_that_compute_for_long_are_not_cut_after_a_loop() {
+    let volume = Volume::new();
+    // Only a busy machine needs that long.
+    add_version(&volume, "w", "1.0.0", "timeout: 60s\n", &stores());
+    let edger = Edger::start(&volume).await;
+    edger.text("/w/wake?v=100&does=loop%20once").await;
+    eventually_within(Duration::from_secs(60), "kill", || kills(&volume) == 1).await;
+    eventually_within(Duration::from_secs(30), "process", || {
+        !owners(&volume, "w").is_empty()
+    })
+    .await;
+    let mut steps = steps_for(&edger, Duration::from_secs(8)).await;
+    let process = owners(&volume, "w");
+    let started = Instant::now();
+    let mut visits = Vec::new();
+    while started.elapsed() < Duration::from_secs(100) {
+        let visit = Instant::now();
+        // Not repeated by EdgeR when its process is killed.
+        let answer = edger.request(Method::POST, &format!("/w/compute?v={steps}"));
+        let status = answer
+            .timeout(Duration::from_secs(60))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16();
+        let took = visit.elapsed().as_secs_f64();
+        visits.push((status, (took * 10.0).round() / 10.0));
+        if status == 200 {
+            steps = (steps as f64 * (8.0 / took).sqrt()) as u64;
+        }
+    }
+    eprintln!("status and seconds of each visit: {visits:?}");
+    assert!(
+        visits.iter().all(|(status, _)| *status == 200),
+        "{visits:?}"
+    );
+    let long = visits.iter().filter(|(_, took)| *took > 6.0).count();
+    assert!(long >= 4, "{visits:?}");
+    assert_eq!(kills(&volume), 1);
+    assert_eq!(owners(&volume, "w"), process);
+}
+
+/// With visits all the time, the process is not asked. The `timeout` of the
+/// first visit that finds the app in a loop is what notices it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs workerd"]
+async fn an_alarm_in_a_loop_is_cut_while_visits_keep_coming() {
+    let volume = Volume::new();
+    add_version(&volume, "w", "1.0.0", "", &stores());
+    let edger = Arc::new(Edger::start(&volume).await);
+    edger.text("/w/wake?v=1000&does=loop").await;
+    let process = owners(&volume, "w");
+    let started = Instant::now();
+    let over = Arc::new(AtomicBool::new(false));
+    let visitors: Vec<_> = (0..4)
+        .map(|_| {
+            let (edger, over) = (Arc::clone(&edger), Arc::clone(&over));
+            tokio::spawn(async move {
+                while !over.load(Ordering::SeqCst) {
+                    // It fails when it finds the loop, and does not give up
+                    // before that.
+                    let visit = edger.request(Method::GET, "/w/version");
+                    let _ = visit.timeout(Duration::from_secs(60)).send().await;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+        })
+        .collect();
+    eventually_within(Duration::from_secs(90), "kill", || !is_running(process[0])).await;
+    let took = started.elapsed();
+    over.store(true, Ordering::SeqCst);
+    for visitor in visitors {
+        visitor.abort();
+    }
+    eprintln!("cut after {took:?}");
+    // 1 s until the loop, the `timeout` of 30 s and 5 s for the answer.
+    assert!(took > Duration::from_secs(30), "{took:?}");
+    assert!(took < Duration::from_secs(40), "{took:?}");
+    assert!(kills(&volume) >= 1);
+}
+
+/// What an operator does to an app that waits because it was in a loop, and
+/// whether its next process comes at once.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs workerd"]
+async fn an_app_that_was_changed_or_turned_on_again_does_not_wait() {
+    let cases: [(&str, &[&str], bool); 5] = [
+        ("new files", &["files?version=1.0.0"], true),
+        ("a recycle", &["recycle?version=1.0.0"], true),
+        (
+            "disable and enable",
+            &["disable?version=1.0.0", "enable?version=1.0.0"],
+            true,
+        ),
+        ("an enable", &["enable?version=1.0.0"], true),
+        // It is not the version that has the data and that was in a loop.
+        (
+            "a recycle and an enable of another version",
+            &["recycle?version=2.0.0", "enable?version=2.0.0"],
+            false,
+        ),
+    ];
+    let mut tests = tokio::task::JoinSet::new();
+    for (what, calls, at_once) in cases {
+        tests.spawn(async move {
+            let (volume, edger) = two_versions("", &stores()).await;
+            edger.text("/w/wake?v=100&does=loop").await;
+            eventually_within(Duration::from_secs(60), "kill", || kills(&volume) == 1).await;
+            eventually("end", || owners(&volume, "w").is_empty()).await;
+            // The Keeper saw it too: it waits 10 s.
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            assert!(owners(&volume, "w").is_empty(), "{what}");
+            for call in calls {
+                let path = format!("/workers/w/{call}");
+                let request = if call.starts_with("files") {
+                    let fixed = code("1.0.0").replace("for (;;) {}", "");
+                    edger.zipped(&path, &[("dist/worker.js", fixed)])
+                } else {
+                    edger.admin(Method::POST, &path)
+                };
+                edger.admin_ok(request).await;
+            }
+            let changed = Instant::now();
+            let limit = Duration::from_secs(if at_once { 1 } else { 5 });
+            while owners(&volume, "w").is_empty() && changed.elapsed() < limit {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let back = !owners(&volume, "w").is_empty();
+            let took = changed.elapsed();
+            eprintln!("{what}: a process: {back}, after {took:?}");
+            (what, back == at_once)
+        });
+    }
+    let wrong: Vec<_> = tests
+        .join_all()
+        .await
+        .into_iter()
+        .filter_map(|(what, right)| (!right).then_some(what))
+        .collect();
+    assert!(wrong.is_empty(), "{wrong:?}");
 }
 
 /// An app with data that was visited does not make the exit of EdgeR longer: its

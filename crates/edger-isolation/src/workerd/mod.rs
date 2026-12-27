@@ -142,6 +142,8 @@ pub struct WorkerdRuntime {
     /// Who has the data of an app, or waits for them.
     data_users: Mutex<Vec<(String, String, Weak<SharedProcess>)>>,
     data_held: watch::Sender<usize>,
+    /// (EDG-153) Until the next look of who keeps the processes.
+    renewals: Mutex<HashSet<(String, Option<String>)>>,
 }
 
 impl WorkerdRuntime {
@@ -157,6 +159,7 @@ impl WorkerdRuntime {
             data: None,
             data_users: Mutex::default(),
             data_held: watch::Sender::new(0),
+            renewals: Mutex::default(),
         }
     }
 
@@ -288,6 +291,22 @@ impl WorkerdRuntime {
         });
     }
 
+    /// (EDG-153) Someone changed or turned on `name` (one version, or all): what
+    /// was learned from its processes may not be true any more.
+    pub fn renew(&self, name: &str, version: Option<&str>) {
+        let renewed = (name.to_owned(), version.map(str::to_owned));
+        self.renewals().insert(renewed);
+    }
+
+    /// What [`Self::renew`] was told since the last call.
+    pub fn take_renewals(&self) -> Renewals {
+        Renewals(std::mem::take(&mut *self.renewals()))
+    }
+
+    fn renewals(&self) -> std::sync::MutexGuard<'_, HashSet<(String, Option<String>)>> {
+        self.renewals.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// One `warn` per version for what is accepted and not applied.
     fn warn_ignored(&self, worker: &ConsoleLogContext, app: &WorkerdApp) {
         let version = (worker.worker.clone(), worker.version.clone());
@@ -313,6 +332,18 @@ impl WorkerdRuntime {
     }
 }
 
+/// The versions of [`WorkerdRuntime::renew`].
+#[derive(Debug, Default)]
+pub struct Renewals(HashSet<(String, Option<String>)>);
+
+impl Renewals {
+    pub fn has(&self, name: &str, version: &str) -> bool {
+        self.0
+            .iter()
+            .any(|(app, at)| app == name && at.as_deref().is_none_or(|at| at == version))
+    }
+}
+
 /// A process that has to be there without any visit.
 pub struct KeptProcess(Arc<WorkerdProcess>);
 
@@ -323,9 +354,10 @@ impl KeptProcess {
     }
 
     /// Kill it unless it answers. A visit that ends badly asks the same, but an
-    /// app in a loop may have none.
-    pub fn ask(&self) {
-        self.0.suspect();
+    /// app in a loop may have none. With a visit open nothing is asked (`false`),
+    /// and one that begins before the answer keeps the process alive.
+    pub fn ask(&self) -> bool {
+        self.0.ask_at_rest()
     }
 }
 

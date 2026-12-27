@@ -3159,6 +3159,9 @@ async fn worker_mutation(
             if !enabled && !disabled_versions.contains(&worker.version) {
                 disabled_versions.push(worker.version.clone());
             }
+            if enabled {
+                state.pool.renew(&worker.name, Some(&worker.version));
+            }
             let mut recycled = 0;
             for version in disabled_versions {
                 recycled += state

@@ -80,6 +80,11 @@ impl IsolateFactory for Backend {
         self.calls.lock().unwrap().push(call);
     }
 
+    fn renew(&self, name: &str, version: Option<&str>) {
+        let call = format!("renew {name}@{}", version.unwrap_or("*"));
+        self.calls.lock().unwrap().push(call);
+    }
+
     fn may_start(&self, _worker: &WorkerRef) -> bool {
         !self.taken.load(Ordering::SeqCst)
     }
@@ -136,8 +141,10 @@ async fn a_recycle_closes_the_version_before_the_next_isolate_exists() {
         [
             "create app@1.0.0",
             "retire app@1.0.0",
+            "renew app@1.0.0",
             "create app@1.0.0",
             "retire app@*",
+            "renew app@*",
         ]
     );
 }
@@ -154,6 +161,8 @@ async fn a_version_that_leaves_the_cache_is_closed_too() {
         "{calls:?}"
     );
     assert!(!calls.contains(&"retire second@1.0.0".to_owned()));
+    // Nobody changed it.
+    assert!(!calls.iter().any(|call| call.starts_with("renew")));
 }
 
 #[tokio::test]

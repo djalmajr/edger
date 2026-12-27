@@ -14,6 +14,11 @@ pub trait IsolateFactory: Send + Sync {
     /// must not block.
     fn retire(&self, _name: &str, _version: Option<&str>) {}
 
+    /// (EDG-153) A version (`None`: every version of `name`) was recycled or
+    /// turned on by someone, unlike one that only left the cache. A backend that
+    /// makes an app wait because it failed forgets that. It must not block.
+    fn renew(&self, _name: &str, _version: Option<&str>) {}
+
     /// (EDG-153) Whether a process of `worker_ref` could start now. The pool asks
     /// before it starts one that no request needs; a request always tries.
     fn may_start(&self, _worker_ref: &WorkerRef) -> bool {

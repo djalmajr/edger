@@ -27,8 +27,8 @@ const RETRY_MIN: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(60);
 /// A process that ends before this counts as a start that failed.
 const STEADY: Duration = Duration::from_secs(60);
-/// How often each of these processes is asked whether it still answers. An app in
-/// a loop has no visit that would notice it.
+/// How often each of these processes is asked, while it has no visit, whether it
+/// still answers. A visit that finds the app in a loop notices it by itself.
 const ASK_EVERY: Duration = Duration::from_secs(30);
 /// The same for an app that was in a loop, for [`HUNG_STEADY`]: it is found out
 /// as soon as it does it again.
@@ -141,12 +141,24 @@ struct App {
     state: State,
 }
 
+impl App {
+    /// The version was changed or turned on again: what failed before says
+    /// nothing about it, not even the start or the process that is still there.
+    fn renew(&mut self) {
+        self.failures = Failures::default();
+        let runs = matches!(&self.state, State::Up { process, .. } if process.end().is_none());
+        if !runs {
+            self.state = State::Waiting(Instant::now());
+        }
+    }
+}
+
 /// The processes of an app that failed one after the other, and how long the
 /// next one waits.
 #[derive(Clone, Copy, Debug, Default)]
 struct Failures {
     in_a_row: u32,
-    /// One of them kept the CPU for itself.
+    /// One of them kept the CPU for itself, and not because of a visit.
     hung: bool,
 }
 
@@ -163,9 +175,10 @@ impl Failures {
     }
 
     /// It kept the CPU for up to `busy`. The app may do that again at each start,
-    /// so the wait grows until it is [`HUNG_REST`] times as long.
-    fn next_wait_after(&mut self, busy: Duration) -> Duration {
-        self.hung = true;
+    /// so the wait grows until it is [`HUNG_REST`] times as long. With `visited`,
+    /// it may as well have been the work of a visit: nothing to look for.
+    fn next_wait_after(&mut self, busy: Duration, visited: bool) -> Duration {
+        self.hung |= !visited;
         self.wait(HUNG_RETRY_MIN, (busy * HUNG_REST).max(RETRY_MIN))
     }
 
@@ -228,6 +241,8 @@ impl Keeper {
 
     async fn look(&mut self) {
         self.runtime.close_stale_data();
+        // Before the index is read: what changed after that is seen next time.
+        let renewed = self.runtime.take_renewals();
         let wanted: HashMap<_, _> = if self.leadership.is_leader() {
             let apps = self.index.workerd_apps_without_visits(self.crons);
             apps.into_iter()
@@ -247,6 +262,9 @@ impl Keeper {
                 failures: Failures::default(),
                 state: State::Waiting(Instant::now()),
             });
+            if renewed.has(&name, &app.version) {
+                app.renew();
+            }
             app.state = self.next(&worker, app.state, &mut app.failures).await;
             self.apps.insert(name, app);
         }
@@ -283,7 +301,7 @@ impl Keeper {
                 }
                 let took = since.elapsed();
                 let wait = if took >= SLOW_START {
-                    failures.next_wait_after(took)
+                    failures.next_wait_after(took, false)
                 } else {
                     failures.next_wait()
                 };
@@ -307,8 +325,8 @@ impl Keeper {
                 let wait = match process.end() {
                     None => {
                         failures.after_running(since.elapsed());
-                        if asked.elapsed() >= failures.ask_every() {
-                            process.ask();
+                        // With a visit open, at the first look without one.
+                        if asked.elapsed() >= failures.ask_every() && process.ask() {
                             asked = Instant::now();
                         }
                         return State::Up {
@@ -322,8 +340,8 @@ impl Keeper {
                     Some(ProcessEnd::Closed) => return self.start(worker),
                     Some(ProcessEnd::Died) if since.elapsed() >= STEADY => Duration::ZERO,
                     Some(ProcessEnd::Died) => failures.next_wait(),
-                    Some(ProcessEnd::Hung(busy)) => {
-                        let wait = failures.next_wait_after(busy);
+                    Some(ProcessEnd::Hung { silent, visited }) => {
+                        let wait = failures.next_wait_after(silent, visited);
                         tracing::warn!(
                             worker = %worker.name,
                             version = %worker.version,
@@ -395,7 +413,7 @@ mod tests {
         assert_eq!(failures.ask_every(), ASK_EVERY);
         let busy = Duration::from_secs(6);
         let waits = (0..7).map(|_| {
-            let wait = failures.next_wait_after(busy);
+            let wait = failures.next_wait_after(busy, false);
             // The next process, for as long as it runs before a cron comes back.
             failures.after_running(Duration::from_secs(120));
             wait
@@ -405,5 +423,20 @@ mod tests {
         failures.after_running(HUNG_STEADY);
         assert_eq!(failures.ask_every(), ASK_EVERY);
         assert_eq!(failures.next_wait(), RETRY_MIN);
+    }
+
+    /// The wait is the same, because the loop may be in the app and not in the
+    /// visit, but the process is not asked more often.
+    #[test]
+    fn a_kill_that_a_visit_asked_for_does_not_bring_more_questions() {
+        let mut failures = Failures::default();
+        let busy = Duration::from_secs(35);
+        assert_eq!(failures.next_wait_after(busy, true), HUNG_RETRY_MIN);
+        assert_eq!(failures.ask_every(), ASK_EVERY);
+        assert_eq!(failures.next_wait_after(busy, false), HUNG_RETRY_MIN * 2);
+        assert_eq!(failures.ask_every(), ASK_HUNG_EVERY);
+        // Nor does it end the search for a loop that was already seen.
+        failures.next_wait_after(busy, true);
+        assert_eq!(failures.ask_every(), ASK_HUNG_EVERY);
     }
 }
