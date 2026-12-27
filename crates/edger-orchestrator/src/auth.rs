@@ -153,7 +153,7 @@ impl ControlAuth {
     }
 
     /// O estado temporário pertence ao usuário da sessão, nunca à key/OIDC.
-    pub fn must_change_password(&self, headers: &HeaderMap) -> Result<bool, CoreError> {
+    pub async fn must_change_password(&self, headers: &HeaderMap) -> Result<bool, CoreError> {
         let Some(token) = extract_api_key(headers) else {
             return Ok(false);
         };
@@ -163,13 +163,17 @@ impl ControlAuth {
             return Ok(false);
         }
         match self.console.as_ref() {
-            Some(console) => console.session_must_change_password(&token),
+            Some(console) => {
+                console
+                    .reading(move |console| console.session_must_change_password(&token))
+                    .await
+            }
             None => Ok(false),
         }
     }
 
-    pub fn require_password_changed(&self, headers: &HeaderMap) -> Result<(), CoreError> {
-        if self.must_change_password(headers)? {
+    pub async fn require_password_changed(&self, headers: &HeaderMap) -> Result<(), CoreError> {
+        if self.must_change_password(headers).await? {
             return Err(CoreError::new(
                 "PASSWORD_CHANGE_REQUIRED",
                 "password change required",
@@ -217,13 +221,11 @@ impl ControlAuth {
         if let Some(credential) = extract_api_key(headers) {
             if credential.starts_with(crate::api_keys::API_KEY_PREFIX) {
                 let keys = self.keys.as_ref()?;
-                return keys.authenticate(&credential);
+                return keys.authenticate_async(&credential).await;
             }
             if credential.starts_with(crate::console_auth::SESSION_PREFIX) {
-                return self
-                    .console
-                    .as_ref()
-                    .and_then(|console| console.authenticate_session(&credential));
+                let console = self.console.as_ref()?;
+                return console.authenticate_session_async(&credential).await;
             }
         }
 
