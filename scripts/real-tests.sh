@@ -54,6 +54,7 @@ wasm     edger-orchestrator/wasm_fullstack_binary
 workerd  edger-isolation/workerd_data
 workerd  edger-orchestrator/workerd_e2e
 workerd  edger-orchestrator/workerd_data_e2e
+workerd  edger-orchestrator/workerd_ops_e2e
 '
 
 # <crate>/<test target> <test>: <why it does not run here>

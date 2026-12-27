@@ -13,7 +13,9 @@ use edger_core::{
     SerializedRequest, SerializedResponse, WorkerRef, WorkerResponse, INTERNAL_REQUEST_HEADER,
 };
 use edger_isolation::is_fullstack_host_route;
-use edger_isolation::workerd::{WORKERD_DATA_BUSY, WORKERD_DATA_OTHER_VERSION, WORKERD_IO};
+use edger_isolation::workerd::{
+    WORKERD_DATA_BUSY, WORKERD_DATA_OTHER_VERSION, WORKERD_IO, WORKERD_MIGRATION_FAILED,
+};
 use edger_worker::{CompletedResponse, Visit, WorkerError, WorkerPool};
 use serde_json::json;
 use tower_http::compression::predicate::Predicate;
@@ -1999,7 +2001,9 @@ fn map_error_status(err: &CoreError) -> StatusCode {
         | "LOCK_ERROR"
         | "ROUTING_UNAVAILABLE"
         | "CONSOLE_STORE_UNAVAILABLE" => StatusCode::SERVICE_UNAVAILABLE,
-        "WORKER_CIRCUIT_OPEN" | WORKERD_DATA_BUSY => StatusCode::SERVICE_UNAVAILABLE,
+        "WORKER_CIRCUIT_OPEN" | WORKERD_DATA_BUSY | WORKERD_MIGRATION_FAILED => {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
         "VALIDATION_ERROR" | "PARSE_ERROR" | "BODY_ERROR" => StatusCode::BAD_REQUEST,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     }
@@ -2020,7 +2024,12 @@ fn worker_error_to_core(err: WorkerError) -> CoreError {
             CoreError::new(edger_isolation::MEMORY_LIMIT_CODE, err.message)
         }
         WorkerError::Isolation(err)
-            if [WORKERD_DATA_BUSY, WORKERD_DATA_OTHER_VERSION].contains(&err.code.as_str()) =>
+            if [
+                WORKERD_DATA_BUSY,
+                WORKERD_DATA_OTHER_VERSION,
+                WORKERD_MIGRATION_FAILED,
+            ]
+            .contains(&err.code.as_str()) =>
         {
             CoreError::new(&err.code, err.message)
         }

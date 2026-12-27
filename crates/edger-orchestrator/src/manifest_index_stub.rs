@@ -1097,6 +1097,31 @@ impl ManifestIndex {
         apps
     }
 
+    /// (EDG-163) Whether some version of the app is installed, turned on or not,
+    /// and also one that did not load: its directory has the name of the app.
+    pub(crate) fn has_installed(&self, name: &str) -> bool {
+        let workers = self.admin_workers();
+        if workers.iter().any(|worker| worker.name == name) {
+            return true;
+        }
+        let base = crate::deploy::sanitize_dir_name(name);
+        self.all_roots()
+            .iter()
+            .flat_map(|(root, _)| std::fs::read_dir(root).into_iter().flatten().flatten())
+            .filter(|entry| {
+                let directory = entry.file_name();
+                let directory = directory.to_string_lossy();
+                directory.split('@').next() == Some(base.as_str())
+            })
+            // Another app may have the same directory name.
+            .any(|entry| {
+                let path = entry.path();
+                !workers
+                    .iter()
+                    .any(|worker| std::path::Path::new(&worker.source) == path)
+            })
+    }
+
     /// (EDG-153) What the version keeps, as its files are now.
     pub(crate) fn settle_workerd_data(&self, name: &str, version: &str) {
         let engine = self.js_engine();

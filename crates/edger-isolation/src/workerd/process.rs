@@ -40,6 +40,8 @@ const STOP_MARGIN: Duration = Duration::from_millis(500);
 /// app back may take to end, and then the process itself.
 const DATA_VISITS_LIMIT: Duration = Duration::from_secs(10);
 const DATA_STOP_LIMIT: Duration = Duration::from_secs(1);
+/// (EDG-163) How long a process may take to stop where it is.
+const FREEZE_LIMIT: Duration = Duration::from_secs(1);
 /// Between two looks at a process that is starting or ending.
 const LOOK_AGAIN: Duration = Duration::from_millis(5);
 
@@ -64,6 +66,15 @@ struct Visits {
     /// How many there were so far.
     begun: u64,
     closed: bool,
+}
+
+/// (EDG-163) A process that does not run until this is dropped.
+pub(super) struct Stopped(Arc<WorkerdProcess>);
+
+impl Drop for Stopped {
+    fn drop(&mut self) {
+        self.0.send(libc::SIGCONT);
+    }
 }
 
 /// One request that a process serves.
@@ -381,7 +392,7 @@ impl WorkerdProcess {
     }
 
     /// `None` while it runs.
-    pub(super) fn end(&self) -> Option<ProcessEnd> {
+    pub(super) fn ending(&self) -> Option<ProcessEnd> {
         if let Some(hung) = self.hung.get() {
             Some(*hung)
         } else if self.closed.load(Ordering::Acquire) {
@@ -550,6 +561,52 @@ impl WorkerdProcess {
     /// last reference, so `false` only says that it did not end by itself.
     pub(super) async fn stop(&self, grace: Duration) -> bool {
         self.stop_within(grace + STOP_MARGIN).await
+    }
+
+    /// (EDG-163) Stop it where it is, with every thread. `None` when it ended or
+    /// did not stop in time. Killing it still works.
+    pub(super) async fn freeze(process: Arc<Self>) -> Option<Stopped> {
+        process.send(libc::SIGSTOP);
+        let stopped = Stopped(Arc::clone(&process));
+        let deadline = Instant::now() + FREEZE_LIMIT;
+        while !process.has_stopped() {
+            if process.child().has_ended() || Instant::now() >= deadline {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        Some(stopped)
+    }
+
+    fn send(&self, signal: libc::c_int) {
+        if let Some(pid) = self.child().id() {
+            // SAFETY: our child, not reaped while it has a PID.
+            unsafe { libc::kill(pid as libc::pid_t, signal) };
+        }
+    }
+
+    /// The signal is only on its way when `kill` returns: this is true once the
+    /// last thread stopped.
+    fn has_stopped(&self) -> bool {
+        let Some(pid) = self.child().id() else {
+            return false;
+        };
+        // SAFETY: `info` is a plain C struct that `waitid` fills in, and nothing
+        // is reaped.
+        unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            let options = libc::WSTOPPED | libc::WNOHANG | libc::WNOWAIT;
+            libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, options) == 0
+                && info.si_pid() != 0
+        }
+    }
+
+    /// (EDG-163) End it, by force after `grace`, and wait until it is gone.
+    pub(super) async fn end(&self, grace: Duration) {
+        if grace.is_zero() || !self.stop_within(grace).await {
+            self.child().kill_now();
+        }
+        self.running.data_given_back().await;
     }
 
     async fn stop_within(&self, limit: Duration) -> bool {

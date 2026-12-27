@@ -20,7 +20,9 @@ use edger_core::{
     ApiKeyPrincipal, CoreError, CreateApiKeyRequest, SerializedRequest, WorkerManifest,
     WorkerOrigin, WorkerVisibility,
 };
-use edger_isolation::workerd::{WORKERD_DATA_BUSY, WORKERD_DATA_OTHER_VERSION};
+use edger_isolation::workerd::{
+    WORKERD_DATA_BUSY, WORKERD_DATA_OTHER_VERSION, WORKERD_MIGRATION_FAILED,
+};
 use rustix::fs::FileType;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -132,6 +134,15 @@ pub fn router(state: OrchestratorState) -> Router<OrchestratorState> {
         .route(
             "/api/admin/workers/{name}/database/backup",
             post(backup_worker_database).layer(axum::middleware::map_response(sqld_no_store)),
+        )
+        // (EDG-163) The data of an app on workerd: only a real root, `no-store`.
+        .route(
+            "/api/admin/workers/{name}/data",
+            delete(delete_worker_data).layer(axum::middleware::map_response(sqld_no_store)),
+        )
+        .route(
+            "/api/admin/workers/{name}/data/backup",
+            post(backup_worker_data).layer(axum::middleware::map_response(sqld_no_store)),
         )
         .route(
             "/api/admin/workers/{name}/files",
@@ -2430,6 +2441,172 @@ async fn backup_worker_database(
     }
     .await;
     sqld_response(&headers, result)
+}
+
+struct WorkerdDataTarget {
+    folders: crate::workerd_data::DataFolders,
+    runtime: std::sync::Arc<edger_isolation::workerd::WorkerdRuntime>,
+}
+
+/// Who calls comes first, and then whether this installation runs workerd.
+async fn workerd_data_target(
+    state: &OrchestratorState,
+    headers: &HeaderMap,
+    method: &str,
+) -> Result<WorkerdDataTarget, SqldApiError> {
+    let principal = sqld_require_real_root(state, headers).await?;
+    validate_admin_mutation_security(method, headers, &principal)?;
+    let folders = state.server.data_folders();
+    let (Some(folders), Some(runtime)) = (folders, state.server.workerd()) else {
+        return Err(CoreError::new(
+            crate::workerd_data::DATA_UNAVAILABLE,
+            "this installation does not run apps on workerd",
+        )
+        .into());
+    };
+    Ok(WorkerdDataTarget {
+        folders: folders.clone(),
+        runtime: std::sync::Arc::clone(runtime),
+    })
+}
+
+/// The event of an operation on the data of an app, in the log and in the store.
+fn record_data_event<T>(
+    state: &OrchestratorState,
+    kind: &str,
+    name: &str,
+    since: std::time::Instant,
+    result: &Result<T, CoreError>,
+    message: impl FnOnce(&T) -> String,
+) {
+    use crate::observability::OperationalEventLevel as Level;
+
+    let (level, outcome, code, message) = match result {
+        Ok(done) => (Level::Info, "ok", None, message(done)),
+        Err(err) => (Level::Warn, "failed", Some(err.code.clone()), String::new()),
+    };
+    let event =
+        crate::workerd_data::data_event(kind, level, name, outcome, since.elapsed(), message);
+    state
+        .server
+        .operational_events()
+        .record(crate::observability::OperationalEventInput { code, ..event });
+}
+
+async fn backup_worker_data(
+    State(state): State<OrchestratorState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    request: Request<axum::body::Body>,
+) -> Response {
+    let result = async {
+        let (parts, body) = request.into_parts();
+        let target = workerd_data_target(&state, &headers, "POST").await?;
+        if parts.uri.query().is_some() {
+            return Err(SqldApiError::invalid("query parameters are not accepted"));
+        }
+        if !sqld_read_body(&headers, body).await?.is_empty() {
+            return Err(SqldApiError::invalid("the body has to be empty"));
+        }
+        let since = std::time::Instant::now();
+        let copied = target
+            .folders
+            .back_up(target.runtime, state.server.leadership(), &name)
+            .await;
+        record_data_event(
+            &state,
+            "workerd.data_backup",
+            &name,
+            since,
+            &copied,
+            |copy| {
+                format!(
+                    "{} bytes, app stopped for {} ms",
+                    copy.bytes,
+                    copy.still.as_millis()
+                )
+            },
+        );
+        let copy = copied?;
+        Ok(json!({
+            "backup": {
+                "name": copy.name,
+                "bytes": copy.bytes,
+                "durationMs": since.elapsed().as_millis() as u64,
+            },
+        }))
+    }
+    .await;
+    data_response(&headers, result)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeleteDataQuery {
+    confirm: String,
+}
+
+async fn delete_worker_data(
+    State(state): State<OrchestratorState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    request: Request<axum::body::Body>,
+) -> Response {
+    let result = async {
+        let (parts, body) = request.into_parts();
+        let target = workerd_data_target(&state, &headers, "DELETE").await?;
+        let confirmed = Query::<DeleteDataQuery>::try_from_uri(&parts.uri)
+            .is_ok_and(|Query(query)| query.confirm == name);
+        if !confirmed {
+            return Err(SqldApiError::invalid(
+                "confirm has to be the name of the app whose data are deleted",
+            ));
+        }
+        if !sqld_read_body(&headers, body).await?.is_empty() {
+            return Err(SqldApiError::invalid("the body has to be empty"));
+        }
+        let since = std::time::Instant::now();
+        let removed = target
+            .folders
+            .remove(&target.runtime, &state.index, &name)
+            .await;
+        record_data_event(
+            &state,
+            "workerd.data_deleted",
+            &name,
+            since,
+            &removed,
+            |removed| format!("{} bytes", removed.bytes),
+        );
+        let removed = removed?;
+        Ok(json!({
+            "name": name,
+            "freedBytes": removed.bytes,
+            "backups": removed.backups,
+        }))
+    }
+    .await;
+    data_response(&headers, result)
+}
+
+/// The refusals of the request use the words of the database routes, with the
+/// code of any other route.
+fn data_response(headers: &HeaderMap, result: Result<serde_json::Value, SqldApiError>) -> Response {
+    let result = result.map_err(|mut error| {
+        if error.err.code == "INVALID_SQLD_REQUEST" {
+            error.err.code = "VALIDATION_ERROR".into();
+        }
+        error
+    });
+    let busy = matches!(&result, Err(error) if error.err.code == WORKERD_DATA_BUSY);
+    let mut response = sqld_response(headers, result);
+    if busy {
+        response.headers_mut().insert(
+            axum::http::header::RETRY_AFTER,
+            HeaderValue::from_static("5"),
+        );
+    }
+    response
 }
 
 async fn invoke_worker_root(
@@ -5029,7 +5206,11 @@ pub(crate) fn map_error_status(err: &CoreError) -> StatusCode {
         | "CORE_REQUIRES_ROOT"
         | "RELEASE_REQUIRES_ROOT"
         | "SERVICE_WORKER_SCOPE" => StatusCode::FORBIDDEN,
-        "STATE_EXPORT_IN_PROGRESS" | WORKERD_DATA_OTHER_VERSION => StatusCode::CONFLICT,
+        "STATE_EXPORT_IN_PROGRESS"
+        | WORKERD_DATA_OTHER_VERSION
+        | crate::workerd_data::DATA_IN_USE
+        | crate::workerd_data::DATA_OPERATION_IN_PROGRESS => StatusCode::CONFLICT,
+        crate::workerd_data::BACKUP_NO_SPACE => StatusCode::INSUFFICIENT_STORAGE,
         "CONSOLE_STORE_UNAVAILABLE"
         | "KEYS_STORE_UNAVAILABLE"
         | "SECRETS_UNAVAILABLE"
@@ -5038,6 +5219,8 @@ pub(crate) fn map_error_status(err: &CoreError) -> StatusCode {
         | "STATE_BUSY"
         | "LOCK_ERROR"
         | WORKERD_DATA_BUSY
+        | WORKERD_MIGRATION_FAILED
+        | crate::workerd_data::DATA_UNAVAILABLE
         | "CONSOLE_BUSY" => StatusCode::SERVICE_UNAVAILABLE,
         "RATE_LIMITED" => StatusCode::TOO_MANY_REQUESTS,
         "DOWNLOAD_TOO_LARGE" | "PAYLOAD_TOO_LARGE" => StatusCode::PAYLOAD_TOO_LARGE,

@@ -757,7 +757,11 @@ async fn run() -> anyhow::Result<()> {
         .filter(|_| js_engine == JsEngine::Workerd)
         .and_then(|root| edger_orchestrator::manifest_loader::operational_state_root(root));
     let workerd_data = data_root.as_ref().map(|root| {
-        let owner = DefaultVersionOwner::new(index.clone(), server.leadership());
+        let owner = DefaultVersionOwner::new(
+            index.clone(),
+            server.leadership(),
+            server.operational_events(),
+        );
         WorkerdData::new(root, Arc::new(owner), crons)
     });
     if let Some(root) = data_root {
@@ -785,6 +789,9 @@ async fn run() -> anyhow::Result<()> {
         max_bytes: isolate_factory.abandon_drain_max_bytes,
         max_ms: isolate_factory.abandon_drain_max_ms,
     };
+    if let Some(workerd) = &isolate_factory.workerd {
+        server.set_workerd(Arc::clone(workerd));
+    }
     let isolate_factory = Arc::new(isolate_factory);
     let pool = WorkerPool::with_factory_and_lifecycle_abandon_drain(
         PoolConfig::default(),

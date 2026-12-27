@@ -1,4 +1,4 @@
-# Motor workerd (experimental, EDG-152 e EDG-153)
+# Motor workerd (experimental, EDG-152, EDG-153 e EDG-163)
 
 Com `EDGER_JS_RUNTIME=workerd`, uma instalação do EdgeR atende apps feitos para a
 Cloudflare Workers: um módulo com `export default { fetch }` e um `wrangler.json`.
@@ -131,7 +131,7 @@ Um app pode guardar dados e trabalhar sem visitas:
 
 | Campo | Subcampos aceitos |
 |---|---|
-| `d1_databases` | `binding`, `database_id`; `database_name` e `migrations_dir` sem efeito |
+| `d1_databases` | `binding`, `database_id`, `migrations_dir`, `migrations_table`; `database_name` sem efeito |
 | `kv_namespaces` | `binding`, `id` |
 | `r2_buckets` | `binding`, `bucket_name` |
 | `durable_objects.bindings` | `name`, `class_name` |
@@ -144,8 +144,7 @@ Qualquer outro é recusado pelo nome, como `script_name`, `environment`, `remote
 `preview_database_id` e `jurisdiction`. O nome de uma classe só tem letras ASCII,
 dígitos, `_` e `$`. Dois bindings, variáveis ou segredos não podem ter o mesmo nome.
 
-O EdgeR **não aplica** as migrações do D1: com `migrations_dir`, sai um `warn` por
-versão, e o app tem de criar as próprias tabelas.
+As migrações do D1 são aplicadas quando há `migrations_dir`: ver "Migrações do D1".
 
 Os dados ficam em `<primeira raiz de workers>/.edger/workerd-data/<app>/`, numa
 pasta 0700 por app, dividida entre as versões. Quando a primeira raiz é ela mesma um
@@ -188,6 +187,102 @@ handlers de modo que repetir não faça mal, como na Cloudflare.
 Na troca entre dois EdgeR no mesmo volume, o que está em espera não abre dados, mesmo
 que ninguém os use: as visitas a esses apps esperam e recebem o mesmo 503. O que deixa
 de ser líder solta os dados na hora.
+
+### Migrações do D1
+
+```json
+"d1_databases": [{
+  "binding": "DB",
+  "database_id": "principal",
+  "migrations_dir": "migrations"
+}]
+```
+
+O EdgeR aplica os arquivos `*.sql` da pasta que ainda não estão na tabela de controle
+(`d1_migrations`, ou o nome em `migrations_table`), com as mesmas colunas do Wrangler:
+`id`, `name` e `applied_at`. Sem `migrations_dir`, nada é aplicado, nem com uma pasta
+`migrations` no pacote.
+
+- **Quando.** No início do processo da versão padrão, antes de qualquer visita, cron,
+  fila ou alarme. O install e o promote não esperam por elas. Outra versão nunca as
+  aplica. Sem arquivo pendente, o início só lê um arquivo pequeno a mais.
+- **Ordem.** Pelo nome. O Wrangler usa o número do começo; quando as duas ordens não são
+  a mesma, como em `10_b.sql` e `9_a.sql`, o pacote é recusado. Use `0009` e `0010`.
+- **Cada arquivo é uma transação,** com a linha dele na tabela de controle: valem os dois
+  ou nenhum, também se o processo ou o EdgeR for morto no meio. `BEGIN`, `COMMIT` e
+  `VACUUM` são recusados pelo próprio D1. Dentro de uma transação,
+  `PRAGMA foreign_keys = OFF` não tem efeito; use `PRAGMA defer_foreign_keys = ON`.
+- **O que é recusado no install:** uma pasta fora da versão, um arquivo que não é UTF-8,
+  tem um caractere NUL ou passa de 10 MiB. Um comando SQL sozinho pode ter até 100 KB,
+  como na Cloudflare; o arquivo pode ter mais. `migrations_pattern` não é aceito.
+- **Mudar um arquivo já aplicado não faz nada.** Crie outro.
+
+**Se uma falhar,** a versão não inicia: as visitas recebem 503
+`WORKERD_MIGRATION_FAILED`, e o log do EdgeR tem o arquivo e o erro do SQLite. Os
+arquivos anteriores a ele ficam aplicados. O EdgeR tenta de novo depois de 1 s, e a espera
+dobra a cada falha, até 1 min (ou 20 vezes o que a tentativa demorou). Para sair disso:
+
+- volte para a versão anterior, que atende na hora, se ela funciona com o banco como está; ou
+- corrija o arquivo pela rota `files`. A espera acaba, e a aplicação continua dali.
+
+**Uma migração longa** não depende do `timeout` do app. O limite é de 10 min para todos os
+arquivos de um início. Uma visita espera por ela até 5 s, ou o `timeout`, e recebe 503
+`WORKERD_DATA_BUSY` com `Retry-After: 5`. Um promote de outra versão, ou o fim do EdgeR,
+a interrompe: o arquivo em curso é desfeito e começa de novo na próxima vez.
+
+O evento `workerd.migrations` diz a versão, quantos arquivos e quanto tempo.
+
+### Cópia, restauração e exclusão
+
+As duas rotas aceitam só o root, com a chave dele. Uma cópia ou exclusão roda por vez na
+instância; outra recebe 409 `WORKERD_DATA_OPERATION_IN_PROGRESS`. Com outro motor, a
+resposta é 503 `WORKERD_DATA_UNAVAILABLE`.
+
+**Copiar**, com o app no ar:
+
+```sh
+curl -X POST -H "Authorization: Bearer $ROOT_API_KEY" \
+  "$EDGER/api/admin/workers/contador/data/backup"
+# {"backup":{"name":"20261227T133038100Z","bytes":169533440,"durationMs":97}}
+```
+
+A cópia fica em `<primeira raiz de workers>/.edger/workerd-backups/<app>/<nome>/`, com a
+mesma árvore da pasta dos dados. No nome da pasta, um caractere que não é letra
+minúscula, dígito ou `-` vira `_xx`: `@time/app` fica em `_40time._40time_2fapp`. São mantidas as 3 últimas de cada app. **Elas estão no
+mesmo volume dos dados:** leve-as para outro lugar.
+
+- O app para só enquanto o EdgeR anota o que existe, alguns milissegundos. D1, KV, R2 e
+  alarmes são copiados como estavam nesse instante. Cada Durable Object é copiado depois,
+  inteiro, num instante só dele.
+- Durante uma cópia grande, o disco é dividido com o app, e as escritas ficam mais lentas.
+- Sem espaço para mais uma cópia inteira, a resposta é 507 `WORKERD_BACKUP_NO_SPACE`, e
+  nada começa. O volume precisa aceitar hard links.
+- Durante uma migração, ou se o app não parar a tempo, a resposta é 503
+  `WORKERD_DATA_BUSY`.
+
+**Restaurar** não tem rota. Com o EdgeR parado, a cópia toma o lugar da pasta dos dados:
+
+```sh
+cd <primeira raiz de workers>/.edger
+rm -rf workerd-data/contador
+cp -a workerd-backups/contador/20261227T133038100Z workerd-data/contador
+```
+
+A pasta e os arquivos têm de ser do usuário do EdgeR. As migrações que faltarem na cópia
+são aplicadas no início seguinte. Nunca copie por cima de uma pasta existente: o SQLite
+juntaria o banco da cópia com o log do outro.
+
+**Apagar** os dados de um app que não está mais instalado:
+
+```sh
+curl -X DELETE -H "Authorization: Bearer $ROOT_API_KEY" \
+  "$EDGER/api/admin/workers/contador/data?confirm=contador"
+# {"name":"contador","freedBytes":1056948224,"backups":3}
+```
+
+Com alguma versão instalada, ligada ou não, a resposta é 409 `WORKERD_DATA_IN_USE`: apague
+o app antes. `confirm` tem de ser o nome do app. As cópias continuam, e `backups` diz
+quantas são; para apagá-las, remova a pasta delas.
 
 ### Sem visitas
 
@@ -238,15 +333,15 @@ crons também. O `cron[]` do manifesto não muda.
 
 ### O que não há
 
-- **Backup.** O export de estado não leva os dados: `edger-state.json` diz
-  `"workerdData": "excluded"`, e sai um `warn` no log.
+- **Dados no export de estado.** `edger-state.json` diz `"workerdData": "excluded"`, e sai
+  um `warn` no log. Use a rota de cópia. Não há cópia agendada.
 - **Limite de disco.** Um app pode encher o volume. Acompanhe
   `edger_workerd_data_bytes{worker,namespace}` em `/metrics`, medido no máximo uma vez
   por minuto.
-- **Rota para apagar.** Apagar o app não apaga os dados: a resposta do delete da última
-  versão traz `"data": "kept"`. Os dados ficam com o nome do app: quem instalar esse
+- **Exclusão junto com o app.** Apagar o app não apaga os dados: a resposta do delete da
+  última versão traz `"data": "kept"`. Os dados ficam com o nome do app: quem instalar esse
   nome depois os encontra, inclusive com outra chave de API, como já ocorre com os
-  segredos. Para apagar, remova a pasta com o app fora do ar.
+  segredos. Para apagar, use a rota de exclusão.
 
 ## Processos, prazo e memória
 
@@ -289,6 +384,6 @@ crons também. O `cron[]` do manifesto não muda.
 
 ## Testes
 
-`EDGER_WORKERD_BIN=<binário> cargo test -p edger-orchestrator --test workerd_e2e --test workerd_data_e2e -- --ignored`,
+`EDGER_WORKERD_BIN=<binário> cargo test -p edger-orchestrator --test workerd_e2e --test workerd_data_e2e --test workerd_ops_e2e -- --ignored`,
 ou `scripts/real-tests.sh workerd`. As recusas não precisam do binário:
 `edger-isolation/tests/workerd_config.rs` e `edger-orchestrator/tests/workerd_install.rs`.

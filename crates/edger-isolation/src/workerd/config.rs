@@ -22,6 +22,7 @@ use serde::de::{DeserializeSeed, Deserializer, Error as _, MapAccess, SeqAccess,
 use serde_json::{json, Map, Value};
 
 use super::bindings::DataBindings;
+use super::d1::{migration_files, Migrations};
 use crate::guard_env::is_reserved_guard_env;
 use crate::quoted::shortened;
 
@@ -134,6 +135,8 @@ pub struct WorkerdApp {
     /// Declared fields that EdgeR ignores.
     pub ignored: Vec<&'static str>,
     data: DataBindings,
+    /// (EDG-163) By database, in the order of the configuration.
+    pub(super) migrations: Vec<Migrations>,
 }
 
 pub(super) fn invalid(message: impl Into<String>) -> IsolationError {
@@ -389,7 +392,7 @@ fn resolve(
     let no_bundle = declared.remove("no_bundle");
     let assets = declared.remove("assets");
     let secrets = declared.remove("secrets");
-    let data = DataBindings::take(&mut declared)?;
+    let mut data = DataBindings::take(&mut declared)?;
     if let Some(field) = declared.keys().next() {
         return Err(if NOT_YET_FIELDS.contains(&field.as_str()) {
             invalid(format!("{field} is not accepted yet by EdgeR"))
@@ -473,13 +476,33 @@ fn resolve(
         let main = main.clone().unwrap_or_else(|| root.join(&declared_main));
         refuse_public_sources(root, directory, main)?;
     }
+    let mut migrations = Vec::new();
+    let mut complete = true;
+    for of in std::mem::take(&mut data.d1_migrations) {
+        let directory = path_inside(
+            root,
+            "d1_databases.migrations_dir",
+            &of.directory,
+            files,
+            Path::is_dir,
+            "a folder",
+        )?;
+        match directory {
+            Some(directory) => migrations.push(Migrations {
+                database_id: of.database_id,
+                table: of.table,
+                files: migration_files(root, &directory)?,
+            }),
+            None => complete = false,
+        }
+    }
     let assets = match assets {
         Some((Some(directory), options)) => Some(Assets { directory, options }),
         // Everything else was judged; the folder comes with the release.
         Some((None, _)) => return Ok(None),
         None => None,
     };
-    let Some(main) = main else {
+    let Some(main) = main.filter(|_| complete) else {
         return Ok(None);
     };
     Ok(Some(WorkerdApp {
@@ -491,6 +514,7 @@ fn resolve(
         secrets,
         ignored,
         data,
+        migrations,
     }))
 }
 
@@ -744,10 +768,5 @@ impl WorkerdApp {
     /// What the app needs the data folder for.
     pub fn data_use(&self) -> WorkerdDataUse {
         self.data.data_use()
-    }
-
-    /// Whether it declares migrations of a database, which nobody applies yet.
-    pub(super) fn has_d1_migrations(&self) -> bool {
-        self.data.d1_migrations
     }
 }

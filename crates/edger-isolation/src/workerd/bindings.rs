@@ -11,7 +11,7 @@ use edger_core::{IsolationError, WorkerdDataUse};
 use serde_json::{json, Map, Value};
 
 use super::config::{invalid, string, strings, wrong_type};
-use super::cron;
+use super::{cron, d1};
 use crate::quoted::shortened;
 
 /// As many as the `cron[]` of a manifest may have.
@@ -30,8 +30,16 @@ pub(super) struct DataBindings {
     names: Vec<String>,
     /// A Durable Object, whose alarm may fire, or the consumer of a queue.
     wakes: bool,
-    /// Some `migrations_dir`, which nobody applies yet.
-    pub(super) d1_migrations: bool,
+    /// The databases with a `migrations_dir`, not looked at yet.
+    pub(super) d1_migrations: Vec<DeclaredMigrations>,
+}
+
+/// (EDG-163) What the app says about the migrations of one database.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct DeclaredMigrations {
+    pub database_id: String,
+    pub directory: String,
+    pub table: String,
 }
 
 impl DataBindings {
@@ -53,8 +61,28 @@ impl DataBindings {
                 if field == "d1_databases" {
                     // Only for people: the database is found by its id.
                     optional_string(field, "database_name", &mut item)?;
-                    data.d1_migrations |=
-                        optional_string(field, "migrations_dir", &mut item)?.is_some();
+                    let directory = optional_string(field, "migrations_dir", &mut item)?;
+                    let table = match item.contains_key("migrations_table") {
+                        true => name(field, "migrations_table", &mut item)?,
+                        false => d1::DEFAULT_TABLE.to_owned(),
+                    };
+                    // The names that SQLite and workerd keep for themselves.
+                    let lower = table.to_ascii_lowercase();
+                    if ["sqlite_", "_cf_"]
+                        .iter()
+                        .any(|kept| lower.starts_with(kept))
+                    {
+                        return Err(invalid(format!(
+                            "{field}.migrations_table {:?} is a reserved name",
+                            shortened(&table)
+                        )));
+                    }
+                    data.d1_migrations
+                        .extend(directory.map(|directory| DeclaredMigrations {
+                            database_id: store.clone(),
+                            directory,
+                            table,
+                        }));
                 }
                 nothing_else(field, &item)?;
                 stores.push(json!({ "binding": binding, id: store }));

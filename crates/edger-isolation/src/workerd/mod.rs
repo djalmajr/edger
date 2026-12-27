@@ -24,8 +24,10 @@
 mod bindings;
 mod config;
 mod cron;
+mod d1;
 mod data;
 mod process;
+mod still;
 mod visit;
 
 use std::collections::{HashMap, HashSet};
@@ -45,12 +47,15 @@ pub use config::{
     check_workerd_app, has_wrangler_file, runs_on_workerd, WorkerdApp, WorkerdFiles,
     WORKERD_CONFIG_INVALID,
 };
+pub use d1::{MigrationOutcome, MigrationReport, WORKERD_MIGRATION_FAILED};
 pub use data::{
-    has_workerd_data, workerd_data_sizes, DataAccess, DataOwner, WorkerdData, WorkerdDataSize,
-    WORKERD_DATA_BUSY, WORKERD_DATA_OTHER_VERSION, WORKERD_NOT_DELIVERED,
+    clear_removed_workerd_data, has_workerd_data, workerd_data_sizes, workerd_tree_bytes,
+    DataAccess, DataOwner, WorkerdData, WorkerdDataSize, WORKERD_DATA_BUSY,
+    WORKERD_DATA_OTHER_VERSION, WORKERD_NOT_DELIVERED,
 };
 pub use process::ProcessEnd;
 use process::{DataHeld, ProcessData, ProcessIdentity, Visit, WorkerdProcess};
+pub use still::{DataRemoval, StillData};
 use tokio::sync::watch;
 use tokio::time::Instant;
 
@@ -67,6 +72,9 @@ const TIMEOUT_CODE: &str = "UDS_TIMEOUT";
 const VERSION_TIMEOUT: Duration = Duration::from_secs(10);
 /// Between two tries to get the data of an app.
 const DATA_POLL: Duration = Duration::from_millis(5);
+/// (EDG-163) How long a visit waits for the migrations of its app, which may
+/// take minutes.
+const MIGRATION_WAIT: Duration = Duration::from_secs(5);
 
 /// The limits of a response body, as the Deno process has them.
 #[derive(Clone, Debug)]
@@ -144,6 +152,8 @@ pub struct WorkerdRuntime {
     data_held: watch::Sender<usize>,
     /// (EDG-153) Until the next look of who keeps the processes.
     renewals: Mutex<HashSet<(String, Option<String>)>>,
+    /// (EDG-163) By name and version.
+    migrations: Mutex<HashMap<(String, String), d1::MigrationState>>,
 }
 
 impl WorkerdRuntime {
@@ -160,6 +170,7 @@ impl WorkerdRuntime {
             data_users: Mutex::default(),
             data_held: watch::Sender::new(0),
             renewals: Mutex::default(),
+            migrations: Mutex::default(),
         }
     }
 
@@ -296,6 +307,29 @@ impl WorkerdRuntime {
     pub fn renew(&self, name: &str, version: Option<&str>) {
         let renewed = (name.to_owned(), version.map(str::to_owned));
         self.renewals().insert(renewed);
+        let mut migrations = self.migrations.lock();
+        let migrations = migrations.as_mut().unwrap_or_else(|err| err.get_mut());
+        for ((app, at), state) in migrations.iter_mut() {
+            if app == name && version.is_none_or(|version| version == at) {
+                state.renew();
+            }
+        }
+    }
+
+    /// (EDG-163) What is known about the migrations of a version.
+    fn migration_state<T>(
+        &self,
+        worker: &ConsoleLogContext,
+        with: impl FnOnce(&mut d1::MigrationState) -> T,
+    ) -> T {
+        let mut all = self
+            .migrations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        with(
+            all.entry((worker.worker.clone(), worker.version.clone()))
+                .or_default(),
+        )
     }
 
     /// What [`Self::renew`] was told since the last call.
@@ -313,13 +347,6 @@ impl WorkerdRuntime {
         let mut warned = self.warned.lock().unwrap_or_else(PoisonError::into_inner);
         if !warned.insert(version) {
             return;
-        }
-        if app.has_d1_migrations() {
-            tracing::warn!(
-                worker = %worker.worker,
-                version = %worker.version,
-                "EdgeR does not apply the migrations of migrations_dir yet; the app has to create its tables"
-            );
         }
         if !app.ignored.is_empty() {
             tracing::warn!(
@@ -350,7 +377,7 @@ pub struct KeptProcess(Arc<WorkerdProcess>);
 impl KeptProcess {
     /// `None` while it runs.
     pub fn end(&self) -> Option<ProcessEnd> {
-        self.0.end()
+        self.0.ending()
     }
 
     /// Kill it unless it answers. A visit that ends badly asks the same, but an
@@ -705,7 +732,9 @@ impl WorkerdIsolate {
                                 .map_err(|err| failed(&err))?,
                         );
                     }
-                    let locked = folder.as_ref().expect("just opened").try_lock();
+                    // The next look opens it again: a deletion takes the folder away.
+                    let opened = folder.take();
+                    let locked = opened.expect("just opened").try_lock();
                     if let Some(folder) = locked.map_err(|err| failed(&err))? {
                         let held = DataHeld::new(&runtime.data_held);
                         return Ok((ProcessData { folder, held }, waited));
@@ -720,6 +749,82 @@ impl WorkerdIsolate {
             }
             tokio::time::sleep(DATA_POLL).await;
         }
+    }
+
+    /// (EDG-163) The data, with every migration of the version applied. The ones
+    /// that are missing run in a task of their own: neither the `timeout` of the
+    /// app nor a visit that gives up ends them.
+    #[cfg(unix)]
+    async fn take_migrated_data(
+        &self,
+        app: &WorkerdApp,
+        config: &WorkerConfig,
+        starting: &Starting,
+        deadline: Instant,
+    ) -> Result<(ProcessData, bool), IsolationError> {
+        let nothing_declared = app.migrations.iter().all(|of| of.files.is_empty());
+        if nothing_declared {
+            return self.take_data(starting, deadline).await;
+        }
+        let limit = deadline.min(Instant::now() + MIGRATION_WAIT);
+        let runtime = &self.runtime;
+        let mut ran = false;
+        loop {
+            let running = runtime.migration_state(&self.worker, |state| {
+                state.refused().map(|()| state.running.clone())
+            })?;
+            if let Some(mut running) = running {
+                starting.result.send_replace(Start::WaitingForData);
+                // It never sends: only its end is waited for.
+                let ended = async { while running.changed().await.is_ok() {} };
+                if tokio::time::timeout_at(limit, ended).await.is_err() {
+                    return Err(data::migrating());
+                }
+                runtime.migration_state(&self.worker, |state| {
+                    let ended = |of: &watch::Receiver<()>| of.has_changed().is_err();
+                    if state.running.as_ref().is_some_and(ended) {
+                        state.running = None;
+                    }
+                });
+                ran = true;
+                continue;
+            }
+            let (data, waited) = self.take_data(starting, deadline).await?;
+            let folder = data.folder.try_clone();
+            let note = tokio::task::spawn_blocking(move || folder?.read_note()).await;
+            let note = note.unwrap_or_else(|err| Err(std::io::Error::other(err)));
+            // Without it the databases are asked.
+            let applied = note.is_ok_and(|note| d1::Applied::parse(&note).has(&app.migrations))
+                || ran && runtime.migration_state(&self.worker, |state| state.has(&app.migrations));
+            if applied {
+                return Ok((data, waited));
+            }
+            let (running, ended) = watch::channel(());
+            let renewed = runtime.migration_state(&self.worker, |state| {
+                state.running = Some(ended);
+                state.renewals()
+            });
+            tokio::spawn(d1::apply(
+                Arc::clone(runtime),
+                self.worker.clone(),
+                config.clone(),
+                app.migrations.clone(),
+                data,
+                renewed,
+                running,
+            ));
+        }
+    }
+
+    #[cfg(not(unix))]
+    async fn take_migrated_data(
+        &self,
+        _app: &WorkerdApp,
+        _config: &WorkerConfig,
+        starting: &Starting,
+        deadline: Instant,
+    ) -> Result<(ProcessData, bool), IsolationError> {
+        self.take_data(starting, deadline).await
     }
 
     #[cfg(not(unix))]
@@ -763,7 +868,9 @@ impl WorkerdIsolate {
         let secrets = self.resolve_secrets(&app).await;
         let crons = self.runtime.crons();
         let (data, waited) = if app.data_use().opens_folder(crons) {
-            let (data, waited) = self.take_data(starting, deadline).await?;
+            let (data, waited) = self
+                .take_migrated_data(&app, config, starting, deadline)
+                .await?;
             (Some(data), waited)
         } else {
             (None, false)

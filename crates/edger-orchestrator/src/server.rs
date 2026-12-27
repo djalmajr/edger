@@ -96,6 +96,8 @@ struct ServerStateInner {
     sse_broker: std::sync::OnceLock<std::sync::Arc<crate::sse_broker::SseBroker>>,
     /// (EDG-153) The data of the apps on workerd. `None` with another engine.
     data_folders: std::sync::OnceLock<crate::workerd_data::DataFolders>,
+    /// (EDG-163) The engine itself, for the operations on those data.
+    workerd: std::sync::OnceLock<std::sync::Arc<edger_isolation::workerd::WorkerdRuntime>>,
     /// (EDG-115) Whether this instance may change the shared state.
     leadership: crate::leadership::Leadership,
     /// (EDG-136) When each version last had a refused script recorded.
@@ -133,6 +135,7 @@ impl ServerState {
                 egress_metrics: std::sync::OnceLock::new(),
                 sse_broker: std::sync::OnceLock::new(),
                 data_folders: std::sync::OnceLock::new(),
+                workerd: std::sync::OnceLock::new(),
                 leadership: crate::leadership::Leadership::default(),
                 service_worker_refusals: crate::service_worker::RefusalLimit::default(),
                 invalid_hosts: crate::request_host::InvalidHostLog::default(),
@@ -185,6 +188,17 @@ impl ServerState {
 
     pub fn data_folders(&self) -> Option<&crate::workerd_data::DataFolders> {
         self.inner.data_folders.get()
+    }
+
+    /// (EDG-163) Set once, at boot, only with that engine.
+    pub fn set_workerd(&self, runtime: std::sync::Arc<edger_isolation::workerd::WorkerdRuntime>) {
+        let _ = self.inner.workerd.set(runtime);
+    }
+
+    pub(crate) fn workerd(
+        &self,
+    ) -> Option<&std::sync::Arc<edger_isolation::workerd::WorkerdRuntime>> {
+        self.inner.workerd.get()
     }
 
     /// The `edger_workerd_data_*` lines, only with workerd.

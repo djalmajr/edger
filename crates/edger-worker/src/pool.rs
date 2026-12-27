@@ -354,9 +354,11 @@ fn is_not_about_the_app(err: &WorkerError) -> bool {
 /// (EDG-153) The data of an app on workerd are with another process, or for
 /// another version. As the code of the bundle above, these are of a backend that
 /// this crate does not enable.
-const DATA_CODES: [&str; 3] = [
+const DATA_CODES: [&str; 4] = [
     "WORKERD_DATA_BUSY",
     "WORKERD_DATA_OTHER_VERSION",
+    // (EDG-163) It has a wait of its own, which a repair ends.
+    "WORKERD_MIGRATION_FAILED",
     NOT_DELIVERED_CODE,
 ];
 /// The process of the isolate was closed before it received the request.
