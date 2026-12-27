@@ -1153,7 +1153,8 @@ async fn an_alarm_in_a_loop_is_cut_while_visits_keep_coming() {
     // 1 s until the loop, the `timeout` of 30 s and 5 s for the answer.
     assert!(took > Duration::from_secs(30), "{took:?}");
     assert!(took < Duration::from_secs(40), "{took:?}");
-    assert!(kills(&volume) >= 1);
+    // The line goes to the log after the kill.
+    eventually("line of the kill", || kills(&volume) >= 1).await;
 }
 
 /// What an operator does to an app that waits because it was in a loop, and

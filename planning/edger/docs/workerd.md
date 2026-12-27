@@ -210,7 +210,11 @@ O laço roda outra vez no processo seguinte, então a espera começa em 10 s e d
 vezes o tempo que o laço ocupou. Se ele foi achado sem visita, a pergunta passa a ser
 feita a cada segundo, durante uma hora. Assim, um laço que sempre volta fica com cerca de
 5% de um núcleo, depois dos primeiros minutos. Nesse intervalo os crons, alarmes e filas
-do app esperam; uma visita inicia o processo na hora.
+do app esperam.
+
+Os 5% valem para um app sem visitas. Uma visita inicia o processo na hora, sem a espera, e
+o laço recomeça. Com visitas chegando sempre, o app em laço ocupa quase um núcleo e
+responde pouco, até ser corrigido ou desligado. Os outros apps continuam isolados dele.
 
 Para acabar com a espera de um app já corrigido, basta instalar ou enviar os arquivos da
 versão, fazer um recycle ou um enable dela: a conta das falhas volta a zero, e o processo
