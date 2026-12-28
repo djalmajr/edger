@@ -692,14 +692,15 @@ impl ManifestIndex {
             if let Some(config) = secrets {
                 entry.worker.config.secrets = config.secrets;
                 entry.worker.config.workerd_secrets = config.workerd_secrets;
+                entry.worker.config.wrangler_config = config.wrangler_config;
             }
         }
     }
 
     /// (EDG-152) On workerd each process reads the wrangler file again, so the
-    /// secrets are the one thing of the manifest that follows the files without
-    /// a load: with the old names here, a changed pair of lists would never
-    /// agree, and the version would not start again.
+    /// secrets and the place of that file (EDG-165) are what follows the files
+    /// without a load: with the old names here, a changed pair of lists would
+    /// never agree, and with the old place a moved file would never be found.
     fn workerd_secrets_on_disk(
         &self,
         name: &str,
@@ -715,6 +716,7 @@ impl ManifestIndex {
             return None;
         }
         worker.config.secrets = manifest.secrets.clone().unwrap_or_default();
+        worker.config.wrangler_config = manifest.wrangler_config.clone();
         engine.read_secrets(&mut worker);
         Some(worker.config)
     }

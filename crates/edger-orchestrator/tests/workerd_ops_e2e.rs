@@ -1549,6 +1549,7 @@ export async function answer(request, env) {
   const { pathname } = new URL(request.url);
   if (pathname === "/lazy") return new Response((await import("./lazy-3c4d.mjs")).default);
   if (pathname === "/lines") return Response.json((await env.DB.prepare("SELECT what FROM lines").raw()).flat());
+  if (pathname === "/stage") return new Response(env.STAGE);
   if (pathname === "/file") {
     await env.FILES.put("one", "kept in R2");
     return new Response((await env.FILES.get("one")).body);
@@ -1568,8 +1569,9 @@ export async function answer(request, env) {
     ("migrations/0001_lines.test.ts", "not a migration"),
 ];
 
+/// With every field that the build of a large app writes, and no id for D1.
 fn built_config() -> Value {
-    json!({
+    let mut config = json!({
         "configPath": "/build/of/someone/wrangler.jsonc",
         "userConfigPath": "/build/of/someone/wrangler.jsonc",
         "topLevelName": "shop",
@@ -1595,16 +1597,38 @@ fn built_config() -> Value {
         "queues": { "producers": [], "consumers": [] },
         "r2_buckets": [{ "binding": "FILES", "bucket_name": "shop" }],
         "d1_databases": [{
-            "binding": "DB", "database_name": "shop", "database_id": "main",
-            "migrations_dir": "../../migrations",
+            "binding": "DB", "database_name": "shop", "migrations_dir": "../../migrations",
         }],
         "services": [],
+        "secrets": { "required": ["TOKEN"] },
         "logfwdr": { "bindings": [] },
         "observability": { "enabled": true },
         "python_modules": { "exclude": ["**/*.pyc"] },
         "dev": { "ip": "localhost", "enable_containers": true, "generate_types": false },
         "no_bundle": true,
-    })
+    });
+    for empty in [
+        "vectorize",
+        "ai_search_namespaces",
+        "ai_search",
+        "agent_memory",
+        "hyperdrive",
+        "analytics_engine_datasets",
+        "dispatch_namespaces",
+        "mtls_certificates",
+        "pipelines",
+        "secrets_store_secrets",
+        "artifacts",
+        "unsafe_hello_world",
+        "flagship",
+        "worker_loaders",
+        "ratelimits",
+        "vpc_services",
+        "vpc_networks",
+    ] {
+        config[empty] = json!([]);
+    }
+    config
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1665,4 +1689,113 @@ async fn the_package_of_a_build_runs_as_the_build_left_it() {
     let recycle = edger.admin(Method::POST, "/workers/shop/recycle?version=1.0.0");
     edger.admin_ok(recycle).await;
     assert_eq!(text("/lazy").await, "a module that came later");
+
+    // An upload of the manifest alone names another file, for the next process.
+    assert_eq!(text("/stage").await, "test");
+    let mut other = built_config();
+    other["vars"]["STAGE"] = json!("moved");
+    fs::write(place.with_file_name("wrangler.jsonc"), other.to_string()).unwrap();
+    let manifest = "name: shop\nversion: 1.0.0\nwranglerConfig: dist/server/wrangler.jsonc\n";
+    let upload = edger.zipped(
+        "/workers/shop/files?version=1.0.0",
+        &[("manifest.yaml", manifest.to_owned())],
+    );
+    edger.admin_ok(upload).await;
+    fs::remove_file(&place).unwrap();
+    let recycle = edger.admin(Method::POST, "/workers/shop/recycle?version=1.0.0");
+    edger.admin_ok(recycle).await;
+    assert_eq!(text("/stage").await, "moved");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs workerd"]
+async fn the_data_of_a_store_without_an_id_stay_where_the_name_of_its_binding_says() {
+    const IDS: [(&str, &str); 3] = [
+        ("d1_databases", "database_id"),
+        ("kv_namespaces", "id"),
+        ("r2_buckets", "bucket_name"),
+    ];
+    let with_ids = |ids: Option<[&str; 3]>| {
+        let mut config = stores();
+        for (at, (field, id)) in IDS.into_iter().enumerate() {
+            let item = config[field][0].as_object_mut().unwrap();
+            item.remove(id);
+            if let Some(ids) = ids {
+                item.insert(id.into(), json!(ids[at]));
+            }
+        }
+        config
+    };
+    let unnamed = with_ids(None);
+    let volume = Volume::new();
+    for (version, config) in [
+        ("1.0.0", &unnamed),
+        ("2.0.0", &unnamed),
+        ("3.0.0", &with_ids(Some(["DB", "KV", "FILES"]))),
+        ("4.0.0", &with_ids(Some(["shop"; 3]))),
+    ] {
+        add(&volume, "w", version, config, &[LINES]);
+    }
+    let missing = async |edger: &Edger| {
+        // The first visit after a promote may still wait for the data.
+        rows(edger, "/w/sql", "SELECT what FROM lines").await;
+        let request = edger.request(Method::POST, "/w/missing");
+        let response = request.json(&["a-0"]).send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        response.json::<Value>().await.unwrap()
+    };
+    let mut edger = Edger::start(&volume).await;
+    promote(&edger, "1.0.0").await;
+    rows(&edger, "/w/sql", "SELECT what FROM lines").await;
+    edger.text("/w/put?v=a-0").await;
+    promote(&edger, "2.0.0").await;
+    assert_eq!(missing(&edger).await, json!([]));
+    assert_eq!(edger.text("/w/version").await, "2.0.0");
+    edger.signal("-TERM");
+    edger.child.wait().unwrap();
+    let edger = Edger::start(&volume).await;
+    assert_eq!(missing(&edger).await, json!([]));
+    assert_eq!(edger.text("/w/version").await, "2.0.0");
+    let applied = "SELECT name FROM d1_migrations";
+    assert_eq!(rows(&edger, "/w/sql", applied).await, json!([["0001.sql"]]));
+
+    // The name of the binding, declared, is the same store.
+    promote(&edger, "3.0.0").await;
+    assert_eq!(missing(&edger).await, json!([]));
+    // Another id is an empty one, and what was there stays. An object has no id.
+    promote(&edger, "4.0.0").await;
+    let empty = json!([["a-0", [false, false, false, true, false, false]]]);
+    assert_eq!(missing(&edger).await, empty);
+    promote(&edger, "2.0.0").await;
+    assert_eq!(missing(&edger).await, json!([]));
+
+    let copy = edger.admin(Method::POST, "/workers/w/data/backup");
+    edger.admin_ok(copy).await;
+    let copy = copies(&volume, "w").pop().unwrap();
+    let files = sound(&copy);
+    assert!(files >= 2, "{files}");
+    edger
+        .admin_ok(edger.admin(Method::DELETE, "/workers/w"))
+        .await;
+    let delete = edger.admin(Method::DELETE, "/workers/w/data?confirm=w");
+    edger.admin_ok(delete).await;
+    assert!(!data_folder(&volume, "w").exists());
+
+    // Installed again it has nothing, and the copy brings all of it back.
+    let rescan = || {
+        edger
+            .admin(Method::POST, "/workers/rescan")
+            .json(&json!({ "dryRun": false }))
+    };
+    add(&volume, "w", "5.0.0", &unnamed, &[LINES]);
+    edger.admin_ok(rescan()).await;
+    let lines = rows(&edger, "/w/sql", "SELECT what FROM lines").await;
+    assert_eq!(lines, json!([]));
+    drop(edger);
+    let data = data_folder(&volume, "w");
+    fs::remove_dir_all(&data).unwrap();
+    let done = Command::new("cp").arg("-a").args([&copy, &data]).status();
+    assert!(done.unwrap().success());
+    let restored = Edger::start(&volume).await;
+    assert_eq!(missing(&restored).await, json!([]));
 }

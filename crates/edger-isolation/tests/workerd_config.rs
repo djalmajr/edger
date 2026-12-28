@@ -134,7 +134,7 @@ fn a_field_that_edger_does_not_apply_is_refused_by_name() {
     let version = Version::new();
     let reason = "workflows is not accepted yet";
     refused(&version, &with("workflows", json!([{}])), reason);
-    for field in ["env", "build", "services", "unsafe", "Main", "minify"] {
+    for field in ["env", "alias", "services", "unsafe", "Main", "define"] {
         let reason = format!("{field:?} is not accepted");
         refused(&version, &with(field, json!({ "any": 1 })), &reason);
     }
@@ -808,9 +808,8 @@ fn what_workerd_does_not_apply_to_the_data_is_refused_by_name() {
     }
     for (field, key) in [
         ("/d1_databases/0", "binding"),
-        ("/d1_databases/0", "database_id"),
-        ("/kv_namespaces/0", "id"),
-        ("/r2_buckets/0", "bucket_name"),
+        ("/kv_namespaces/0", "binding"),
+        ("/r2_buckets/0", "binding"),
         ("/durable_objects/bindings/0", "class_name"),
         ("/queues/producers/0", "queue"),
     ] {
@@ -1248,7 +1247,7 @@ fn the_public_folder_does_not_have_the_configuration_wherever_it_is() {
 
 /// The fields of the schema of Wrangler 4.177.0 that EdgeR does not take, but the
 /// ones that only publish on Cloudflare or that a build writes about itself.
-const NOT_TAKEN: [&str; 68] = [
+const NOT_TAKEN: [&str; 60] = [
     "access",
     "addresses",
     "agent_memory",
@@ -1261,7 +1260,6 @@ const NOT_TAKEN: [&str; 68] = [
     "artifacts",
     "base_dir",
     "browser",
-    "build",
     "cache",
     "cloudchamber",
     "compliance_region",
@@ -1269,7 +1267,6 @@ const NOT_TAKEN: [&str; 68] = [
     "containers",
     "data_blobs",
     "define",
-    "dependencies_instrumentation",
     "dispatch_namespaces",
     "env",
     "exports",
@@ -1280,12 +1277,9 @@ const NOT_TAKEN: [&str; 68] = [
     "hyperdrive",
     "images",
     "k2",
-    "keep_names",
-    "keep_vars",
     "logfwdr",
     "logpush",
     "media",
-    "minify",
     "mtls_certificates",
     "oidc_tokens",
     "otlp",
@@ -1297,17 +1291,14 @@ const NOT_TAKEN: [&str; 68] = [
     "realtimekit",
     "secrets_store_secrets",
     "send_email",
-    "send_metrics",
     "services",
     "site",
     "stream",
     "streaming_tail_consumers",
     "tail_consumers",
     "text_blobs",
-    "tsconfig",
     "unsafe",
     "unsafe_hello_world",
-    "upload_source_maps",
     "vectorize",
     "version_metadata",
     "vpc_networks",
@@ -1436,6 +1427,14 @@ fn what_a_build_says_about_itself_has_no_effect_and_is_never_repeated() {
         "jsx_fragment",
         "dev",
         "python_modules",
+        "upload_source_maps",
+        "minify",
+        "keep_names",
+        "tsconfig",
+        "build",
+        "send_metrics",
+        "dependencies_instrumentation",
+        "keep_vars",
     ] {
         for value in [
             json!("/a/private/place"),
@@ -1446,9 +1445,9 @@ fn what_a_build_says_about_itself_has_no_effect_and_is_never_repeated() {
             let mut config = config.clone();
             config[field] = value;
             assert_eq!(version.check_built(&config).as_ref(), Ok(&app), "{field}");
-            config["minify"] = json!(true);
+            config["alias"] = json!({ "a": "b" });
             let message = version.check_built(&config).unwrap_err();
-            assert!(message.contains("minify"), "{message}");
+            assert!(message.contains("alias"), "{message}");
             assert!(!message.contains("private"), "{message}");
         }
     }
@@ -1483,4 +1482,81 @@ fn only_the_rules_that_workerd_has_anyway_are_accepted() {
             "{rules}: {message}"
         );
     }
+}
+
+const STORES: [(&str, &str); 3] = [
+    ("d1_databases", "database_id"),
+    ("kv_namespaces", "id"),
+    ("r2_buckets", "bucket_name"),
+];
+
+#[test]
+fn a_store_without_an_id_is_the_one_with_the_name_of_its_binding() {
+    let version = Version::new();
+    for (field, id) in STORES {
+        let check = |item: Value| version.check_config(&with(field, json!([item])));
+        let mut unnamed = json!({ "binding": "STORE" });
+        if field == "d1_databases" {
+            unnamed["database_name"] = json!("shop");
+            unnamed["migrations_dir"] = json!("migrations");
+        }
+        let named = |value: &str| {
+            let mut item = unnamed.clone();
+            item[id] = json!(value);
+            item
+        };
+        let app = check(unnamed.clone()).unwrap();
+        assert_eq!(app, check(named("STORE")).unwrap(), "{field}");
+        for other in ["shop", "store", "main"] {
+            assert_ne!(app, check(named(other)).unwrap(), "{field}: {other}");
+        }
+        // Declared, it has to be a name.
+        for value in [json!(""), json!(null), json!(1), json!([]), json!("a\nb")] {
+            let mut item = unnamed.clone();
+            item[id] = value.clone();
+            let message = check(item).expect_err(&value.to_string());
+            assert!(message.contains(&format!("{field}.{id}")), "{message}");
+        }
+    }
+}
+
+#[test]
+fn a_store_without_an_id_never_shares_the_one_of_another() {
+    let version = Version::new();
+    for (field, id) in STORES {
+        let item = |binding: &str, value: Option<&str>| {
+            let mut item = json!({ "binding": binding });
+            if let Some(value) = value {
+                item[id] = json!(value);
+            }
+            item
+        };
+        let check = |items: [Value; 3]| version.check_config(&with(field, json!(items)));
+        let [free, taken, other] = [
+            item("FREE", Some("x")),
+            item("FIRST", None),
+            item("SECOND", Some("FIRST")),
+        ];
+        // Whichever comes first.
+        for items in [
+            [free.clone(), taken.clone(), other.clone()],
+            [other, free.clone(), taken],
+        ] {
+            let message = check(items).unwrap_err();
+            assert!(
+                message.contains(field)
+                    && message.contains(id)
+                    && message.contains("\"FIRST\"")
+                    && message.contains("\"SECOND\""),
+                "{message}"
+            );
+        }
+        // One id that both declare is a choice, and two without any differ.
+        check([free.clone(), item("A", Some("x")), item("B", None)]).unwrap();
+        check([free, item("A", None), item("B", None)]).unwrap();
+    }
+    // Another kind of store has its own names.
+    let mut kinds = with("kv_namespaces", json!([{ "binding": "KV" }]));
+    kinds["r2_buckets"] = json!([{ "binding": "FILES", "bucket_name": "KV" }]);
+    version.check_config(&kinds).unwrap();
 }

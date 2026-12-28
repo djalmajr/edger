@@ -57,7 +57,13 @@ impl DataBindings {
             let mut stores = Vec::new();
             for mut item in objects(field, value)? {
                 let binding = data.binding(field, "binding", &mut item)?;
-                let store = name(field, id, &mut item)?;
+                // (EDG-165) As workerd and Wrangler do without an id, so the data
+                // are where they would be.
+                let named = item.contains_key(id);
+                let store = match named {
+                    true => name(field, id, &mut item)?,
+                    false => binding.clone(),
+                };
                 if field == "d1_databases" {
                     // Only for people: the database is found by its id.
                     optional_string(field, "database_name", &mut item)?;
@@ -85,9 +91,13 @@ impl DataBindings {
                         }));
                 }
                 nothing_else(field, &item)?;
-                stores.push(json!({ "binding": binding, id: store }));
+                stores.push((named, binding, store));
             }
-            data.set(field, stores);
+            refuse_shared_by_name(field, id, &stores)?;
+            let stores = stores
+                .into_iter()
+                .map(|(_, binding, store)| json!({ "binding": binding, id: store }));
+            data.set(field, stores.collect());
         }
         data.take_objects(declared)?;
         data.take_queues(declared)?;
@@ -288,6 +298,29 @@ impl DataBindings {
             file["triggers"] = json!({ "crons": self.crons });
         }
     }
+}
+
+/// Two bindings with one declared id share it because the app says so. One without
+/// an id would share the one of another by the accident of its name. `stores` has
+/// whether the id is declared, the binding and the id.
+fn refuse_shared_by_name(
+    field: &str,
+    id: &str,
+    stores: &[(bool, String, String)],
+) -> Result<(), IsolationError> {
+    for (_, unnamed, _) in stores.iter().filter(|(named, ..)| !named) {
+        let other = stores
+            .iter()
+            .find(|(named, _, store)| *named && store == unnamed);
+        if let Some((_, other, _)) = other {
+            return Err(invalid(format!(
+                "{field}: {:?} has no {id}, so its name is used, and that is the {id} of {:?}; declare the {id} of both",
+                shortened(unnamed),
+                shortened(other)
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn object(field: &str, value: Value) -> Result<Fields, IsolationError> {
