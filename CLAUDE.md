@@ -140,6 +140,7 @@
 - Do not use the removed Bun adapter as implementation fallback; unblock Rust isolation instead.
 
 ## Verification gate
+- `VALIDATION.md` (EDG-171) has the layers with their commands and what each kind of change has to prove; `soho validate --plan` reads it. A new kind of test goes there too.
 - Rust gate: `cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings && cargo fmt -- --check`
 - `/agile-refinement` Mode 1 report clean (`planning/edger/status/evidence/refinement-report.txt`)
 - memory_lint (edger scope; orchestrator only; optional when server stable)
