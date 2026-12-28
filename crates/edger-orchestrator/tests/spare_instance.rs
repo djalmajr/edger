@@ -1176,6 +1176,7 @@ fn a_process_with_an_old_secret_does_not_answer_for_a_spare_that_does_not_lead()
         );
     };
     set("first");
+    edger.wait_spare();
     signal(edger.spare().unwrap(), "KILL");
     edger.wait_started(3);
     edger.wait_spare();
