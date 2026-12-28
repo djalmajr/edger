@@ -523,3 +523,28 @@ async fn a_close_between_the_look_at_the_slots_and_the_wait_is_not_lost() {
         queued.abort();
     }
 }
+
+/// EDG-189: the recycle waits 5 s for the request that a process has, and then
+/// closes the process. An answer that comes later still goes to its visitor.
+#[tokio::test(start_paused = true)]
+async fn an_answer_that_comes_after_the_recycle_gave_up_is_delivered() {
+    for seconds in [4, 6, 60] {
+        let (lab, pool) = Lab::new(9, 8);
+        let old = app("shop", "1.0.0", "old");
+        let slow = attempt(&pool, &old, "/slow", pool.visit());
+        settle().await;
+        let recycle = recycle(&pool, &old);
+        settle().await;
+        tokio::time::sleep(Duration::from_secs(seconds)).await;
+        lab.answers.add_permits(1);
+        assert_eq!(ended(slow).await.0.unwrap(), "old", "{seconds} s");
+        assert_eq!(recycle.await.unwrap(), 1);
+
+        // The next visit starts another process.
+        lab.answers.add_permits(1);
+        let next = attempt(&pool, &app("shop", "1.0.0", "new"), "/next", pool.visit());
+        assert_eq!(ended(next).await.0.unwrap(), "new", "{seconds} s");
+        assert_eq!(lab.starting.load(Ordering::SeqCst), 2);
+        assert_eq!(lab.delivered(), ["/slow", "/next"]);
+    }
+}

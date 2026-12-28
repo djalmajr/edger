@@ -1679,7 +1679,7 @@ impl WorkerPool {
                 // skips synthetic health checks); the cleanup protection
                 // stays armed until on_request_complete finishes.
                 cancel_guard.finish_ok();
-                Supervisor::on_request_complete(instance, &config, self).await?;
+                self.release_answered(instance, &config).await?;
                 cancel_guard.complete();
                 let duration_ms = started.elapsed().as_millis().max(1) as u64;
                 self.inner.metrics.record_request_duration(duration_ms);
@@ -1949,7 +1949,7 @@ impl WorkerPool {
             }
         };
 
-        Supervisor::on_request_complete(instance, &config, self).await?;
+        self.release_answered(instance, &config).await?;
         // The cleanup finished: disarm the guard's recycle protection (the
         // `ok` was already counted at `finish_ok`).
         cancel_guard.complete();
@@ -1976,6 +1976,23 @@ impl WorkerPool {
             return Err(WorkerError::CompletedStreamFailed);
         }
         Ok(res)
+    }
+
+    /// The end of a dispatch with its answer in hand. A recycle or a shutdown
+    /// that waited for it as long as it does has already closed the instance:
+    /// there is nothing to release, and the answer still goes out (EDG-189).
+    async fn release_answered(
+        &self,
+        instance: Arc<WorkerInstance>,
+        config: &WorkerConfig,
+    ) -> Result<(), WorkerError> {
+        match Supervisor::on_request_complete(instance, config, self).await {
+            Err(WorkerError::InvalidTransition {
+                from: WorkerState::Terminating | WorkerState::Terminated,
+                ..
+            }) => Ok(()),
+            released => released,
+        }
     }
 
     /// The end of a dispatch that failed: the instance is replaced, unless its

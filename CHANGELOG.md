@@ -4,6 +4,8 @@ All notable changes to EdgeR will be documented here.
 
 ## [Unreleased]
 
+- A visit to a WASM app that takes more than 5 seconds gets its answer when the version is recycled, updated or disabled meanwhile. The answer was ready, and the visitor got a 500 (EDG-189).
+
 - A `base` with `..` in it, such as `/x%2fy/../cpanel`, is refused when any of its segments is the name of a core app; some of these were accepted, although a browser reads them as the address of the console (EDG-188).
 
 - WASM isolates share one process Engine and an eight-module SHA-256 LRU cache, so ephemeral (`ttl: 0`) workers reuse resident compilations while import policy, HTTP grants, secrets, env and guest state remain per execution.
