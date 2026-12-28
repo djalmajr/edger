@@ -2,6 +2,8 @@
 //! which comes from the log of the guardian.
 #![allow(dead_code)]
 
+#[path = "../support/clean_env.rs"]
+mod clean_env;
 #[path = "../support/edger_port.rs"]
 mod edger_port;
 
@@ -16,6 +18,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use clean_env::CleanEnv;
 use edger_port::Port;
 use serde_json::{json, Value};
 
@@ -375,7 +378,7 @@ impl Edger {
             });
         }
         let guardian = command
-            .env_clear()
+            .clean_env()
             .env("PATH", std::env::var("PATH").unwrap())
             .env("HOME", state.path())
             .env("TMPDIR", state.path())
