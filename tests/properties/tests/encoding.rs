@@ -104,8 +104,8 @@ fn the_server_reads_the_accepted_encodings_as_the_library_does() {
 
 const ASSET: &str = "assets/app-abc12345.js";
 
-/// A file that was compressed at the install goes out in an encoding that the
-/// browser accepts, and in the one that it prefers when both are there.
+/// A file with compressed copies next to it goes out in the encoding that the
+/// browser prefers, when that copy is there, and as it is otherwise.
 #[tear_pbt::test(runs = 1_000)]
 fn a_stored_file_goes_out_in_an_encoding_that_the_browser_accepts() {
     let quality = || gens::option(gens::constant_from(QUALITIES.to_vec()));
@@ -163,19 +163,17 @@ fn a_stored_file_goes_out_in_an_encoding_that_the_browser_accepts() {
                     .map_or(0.0, |quality| quality.parse().unwrap())
             };
             let (br, gzip) = (weight(br), weight(gzip));
+            let preferred = if br > 0.0 && br >= gzip {
+                has_br.then_some("br")
+            } else if gzip > 0.0 {
+                has_gzip.then_some("gzip")
+            } else {
+                None
+            };
             if encoding.is_some() {
                 cx.collect("compressed");
             }
-            match encoding {
-                Some("br") => prop_assert!(br > 0.0 && br >= gzip, "{accepted}"),
-                Some("gzip") => prop_assert!(gzip > 0.0 && gzip > br, "{accepted}"),
-                Some(other) => prop_assert!(false, "{other}"),
-                // With both there, a browser that accepts one of them gets it.
-                None => prop_assert!(
-                    !(has_br && has_gzip) || (br == 0.0 && gzip == 0.0),
-                    "{accepted}"
-                ),
-            }
+            prop_assert!(encoding == preferred, "{encoding:?} for {accepted}");
         },
     )
     .cover("compressed", 10.0)
