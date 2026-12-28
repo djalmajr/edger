@@ -750,12 +750,15 @@ dependencies = [
 name = "edger-properties"
 version = "0.0.0"
 dependencies = [
+ "async-trait",
  "base64 0.23.1",
  "edger-core",
  "edger-orchestrator",
+ "edger-worker",
  "http",
  "serde_json",
  "tear-pbt",
+ "tokio",
  "url",
 ]
 
