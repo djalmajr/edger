@@ -2,13 +2,18 @@
 //! credencial do chamador atravessando permissão e escopo do Admin API.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::Router;
-use edger_core::WorkerManifest;
+use edger_core::{
+    Isolate, IsolationError, SerializedRequest, SerializedResponse, WorkerConfig, WorkerManifest,
+};
 use edger_isolation::MockIsolate;
+use edger_orchestrator::observability::{
+    OperationalEventInput, OperationalEventLevel, OperationalEventSource,
+};
 use edger_orchestrator::{
     build_pipeline, ApiKeyService, ControlAuth, ManifestIndex, OrchestratorState, ServerState,
 };
@@ -27,6 +32,10 @@ impl IsolateFactory for StubFactory {
 }
 
 fn keyed_state() -> OrchestratorState {
+    keyed_state_with_factory(Arc::new(StubFactory))
+}
+
+fn keyed_state_with_factory(factory: Arc<dyn IsolateFactory>) -> OrchestratorState {
     let auth = ControlAuth::with_static_key(ROOT_KEY)
         .with_key_service(Arc::new(ApiKeyService::in_memory().unwrap()));
     let mut index = ManifestIndex::new();
@@ -43,7 +52,7 @@ fn keyed_state() -> OrchestratorState {
             .unwrap();
     }
     let server = ServerState::new_unready();
-    let pool = WorkerPool::with_factory(PoolConfig::default(), Arc::new(StubFactory));
+    let pool = WorkerPool::with_factory(PoolConfig::default(), factory);
     server.mark_ready(pool.clone());
     OrchestratorState {
         server,
@@ -51,6 +60,106 @@ fn keyed_state() -> OrchestratorState {
         index,
         auth,
     }
+}
+
+#[derive(Debug)]
+struct AppRequest {
+    version: String,
+    request: SerializedRequest,
+}
+
+#[derive(Clone, Default)]
+struct RecordingFactory {
+    requests: Arc<Mutex<Vec<AppRequest>>>,
+}
+
+impl IsolateFactory for RecordingFactory {
+    fn create_isolate(&self, worker_ref: &edger_core::WorkerRef) -> Box<dyn Isolate> {
+        Box::new(RecordingIsolate {
+            version: worker_ref.version.clone(),
+            requests: self.requests.clone(),
+            mock: MockIsolate::new(),
+        })
+    }
+}
+
+struct RecordingIsolate {
+    version: String,
+    requests: Arc<Mutex<Vec<AppRequest>>>,
+    mock: MockIsolate,
+}
+
+#[async_trait::async_trait]
+impl Isolate for RecordingIsolate {
+    async fn execute_fetch(
+        &mut self,
+        req: SerializedRequest,
+        _config: &WorkerConfig,
+    ) -> Result<SerializedResponse, IsolationError> {
+        let body = req.body.clone().unwrap_or_default();
+        self.requests.lock().unwrap().push(AppRequest {
+            version: self.version.clone(),
+            request: req.clone(),
+        });
+        let payload = serde_json::to_vec(&json!({
+            "version": self.version,
+            "method": req.method,
+            "uri": req.uri,
+            "headers": req.headers,
+            "body": String::from_utf8_lossy(&body),
+        }))
+        .unwrap();
+        Ok(SerializedResponse {
+            status: 200,
+            headers: vec![],
+            body: Some(bytes::Bytes::from(payload)),
+        })
+    }
+
+    async fn execute_routes(
+        &mut self,
+        req: SerializedRequest,
+        config: &WorkerConfig,
+    ) -> Result<SerializedResponse, IsolationError> {
+        self.execute_fetch(req, config).await
+    }
+
+    async fn serve_static_spa(
+        &mut self,
+        path: &str,
+        base_href: Option<&str>,
+        config: &WorkerConfig,
+    ) -> Result<SerializedResponse, IsolationError> {
+        self.mock.serve_static_spa(path, base_href, config).await
+    }
+
+    async fn execute_wasm(
+        &mut self,
+        req: SerializedRequest,
+        config: &WorkerConfig,
+    ) -> Result<SerializedResponse, IsolationError> {
+        self.execute_fetch(req, config).await
+    }
+}
+
+fn recording_state() -> (OrchestratorState, Arc<Mutex<Vec<AppRequest>>>) {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let factory = RecordingFactory {
+        requests: requests.clone(),
+    };
+    let mut state = keyed_state_with_factory(Arc::new(factory));
+    state
+        .index
+        .insert(
+            PathBuf::from("/workers/hello@2.0.0"),
+            WorkerManifest {
+                name: "hello".into(),
+                version: Some("2.0.0".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    (state, requests)
 }
 
 async fn rpc(app: Router, api_key: Option<&str>, payload: Value) -> (StatusCode, Value) {
@@ -80,6 +189,68 @@ fn call(id: u64, tool: &str, arguments: Value) -> Value {
         "method": "tools/call",
         "params": { "name": tool, "arguments": arguments },
     })
+}
+
+async fn tool(app: &Router, key: &str, id: u64, name: &str, arguments: Value) -> Value {
+    let (_, body) = rpc(app.clone(), Some(key), call(id, name, arguments)).await;
+    body
+}
+
+async fn create_key(
+    app: &Router,
+    name: &str,
+    permissions: &[&str],
+    workers: Option<&[&str]>,
+) -> String {
+    let mut arguments = json!({ "name": name, "permissions": permissions.to_vec() });
+    if let Some(workers) = workers {
+        arguments["workers"] = json!(workers);
+    }
+    let (_, created) = rpc(
+        app.clone(),
+        Some(ROOT_KEY),
+        call(90, "edger.create_api_key", arguments),
+    )
+    .await;
+    assert_eq!(created["result"]["isError"], false, "{created}");
+    created["result"]["structuredContent"]["rawKey"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+fn assert_tool_error(body: &Value, status: u16) {
+    assert_eq!(body["result"]["isError"], true, "{body}");
+    assert_eq!(body["result"]["_meta"]["status"], status, "{body}");
+}
+
+fn operational_event(
+    worker: &str,
+    level: OperationalEventLevel,
+    request_id: &str,
+) -> OperationalEventInput {
+    OperationalEventInput {
+        source: OperationalEventSource::Runtime,
+        kind: "dispatch".into(),
+        level,
+        namespace: None,
+        worker: Some(worker.into()),
+        version: Some("1.0.0".into()),
+        process_id: None,
+        request_id: Some(request_id.into()),
+        trace_id: None,
+        outcome: Some("ok".into()),
+        status: Some(200),
+        duration_ms: Some(1),
+        timeout_ms: None,
+        code: None,
+        message: None,
+        truncated: None,
+        dropped_count: None,
+        method: Some("GET".into()),
+        path: Some("/".into()),
+        content_type: None,
+    }
 }
 
 #[tokio::test]
@@ -262,6 +433,284 @@ async fn http_install_rejects_local_arguments() {
         .as_str()
         .unwrap()
         .contains("expectedRevision"));
+}
+
+#[tokio::test]
+async fn mcp_invoke_reaches_app_with_requested_version_and_bodies() {
+    let (state, requests) = recording_state();
+    let app = build_pipeline(state);
+
+    let text = tool(
+        &app,
+        ROOT_KEY,
+        1,
+        "edger.invoke_worker",
+        json!({
+            "name": "hello",
+            "version": "1.0.0",
+            "path": "/echo/items",
+            "method": "POST",
+            "query": { "q": "hello" },
+            "headers": { "x-client": "mcp" },
+            "body": "text payload"
+        }),
+    )
+    .await;
+    assert_eq!(text["result"]["isError"], false, "{text}");
+    let echoed: Value = serde_json::from_str(
+        text["result"]["structuredContent"]["body"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(echoed["version"], "1.0.0");
+
+    let binary = tool(
+        &app,
+        ROOT_KEY,
+        2,
+        "edger.invoke_worker",
+        json!({
+            "name": "hello",
+            "version": "2.0.0",
+            "path": "/binary",
+            "method": "PUT",
+            "query": { "q": "binary" },
+            "bodyBase64": "AAEC/w=="
+        }),
+    )
+    .await;
+    assert_eq!(binary["result"]["isError"], false, "{binary}");
+
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let first = &requests[0];
+    assert_eq!(first.version, "1.0.0");
+    assert_eq!(first.request.method, "POST");
+    assert_eq!(first.request.uri, "/echo/items?q=hello");
+    assert_eq!(
+        first.request.body.as_ref().unwrap().as_ref(),
+        b"text payload"
+    );
+    assert!(first
+        .request
+        .headers
+        .iter()
+        .any(|(name, value)| name == "x-client" && value == "mcp"));
+
+    let second = &requests[1];
+    assert_eq!(second.version, "2.0.0");
+    assert_eq!(second.request.method, "PUT");
+    assert_eq!(second.request.uri, "/binary?q=binary");
+    assert_eq!(
+        second.request.body.as_ref().unwrap().as_ref(),
+        &[0, 1, 2, 255]
+    );
+}
+
+#[tokio::test]
+async fn mcp_invoke_refuses_ambiguous_paths_bodies_and_reserved_headers() {
+    let (state, requests) = recording_state();
+    let app = build_pipeline(state);
+
+    let both = tool(
+        &app,
+        ROOT_KEY,
+        10,
+        "edger.invoke_worker",
+        json!({ "name": "hello", "body": "text", "bodyBase64": "AAEC/w==" }),
+    )
+    .await;
+    assert_tool_error(&both, 400);
+
+    for (id, path) in [(11, "/bad?query"), (12, "/bad#fragment")] {
+        let body = tool(
+            &app,
+            ROOT_KEY,
+            id,
+            "edger.invoke_worker",
+            json!({ "name": "hello", "path": path }),
+        )
+        .await;
+        assert_tool_error(&body, 400);
+    }
+
+    for (id, header) in [
+        (13, "X-Edger-Worker-Version"),
+        (14, "x-edger-worker-version"),
+        (15, "X-Edger-Control-Authorization"),
+        (16, "x-edger-control-authorization"),
+    ] {
+        let mut headers = serde_json::Map::new();
+        headers.insert(header.to_string(), json!("forbidden"));
+        let body = tool(
+            &app,
+            ROOT_KEY,
+            id,
+            "edger.invoke_worker",
+            json!({ "name": "hello", "headers": headers }),
+        )
+        .await;
+        assert_tool_error(&body, 400);
+    }
+
+    assert!(requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn mcp_invoke_enforces_permission_and_worker_scope() {
+    let (state, requests) = recording_state();
+    let app = build_pipeline(state);
+    let no_permission = create_key(&app, "no-invoke", &["workers:read"], Some(&["hello"])).await;
+    let other_app = create_key(&app, "other-only", &["workers:invoke"], Some(&["other"])).await;
+
+    for (id, key, status, code) in [
+        (20, no_permission, 403, "FORBIDDEN"),
+        (21, other_app, 404, "NOT_FOUND"),
+    ] {
+        let body = tool(
+            &app,
+            &key,
+            id,
+            "edger.invoke_worker",
+            json!({ "name": "hello", "path": "/", "method": "GET" }),
+        )
+        .await;
+        assert_eq!(body["result"]["isError"], false, "{body}");
+        assert_eq!(
+            body["result"]["structuredContent"]["status"], status,
+            "{body}"
+        );
+        assert!(
+            body["result"]["structuredContent"]["body"]
+                .as_str()
+                .unwrap()
+                .contains(code),
+            "{body}"
+        );
+    }
+    assert!(requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn mcp_observability_events_apply_filters_scope_and_permission() {
+    let state = keyed_state();
+    state.server.operational_events().record(operational_event(
+        "hello",
+        OperationalEventLevel::Info,
+        "req-hello",
+    ));
+    state.server.operational_events().record(operational_event(
+        "other",
+        OperationalEventLevel::Error,
+        "req-other",
+    ));
+    state.server.operational_events().record(operational_event(
+        "hello",
+        OperationalEventLevel::Error,
+        "req-hello-error",
+    ));
+    let app = build_pipeline(state);
+
+    let all = tool(
+        &app,
+        ROOT_KEY,
+        30,
+        "edger.list_observability_events",
+        json!({}),
+    )
+    .await;
+    assert_eq!(
+        all["result"]["structuredContent"]["events"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+
+    let worker = tool(
+        &app,
+        ROOT_KEY,
+        31,
+        "edger.list_observability_events",
+        json!({ "worker": "hello" }),
+    )
+    .await;
+    let worker_events = worker["result"]["structuredContent"]["events"]
+        .as_array()
+        .unwrap();
+    assert_eq!(worker_events.len(), 2);
+    assert!(worker_events.iter().all(|event| event["worker"] == "hello"));
+
+    let level = tool(
+        &app,
+        ROOT_KEY,
+        32,
+        "edger.list_observability_events",
+        json!({ "level": "error" }),
+    )
+    .await;
+    let level_events = level["result"]["structuredContent"]["events"]
+        .as_array()
+        .unwrap();
+    assert_eq!(level_events.len(), 2);
+    assert!(level_events.iter().all(|event| event["level"] == "error"));
+
+    let limited = tool(
+        &app,
+        ROOT_KEY,
+        33,
+        "edger.list_observability_events",
+        json!({ "limit": 1 }),
+    )
+    .await;
+    assert_eq!(
+        limited["result"]["structuredContent"]["events"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let by_request = tool(
+        &app,
+        ROOT_KEY,
+        34,
+        "edger.list_observability_events",
+        json!({ "requestId": "req-hello" }),
+    )
+    .await;
+    let request_events = by_request["result"]["structuredContent"]["events"]
+        .as_array()
+        .unwrap();
+    assert_eq!(request_events.len(), 1);
+    assert_eq!(request_events[0]["requestId"], "req-hello");
+
+    let observer = create_key(&app, "observer", &["observability:read"], Some(&["hello"])).await;
+    let scoped = tool(
+        &app,
+        &observer,
+        35,
+        "edger.list_observability_events",
+        json!({}),
+    )
+    .await;
+    let scoped_events = scoped["result"]["structuredContent"]["events"]
+        .as_array()
+        .unwrap();
+    assert_eq!(scoped_events.len(), 2);
+    assert!(scoped_events.iter().all(|event| event["worker"] == "hello"));
+
+    let blind = create_key(&app, "blind", &["workers:read"], Some(&["hello"])).await;
+    let denied = tool(
+        &app,
+        &blind,
+        36,
+        "edger.list_observability_events",
+        json!({}),
+    )
+    .await;
+    assert_tool_error(&denied, 403);
 }
 
 #[tokio::test]
