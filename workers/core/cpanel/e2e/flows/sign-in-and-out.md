@@ -26,8 +26,8 @@ Entrar no console só com a credencial certa e ter certeza de que sair encerra a
 ## Steps (each step is a UI ACTION + the expected result)
 
 1. No entry point, **abra o console** → a página Admin access pede Username e Password, e o menu Account não existe.
-2. **clique em Sign in with token, preencha Token com uma chave errada e clique em Sign in** → aparece `Invalid token.` e o console não abre.
-3. **preencha Username com `root`, Password com uma senha errada e clique em Sign in** → aparece `Invalid username or password.` e o console não abre.
+2. **clique em Sign in with token, preencha Token com uma chave errada e clique em Sign in** → aparece `Invalid token.` junto do campo Token, com `aria-invalid` nele, e o console não abre.
+3. **preencha Username com `root`, Password com uma senha errada e clique em Sign in** → aparece `Invalid username or password.` junto do campo Password, com `aria-invalid` nele, e o console não abre.
 4. **troque Password pela senha certa e clique em Sign in** → o console abre, com o menu Account e a seção Workers.
 5. **recarregue a página** → a sessão continua aberta.
 6. **abra Account e clique em Log out** → a página de entrada volta.

@@ -58,4 +58,12 @@ test("switch-the-default-version: the address without a version follows each cha
     expect(await served("/shop")).toBe("1.1.0");
     expect(await served("/shop@1.0.0")).toBe("1.0.0");
   });
+
+  await test.step("5. Overview speaks of the same enabled versions in both places", async () => {
+    await screen.getByRole("button", "Overview").tap();
+    await expect(screen.getByText("Workers at a glance")).toBeVisible();
+    await expect(screen.getByText("Health distribution")).toBeVisible();
+    await expect(screen.getByText(/shop@1\.1\.0/).first()).toBeVisible();
+    await expect(screen.getByText(/shop@1\.0\.0/).first()).toBeVisible();
+  });
 });

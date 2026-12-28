@@ -131,7 +131,7 @@ describe("ConsoleSessions", () => {
     renderSessions(operatorPrincipal);
     expect(
       screen.getByText(
-        "Only the root principal manages sessions. Ask the operator for access.",
+        "Only the root user can manage sessions.",
       ),
     ).toBeTruthy();
     expect(screen.queryByRole("table")).toBeNull();
@@ -144,7 +144,7 @@ describe("ConsoleSessions", () => {
     renderSessions(egkAdminPrincipal);
     expect(
       screen.getByText(
-        "Only the root principal manages sessions. Ask the operator for access.",
+        "Only the root user can manage sessions.",
       ),
     ).toBeTruthy();
     expect(screen.queryByRole("table")).toBeNull();

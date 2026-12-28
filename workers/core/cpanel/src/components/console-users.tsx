@@ -56,6 +56,7 @@ import {
 } from "../lib/api";
 import { useI18n } from "../lib/i18n";
 import { useLiveQuery } from "../lib/live-query";
+import { captureFocus, restoreFocus, type FocusTarget } from "../lib/return-focus";
 import {
   ColumnVisibilityMenu,
   columnVisibilityStorageKey,
@@ -129,18 +130,26 @@ function permissionOptionsFor(principal: Principal): string[] {
 }
 
 function PermissionsField({
+  errorId,
+  fieldsetRef,
   name,
   options,
   value,
   onChange,
 }: {
+  errorId?: string;
+  fieldsetRef?: React.RefObject<HTMLFieldSetElement | null>;
   name: string;
   onChange(value: string[]): void;
   options: readonly string[];
   value: string[];
 }) {
   return (
-    <fieldset className="space-y-1.5">
+    <fieldset
+      aria-describedby={errorId}
+      className="space-y-1.5"
+      ref={fieldsetRef}
+    >
       <legend className="text-sm font-medium">{name}</legend>
       <div className="grid grid-cols-2 gap-1.5">
         {options.map((permission) => {
@@ -226,6 +235,28 @@ function UsersPanel({
   );
   const [sorting, setSorting] = React.useState<SortingState>([]);
   const [search, setSearch] = React.useState("");
+  const [notice, setNotice] = React.useState<string | null>(null);
+  const returnFocusRef = React.useRef<FocusTarget | null>(null);
+  const openEdit = (user: AdminUser, trigger: HTMLElement) => {
+    returnFocusRef.current = captureFocus(trigger);
+    setNotice(null);
+    setEditTarget(user);
+  };
+  const closeEdit = () => {
+    setEditTarget(null);
+    restoreFocus(returnFocusRef.current);
+    returnFocusRef.current = null;
+  };
+  const openReset = (user: AdminUser, trigger: HTMLElement) => {
+    returnFocusRef.current = captureFocus(trigger);
+    setNotice(null);
+    setResetTarget(user);
+  };
+  const closeReset = () => {
+    setResetTarget(null);
+    restoreFocus(returnFocusRef.current);
+    returnFocusRef.current = null;
+  };
   const invalidate = () =>
     queryClient.invalidateQueries({ queryKey: ["cpanel", "users"] });
   const enableMutation = useMutation({
@@ -360,7 +391,7 @@ function UsersPanel({
                   render={
                     <Button
                       aria-label={t("users.edit")}
-                      onClick={() => setEditTarget(user)}
+                      onClick={(event) => openEdit(user, event.currentTarget)}
                       size="icon-sm"
                       variant="ghost"
                     />
@@ -409,7 +440,7 @@ function UsersPanel({
                   render={
                     <Button
                       aria-label={t("users.resetPassword")}
-                      onClick={() => setResetTarget(user)}
+                      onClick={(event) => openReset(user, event.currentTarget)}
                       size="icon-sm"
                       variant="ghost"
                     />
@@ -531,6 +562,11 @@ function UsersPanel({
       <ActionError error={enableMutation.error}>
         {describeError(enableMutation.error)}
       </ActionError>
+      {notice && (
+        <p role="status" className="text-sm text-emerald-700 dark:text-emerald-400">
+          {notice}
+        </p>
+      )}
       {usersQuery.data && (
         <DataGrid
           elasticColumnId="username"
@@ -552,14 +588,17 @@ function UsersPanel({
           onSaved={invalidate}
           principal={principal}
           user={editTarget}
-          onClose={() => setEditTarget(null)}
+          onClose={closeEdit}
         />
       )}
       {resetTarget && (
         <ResetPasswordDialog
           apiKey={apiKey}
-          onClose={() => setResetTarget(null)}
-          onReset={invalidate}
+          onClose={closeReset}
+          onReset={() => {
+            setNotice(t("users.reset.success"));
+            void invalidate();
+          }}
           user={resetTarget}
         />
       )}
@@ -638,17 +677,27 @@ function CreateUserDialog({
     },
   });
   const { reset: forgetError } = create;
+  const [attempted, setAttempted] = React.useState(false);
+  const usernameRef = React.useRef<HTMLInputElement>(null);
+  const passwordRef = React.useRef<HTMLInputElement>(null);
+  const namespacesRef = React.useRef<HTMLInputElement>(null);
+  const workersRef = React.useRef<HTMLInputElement>(null);
+  const permissionsRef = React.useRef<HTMLFieldSetElement>(null);
   React.useEffect(() => {
     if (!open) {
       // Close always clears the form: no password-shaped value outlives the
       // dialog, whether it succeeded or was cancelled.
       setUsername("");
       setPassword("");
+      setAttempted(false);
       forgetError();
     }
   }, [forgetError, open]);
-  const usernameOk = username === "" || isValidUsername(username);
-  const passwordOk = password === "" || passwordPolicyIssues(password).length === 0;
+  const usernameOk = isValidUsername(username);
+  const passwordOk = passwordPolicyIssues(password).length === 0;
+  const usernameError = !usernameOk && (username !== "" || attempted);
+  const passwordError = !passwordOk && (password !== "" || attempted);
+  const permissionsError = attempted && permissions.length === 0;
   // The values the request would carry (an empty CSV defaults to ["*"]),
   // checked against the caller's own coverage before the request goes out.
   const namespacesValue = csv(namespaces).length ? csv(namespaces) : ["*"];
@@ -659,11 +708,38 @@ function CreateUserDialog({
   const workersOk =
     principal.isRoot === true ||
     coversEntries(principal.workers ?? [], workersValue);
+  const onEnter = (event: React.KeyboardEvent<HTMLInputElement>) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      submit();
+    }
+  };
   const submit = () => {
-    if (!isValidUsername(username)) return;
-    if (passwordPolicyIssues(password).length > 0) return;
-    if (!permissions.length) return;
-    if (!namespacesOk || !workersOk) return;
+    // Enter reaches here while the button is disabled.
+    if (create.isPending) return;
+    setAttempted(true);
+    if (!usernameOk) {
+      usernameRef.current?.focus();
+      return;
+    }
+    if (!passwordOk) {
+      passwordRef.current?.focus();
+      return;
+    }
+    if (!permissions.length) {
+      permissionsRef.current
+        ?.querySelector<HTMLInputElement>('input[type="checkbox"]')
+        ?.focus();
+      return;
+    }
+    if (!namespacesOk) {
+      namespacesRef.current?.focus();
+      return;
+    }
+    if (!workersOk) {
+      workersRef.current?.focus();
+      return;
+    }
     create.mutate({
       namespaces: namespacesValue,
       password,
@@ -689,16 +765,20 @@ function CreateUserDialog({
           <div className="space-y-1.5">
             <Label htmlFor="user-username">{t("users.username")}</Label>
             <Input
+              aria-describedby={usernameError ? "user-username-error" : undefined}
+              aria-invalid={usernameError || undefined}
               autoComplete="off"
               id="user-username"
               onChange={(event) => setUsername(event.target.value)}
+              onKeyDown={onEnter}
               placeholder="analyst-01"
+              ref={usernameRef}
               spellCheck={false}
               value={username}
             />
             <p className="text-xs text-muted-foreground">{t("users.usernameHint")}</p>
-            {!usernameOk && (
-              <p className="text-sm text-destructive" role="alert">
+            {usernameError && (
+              <p className="text-sm text-destructive" id="user-username-error" role="alert">
                 {t("users.invalidUsername")}
               </p>
             )}
@@ -706,15 +786,19 @@ function CreateUserDialog({
           <div className="space-y-1.5">
             <Label htmlFor="user-password">{t("users.password")}</Label>
             <Input
+              aria-describedby={passwordError ? "user-password-error" : undefined}
+              aria-invalid={passwordError || undefined}
               autoComplete="new-password"
               id="user-password"
               onChange={(event) => setPassword(event.target.value)}
+              onKeyDown={onEnter}
+              ref={passwordRef}
               type="password"
               value={password}
             />
             <p className="text-xs text-muted-foreground">{t("users.passwordHint")}</p>
-            {!passwordOk && (
-              <p className="text-sm text-destructive" role="alert">
+            {passwordError && (
+              <p className="text-sm text-destructive" id="user-password-error" role="alert">
                 {t("users.invalidPassword")}
               </p>
             )}
@@ -736,38 +820,53 @@ function CreateUserDialog({
             </div>
           )}
           <PermissionsField
+            errorId={permissionsError ? "user-permissions-error" : undefined}
+            fieldsetRef={permissionsRef}
             name={t("users.permissions")}
             options={permissionOptions}
             value={permissions}
             onChange={setPermissions}
           />
+          {permissionsError && (
+            <p className="text-sm text-destructive" id="user-permissions-error" role="alert">
+              {t("users.permissionsRequired")}
+            </p>
+          )}
           <div className="grid grid-cols-2 items-end gap-3">
             <div className="space-y-1.5">
               <Label htmlFor="user-namespaces">{t("users.namespaces")}</Label>
               <Input
+                aria-describedby={!namespacesOk ? "user-namespaces-error" : undefined}
+                aria-invalid={!namespacesOk || undefined}
                 id="user-namespaces"
                 onChange={(event) => setNamespaces(event.target.value)}
+                onKeyDown={onEnter}
                 placeholder="*"
+                ref={namespacesRef}
                 value={namespaces}
               />
             </div>
             <div className="space-y-1.5">
               <Label htmlFor="user-workers">{t("users.workers")}</Label>
               <Input
+                aria-describedby={!workersOk ? "user-workers-error" : undefined}
+                aria-invalid={!workersOk || undefined}
                 id="user-workers"
                 onChange={(event) => setWorkers(event.target.value)}
+                onKeyDown={onEnter}
                 placeholder="* or p-abc*"
+                ref={workersRef}
                 value={workers}
               />
             </div>
           </div>
           {!namespacesOk && (
-            <p className="text-sm text-destructive" role="alert">
+            <p className="text-sm text-destructive" id="user-namespaces-error" role="alert">
               {t("users.invalidNamespaces")}
             </p>
           )}
           {!workersOk && (
-            <p className="text-sm text-destructive" role="alert">
+            <p className="text-sm text-destructive" id="user-workers-error" role="alert">
               {t("users.invalidWorkers")}
             </p>
           )}
@@ -783,17 +882,7 @@ function CreateUserDialog({
           >
             {t("users.cancel")}
           </Button>
-          <Button
-            disabled={
-              create.isPending ||
-              !usernameOk ||
-              !passwordOk ||
-              permissions.length === 0 ||
-              !namespacesOk ||
-              !workersOk
-            }
-            onClick={submit}
-          >
+          <Button disabled={create.isPending} onClick={submit}>
             {create.isPending ? t("users.saving") : t("users.new")}
           </Button>
         </DialogFooter>
@@ -955,15 +1044,28 @@ function ResetPasswordDialog({
 }) {
   const { t } = useI18n();
   const [password, setPassword] = React.useState("");
+  const [attempted, setAttempted] = React.useState(false);
+  const passwordRef = React.useRef<HTMLInputElement>(null);
   const reset = useMutation({
     mutationFn: () => resetUserPassword(apiKey, user.id, password),
     onSuccess: () => {
       setPassword("");
+      setAttempted(false);
       onClose();
       onReset();
     },
   });
-  const passwordOk = password === "" || passwordPolicyIssues(password).length === 0;
+  const passwordOk = passwordPolicyIssues(password).length === 0;
+  const passwordError = !passwordOk && (password !== "" || attempted);
+  const submit = () => {
+    if (reset.isPending) return;
+    setAttempted(true);
+    if (!passwordOk) {
+      passwordRef.current?.focus();
+      return;
+    }
+    reset.mutate();
+  };
   return (
     <Dialog
       onOpenChange={(open) => !open && !reset.isPending && onClose()}
@@ -978,15 +1080,24 @@ function ResetPasswordDialog({
           <div className="space-y-1.5">
             <Label htmlFor="reset-password">{t("users.password")}</Label>
             <Input
+              aria-describedby={passwordError ? "reset-password-error" : undefined}
+              aria-invalid={passwordError || undefined}
               autoComplete="new-password"
               id="reset-password"
               onChange={(event) => setPassword(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") {
+                  event.preventDefault();
+                  submit();
+                }
+              }}
+              ref={passwordRef}
               type="password"
               value={password}
             />
             <p className="text-xs text-muted-foreground">{t("users.passwordHint")}</p>
-            {!passwordOk && (
-              <p className="text-sm text-destructive" role="alert">
+            {passwordError && (
+              <p className="text-sm text-destructive" id="reset-password-error" role="alert">
                 {t("users.invalidPassword")}
               </p>
             )}
@@ -1003,12 +1114,7 @@ function ResetPasswordDialog({
           >
             {t("users.cancel")}
           </Button>
-          <Button
-            disabled={reset.isPending || !passwordOk}
-            onClick={() => {
-              if (passwordPolicyIssues(password).length === 0) reset.mutate();
-            }}
-          >
+          <Button disabled={reset.isPending} onClick={submit}>
             {reset.isPending ? t("users.resetting") : t("users.reset")}
           </Button>
         </DialogFooter>
@@ -1024,11 +1130,13 @@ function ResetPasswordDialog({
 export function ChangePasswordDialog({
   apiKey,
   open,
+  onChanged,
   onNewSession,
   onOpenChange,
   onRequireLogin,
 }: {
   apiKey: string;
+  onChanged?(): void;
   onNewSession(token: string): void;
   onOpenChange(open: boolean): void;
   onRequireLogin(): void;
@@ -1042,6 +1150,7 @@ export function ChangePasswordDialog({
     onSuccess: (token) => {
       setCurrent("");
       setNext("");
+      onChanged?.();
       onOpenChange(false);
       if (token) onNewSession(token);
       else onRequireLogin();

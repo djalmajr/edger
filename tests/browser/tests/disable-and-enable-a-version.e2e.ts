@@ -52,6 +52,38 @@ test("disable-and-enable-a-version: a disabled version stops answering and an en
   });
 });
 
+test("disable-and-enable-a-version: disabling the only enabled version asks first, and a disabled row shows no health", async ({
+  app,
+  edger,
+  screen,
+}) => {
+  await install(edger, "shop", "1.0.0");
+  await install(edger, "shop", "1.1.0");
+  const older = versionRow(screen, "1.0.0");
+  const newer = versionRow(screen, "1.1.0");
+
+  await test.step("6. Disable the newer version: its Health shows a dash", async () => {
+    await signIn(app, screen, edger, edger.rootKey);
+    await openApp(screen, "shop");
+    await chooseAction(screen, "1.1.0", "Disable version");
+    await expect(newer).toContainText("Disabled");
+    await expect(newer).toContainText("—");
+  });
+
+  await test.step("7. Disable the only enabled version: confirm, then it stops answering", async () => {
+    await chooseAction(screen, "1.0.0", "Disable version");
+    const dialog = screen.getByRole("dialog", "Disable version");
+    await expect(dialog).toContainText("app URL stops responding");
+    await dialog.getByRole("button", "Cancel").tap();
+    await expect(dialog).toHaveCount(0);
+    await expect(older).toContainText("Default");
+    await chooseAction(screen, "1.0.0", "Disable version");
+    await dialog.getByRole("button", "Disable").tap();
+    await expect(older).toContainText("Disabled");
+    expect((await edger.call("/shop")).status).toBe(404);
+  });
+});
+
 test("disable-and-enable-a-version: a change that EdgeR did not make is said, with the focus on the reason", async ({
   app,
   browser,

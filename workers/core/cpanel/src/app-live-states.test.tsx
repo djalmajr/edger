@@ -841,7 +841,7 @@ describe("screens that read the API every 5 s", () => {
     expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
   });
 
-  const NOWHERE = "Ask the operator for access.";
+  const NOWHERE = "An administrator can grant it.";
   const missing = (permission: string) =>
     `This account does not have the ${permission} permission. ${NOWHERE}`;
   const tabs = () => screen.queryAllByRole("tab").map((tab) => tab.textContent);

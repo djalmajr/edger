@@ -95,17 +95,71 @@ describe("buildOverviewSummary", () => {
           }),
         ],
       },
-      workers: [makeWorker({ status: "disabled" })],
+      workers: [makeWorker()],
     });
 
     const summary = buildOverviewSummary(data, []);
 
     expect(summary.status).toBe("degraded");
     expect(summary.health.unobserved).toBe(1);
-    expect(summary.attention.map((item) => item.kind)).toEqual([
-      "disabled",
-      "capacity",
-    ]);
+    expect(summary.attention.map((item) => item.kind)).toEqual(["capacity"]);
+  });
+
+  it("excludes disabled and deleted runtime versions from health, table and health/capacity attention", () => {
+    const data = makeRuntimeData({
+      metricsStats: {
+        pool: {},
+        workers: [
+          makeRuntimeWorker({
+            activeProcesses: 2,
+            health: { status: "failing" },
+            name: "gone",
+            queued: 3,
+            rejectedTotal: 1,
+            version: "9.9.9",
+          }),
+          makeRuntimeWorker({
+            activeProcesses: 1,
+            health: { status: "failing" },
+            name: "off",
+            queued: 2,
+            version: "2.0.0",
+          }),
+          makeRuntimeWorker({ name: "orders" }),
+        ],
+      },
+      workers: [
+        makeWorker({ name: "orders" }),
+        makeWorker({ name: "off", status: "disabled", version: "2.0.0" }),
+      ],
+    });
+
+    const summary = buildOverviewSummary(data, []);
+
+    expect(summary.health).toEqual({
+      degraded: 0,
+      failing: 0,
+      healthy: 1,
+      unobserved: 0,
+    });
+    expect(summary.attention.map((item) => item.kind)).toEqual(["disabled"]);
+    expect(summary.topWorkers.map((worker) => worker.name)).toEqual(["orders"]);
+    // Process and queue totals still sum every runtime worker.
+    expect(summary.processes.active).toBe(2 + 1 + 0);
+    expect(summary.processes.queued).toBe(3 + 2 + 0);
+  });
+
+  it("counts an enabled version with no runtime entry as unobserved", () => {
+    const data = makeRuntimeData({
+      metricsStats: { pool: {}, workers: [] },
+      workers: [makeWorker({ name: "quiet" })],
+    });
+
+    const summary = buildOverviewSummary(data, []);
+
+    expect(summary.health.unobserved).toBe(1);
+    expect(summary.topWorkers.map((worker) => worker.name)).toEqual(["quiet"]);
+    expect(summary.topWorkers[0]?.health?.status).toBe("unobserved");
   });
 
   it("ranks workers by request volume and then latency", () => {
@@ -122,6 +176,10 @@ describe("buildOverviewSummary", () => {
       },
       workers: [
         makeWorker({ name: "busy" }),
+        makeWorker({ name: "slow" }),
+        makeWorker({ name: "fast" }),
+        makeWorker({ name: "fourth" }),
+        makeWorker({ name: "fifth" }),
         makeWorker({ name: "catalog-only" }),
       ],
     });

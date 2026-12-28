@@ -3198,6 +3198,83 @@ async fn force_install_replaces_internal_draft_and_rejects_public_release() {
     assert_eq!(json["code"], "COLLISION");
 }
 
+#[tokio::test]
+async fn install_refusal_names_no_staging_path() {
+    let root = tempfile::tempdir().unwrap();
+    let state = state_with_factory(root.path().to_path_buf(), Arc::new(SnapshotFactory));
+    let app = build_pipeline(state);
+
+    let bad_root = zip_package(&[("manifest.yaml", "name: [unclosed\n")]);
+    let (status, json, _) = send(
+        app.clone(),
+        "POST",
+        "/api/admin/workers/install",
+        Some("test-root"),
+        "application/zip",
+        bad_root,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+    let message = json["message"].as_str().unwrap_or_default();
+    assert!(
+        message.starts_with("failed to parse manifest.yaml:"),
+        "{message}"
+    );
+    assert!(!message.contains(".edger-install"), "{message}");
+    assert!(!message.contains("/tmp"), "{message}");
+
+    let bad_sub = zip_package(&[("sub/manifest.yaml", "name: [unclosed\n")]);
+    let (status, json, _) = send(
+        app,
+        "POST",
+        "/api/admin/workers/install",
+        Some("test-root"),
+        "application/zip",
+        bad_sub,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+    let message = json["message"].as_str().unwrap_or_default();
+    assert!(
+        message.starts_with("failed to parse sub/manifest.yaml:"),
+        "{message}"
+    );
+    assert!(!message.contains(".edger-install"), "{message}");
+}
+
+#[tokio::test]
+async fn install_of_an_existing_version_says_it_is_already_installed() {
+    let root = tempfile::tempdir().unwrap();
+    let state = state_with_factory(root.path().to_path_buf(), Arc::new(SnapshotFactory));
+    let app = build_pipeline(state);
+
+    let (status, _, text) = send(
+        app.clone(),
+        "POST",
+        "/api/admin/workers/install",
+        Some("test-root"),
+        "application/zip",
+        worker_zip("shop", "1.1.0", "public", "first"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{text}");
+    let (status, json, _) = send(
+        app,
+        "POST",
+        "/api/admin/workers/install",
+        Some("test-root"),
+        "application/zip",
+        worker_zip("shop", "1.1.0", "public", "second"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(json["code"], "COLLISION");
+    assert_eq!(
+        json["message"].as_str(),
+        Some("shop@1.1.0 is already installed. Deploy another version, or delete this one first.")
+    );
+}
+
 /// O arquivo de revisão sozinho não é CAS: dois forces concorrentes podiam
 /// ler a revisão A antes de qualquer swap e AMBOS vencerem, com o código mais
 /// velho publicado por último. O lock por name@version serializa check→swap;

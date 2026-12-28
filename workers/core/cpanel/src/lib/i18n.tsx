@@ -12,6 +12,7 @@ export const messages = {
     "account.changePassword.current": "Senha atual",
     "account.changePassword.description": "A troca renova as sessões ativas; se o runtime exigir novo login, você volta à tela de acesso.",
     "account.changePassword.invalidCurrent": "A senha atual não é válida.",
+    "account.changePassword.success": "Senha alterada.",
     "account.changePassword.new": "Nova senha",
     "account.changePassword.submit": "Alterar senha",
     "account.changePassword.title": "Alterar senha",
@@ -62,6 +63,8 @@ export const messages = {
     "nav.users.description": "Contas de console e permissões",
     "nav.workers": "Workers",
     "nav.workers.description": "Inventário de workers do runtime",
+    "route.notFound": "Este endereço não existe.",
+    "route.notFound.overview": "Ir para a visão geral",
     "overview.accessContext": "Contexto de acesso",
     "overview.active": "Ativos",
     "overview.activeAndIdle": "{active} ativos · {idle} ociosos",
@@ -127,6 +130,10 @@ export const messages = {
     "overview.workerDescription": "Maior volume de requisições desde a redefinição do resumo atual do runtime.",
     "overview.workerVersions": "Versões de worker",
     "overview.workersAtGlance": "Workers em resumo",
+    "deploy.files.one": "{count} arquivo",
+    "deploy.files.other": "{count} arquivos",
+    "workers.showing.one": "Mostrando {shown} de {total} aplicação",
+    "workers.showing.other": "Mostrando {shown} de {total} aplicações",
     "preferences.language": "Idioma",
     "preferences.theme": "Tema",
     "preferences.theme.dark": "Escuro",
@@ -140,7 +147,7 @@ export const messages = {
     "grid.rowsPerPage": "Linhas por página",
     "grid.columns": "Colunas",
     "grid.columns.aria": "Mostrar e ocultar colunas",
-    "access.missing": "Esta conta não tem a permissão {permission}. Peça acesso ao operador.",
+    "access.missing": "Esta conta não tem a permissão {permission}. Um administrador pode concedê-la.",
     "files.loading": "Carregando arquivos",
     "auth.refused": "Entre de novo. O EdgeR recusou a sua credencial.",
     "firstLoad.title": "O console não abriu",
@@ -242,7 +249,7 @@ export const messages = {
     "users.namespaces": "Namespaces (CSV)",
     "users.networkError": "Não foi possível concluir a operação. Verifique sua conexão.",
     "users.new": "Novo usuário",
-    "users.noManagement": "Somente o principal root gerencia usuários. Peça acesso ao operador.",
+    "users.noManagement": "Somente o usuário root gerencia usuários.",
     "users.notManageable": "Este usuário não pode ser gerenciado por você.",
     "users.password": "Senha",
     "users.passwordHint": "12 a 128 caracteres, com pelo menos uma letra, um dígito e um símbolo.",
@@ -262,6 +269,8 @@ export const messages = {
     "users.workers": "Workers (CSV, glob de sufixo)",
     "users.invalidUsername": "Nome inválido: use minúsculas, dígitos, ponto, sublinhado e hífen, 2 a 32 caracteres, sem pontuação no início.",
     "users.invalidPassword": "A senha deve ter 12 a 128 caracteres e incluir uma letra, um dígito e um símbolo.",
+    "users.permissionsRequired": "Selecione ao menos uma permissão.",
+    "users.reset.success": "Senha redefinida.",
     "users.forbidden": "Essa operação exige o principal root.",
     "routing.absentHint": "Público sem divisão é a ausência de política. Remova a política para voltar ao comportamento anterior, em vez de salvar este estado.",
     "routing.accessAllowlist": "Lista de tenants",
@@ -332,7 +341,7 @@ export const messages = {
     "sessions.expiresAt": "Expira em",
     "sessions.loadError": "Não foi possível ler as sessões ativas.",
     "sessions.loading": "Carregando sessões",
-    "sessions.noManagement": "Somente o principal root gerencia sessões. Peça acesso ao operador.",
+    "sessions.noManagement": "Somente o usuário root gerencia sessões.",
     "sessions.noResults": "Nenhuma sessão corresponde à busca.",
     "sessions.retry": "Tentar de novo",
     "sessions.revoke": "Revogar",
@@ -354,7 +363,7 @@ export const messages = {
     "settings.maxFailures": "Falhas máximas de login",
     "settings.minutes": "{count} minutos",
     "settings.minutesOne": "1 minuto",
-    "settings.noManagement": "Somente o principal root vê as configurações. Peça acesso ao operador.",
+    "settings.noManagement": "Somente o usuário root vê as configurações.",
     "settings.passwordEnabled": "Senha no login",
     "settings.passwordLength": "Tamanho da senha",
     "settings.readOnly": "As configurações desta instalação são definidas na inicialização. Esta página é somente leitura.",
@@ -365,7 +374,10 @@ export const messages = {
     "settings.sessionDuration": "Duração da sessão",
     "settings.tenantRouting": "Roteamento por tenant",
     "settings.weightedRouting": "Roteamento ponderado",
-    "workers.badge.tooltip": "{disabled} versões desabilitadas · {errors} erros registrados",
+    "workers.badge.disabled.one": "{count} versão desabilitada",
+    "workers.badge.disabled.other": "{count} versões desabilitadas",
+    "workers.badge.errors.one": "{count} erro registrado",
+    "workers.badge.errors.other": "{count} erros registrados",
   },
   "en-US": {
     "account.changePassword": "Change password",
@@ -373,6 +385,7 @@ export const messages = {
     "account.changePassword.current": "Current password",
     "account.changePassword.description": "The change renews active sessions; if the runtime requires a new login you return to the sign-in screen.",
     "account.changePassword.invalidCurrent": "The current password is not valid.",
+    "account.changePassword.success": "Password changed.",
     "account.changePassword.new": "New password",
     "account.changePassword.submit": "Change password",
     "account.changePassword.title": "Change password",
@@ -423,6 +436,8 @@ export const messages = {
     "nav.users.description": "Console accounts and permissions",
     "nav.workers": "Workers",
     "nav.workers.description": "Runtime worker inventory",
+    "route.notFound": "This address does not exist.",
+    "route.notFound.overview": "Go to overview",
     "overview.accessContext": "Access context",
     "overview.active": "Active",
     "overview.activeAndIdle": "{active} active · {idle} idle",
@@ -488,6 +503,10 @@ export const messages = {
     "overview.workerDescription": "Highest request volume since the current runtime snapshot reset.",
     "overview.workerVersions": "Worker versions",
     "overview.workersAtGlance": "Workers at a glance",
+    "deploy.files.one": "{count} file",
+    "deploy.files.other": "{count} files",
+    "workers.showing.one": "Showing {shown} of {total} application",
+    "workers.showing.other": "Showing {shown} of {total} applications",
     "preferences.language": "Language",
     "preferences.theme": "Theme",
     "preferences.theme.dark": "Dark",
@@ -501,7 +520,7 @@ export const messages = {
     "grid.rowsPerPage": "Rows per page",
     "grid.columns": "Columns",
     "grid.columns.aria": "Show and hide columns",
-    "access.missing": "This account does not have the {permission} permission. Ask the operator for access.",
+    "access.missing": "This account does not have the {permission} permission. An administrator can grant it.",
     "files.loading": "Loading files",
     "auth.refused": "Sign in again. EdgeR refused your credential.",
     "firstLoad.title": "The console did not open",
@@ -603,7 +622,7 @@ export const messages = {
     "users.namespaces": "Namespaces (CSV)",
     "users.networkError": "The operation could not be completed. Check your connection.",
     "users.new": "New user",
-    "users.noManagement": "Only the root principal manages users. Ask the operator for access.",
+    "users.noManagement": "Only the root user can manage users.",
     "users.notManageable": "This user cannot be managed by you.",
     "users.password": "Password",
     "users.passwordHint": "12 to 128 characters with at least one letter, one digit and one symbol.",
@@ -623,6 +642,8 @@ export const messages = {
     "users.workers": "Workers (CSV, suffix glob)",
     "users.invalidUsername": "Invalid name: use lowercase letters, digits, dot, underscore and hyphen, 2 to 32 characters, with no leading punctuation.",
     "users.invalidPassword": "The password must be 12 to 128 characters and include a letter, a digit and a symbol.",
+    "users.permissionsRequired": "Select at least one permission.",
+    "users.reset.success": "Password reset.",
     "users.forbidden": "This operation requires the root principal.",
     "routing.absentHint": "Public with no split is the absence of a policy. Remove the policy to restore the previous behavior, instead of saving this state.",
     "routing.accessAllowlist": "Tenant list",
@@ -693,7 +714,7 @@ export const messages = {
     "sessions.expiresAt": "Expires",
     "sessions.loadError": "The active sessions could not be read.",
     "sessions.loading": "Loading sessions",
-    "sessions.noManagement": "Only the root principal manages sessions. Ask the operator for access.",
+    "sessions.noManagement": "Only the root user can manage sessions.",
     "sessions.noResults": "No sessions match the search.",
     "sessions.retry": "Try again",
     "sessions.revoke": "Revoke",
@@ -715,7 +736,7 @@ export const messages = {
     "settings.maxFailures": "Max login failures",
     "settings.minutes": "{count} minutes",
     "settings.minutesOne": "1 minute",
-    "settings.noManagement": "Only the root principal views settings. Ask the operator for access.",
+    "settings.noManagement": "Only the root user can view settings.",
     "settings.passwordEnabled": "Password sign-in",
     "settings.passwordLength": "Password length",
     "settings.readOnly": "This installation's settings are defined at startup. This page is read-only.",
@@ -726,7 +747,10 @@ export const messages = {
     "settings.sessionDuration": "Session duration",
     "settings.tenantRouting": "Tenant routing",
     "settings.weightedRouting": "Weighted routing",
-    "workers.badge.tooltip": "{disabled} disabled versions · {errors} recorded errors",
+    "workers.badge.disabled.one": "{count} disabled version",
+    "workers.badge.disabled.other": "{count} disabled versions",
+    "workers.badge.errors.one": "{count} recorded error",
+    "workers.badge.errors.other": "{count} recorded errors",
   },
   "es-ES": {
     "account.changePassword": "Cambiar contraseña",
@@ -734,6 +758,7 @@ export const messages = {
     "account.changePassword.current": "Contraseña actual",
     "account.changePassword.description": "El cambio renueva las sesiones activas; si el runtime exige un nuevo inicio de sesión, vuelve a la pantalla de acceso.",
     "account.changePassword.invalidCurrent": "La contraseña actual no es válida.",
+    "account.changePassword.success": "Contraseña cambiada.",
     "account.changePassword.new": "Nueva contraseña",
     "account.changePassword.submit": "Cambiar contraseña",
     "account.changePassword.title": "Cambiar contraseña",
@@ -784,6 +809,8 @@ export const messages = {
     "nav.users.description": "Cuentas de consola y permisos",
     "nav.workers": "Workers",
     "nav.workers.description": "Inventario de workers del runtime",
+    "route.notFound": "Esta dirección no existe.",
+    "route.notFound.overview": "Ir a la visión general",
     "overview.accessContext": "Contexto de acceso",
     "overview.active": "Activos",
     "overview.activeAndIdle": "{active} activos · {idle} inactivos",
@@ -849,6 +876,10 @@ export const messages = {
     "overview.workerDescription": "Mayor volumen de solicitudes desde el reinicio del resumen actual del runtime.",
     "overview.workerVersions": "Versiones de worker",
     "overview.workersAtGlance": "Workers en resumen",
+    "deploy.files.one": "{count} archivo",
+    "deploy.files.other": "{count} archivos",
+    "workers.showing.one": "Mostrando {shown} de {total} aplicación",
+    "workers.showing.other": "Mostrando {shown} de {total} aplicaciones",
     "preferences.language": "Idioma",
     "preferences.theme": "Tema",
     "preferences.theme.dark": "Oscuro",
@@ -862,7 +893,7 @@ export const messages = {
     "grid.rowsPerPage": "Filas por página",
     "grid.columns": "Columnas",
     "grid.columns.aria": "Mostrar y ocultar columnas",
-    "access.missing": "Esta cuenta no tiene el permiso {permission}. Pida acceso al operador.",
+    "access.missing": "Esta cuenta no tiene el permiso {permission}. Un administrador puede concedérselo.",
     "files.loading": "Cargando archivos",
     "auth.refused": "Vuelva a entrar. EdgeR rechazó su credencial.",
     "firstLoad.title": "La consola no se abrió",
@@ -964,7 +995,7 @@ export const messages = {
     "users.namespaces": "Namespaces (CSV)",
     "users.networkError": "No se pudo concluir la operación. Revise su conexión.",
     "users.new": "Nuevo usuario",
-    "users.noManagement": "Solo el principal root gestiona usuarios. Pida acceso al operador.",
+    "users.noManagement": "Solo el usuario root gestiona usuarios.",
     "users.notManageable": "Este usuario no puede ser gestionado por usted.",
     "users.password": "Contraseña",
     "users.passwordHint": "12 a 128 caracteres, con al menos una letra, un dígito y un símbolo.",
@@ -984,6 +1015,8 @@ export const messages = {
     "users.workers": "Workers (CSV, glob de sufijo)",
     "users.invalidUsername": "Nombre inválido: use letras minúsculas, dígitos, punto, guion bajo y guion, 2 a 32 caracteres, sin puntuación inicial.",
     "users.invalidPassword": "La contraseña debe tener 12 a 128 caracteres e incluir una letra, un dígito y un símbolo.",
+    "users.permissionsRequired": "Seleccione al menos un permiso.",
+    "users.reset.success": "Contraseña restablecida.",
     "users.forbidden": "Esta operación requiere el principal root.",
     "routing.absentHint": "Público sin división es la ausencia de política. Quite la política para volver al comportamiento anterior, en lugar de guardar este estado.",
     "routing.accessAllowlist": "Lista de tenants",
@@ -1054,7 +1087,7 @@ export const messages = {
     "sessions.expiresAt": "Expira",
     "sessions.loadError": "No se pudieron leer las sesiones activas.",
     "sessions.loading": "Cargando sesiones",
-    "sessions.noManagement": "Solo el principal root gestiona sesiones. Pida acceso al operador.",
+    "sessions.noManagement": "Solo el usuario root gestiona sesiones.",
     "sessions.noResults": "Ninguna sesión coincide con la búsqueda.",
     "sessions.retry": "Reintentar",
     "sessions.revoke": "Revocar",
@@ -1076,7 +1109,7 @@ export const messages = {
     "settings.maxFailures": "Fallos máximos de inicio de sesión",
     "settings.minutes": "{count} minutos",
     "settings.minutesOne": "1 minuto",
-    "settings.noManagement": "Solo el principal root ve las configuraciones. Pida acceso al operador.",
+    "settings.noManagement": "Solo el usuario root ve las configuraciones.",
     "settings.passwordEnabled": "Contraseña en el inicio de sesión",
     "settings.passwordLength": "Longitud de la contraseña",
     "settings.readOnly": "La configuración de esta instalación se define en la inicialización. Esta página es de solo lectura.",
@@ -1087,13 +1120,17 @@ export const messages = {
     "settings.sessionDuration": "Duración de la sesión",
     "settings.tenantRouting": "Enrutamiento por tenant",
     "settings.weightedRouting": "Enrutamiento ponderado",
-    "workers.badge.tooltip": "{disabled} versiones deshabilitadas · {errors} errores registrados",
+    "workers.badge.disabled.one": "{count} versión deshabilitada",
+    "workers.badge.disabled.other": "{count} versiones deshabilitadas",
+    "workers.badge.errors.one": "{count} error registrado",
+    "workers.badge.errors.other": "{count} errores registrados",
   },
 } as const;
 
 type I18nContextValue = {
   locale: Locale;
   setLocale(locale: Locale): void;
+  plural(count: number, one: TranslationKey, other: TranslationKey): string;
   t(key: TranslationKey): string;
 };
 
@@ -1110,7 +1147,13 @@ export function I18nProvider({ children }: { children: React.ReactNode }) {
     document.documentElement.lang = locale;
   }, [locale]);
   const value = React.useMemo(
-    () => ({ locale, setLocale, t: (key: TranslationKey) => translate(locale, key) }),
+    () => ({
+      locale,
+      plural: (count: number, one: TranslationKey, other: TranslationKey) =>
+        translatePlural(locale, count, one, other),
+      setLocale,
+      t: (key: TranslationKey) => translate(locale, key),
+    }),
     [locale, setLocale],
   );
   return <I18nContext.Provider value={value}>{children}</I18nContext.Provider>;
@@ -1125,6 +1168,20 @@ export function normalizeLocale(value: string | null | undefined): Locale {
 
 export function translate(locale: Locale, key: TranslationKey): string {
   return messages[locale][key];
+}
+
+// The singular form only for the category `Intl.PluralRules` picks for
+// `count` in `locale`; every other category uses the plural form.
+export function translatePlural(
+  locale: Locale,
+  count: number,
+  one: TranslationKey,
+  other: TranslationKey,
+): string {
+  return translate(
+    locale,
+    new Intl.PluralRules(locale).select(count) === "one" ? one : other,
+  ).replace("{count}", String(count));
 }
 
 export function useI18n() {

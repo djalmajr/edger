@@ -94,6 +94,72 @@ describe("versioned basePath /cpanel@0.3.1", () => {
   });
 });
 
+describe("missing routes", () => {
+  const base = "/cpanel";
+  it("returns missing for unknown top-level paths", () => {
+    expect(readRoute(`${base}/bogus`, base)).toEqual({
+      path: "",
+      view: "missing",
+    });
+    expect(readRoute(`${base}/sessions/bogus`, base)).toEqual({
+      path: "",
+      view: "missing",
+    });
+    expect(readRoute(`${base}/keys/extra`, base)).toEqual({
+      path: "",
+      view: "missing",
+    });
+    expect(readRoute(`${base}/observability/bogus`, base)).toEqual({
+      path: "",
+      view: "missing",
+    });
+    expect(readRoute(`${base}/observability/logs/extra`, base)).toEqual({
+      path: "",
+      view: "missing",
+    });
+  });
+
+  it("returns missing for incomplete or wrongly shaped worker paths", () => {
+    expect(readRoute(`${base}/workers/deep`, base)).toEqual({
+      path: "",
+      view: "missing",
+    });
+    expect(readRoute(`${base}/workers/shop`, base)).toEqual({
+      path: "",
+      view: "missing",
+    });
+    expect(readRoute(`${base}/workers/shop/1.0.0`, base)).toEqual({
+      path: "",
+      view: "missing",
+    });
+    expect(readRoute(`${base}/workers/shop/1.0.0/bogus`, base)).toEqual({
+      path: "",
+      view: "missing",
+    });
+    expect(readRoute(`${base}/workers/shop/1.0.0/logs/extra`, base)).toEqual({
+      path: "",
+      view: "missing",
+    });
+  });
+
+  it("keeps the root, with and without trailing slash, as overview", () => {
+    expect(readRoute(base, base)).toEqual({ path: "", view: "overview" });
+    expect(readRoute(`${base}/`, base)).toEqual({
+      path: "",
+      view: "overview",
+    });
+    expect(readRoute(`${base}/workers`, base)).toEqual({
+      path: "",
+      view: "workers",
+    });
+    expect(readRoute(`${base}/workers/shop/1.0.0/files/a.txt`, base)).toEqual({
+      path: "a.txt",
+      target: { name: "shop", version: "1.0.0" },
+      view: "files",
+    });
+  });
+});
+
 describe("cpanelBasePath", () => {
   it("keeps the worker base path when present", () => {
     expect(cpanelBasePath("/apps/cpanel")).toBe("/apps/cpanel");

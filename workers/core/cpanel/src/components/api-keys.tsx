@@ -60,6 +60,7 @@ import {
 } from "../lib/api";
 import { useI18n } from "../lib/i18n";
 import { useLiveQuery } from "../lib/live-query";
+import { captureFocus, restoreFocus, type FocusTarget } from "../lib/return-focus";
 
 // A gestão segue o padrão tenancit/Studio: escopos por checkbox, o segredo
 // aparece UMA vez na criação, revogação é terminal e o delete só existe para
@@ -139,6 +140,16 @@ export function ApiKeys({
   const [revealed, setRevealed] = React.useState<CreatedKey | null>(null);
   const [confirmDelete, setConfirmDelete] = React.useState<ApiKey | null>(null);
   const [editingKey, setEditingKey] = React.useState<ApiKey | null>(null);
+  const returnFocusRef = React.useRef<FocusTarget | null>(null);
+  const openEdit = (key: ApiKey, trigger: HTMLElement) => {
+    returnFocusRef.current = captureFocus(trigger);
+    setEditingKey(key);
+  };
+  const closeEdit = () => {
+    setEditingKey(null);
+    restoreFocus(returnFocusRef.current);
+    returnFocusRef.current = null;
+  };
   const [sorting, setSorting] = React.useState<SortingState>([]);
   const [search, setSearch] = React.useState("");
 
@@ -333,7 +344,7 @@ export function ApiKeys({
                           "{name}",
                           key.name,
                         )}
-                        onClick={() => setEditingKey(key)}
+                        onClick={(event) => openEdit(key, event.currentTarget)}
                         size="icon"
                         variant="ghost"
                       />
@@ -492,7 +503,7 @@ export function ApiKeys({
         <EditKeyDialog
           apiKey={apiKey}
           keyInfo={editingKey}
-          onClose={() => setEditingKey(null)}
+          onClose={closeEdit}
           onSaved={() => void invalidate()}
           principal={principal}
         />
@@ -561,7 +572,17 @@ function CreateKeyDialog({
 
   const { reset: forgetError } = create;
   React.useEffect(() => {
-    if (!open) forgetError();
+    if (!open) {
+      // Close always clears the form: no value outlives the dialog, whether
+      // it succeeded, was cancelled, or was dismissed with Escape.
+      setName("");
+      setPermissions(["workers:read"]);
+      setNamespaces("*");
+      setWorkers("*");
+      setHosts("");
+      setExpiryDays(0);
+      forgetError();
+    }
   }, [forgetError, open]);
 
   const creatorPermissions = principal.isRoot
