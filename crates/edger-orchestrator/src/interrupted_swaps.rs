@@ -85,10 +85,11 @@ pub(crate) fn confirm_swaps(target: &Path, swap: Option<&mut PathBuf>) -> std::i
     };
     let entries = match std::fs::read_dir(parent.join(SWAPS)) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        entries => entries?,
+        // All of them before the first rename, which could hide one from the listing.
+        entries => entries?.collect::<std::io::Result<Vec<_>>>()?,
     };
     for entry in entries {
-        let path = entry?.path();
+        let path = entry.path();
         if path.file_name().and_then(SwapIntent::read) == Some((SwapIntent::Previous, folder)) {
             rename_as(&path, SwapIntent::Removed)?;
         }

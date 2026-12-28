@@ -9,7 +9,7 @@ All notable changes to EdgeR will be documented here.
 - The Overview of the console speaks of the same versions in the table and in the health numbers: the enabled ones that exist. A deleted version no longer appears, and an enabled one without visits counts as unobserved (EDG-190).
 
 - The console explains more: an error appears beside its field, with the focus on the first one; an address that does not exist says so; a disabled version has no health; to disable the version that answers, when no other one can, asks first, and is not offered for an app of the console itself; a changed password is confirmed; and a refused package does not show folders of the server (EDG-191).
-- When EdgeR dies in the middle of a `force` install, of its rollback or of a deletion, the next start finishes it: the version that was being replaced goes back to its place, a deleted one does not come back, and nothing of them stays on the disk (EDG-187).
+
 - When EdgeR dies in the middle of a `force` install, of its rollback or of a deletion, the next start finishes it: a version whose replacement or deletion was not done goes back to its place, one that was does not come back, and nothing of them stays on the disk. An install or a deletion that cannot settle this on the disk is undone and answers an error (EDG-187).
 
 - A visit to a WASM app that takes more than 5 seconds gets its answer when the version is recycled, updated or disabled meanwhile. The answer was ready, and the visitor got a 500 (EDG-189).
