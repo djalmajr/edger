@@ -82,7 +82,8 @@ duas vezes. Sob pressão, a reserva cede primeiro:
 
 Ela volta depois de 30 s, e cada vez mais tarde, até 5 minutos. Se o ativo cair nesse tempo, outro
 ativo começa em 1 s, e a reserva continua esperando a vez dela. Até lá não há reserva: acompanhe
-`edger_spare_ready`. Um app acima do próprio `memoryMb` continua sendo encerrado, nos dois
+`edger_spare_ready`. A espera vale também quando a reserva já estava saindo por memória no momento
+em que o ativo caiu. Um app acima do próprio `memoryMb` continua sendo encerrado, nos dois
 processos.
 
 ## O que acompanhar
