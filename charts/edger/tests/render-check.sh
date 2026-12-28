@@ -38,6 +38,16 @@ if render --set runtime.jsRuntime=node >"$tmp/engine.yaml" 2>&1; then
 fi
 render --set autoDisableOldVersions=false >"$tmp/keep-versions.yaml"
 require 'EDGER_AUTO_DISABLE_OLD_VERSIONS: "off"' "$tmp/keep-versions.yaml"
+if grep -F 'EDGER_ROOT_USERNAME' "$tmp/default.yaml"; then
+  echo 'FAIL: EDGER_ROOT_USERNAME present without rootUsername' >&2
+  exit 1
+fi
+render --set-string consoleAuth.rootUsername=boss >"$tmp/root-username.yaml"
+require_env EDGER_ROOT_USERNAME "$tmp/root-username.yaml"
+if ! grep -A1 -E '^[[:space:]]*- name: EDGER_ROOT_USERNAME[[:space:]]*$' "$tmp/root-username.yaml" | grep -qE '^[[:space:]]*value: "boss"[[:space:]]*$'; then
+  echo 'FAIL: EDGER_ROOT_USERNAME value is not "boss"' >&2
+  exit 1
+fi
 render --set-string reservedHosts= >"$tmp/reserved-empty.yaml"
 for file in default reserved-empty; do
   if grep -F 'EDGER_RESERVED_HOSTS' "$tmp/$file.yaml"; then

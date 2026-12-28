@@ -10,6 +10,7 @@
 //! - `EDGER_ROOT_KEY_FILE` — file-backed control-plane root key (takes precedence over `ROOT_API_KEY`)
 //! - `EDGER_API_KEYS_DB` — SQLite das api-keys persistentes (default `.edger/api-keys.db`; só inicializa com auth configurada; o console por senha usa o MESMO arquivo)
 //! - `EDGER_ROOT_PASSWORD_FILE` — arquivo com a senha inicial do root da console (semeia o root SOMENTE quando o usuário `root` não existe — operadores pré-existentes não bloqueiam a semente; arquivo configurado e inválido/vazio/fora da política de força falha o boot; nunca usa o root token como senha nem cria senha default)
+//! - `EDGER_ROOT_USERNAME` — nome da conta do console que é a root (default `root`); um nome diferente tem de existir e estar ativo antes do início, e a semente de senha é ignorada para ele
 //! - `EDGER_OIDC_ISSUER` — opt-in control-plane OIDC issuer; unset disables OIDC
 //! - `EDGER_OIDC_AUDIENCE` — required audience when `EDGER_OIDC_ISSUER` is set
 //! - `EDGER_OIDC_NAMESPACES_CLAIM` — optional dotted namespace claim path (default `namespaces`)
@@ -863,6 +864,15 @@ async fn run(instance: Option<InstanceLink>, setting: SpareSetting) -> anyhow::R
         },
         None => None,
     };
+    // (EDG-58) Configured console root account, read once at boot.
+    let root_username = root_username_from_env()?;
+    let custom_root =
+        !root_username.eq_ignore_ascii_case(edger_orchestrator::console_auth::ROOT_USERNAME);
+    if custom_root && console_seed.is_some() {
+        tracing::warn!(
+            "EDGER_ROOT_PASSWORD_FILE ignored: EDGER_ROOT_USERNAME names an existing account"
+        );
+    }
     let db_path = std::env::var("EDGER_API_KEYS_DB")
         .ok()
         .filter(|value| !value.trim().is_empty())
@@ -885,7 +895,7 @@ async fn run(instance: Option<InstanceLink>, setting: SpareSetting) -> anyhow::R
         // Open mode (sem root key/OIDC): a senha é credencial — o wiring do
         // console decide seed/adoção/falha (nunca degrada para open).
         let wired = boot_wait.on(CONSOLE, || {
-            wire_console_open_mode(auth, &db_path, console_seed.as_deref())
+            wire_console_open_mode(auth, &db_path, console_seed.as_deref(), &root_username)
         });
         still_in_time(&boot_wait, CONSOLE)?;
         wired?
@@ -905,36 +915,47 @@ async fn run(instance: Option<InstanceLink>, setting: SpareSetting) -> anyhow::R
             }
         };
         let opened = boot_wait.on(CONSOLE, || {
-            edger_orchestrator::ConsoleAuthService::open(&db_path)
+            edger_orchestrator::ConsoleAuthService::open_with_root_username(
+                &db_path,
+                &root_username,
+            )
         });
         still_in_time(&boot_wait, CONSOLE)?;
         match opened {
             Ok(service) => {
-                let seeded = boot_wait.on(CONSOLE, || {
-                    service.seed_root_if_empty(console_seed.as_deref())
-                });
-                still_in_time(&boot_wait, CONSOLE)?;
-                match seeded {
-                    Ok(true) => {
-                        tracing::info!(path = %db_path.display(), "console root user seeded from EDGER_ROOT_PASSWORD_FILE");
-                    }
-                    Ok(false) => {
-                        if console_seed.is_some() {
-                            tracing::warn!(
-                                "root user already present; EDGER_ROOT_PASSWORD_FILE ignored"
-                            );
+                if custom_root {
+                    // The chosen root already exists (open validated it); the
+                    // seed is never used for it.
+                    boot_wait.on(CONSOLE, || {
+                        auth.with_console_service(std::sync::Arc::new(service))
+                    })
+                } else {
+                    let seeded = boot_wait.on(CONSOLE, || {
+                        service.seed_root_if_empty(console_seed.as_deref())
+                    });
+                    still_in_time(&boot_wait, CONSOLE)?;
+                    match seeded {
+                        Ok(true) => {
+                            tracing::info!(path = %db_path.display(), "console root user seeded from EDGER_ROOT_PASSWORD_FILE");
                         }
+                        Ok(false) => {
+                            if console_seed.is_some() {
+                                tracing::warn!(
+                                    "root user already present; EDGER_ROOT_PASSWORD_FILE ignored"
+                                );
+                            }
+                        }
+                        Err(err) => anyhow::bail!("cannot seed console root user: {err}"),
                     }
-                    Err(err) => anyhow::bail!("cannot seed console root user: {err}"),
+                    boot_wait.on(CONSOLE, || {
+                        auth.with_console_service(std::sync::Arc::new(service))
+                    })
                 }
-                boot_wait.on(CONSOLE, || {
-                    auth.with_console_service(std::sync::Arc::new(service))
-                })
             }
             Err(err) => {
-                if console_seed.is_some() {
-                    // Senha explicitamente configurada: não cai para open
-                    // mode silenciosamente — falha fechada no boot.
+                if custom_root || console_seed.is_some() {
+                    // A configured root account (or an explicit password) must
+                    // not degrade silently to open mode: fail closed.
                     anyhow::bail!("cannot open console store at {}: {err}", db_path.display());
                 }
                 tracing::warn!(path = %db_path.display(), code = %err.code, "console store unavailable: {}", err.message);
@@ -1469,6 +1490,32 @@ fn non_empty_env(name: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+/// (EDG-58) The configured console root account. Absent or empty means the
+/// default; a value that is not valid UTF-8 fails the boot naming the
+/// variable instead of silently falling back to the default.
+fn root_username_from_env() -> anyhow::Result<String> {
+    root_username_setting(std::env::var("EDGER_ROOT_USERNAME"))
+}
+
+fn root_username_setting(
+    value: std::result::Result<String, std::env::VarError>,
+) -> anyhow::Result<String> {
+    match value {
+        Ok(value) => {
+            let trimmed = value.trim().to_string();
+            Ok(if trimmed.is_empty() {
+                edger_orchestrator::console_auth::ROOT_USERNAME.to_string()
+            } else {
+                trimmed
+            })
+        }
+        Err(std::env::VarError::NotUnicode(_)) => {
+            anyhow::bail!("EDGER_ROOT_USERNAME: value is not valid UTF-8")
+        }
+        _ => Ok(edger_orchestrator::console_auth::ROOT_USERNAME.to_string()),
+    }
+}
+
 /// Wiring do console em open mode (sem root key/OIDC) — P1: nenhuma degradação
 /// silenciosa para API admin aberta.
 ///
@@ -1485,7 +1532,27 @@ fn wire_console_open_mode(
     auth: ControlAuth,
     db_path: &Path,
     seed: Option<&str>,
+    root_username: &str,
 ) -> anyhow::Result<ControlAuth> {
+    let custom_root =
+        !root_username.eq_ignore_ascii_case(edger_orchestrator::console_auth::ROOT_USERNAME);
+    if custom_root {
+        // (EDG-58) The chosen root must already exist and be active; the
+        // seed is never used for it. The open validates it and fails the
+        // boot, naming EDGER_ROOT_USERNAME, before serving.
+        if !db_path.exists() {
+            anyhow::bail!(
+                "EDGER_ROOT_USERNAME: account '{root_username}' does not exist in {}",
+                db_path.display()
+            );
+        }
+        let service =
+            edger_orchestrator::ConsoleAuthService::open_with_root_username(db_path, root_username)
+                .map_err(|err| {
+                    anyhow::anyhow!("cannot open console store at {}: {err}", db_path.display())
+                })?;
+        return Ok(auth.with_console_service(Arc::new(service)));
+    }
     if let Some(seed) = seed {
         let service = edger_orchestrator::ConsoleAuthService::open(db_path).map_err(|err| {
             anyhow::anyhow!("cannot open console store at {}: {err}", db_path.display())
@@ -1757,10 +1824,29 @@ mod tests {
     }
 
     #[test]
+    fn root_username_setting_defaults_only_on_absent_or_empty() {
+        assert_eq!(
+            root_username_setting(Err(std::env::VarError::NotPresent)).unwrap(),
+            "root"
+        );
+        assert_eq!(root_username_setting(Ok("  ".to_string())).unwrap(), "root");
+        assert_eq!(
+            root_username_setting(Ok(" boss ".to_string())).unwrap(),
+            "boss"
+        );
+        use std::os::unix::ffi::OsStringExt;
+        let err = root_username_setting(Err(std::env::VarError::NotUnicode(
+            std::ffi::OsString::from_vec(vec![0xff]),
+        )))
+        .unwrap_err();
+        assert!(err.to_string().contains("EDGER_ROOT_USERNAME"), "{err}");
+    }
+
+    #[test]
     fn password_only_fresh_db_seeds_root_and_closes_gate() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("api-keys.db");
-        let auth = wire_console_open_mode(open_mode_auth(), &db, Some(STRONG_PW)).unwrap();
+        let auth = wire_console_open_mode(open_mode_auth(), &db, Some(STRONG_PW), "root").unwrap();
         // Senha única: o gate FECHA e o login do root funciona.
         assert!(!auth.is_open(), "senha única precisa fechar o gate");
         let service = auth.console_service().unwrap().clone();
@@ -1773,7 +1859,7 @@ mod tests {
     async fn password_only_admin_without_credential_is_unauthenticated() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("api-keys.db");
-        let auth = wire_console_open_mode(open_mode_auth(), &db, Some(STRONG_PW)).unwrap();
+        let auth = wire_console_open_mode(open_mode_auth(), &db, Some(STRONG_PW), "root").unwrap();
         // Sem credencial nenhuma o request não autentica — o pipeline mapeia
         // `None` para 401 nos endpoints admin (não é open mode).
         assert!(auth
@@ -1790,7 +1876,7 @@ mod tests {
         // Boot anterior já semeou root com outra senha.
         let boot = edger_orchestrator::ConsoleAuthService::open(&db).unwrap();
         boot.seed_root_if_empty(Some(STRONG_PW_2)).unwrap();
-        let auth = wire_console_open_mode(open_mode_auth(), &db, Some(STRONG_PW)).unwrap();
+        let auth = wire_console_open_mode(open_mode_auth(), &db, Some(STRONG_PW), "root").unwrap();
         assert!(!auth.is_open());
         let service = auth.console_service().unwrap().clone();
         let ip = std::net::IpAddr::from([10u8, 0, 0, 2]);
@@ -1806,7 +1892,7 @@ mod tests {
         // Arquivo pré-existente que NÃO é um SQLite válido (volume corrompido).
         std::fs::write(&db, b"this is not a sqlite database at all").unwrap();
         // Sem semente e sem root key/OIDC: NUNCA pode degradar para open.
-        let result = wire_console_open_mode(open_mode_auth(), &db, None);
+        let result = wire_console_open_mode(open_mode_auth(), &db, None, "root");
         assert!(
             result.is_err(),
             "DB corrompido precisa falhar o boot, não abrir admin"
@@ -1823,7 +1909,7 @@ mod tests {
     fn no_file_and_no_seed_preserves_legacy_open_mode() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("api-keys.db");
-        let auth = wire_console_open_mode(open_mode_auth(), &db, None).unwrap();
+        let auth = wire_console_open_mode(open_mode_auth(), &db, None, "root").unwrap();
         assert!(
             auth.is_open(),
             "sem nenhuma credencial segue open mode legado"

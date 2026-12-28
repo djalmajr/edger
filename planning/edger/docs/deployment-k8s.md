@@ -25,6 +25,15 @@ do plano de controle ficam no PVC RWO; o Deployment tem uma réplica e usa
   Usuários e sessões compartilham o SQLite de API keys (`EDGER_API_KEYS_DB`),
   portanto exigem persistência do volume para sobreviver ao ciclo do Pod.
   Sem esse Secret, a entrada por token continua disponível.
+- `consoleAuth.rootUsername` (default vazio) escolhe qual conta existente do
+  console é a root, definindo `EDGER_ROOT_USERNAME`; vazio não gera a
+  variável e mantém `root`. Um nome diferente tem de existir e estar ativo
+  antes do início — ausente, inativo ou inválido falha o boot antes de
+  escrever no banco, dizendo a variável e o motivo — e a semente de senha
+  é ignorada para ele (com `warn`). A conta escolhida recebe `isRoot`,
+  papel admin e principal root; a antiga `root` continua ativa, com papel
+  admin guardado, sem `isRoot`. Voltar ao default devolve a root à conta
+  `root`. O token root (`ROOT_API_KEY`) não muda.
 - O papel admin e a senha temporária são estado do banco/da API de admin,
   **não** valor do chart: o chart segue expondo apenas
   `consoleAuth.rootPasswordSecret.name/key` (mecanismo de seed; alterar o
