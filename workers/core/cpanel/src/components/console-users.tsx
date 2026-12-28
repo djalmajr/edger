@@ -1130,13 +1130,11 @@ function ResetPasswordDialog({
 export function ChangePasswordDialog({
   apiKey,
   open,
-  onChanged,
   onNewSession,
   onOpenChange,
   onRequireLogin,
 }: {
   apiKey: string;
-  onChanged?(): void;
   onNewSession(token: string): void;
   onOpenChange(open: boolean): void;
   onRequireLogin(): void;
@@ -1150,7 +1148,6 @@ export function ChangePasswordDialog({
     onSuccess: (token) => {
       setCurrent("");
       setNext("");
-      onChanged?.();
       onOpenChange(false);
       if (token) onNewSession(token);
       else onRequireLogin();

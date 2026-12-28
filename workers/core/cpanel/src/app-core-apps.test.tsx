@@ -105,6 +105,17 @@ app.workersByToken["ses-restored"] = [
     version: "1.0.0",
     visibility: "public",
   },
+  // Enabled, and never answers at the address of the app.
+  {
+    kind: "fetch",
+    name: "hello",
+    origin: "user",
+    source: "user",
+    staged: true,
+    status: "enabled",
+    version: "2.0.0",
+    visibility: "public",
+  },
   ...["1.0.0", "2.0.0"].map((version) => ({
     kind: "fetch",
     name: "webide",
@@ -182,13 +193,17 @@ describe("Workers list — core apps for a session that is not root", () => {
       .closest<HTMLElement>('[data-slot="card"]');
     if (!card) throw new Error("no card for hello");
     expect(screen.queryByText(/another mutation of hello/)).toBeNull();
+    const row = within(card)
+      .getByText("https://apps.example.com/hello")
+      .closest("tr");
+    if (!row) throw new Error("no row for hello@1.0.0");
     await user.click(
-      within(card).getByRole("button", { name: "Worker actions" }),
+      within(row).getByRole("button", { name: "Worker actions" }),
     );
     await user.click(
       await screen.findByRole("menuitem", { name: "Disable version" }),
     );
-    // hello has a single version: disabling asks first.
+    // The staged version cannot answer in its place: disabling asks first.
     const dialog = await screen.findByRole("dialog");
     expect(dialog.textContent).toContain("app URL stops responding");
     await user.click(within(dialog).getByRole("button", { name: "Disable" }));

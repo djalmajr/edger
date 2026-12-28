@@ -8,7 +8,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 // reload entry path), then the pasted-token entry path. The app instance
 // and its query client persist across the tests below, so the tests are
 // ordered by design.
-const { configure, screen, within } = await import("@testing-library/react");
+const { configure, screen, waitFor, within } = await import("@testing-library/react");
 const { default: userEvent } = await import("@testing-library/user-event");
 const { SESSION_KEY } = await import("./lib/api");
 
@@ -238,5 +238,28 @@ describe("root app: a restored pending session stays on the change screen", () =
           call.token === "ses-restored-2",
       ),
     ).toBe(true);
+    expect(screen.getByText("Senha alterada.").getAttribute("role")).toBe("status");
+  }, 30000);
+
+  it("a change from the account menu is confirmed after the new session is read", async () => {
+    app.passwordAnswer = { body: { token: "ses-restored-3" } };
+    app.sessionByToken["ses-restored-3"] = app.sessionByToken["ses-restored-2"];
+    const user = userEvent.setup();
+    const openDialog = async () => {
+      await user.click(screen.getByRole("button", { name: "Conta" }));
+      await user.click(await screen.findByRole("menuitem", { name: "Alterar senha" }));
+      return screen.findByRole("dialog");
+    };
+    const dialog = await openDialog();
+    // The notice of the change before is gone.
+    expect(screen.queryByText("Senha alterada.")).toBeNull();
+    await user.type(within(dialog).getByLabelText("Senha atual"), "n0va!Senha456");
+    await user.type(within(dialog).getByLabelText("Nova senha"), "0utra!Senha789");
+    await user.click(within(dialog).getByRole("button", { name: "Alterar senha" }));
+    await waitFor(() =>
+      expect(sessionStorage.getItem(SESSION_KEY)).toBe("ses-restored-3"),
+    );
+    await screen.findByRole("heading", { name: "Visão geral" });
+    expect((await screen.findByText("Senha alterada.")).getAttribute("role")).toBe("status");
   }, 30000);
 });
