@@ -1,18 +1,15 @@
 //! Deno isolate backend (`--features deno`).
 //!
 //! The current backend uses the Deno CLI as a process-isolated execution bridge.
-//! It keeps the Rust orchestrator and worker pool on the production path while
-//! the embedded `deno_core` facade is still pending.
+//! It keeps the Rust orchestrator and worker pool on the production path.
 
 mod cli;
-mod facade;
 
 pub use crate::deno_bundle::{
     entry_needs_bundle, stop_bundling, BundleFormat, BundleLimits, DenoCliBundler, ModuleBundle,
     ModuleBundler, BUNDLE_MEMORY_VAR, BUNDLE_TIMEOUT_VAR,
 };
 pub use cli::DenoCliRunner;
-pub use facade::DenoFacade;
 
 use async_trait::async_trait;
 
@@ -29,22 +26,16 @@ fn not_impl(method: &str) -> IsolationError {
 
 /// JS/TS isolate backed by the Deno CLI bridge.
 pub struct DenoIsolate {
-    facade: DenoFacade,
     bundler: DenoCliBundler,
     runner: DenoCliRunner,
 }
 
 impl DenoIsolate {
-    pub fn new(facade: DenoFacade) -> Self {
+    pub fn new() -> Self {
         Self {
-            facade,
             bundler: DenoCliBundler::default(),
             runner: DenoCliRunner::default(),
         }
-    }
-
-    pub fn facade(&self) -> &DenoFacade {
-        &self.facade
     }
 
     pub fn bundler(&self) -> &DenoCliBundler {
@@ -53,6 +44,12 @@ impl DenoIsolate {
 
     pub fn runner(&self) -> &DenoCliRunner {
         &self.runner
+    }
+}
+
+impl Default for DenoIsolate {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -215,7 +212,6 @@ exit 0
         };
 
         let mut isolate = DenoIsolate {
-            facade: DenoFacade::default(),
             bundler: DenoCliBundler::default(),
             runner: DenoCliRunner::new(fake.to_string_lossy().into_owned()),
         };

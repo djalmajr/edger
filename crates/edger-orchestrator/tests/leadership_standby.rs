@@ -15,7 +15,7 @@ use axum::http::{HeaderMap, Request, StatusCode};
 use axum::Router;
 use base64::Engine as _;
 use edger_core::{Isolate, WorkerRef};
-use edger_isolation::{DenoFacade, DenoIsolate};
+use edger_isolation::DenoIsolate;
 use edger_orchestrator::leadership::{Leadership, LeadershipRole};
 use edger_orchestrator::{
     build_pipeline, load_manifests_at_boot, ApiKeyService, ConsoleAuthService, ControlAuth,
@@ -43,7 +43,7 @@ struct StaticFactory;
 
 impl IsolateFactory for StaticFactory {
     fn create_isolate(&self, _worker: &WorkerRef) -> Box<dyn Isolate> {
-        Box::new(DenoIsolate::new(DenoFacade::new()))
+        Box::new(DenoIsolate::new())
     }
 }
 

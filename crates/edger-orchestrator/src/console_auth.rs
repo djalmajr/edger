@@ -38,7 +38,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -540,9 +540,6 @@ fn new_session_token() -> Result<String, CoreError> {
 
 pub struct SqliteConsoleStore {
     conn: StoreConnection,
-    /// Caminho do arquivo de banco (None em memória). Mesma pasta/arquivo do
-    /// store de api-keys quando persistido.
-    path: Option<PathBuf>,
 }
 
 impl SqliteConsoleStore {
@@ -557,7 +554,6 @@ impl SqliteConsoleStore {
         Self::purge_expired(&mut conn)?;
         Ok(Self {
             conn: StoreConnection::with_reader(conn, path).map_err(store_err)?,
-            path: Some(path.to_path_buf()),
         })
     }
 
@@ -566,13 +562,7 @@ impl SqliteConsoleStore {
         Self::init_schema(&mut conn)?;
         Ok(Self {
             conn: StoreConnection::in_memory(conn),
-            path: None,
         })
-    }
-
-    /// Caminho do arquivo de banco, se o store persiste em arquivo.
-    pub fn db_path(&self) -> Option<&Path> {
-        self.path.as_deref()
     }
 
     fn init_schema(conn: &mut Connection) -> Result<(), CoreError> {
@@ -1605,16 +1595,6 @@ impl ConsoleAuthService {
     /// demanda, nunca fila sem limite.
     pub fn max_observed_hash_concurrency(&self) -> usize {
         self.hash_peak.load(Ordering::Relaxed)
-    }
-
-    /// Caminho do arquivo de banco do store, se persistir em arquivo.
-    pub fn db_path(&self) -> Option<PathBuf> {
-        self.store.db_path().map(|path| path.to_path_buf())
-    }
-
-    /// Limitador global de tentativas de senha (login e troca compartilham).
-    pub fn limiter(&self) -> &LoginLimiter {
-        &self.limiter
     }
 
     /// Semeia `root` SOMENTE quando o usuário `root` AINDA NÃO EXISTE e há

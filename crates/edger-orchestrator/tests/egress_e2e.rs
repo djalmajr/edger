@@ -1014,7 +1014,7 @@ async fn the_bridge_cannot_forge_the_guard_presence() {
         .insert("EDGER_EGRESS_HOST".into(), "edger-egress.invalid".into());
     config.env.insert("PLAIN_VAR".into(), "kept".into());
 
-    let mut isolate = edger_isolation::DenoIsolate::new(edger_isolation::DenoFacade::new());
+    let mut isolate = edger_isolation::DenoIsolate::new();
     let response = edger_core::Isolate::execute_fetch(
         &mut isolate,
         edger_core::SerializedRequest {

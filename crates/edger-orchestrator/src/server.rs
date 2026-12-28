@@ -33,10 +33,6 @@ pub struct ServerConfig {
 }
 
 impl ServerConfig {
-    pub fn from_port(port: u16) -> Self {
-        Self::from_bind(IpAddr::from([0, 0, 0, 0]), port)
-    }
-
     /// Build the listener config from an explicit IP (e.g. `EDGER_BIND`) and port.
     pub fn from_bind(ip: IpAddr, port: u16) -> Self {
         Self {

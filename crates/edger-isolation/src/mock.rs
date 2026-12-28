@@ -10,7 +10,6 @@ pub struct MockIsolate {
     spa_html: String,
     terminate_calls: u32,
     idle_calls: u32,
-    fail_on_terminate: bool,
     slow_fetch_ms: u64,
     slow_terminate_ms: u64,
 }
@@ -21,7 +20,6 @@ impl MockIsolate {
             spa_html: "<html><body>mock-spa</body></html>".into(),
             terminate_calls: 0,
             idle_calls: 0,
-            fail_on_terminate: false,
             slow_fetch_ms: 0,
             slow_terminate_ms: 0,
         }
@@ -42,11 +40,6 @@ impl MockIsolate {
 
     pub fn with_spa_html(mut self, html: impl Into<String>) -> Self {
         self.spa_html = html.into();
-        self
-    }
-
-    pub fn with_fail_on_terminate(mut self, fail: bool) -> Self {
-        self.fail_on_terminate = fail;
         self
     }
 
@@ -136,9 +129,6 @@ impl Isolate for MockIsolate {
 
     async fn terminate(&mut self) -> Result<(), IsolationError> {
         self.terminate_calls += 1;
-        if self.fail_on_terminate && self.terminate_calls == 1 {
-            return Err(IsolationError::new("TERMINATE_FAIL", "injected failure"));
-        }
         if self.slow_terminate_ms > 0 {
             tokio::time::sleep(std::time::Duration::from_millis(self.slow_terminate_ms)).await;
         }

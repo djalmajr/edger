@@ -999,16 +999,8 @@ pub fn rollback_install(
     Ok(())
 }
 
-pub fn delete_worker(
-    index: &ManifestIndex,
-    name: &str,
-    version: Option<&str>,
-) -> Result<DeletedWorker, CoreError> {
-    delete_worker_and(index, name, version, || {})
-}
-
-/// [`delete_worker`], with `removed` called once the versions left the index and
-/// before their mutation slots are given back: nobody installed them again yet.
+/// `removed` is called once the versions left the index and before their
+/// mutation slots are given back: nobody installed them again yet.
 pub(crate) fn delete_worker_and(
     index: &ManifestIndex,
     name: &str,
@@ -1794,21 +1786,6 @@ impl Drop for BootRelease {
 /// lock) for multi-node deploys.
 ///
 /// Every version is attempted; the first failure is returned at the end.
-pub async fn run_pending_releases(index: &ManifestIndex) -> Result<usize, CoreError> {
-    let (ran, failures) = run_releases(index, None, None).await;
-    first_failure(failures)?;
-    Ok(ran)
-}
-
-pub async fn run_pending_releases_with_events(
-    index: &ManifestIndex,
-    events: &OperationalStore,
-) -> Result<usize, CoreError> {
-    let (ran, failures) = run_releases(index, Some(events), None).await;
-    first_failure(failures)?;
-    Ok(ran)
-}
-
 /// `boot_deadline` is set only at boot: the release is then cut at
 /// `BOOT_RELEASE_TIMEOUT` or at the deadline, whichever comes first, and
 /// killed, because the process goes on serving the other apps and the next
@@ -1915,8 +1892,8 @@ pub(crate) fn refuse_change_before_release(
 
 /// Runs the release lifecycle for one exact deployment candidate.
 ///
-/// Unlike [`run_pending_releases_with_events`], this intentionally accepts a
-/// disabled candidate: on-deploy health gating keeps a new version
+/// Unlike the boot path, this intentionally accepts a disabled candidate:
+/// on-deploy health gating keeps a new version
 /// unroutable until release/migrations and the health check have succeeded.
 pub async fn run_worker_release_with_events(
     worker: &WorkerRef,

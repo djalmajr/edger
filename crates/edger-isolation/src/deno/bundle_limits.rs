@@ -512,6 +512,7 @@ pub(super) fn take_turn_blocking(
 /// Stop bundling for good in this process: nothing new starts, whoever waits
 /// for the turn fails, and the running bundler group is killed. Blocks until
 /// no group is left, for at most `wait`; returns whether none is left.
+#[cfg(feature = "deno")]
 pub fn stop_bundling(wait: Duration) -> bool {
     TURN.close();
     let started = Instant::now();

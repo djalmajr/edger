@@ -22,7 +22,7 @@ use edger_core::{
     Isolate, IsolationError, SerializedRequest, SerializedResponse, StreamedResponse, WorkerConfig,
     WorkerRef, WorkerResponse,
 };
-use edger_isolation::{DenoFacade, DenoIsolate, DenoProcessIsolate, StreamDetachBudget};
+use edger_isolation::{DenoIsolate, DenoProcessIsolate, StreamDetachBudget};
 use edger_orchestrator::sse_broker::{SseBroker, SseLimits};
 use edger_orchestrator::{
     build_pipeline, load_manifests_from_dirs, ControlAuth, OrchestratorState, ServerState,
@@ -1648,7 +1648,7 @@ struct BridgeFactory;
 
 impl IsolateFactory for BridgeFactory {
     fn create_isolate(&self, _worker: &WorkerRef) -> Box<dyn Isolate> {
-        Box::new(DenoIsolate::new(DenoFacade::new()))
+        Box::new(DenoIsolate::new())
     }
 }
 

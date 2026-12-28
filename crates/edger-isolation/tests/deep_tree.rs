@@ -4,7 +4,7 @@
 //! is a quarter of the one of the server, because a path ends these walks at
 //! about 2,000 levels, which a recursive one passes by a small margin.
 
-#![cfg(unix)]
+#![cfg(all(unix, any(feature = "deno", feature = "multiproc")))]
 
 #[path = "../../edger-orchestrator/tests/support/deep_tree.rs"]
 mod deep_tree;

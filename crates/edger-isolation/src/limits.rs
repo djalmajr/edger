@@ -143,9 +143,6 @@ impl LimitBreach {
     pub fn is_hard(self) -> bool {
         matches!(self, LimitBreach::HardCpu | LimitBreach::HardRss)
     }
-    pub fn is_soft(self) -> bool {
-        matches!(self, LimitBreach::SoftCpu | LimitBreach::SoftRss)
-    }
 }
 
 /// Pure decision: given a usage sample and limits, classify the breach.
