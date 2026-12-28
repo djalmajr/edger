@@ -248,6 +248,13 @@ fn a_static_app_only_answers_with_its_own_files() {
             config.worker_dir = Some(volume.version());
             let Ok(answer) = serve_static_spa(&path, None, &config) else {
                 cx.collect("refused");
+                let folder = volume.version().join(public);
+                let mut at = folder.clone();
+                let stays = path.split('/').filter(|name| !name.is_empty()).all(|name| {
+                    at.push(name);
+                    name != ".." && end_of(&at).is_some_and(|end| end.starts_with(&folder))
+                });
+                prop_assert!(!stays, "refused, and nothing on the way leaves");
                 return;
             };
             let body = String::from_utf8(answer.body.unwrap().to_vec()).unwrap();
@@ -321,6 +328,20 @@ fn from_the_root(folder: &str, declared: &str) -> Option<String> {
     Some(path.trim_end_matches('/').to_string())
 }
 
+/// Whether `declared` goes above the version at any point, even if it comes back.
+fn climbs_out(folder: &str, declared: &str) -> bool {
+    let mut depth = folder.matches('/').count();
+    declared.split('/').any(|part| {
+        match part {
+            "." => {}
+            ".." if depth == 0 => return true,
+            ".." => depth -= 1,
+            _ => depth += 1,
+        }
+        false
+    })
+}
+
 /// However the path of the main file is written, and wherever the configuration
 /// is, the app is the one with the plain path of that file, inside the version.
 #[tear_pbt::test(runs = 1_000)]
@@ -338,26 +359,24 @@ fn the_main_file_is_the_one_that_its_path_names() {
             let end = from_the_root(folder, &main)
                 .and_then(|path| version.join(path).canonicalize().ok())
                 .filter(|end| end.starts_with(&version) && end.is_file());
-            match check(&version, declared, &wrangler(&main)) {
-                Ok(app) => {
-                    cx.collect("accepted");
-                    prop_assert!(!main.starts_with('/'));
-                    let Some(end) = end else {
-                        prop_assert!(false, "accepted, and it is not a file of the version");
-                        return;
-                    };
-                    let plain = end.strip_prefix(&version).unwrap().to_str().unwrap();
-                    let same = check(&version, None, &wrangler(plain)).unwrap();
-                    prop_assert!(app == same, "{app:?}");
-                }
-                Err(reason) => {
-                    let climbs = main.starts_with('/') || main.split('/').any(|part| part == "..");
-                    prop_assert!(climbs || end.is_none(), "{reason}");
-                }
-            }
+            let leaves = main.starts_with('/') || climbs_out(folder, &main);
+            let read = check(&version, declared, &wrangler(&main));
+            let Some(end) = end.filter(|_| !leaves) else {
+                prop_assert!(
+                    read.is_err(),
+                    "accepted, and it is not a file of the version"
+                );
+                return;
+            };
+            cx.collect("accepted");
+            let plain = end.strip_prefix(&version).unwrap().to_str().unwrap();
+            let same = check(&version, None, &wrangler(plain)).unwrap();
+            prop_assert!(read.as_ref() == Ok(&same), "{read:?}");
         },
     )
     .example((vec![to("", "l", "../outside")], "", "l/w.js".into()))
+    .example((vec![], "", "../version/w.js".into()))
+    .example((vec![], "a/", "b/../../w.js".into()))
     .example((vec![to("a", "l", "../../outside/w.js")], "a/", "l".into()))
     .cover("accepted", 5.0)
     .check();
