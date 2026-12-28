@@ -29,6 +29,7 @@ Escolher qual versão responde no endereço sem versão, e poder voltar atrás.
 2. **clique em Deploy app e publique a versão 1.1.0** → ela vira a Default, 1.0.0 passa a Enabled e o endereço sem versão responde 1.1.0.
 3. **abra Worker actions da 1.0.0 e clique em Set as default** → 1.0.0 volta a ser a Default e o endereço sem versão responde 1.0.0.
 4. **abra Worker actions da 1.1.0 e clique em Set as default** → 1.1.0 é a Default de novo e o endereço sem versão responde 1.1.0.
+5. **abra Overview** → "Workers at a glance" e "Health distribution" falam das mesmas versões habilitadas do app, e nenhuma versão desabilitada ou apagada aparece nas duas.
 
 ## Expected result
 

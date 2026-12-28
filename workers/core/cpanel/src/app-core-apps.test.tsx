@@ -188,6 +188,10 @@ describe("Workers list — core apps for a session that is not root", () => {
     await user.click(
       await screen.findByRole("menuitem", { name: "Disable version" }),
     );
+    // hello has a single version: disabling asks first.
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog.textContent).toContain("app URL stops responding");
+    await user.click(within(dialog).getByRole("button", { name: "Disable" }));
     await screen.findByText(/another mutation of hello/);
   }, 30000);
 });

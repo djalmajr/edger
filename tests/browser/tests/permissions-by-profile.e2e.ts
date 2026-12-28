@@ -251,7 +251,7 @@ test("permissions-by-profile: root, an operator and a key for one app see and do
       asked = [];
       await app.open(`${edger.url}/cpanel/${path}`);
       await expect(
-        screen.getByText(`This account does not have the ${permission} permission. Ask the operator for access.`),
+        screen.getByText(`This account does not have the ${permission} permission. An administrator can grant it.`),
       ).toBeVisible();
       await expect(screen.getByRole("tab")).toHaveCount(0);
       await expect(screen.getByRole("alert")).toHaveCount(0);

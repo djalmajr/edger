@@ -393,8 +393,9 @@ function Workers({
   const [pageSize, setPageSize] = React.useState(DEFAULT_PAGE_SIZE);
   const [actionError, setActionError] = React.useState<Error | null>(null);
   const [deleteTarget, setDeleteTarget] = React.useState<Worker | null>(null);
+  const [disableTarget, setDisableTarget] = React.useState<Worker | null>(null);
   const queryClient = useQueryClient();
-  const { t } = useI18n();
+  const { plural } = useI18n();
   const principal = data.principal;
   // The routing policy section only exists while at least one runtime
   // routing feature is on: with both flags off the panel is not mounted at
@@ -560,9 +561,7 @@ function Workers({
           ).length;
           const errors = data.workerErrors[group.name]?.count ?? 0;
           const showBadge = disabled > 0 || errors > 0;
-          const badgeDescription = t("workers.badge.tooltip")
-            .replace("{disabled}", String(disabled))
-            .replace("{errors}", String(errors));
+          const badgeDescription = `${plural(disabled, "workers.badge.disabled.one", "workers.badge.disabled.other").replace("{count}", String(disabled))} · ${plural(errors, "workers.badge.errors.one", "workers.badge.errors.other").replace("{count}", String(errors))}`;
           const headerButton = (
             <button
               className="flex min-w-0 flex-1 items-center gap-3 text-left"
@@ -642,6 +641,11 @@ function Workers({
                             candidate.version === worker.version,
                         );
                         const isCore = worker.origin !== "user";
+                        const isSoleEnabled =
+                          worker.status !== "disabled" &&
+                          group.versions.filter(
+                            (candidate) => candidate.status !== "disabled",
+                          ).length <= 1;
                         const actions = versionActions(worker, group.versions);
                         // A menu item only renders when both the session
                         // permission and the version rule allow it; with no
@@ -690,7 +694,9 @@ function Workers({
                             {canObserve && (
                               <>
                                 <TableCell>
-                                  <Health health={runtime?.health} />
+                                  {worker.status === "disabled"
+                                    ? "—"
+                                    : <Health health={runtime?.health} />}
                                 </TableCell>
                                 <TableCell>
                                   {runtime
@@ -788,11 +794,7 @@ function Workers({
                                             <RotateCcwIcon />
                                             Enable version
                                           </DropdownMenuItem>
-                                        ) : isCore &&
-                                        group.versions.filter(
-                                          (candidate) =>
-                                            candidate.status !== "disabled",
-                                        ).length <= 1 ? (
+                                        ) : isCore && isSoleEnabled ? (
                                           <DropdownMenuItem disabled>
                                             <ShieldCheckIcon />
                                             Default required
@@ -800,10 +802,12 @@ function Workers({
                                         ) : (
                                           <DropdownMenuItem
                                             onClick={() =>
-                                              toggleMutation.mutate({
-                                                enable: false,
-                                                worker,
-                                              })
+                                              isSoleEnabled
+                                                ? setDisableTarget(worker)
+                                                : toggleMutation.mutate({
+                                                    enable: false,
+                                                    worker,
+                                                  })
                                             }
                                           >
                                             <PowerOffIcon />
@@ -860,8 +864,13 @@ function Workers({
       </div>
       <div className="flex flex-wrap items-center justify-between gap-3 text-sm text-muted-foreground">
         <span>
-          Showing {Math.min((page + 1) * pageSize, visible.length)} of{" "}
-          {visible.length} applications
+          {plural(
+            visible.length,
+            "workers.showing.one",
+            "workers.showing.other",
+          )
+            .replace("{shown}", String(Math.min((page + 1) * pageSize, visible.length)))
+            .replace("{total}", String(visible.length))}
         </span>
         <nav aria-label="Workers pagination">
           <PaginationControls
@@ -906,6 +915,27 @@ function Workers({
             void showChange();
           }}
           title="Delete version"
+        />
+      )}
+      {disableTarget && (
+        <ConfirmDialog
+          action={() =>
+            apiJson(
+              apiKey,
+              `/api/admin/workers/${encodeURIComponent(disableTarget.name)}/disable?version=${encodeURIComponent(disableTarget.version)}`,
+              { method: "POST" },
+            )
+          }
+          cancelLabel="Cancel"
+          confirmLabel="Disable"
+          description={`Disable ${disableTarget.name}@${disableTarget.version}? It is the only enabled version: the app URL stops responding.`}
+          key={`${disableTarget.name}@${disableTarget.version}`}
+          onClose={() => setDisableTarget(null)}
+          onDone={() => {
+            setActionError(null);
+            void showChange();
+          }}
+          title="Disable version"
         />
       )}
     </div>
@@ -1821,6 +1851,7 @@ function DeployDialog({
     zip?: Uint8Array;
   }>({});
   const [dragging, setDragging] = React.useState(false);
+  const { plural } = useI18n();
   const input = React.useRef<HTMLInputElement>(null);
   async function stageFile(file: File) {
     try {
@@ -1995,7 +2026,11 @@ function DeployDialog({
               </div>
               <p className="text-sm text-muted-foreground">
                 Entrypoint {stage.preview.entrypoint} ·{" "}
-                {stage.preview.files.length} files
+                {plural(
+                  stage.preview.files.length,
+                  "deploy.files.one",
+                  "deploy.files.other",
+                ).replace("{count}", String(stage.preview.files.length))}
               </p>
             </CardContent>
           </Card>
@@ -2039,11 +2074,18 @@ function AccountMenu({
   const initials = name.slice(0, 2).toLocaleUpperCase();
   const namespaces = principal.namespaces?.join(", ") || "*";
   const [passwordOpen, setPasswordOpen] = React.useState(false);
+  const [passwordChanged, setPasswordChanged] = React.useState(false);
   // Only `ses-` session credentials may change a password: root keys,
   // egk_ and OIDC tokens are not user sessions and never see the item.
   const canChangePassword = isSessionToken(apiKey);
   return (
-    <DropdownMenu>
+    <>
+      {passwordChanged && (
+        <p role="status" className="self-center text-sm text-emerald-700 dark:text-emerald-400">
+          {t("account.changePassword.success")}
+        </p>
+      )}
+      <DropdownMenu>
       <DropdownMenuTrigger
         render={
           <button
@@ -2078,7 +2120,12 @@ function AccountMenu({
         <DropdownMenuSeparator />
         {canChangePassword && (
           <>
-            <DropdownMenuItem onClick={() => setPasswordOpen(true)}>
+            <DropdownMenuItem
+              onClick={() => {
+                setPasswordChanged(false);
+                setPasswordOpen(true);
+              }}
+            >
               <KeyRoundIcon />
               {t("account.changePassword")}
             </DropdownMenuItem>
@@ -2092,12 +2139,14 @@ function AccountMenu({
       </DropdownMenuContent>
       <ChangePasswordDialog
         apiKey={apiKey}
+        onChanged={() => setPasswordChanged(true)}
         onNewSession={onNewSession}
         onOpenChange={setPasswordOpen}
         onRequireLogin={onRequireLogin}
         open={passwordOpen}
       />
-    </DropdownMenu>
+      </DropdownMenu>
+    </>
   );
 }
 
@@ -2194,10 +2243,16 @@ function Shell({
           worker.version === route.target?.version,
       )
     : undefined;
-  const title = route.target ? route.target.name : t(active.titleKey);
-  const description = route.target
-    ? `Version ${route.target.version} · ${route.view}`
-    : t(active.descriptionKey);
+  const title = route.view === "missing"
+    ? t("route.notFound")
+    : route.target
+      ? route.target.name
+      : t(active.titleKey);
+  const description = route.view === "missing"
+    ? ""
+    : route.target
+      ? `Version ${route.target.version} · ${route.view}`
+      : t(active.descriptionKey);
   return (
     <SidebarProvider className="h-screen min-h-0">
       <Sidebar>
@@ -2348,6 +2403,18 @@ function Shell({
                 () => rescanError?.message ?? "",
               )}
             </ActionError>
+            {route.view === "missing" && (
+              <div className="grid gap-3">
+                <div>
+                  <Button
+                    onClick={() => navigate({ path: "", view: "overview" })}
+                    variant="outline"
+                  >
+                    {t("route.notFound.overview")}
+                  </Button>
+                </div>
+              </div>
+            )}
             {route.view === "overview" && (
               <Overview
                 apiKey={apiKey}

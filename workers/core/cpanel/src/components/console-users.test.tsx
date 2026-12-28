@@ -156,7 +156,7 @@ describe("ConsoleUsers", () => {
     globalThis.fetch = fetchMock;
     renderUsers(operatorPrincipal);
     expect(
-      screen.getByText("Only the root principal manages users. Ask the operator for access."),
+      screen.getByText("Only the root user can manage users."),
     ).toBeTruthy();
     expect(screen.queryByRole("table")).toBeNull();
     expect(screen.queryByRole("button", { name: "New user" })).toBeNull();
@@ -307,10 +307,16 @@ describe("ConsoleUsers", () => {
         /must be 12 to 128 characters and include a letter, a digit and a symbol/,
       ),
     ).toBeTruthy();
+    // The submit stays available so an attempt can say what is missing;
+    // the attempt sends nothing and focuses the first problem.
+    await user.click(within(dialog).getByRole("button", { name: "New user" }));
+    expect(document.activeElement).toBe(
+      within(dialog).getByLabelText("Username"),
+    );
     expect(
-      within(dialog).getByRole("button", { name: "New user" }),
-    ).toHaveProperty("disabled", true);
-    // A valid pair re-enables the submit without touching the network.
+      fetchMock.mock.calls.filter(([, init]) => init?.method === "POST").length,
+    ).toBe(0);
+    // A valid pair clears the field errors without touching the network.
     const usernameInput = within(dialog).getByLabelText("Username");
     const passwordInput = within(dialog).getByLabelText("Password");
     await user.clear(usernameInput);
@@ -318,11 +324,107 @@ describe("ConsoleUsers", () => {
     await user.clear(passwordInput);
     await user.type(passwordInput, "tr0ng!passw0rd");
     expect(
-      within(dialog).getByRole("button", { name: "New user" }),
-    ).toHaveProperty("disabled", false);
+      within(dialog).queryByText(
+        /must be 12 to 128 characters and include a letter, a digit and a symbol/,
+      ),
+    ).toBeNull();
     expect(
       fetchMock.mock.calls.filter(([, init]) => init?.method === "POST").length,
     ).toBe(0);
+  });
+
+  it("shows what is missing beside each empty field and focuses the first", async () => {
+    globalThis.fetch = fetchMock;
+    stubJson(fetchMock, listBody);
+    renderUsers();
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: "New user" }));
+    const dialog = await screen.findByRole("dialog");
+    await user.click(within(dialog).getByRole("button", { name: "New user" }));
+    const username = within(dialog).getByLabelText("Username") as HTMLInputElement;
+    const password = within(dialog).getByLabelText("Password") as HTMLInputElement;
+    expect(username.getAttribute("aria-invalid")).toBe("true");
+    expect(username.getAttribute("aria-describedby")).toBe("user-username-error");
+    expect(password.getAttribute("aria-invalid")).toBe("true");
+    expect(password.getAttribute("aria-describedby")).toBe("user-password-error");
+    expect(document.activeElement).toBe(username);
+    expect(
+      fetchMock.mock.calls.filter(([, init]) => init?.method === "POST").length,
+    ).toBe(0);
+    // Enter in the field submits too, and the error clears once corrected.
+    await user.type(username, "analyst-02");
+    await user.keyboard("{Enter}");
+    expect(document.activeElement).toBe(password);
+  });
+
+  it("shows the reset error beside an empty password and focuses it", async () => {
+    globalThis.fetch = fetchMock;
+    stubJson(fetchMock, listBody);
+    renderUsers();
+    const user = userEvent.setup();
+    await screen.findByText("analyst-01");
+    await user.click(screen.getByRole("button", { name: "Reset password" }));
+    const dialog = await screen.findByRole("dialog");
+    await user.click(within(dialog).getByRole("button", { name: "Reset" }));
+    const password = within(dialog).getByLabelText("Password") as HTMLInputElement;
+    expect(password.getAttribute("aria-invalid")).toBe("true");
+    expect(password.getAttribute("aria-describedby")).toBe("reset-password-error");
+    expect(document.activeElement).toBe(password);
+  });
+
+  it("returns focus to the row button when Edit user closes", async () => {
+    globalThis.fetch = fetchMock;
+    stubJson(fetchMock, listBody);
+    renderUsers();
+    const user = userEvent.setup();
+    await screen.findByText("analyst-01");
+    const edit = screen.getByRole("button", { name: "Edit" });
+    await user.click(edit);
+    const dialog = await screen.findByRole("dialog");
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    // Closing re-mounts the row, so focus lands on the new Edit button.
+    await waitFor(() =>
+      expect(document.activeElement?.getAttribute("aria-label")).toBe("Edit"),
+    );
+    expect(edit.isConnected).toBe(false);
+  });
+
+  it("announces a reset password as done above the list", async () => {
+    globalThis.fetch = fetchMock;
+    stubJson(fetchMock, listBody);
+    renderUsers();
+    const user = userEvent.setup();
+    await screen.findByText("analyst-01");
+    await user.click(screen.getByRole("button", { name: "Reset password" }));
+    const dialog = await screen.findByRole("dialog");
+    await user.type(within(dialog).getByLabelText("Password"), "an0ther!strongPass");
+    await user.click(within(dialog).getByRole("button", { name: "Reset" }));
+    expect((await screen.findByRole("status")).textContent).toBe("Password reset.");
+    // It speaks of that change only: another dialog takes it away.
+    await user.click(screen.getByRole("button", { name: "Reset password" }));
+    await screen.findByRole("dialog");
+    expect(screen.queryByText("Password reset.")).toBeNull();
+  });
+
+  it("sends the new password once, even with Enter pressed again meanwhile", async () => {
+    globalThis.fetch = fetchMock;
+    stubJson(fetchMock, listBody);
+    renderUsers();
+    const user = userEvent.setup();
+    await screen.findByText("analyst-01");
+    await user.click(screen.getByRole("button", { name: "Reset password" }));
+    const dialog = await screen.findByRole("dialog");
+    fetchMock.mockImplementation(() => new Promise(() => {}));
+    await user.type(
+      within(dialog).getByLabelText("Password"),
+      "an0ther!strongPass{Enter}",
+    );
+    await within(dialog).findByRole("button", { name: /Resetting|Saving/ });
+    await user.type(within(dialog).getByLabelText("Password"), "{Enter}{Enter}");
+    expect(
+      fetchMock.mock.calls.filter(([, init]) => (init?.method ?? "GET") !== "GET").length,
+    ).toBe(1);
   });
 
   it("confirms before disabling and re-enables without confirmation", async () => {
@@ -782,7 +884,7 @@ describe("ConsoleUsers", () => {
     renderUsers(egkAdminPrincipal);
     expect(
       screen.getByText(
-        "Only the root principal manages users. Ask the operator for access.",
+        "Only the root user can manage users.",
       ),
     ).toBeTruthy();
     expect(screen.queryByRole("table")).toBeNull();
@@ -1013,10 +1115,17 @@ describe("ConsoleUsers", () => {
     await te.clear(within(dialog).getByLabelText(/Namespaces/));
     await te.type(within(dialog).getByLabelText(/Namespaces/), "platform-x");
     expect(within(dialog).queryAllByRole("alert")).toHaveLength(1);
-    expect(within(dialog).getByRole("button", { name: "New user" })).toHaveProperty(
-      "disabled",
-      true,
+    // An attempt with covered username/password focuses the out-of-coverage
+    // field and sends nothing.
+    await te.type(within(dialog).getByLabelText("Username"), "analyst-02");
+    await te.type(within(dialog).getByLabelText("Password"), "str0ng!passw0rd");
+    await te.click(within(dialog).getByRole("button", { name: "New user" }));
+    expect(document.activeElement).toBe(
+      within(dialog).getByLabelText(/Namespaces/),
     );
+    expect(
+      fetchMock.mock.calls.filter(([, init]) => init?.method === "POST").length,
+    ).toBe(0);
     await te.clear(within(dialog).getByLabelText(/Namespaces/));
     await te.type(within(dialog).getByLabelText(/Namespaces/), "@acme");
     await te.clear(within(dialog).getByLabelText(/Workers/));
@@ -1026,9 +1135,8 @@ describe("ConsoleUsers", () => {
     await te.type(within(dialog).getByLabelText(/Workers/), "hello");
     expect(within(dialog).queryAllByRole("alert")).toHaveLength(0);
     // Filled and covered, the create goes out with the covered values and
-    // no role (an admin never sends a role).
-    await te.type(within(dialog).getByLabelText("Username"), "analyst-02");
-    await te.type(within(dialog).getByLabelText("Password"), "str0ng!passw0rd");
+    // no role (an admin never sends a role). Username and password were
+    // already filled by the attempt above.
     await te.click(within(dialog).getByRole("button", { name: "New user" }));
     await waitFor(() =>
       expect(

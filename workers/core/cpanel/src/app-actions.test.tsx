@@ -406,6 +406,18 @@ describe("an action of the page", () => {
     expect(alerts()).toEqual(["a.txt: reserved"]);
   });
 
+  it("shows a dash for the Health of a disabled version", async () => {
+    await open("/cpanel/workers");
+    if (!screen.queryByRole("table")) await click(button(/^shop/));
+    const disabledRow = screen.getAllByRole("row").find((row) => row.textContent?.includes("1.2.0"))!;
+    const enabledRow = screen.getAllByRole("row").find((row) => row.textContent?.includes("1.0.0"))!;
+    const cells = (row: HTMLElement) =>
+      [...row.querySelectorAll("td")].map((cell) => cell.textContent);
+    // Version, Pathname, Routing, Health, Processes, Actions.
+    expect(cells(disabledRow)[3]).toBe("—");
+    expect(cells(enabledRow)[3]).toBe("unobserved");
+  });
+
   it("does not take the focus from where the person writes", async () => {
     await open("/cpanel/users");
     const answer = held(broken);

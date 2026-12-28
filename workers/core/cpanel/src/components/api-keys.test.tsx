@@ -375,6 +375,45 @@ describe("ApiKeys permission editing", () => {
     expect(screen.getByRole("heading", { name: "Nova chave de API" })).toBeTruthy();
   });
 
+  it("opens the new key form clean after Cancel", async () => {
+    fetchMock.mockResolvedValue(jsonResponse({ keys: [] }));
+    globalThis.fetch = fetchMock;
+    await renderKeys();
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: "New key" }));
+    const dialog = await screen.findByRole("dialog");
+    const name = within(dialog).getByLabelText("Name") as HTMLInputElement;
+    const namespaces = within(dialog).getByLabelText(
+      "Namespaces (CSV)",
+    ) as HTMLInputElement;
+    await user.type(name, "draft-key");
+    await user.clear(namespaces);
+    await user.type(namespaces, "team-a");
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    await user.click(await screen.findByRole("button", { name: "New key" }));
+    const reopened = await screen.findByRole("dialog");
+    expect(
+      (within(reopened).getByLabelText("Name") as HTMLInputElement).value,
+    ).toBe("");
+    expect(
+      (within(reopened).getByLabelText("Namespaces (CSV)") as HTMLInputElement)
+        .value,
+    ).toBe("*");
+    await user.type(
+      within(reopened).getByLabelText("Name") as HTMLInputElement,
+      "escape-key",
+    );
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await user.click(await screen.findByRole("button", { name: "New key" }));
+    const afterEscape = await screen.findByRole("dialog");
+    expect(
+      (within(afterEscape).getByLabelText("Name") as HTMLInputElement).value,
+    ).toBe("");
+  });
+
   it.each([
     ["pt-BR", "Nova chave", "Nenhuma chave de API ainda."],
     ["en-US", "New key", "No API keys yet."],

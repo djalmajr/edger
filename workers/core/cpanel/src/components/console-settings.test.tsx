@@ -87,7 +87,7 @@ describe("ConsoleSettings", () => {
     renderSettings(operatorPrincipal);
     expect(
       screen.getByText(
-        "Only the root principal views settings. Ask the operator for access.",
+        "Only the root user can view settings.",
       ),
     ).toBeTruthy();
     expect(screen.queryByRole("heading")).toBeNull();

@@ -52,14 +52,26 @@ export function buildOverviewSummary(
     }
   }
 
+  // The table and the health distribution speak of the same versions: the
+  // enabled ones in the catalog. A version the metrics snapshot still
+  // remembers but the catalog no longer lists (deleted) — or a disabled
+  // one — counts in neither, nor in health/capacity attention. Process
+  // and queue totals still sum every runtime worker.
+  const enabledKeys = new Set(
+    data.workers
+      .filter((worker) => worker.status !== "disabled")
+      .map((worker) => `${worker.name}@${worker.version}`),
+  );
   for (const worker of runtimeWorkers) {
-    const status = normalizeHealth(worker.health?.status);
-    health[status] += 1;
     processes.active += worker.activeProcesses ?? 0;
     processes.idle += worker.idleProcesses ?? 0;
     processes.max += worker.maxProcesses ?? 0;
     processes.queued += worker.queued ?? 0;
     processes.terminating += worker.terminatingProcesses ?? 0;
+    if (!enabledKeys.has(`${worker.name}@${worker.version}`)) continue;
+
+    const status = normalizeHealth(worker.health?.status);
+    health[status] += 1;
 
     if (status === "degraded" || status === "failing") {
       attention.push({
@@ -126,7 +138,14 @@ export function buildOverviewSummary(
       name: worker.name,
       version: worker.version,
     }));
-  const topWorkers = [...runtimeWorkers, ...catalogOnlyWorkers]
+  // An enabled version with no visits at all is unobserved too.
+  health.unobserved += catalogOnlyWorkers.length;
+  const topWorkers = [
+    ...runtimeWorkers.filter((worker) =>
+      enabledKeys.has(`${worker.name}@${worker.version}`)
+    ),
+    ...catalogOnlyWorkers,
+  ]
     .sort(compareWorkerActivity)
     .slice(0, 6);
   const appKeys = new Set(

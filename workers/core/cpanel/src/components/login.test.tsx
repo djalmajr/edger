@@ -419,6 +419,33 @@ describe("AdminLogin", () => {
     expect(onAuthenticated).not.toHaveBeenCalled();
     expect(sessionStorage.getItem(SESSION_KEY)).toBeNull();
     expect(document.body.textContent).not.toContain("s3cr3t!");
+    const passwordForm = screen.getByLabelText("Senha").closest("form");
+    expect(passwordForm?.textContent).toContain("Usuário ou senha inválidos.");
+    const passwordInput = document.getElementById(
+      "login-password",
+    ) as HTMLInputElement;
+    expect(passwordInput.getAttribute("aria-invalid")).toBe("true");
+    expect(passwordInput.getAttribute("aria-describedby")).toBe(
+      "login-password-error",
+    );
+  });
+
+  it("shows the token error beside the token field", async () => {
+    localStorage.setItem("edger.cpanel.locale", "pt-BR");
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse({ passwordEnabled: true, rootSeeded: true }))
+      .mockResolvedValueOnce(jsonResponse({ message: "unauthorized" }, { status: 401 }));
+    renderLogin(storeOnAuthenticated());
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: "Entrar com token" }));
+    await user.type(screen.getByLabelText("Token"), "wrong-key");
+    const tokenForm = screen.getByLabelText("Token").closest("form");
+    if (!tokenForm) throw new Error("token form not found");
+    await user.click(within(tokenForm).getByRole("button", { name: "Entrar" }));
+    expect(tokenForm.textContent).toContain("Token inválido.");
+    const tokenInput = document.getElementById("login-token") as HTMLInputElement;
+    expect(tokenInput.getAttribute("aria-invalid")).toBe("true");
+    expect(tokenInput.getAttribute("aria-describedby")).toBe("login-token-error");
   });
 
   it("distinguishes 429, 503, and network errors", async () => {

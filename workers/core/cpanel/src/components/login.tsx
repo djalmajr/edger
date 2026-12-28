@@ -55,7 +55,11 @@ export function AdminLogin({
   const [submittingForm, setSubmittingForm] = React.useState<
     "password" | "token" | null
   >(null);
+  // `error` is only the refused-credential notice at the top. Form errors
+  // live next to the field that was submitted.
   const [error, setError] = React.useState(refused ? t("auth.refused") : "");
+  const [passwordError, setPasswordError] = React.useState("");
+  const [tokenError, setTokenError] = React.useState("");
   const usernameInputRef = React.useRef<HTMLInputElement>(null);
   const usernameFocusAttempted = React.useRef(false);
 
@@ -139,6 +143,7 @@ export function AdminLogin({
     if (!name || !password) return;
     setSubmittingForm("password");
     setError("");
+    setPasswordError("");
     try {
       const result = await loginAs(name, password);
       // A pending password is a valid session: the root app shows the change
@@ -149,7 +154,7 @@ export function AdminLogin({
       onAuthenticated(result.token);
     } catch (reason) {
       // Fixed copy per status: the password never reaches the error surface.
-      setError(describeLoginError(reason));
+      setPasswordError(describeLoginError(reason));
     } finally {
       setSubmittingForm(null);
     }
@@ -166,6 +171,7 @@ export function AdminLogin({
     if (!value) return;
     setSubmittingForm("token");
     setError("");
+    setTokenError("");
     try {
       const identity = await adminSession(value);
       // A pending token is a valid session: the root app shows the change
@@ -174,7 +180,7 @@ export function AdminLogin({
       if (!identity.mustChangePassword) await loads(value, identity);
       onAuthenticated(value);
     } catch (reason) {
-      setError(
+      setTokenError(
         reason instanceof ApiError && reason.status === 401
           ? t("auth.tokenInvalid")
           : reason instanceof Error
@@ -228,7 +234,10 @@ export function AdminLogin({
                     ref={usernameInputRef}
                     spellCheck={false}
                     value={username}
-                    onChange={(event) => setUsername(event.target.value)}
+                    onChange={(event) => {
+                      setUsername(event.target.value);
+                      setPasswordError("");
+                    }}
                   />
                 </div>
                 <div className="grid gap-2">
@@ -237,11 +246,16 @@ export function AdminLogin({
                   </Label>
                   <InputGroup>
                     <InputGroupInput
+                      aria-describedby={passwordError ? "login-password-error" : undefined}
+                      aria-invalid={passwordError ? true : undefined}
                       autoComplete="current-password"
                       id="login-password"
                       type={showPassword ? "text" : "password"}
                       value={password}
-                      onChange={(event) => setPassword(event.target.value)}
+                      onChange={(event) => {
+                        setPassword(event.target.value);
+                        setPasswordError("");
+                      }}
                     />
                     <InputGroupButton
                       aria-label={
@@ -256,6 +270,11 @@ export function AdminLogin({
                       {showPassword ? <EyeOffGlyph /> : <EyeGlyph />}
                     </InputGroupButton>
                   </InputGroup>
+                  {passwordError && (
+                    <p className="text-sm text-destructive" id="login-password-error" role="alert">
+                      {passwordError}
+                    </p>
+                  )}
                 </div>
                 <Button
                   disabled={
@@ -288,11 +307,16 @@ export function AdminLogin({
                 <Label htmlFor="login-token">{t("auth.token")}</Label>
                 <InputGroup>
                   <InputGroupInput
+                    aria-describedby={tokenError ? "login-token-error" : undefined}
+                    aria-invalid={tokenError ? true : undefined}
                     autoComplete="off"
                     id="login-token"
                     type={showToken ? "text" : "password"}
                     value={token}
-                    onChange={(event) => setToken(event.target.value)}
+                    onChange={(event) => {
+                      setToken(event.target.value);
+                      setTokenError("");
+                    }}
                   />
                   <InputGroupButton
                     aria-label={
@@ -305,6 +329,11 @@ export function AdminLogin({
                     {showToken ? <EyeOffGlyph /> : <EyeGlyph />}
                   </InputGroupButton>
                 </InputGroup>
+                {tokenError && (
+                  <p className="text-sm text-destructive" id="login-token-error" role="alert">
+                    {tokenError}
+                  </p>
+                )}
                 <Button
                   disabled={submittingForm !== null || !token.trim()}
                   type="submit"
