@@ -23,6 +23,9 @@ pub mod egress_guard;
 pub mod egress_wasm_bridge;
 pub mod handover;
 pub mod instance;
+pub mod interrupted_swaps;
+#[cfg(test)]
+mod interrupted_swaps_tests;
 mod isolated_origin;
 mod js_engine;
 pub mod leadership;

@@ -687,6 +687,20 @@ impl Successor {
         takeover: Option<&Takeover>,
     ) -> Result<Option<CoreError>, CoreError> {
         let started = Instant::now();
+        // (EDG-187) Only here, with the lock, before the volume is served
+        // again: never on standby and never in catch_up.
+        let roots: Vec<PathBuf> = self
+            .state
+            .index
+            .all_roots()
+            .into_iter()
+            .filter(|(_, origin)| *origin != edger_core::WorkerOrigin::CoreBundled)
+            .map(|(root, _)| root)
+            .collect();
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::interrupted_swaps::clean_interrupted_swaps(&roots);
+        })
+        .await;
         // Nobody else changes them any more: this instance has the lock.
         let read = OutsideState::read(&self.state.index, &self.state.server).await;
         let (now, unread) = match read {

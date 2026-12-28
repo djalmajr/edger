@@ -19,6 +19,7 @@ use edger_worker::{WorkerError, WorkerPool};
 use serde::Serialize;
 use tokio::sync::watch;
 
+use crate::interrupted_swaps::SwapIntent;
 use crate::js_engine::JsEngine;
 use crate::manifest_index_stub::{
     is_core_app, is_routable_version, require_core_root, ManifestEntry, ManifestIndex,
@@ -853,7 +854,7 @@ fn install_worker_from_zip_inner(
             Some(&worker.name),
             index.js_engine(),
         )?;
-        let backup = replacement_backup_path(&target)?;
+        let backup = swap_path_for(&target, SwapIntent::Previous)?;
         fs::rename(&target, &backup)
             .map_err(|err| deploy_io(format!("failed to stage current deployment: {err}")))?;
         if let Err(error) = fs::rename(&package_dir, &target) {
@@ -959,7 +960,16 @@ pub fn commit_install(index: &ManifestIndex, transaction: InstallTransaction) ->
             &installed.version,
             Path::new(&installed.source),
         );
-        discard(&replacement.path);
+        // The swap is confirmed only when the name says so: a crash before
+        // the rename leaves `previous-`, and the next start puts it back.
+        match confirm_replacement(&replacement.path) {
+            Ok(confirmed) => discard(&confirmed),
+            Err(error) => tracing::warn!(
+                path = %replacement.path.display(),
+                error = %error,
+                "the replaced version is still named as the one to put back: remove this folder, or the next start undoes the install"
+            ),
+        }
     }
     transaction.installed
 }
@@ -994,7 +1004,7 @@ fn undo_replacement(backup: &Path, target: &Path) {
 /// refused one is. The refused files leave by a rename, so that their place is
 /// free even when they cannot be removed.
 fn put_back(backup: &Path, target: &Path) -> Result<PathBuf, CoreError> {
-    let rejected = replacement_backup_path(target)?;
+    let rejected = swap_path_for(target, SwapIntent::Removed)?;
     fs::rename(target, &rejected).map_err(|error| {
         deploy_io(format!(
             "failed to stage rejected replacement {}: {error}",
@@ -1020,7 +1030,7 @@ pub fn rollback_install(
         index.remove_worker(&transaction.installed.name, &transaction.installed.version)?;
         // Out of its place first: a refused version that stayed there would be
         // served after the next start.
-        let rejected = replacement_backup_path(&target)?;
+        let rejected = swap_path_for(&target, SwapIntent::Removed)?;
         fs::rename(&target, &rejected).map_err(|error| {
             CoreError::new(
                 "DEPLOY_ROLLBACK_FAILED",
@@ -1096,7 +1106,7 @@ pub(crate) fn delete_worker_and(
             load_worker_manifest_with_name_fallback(&source, Some(&info.name), index.js_engine())?;
         manifest.enabled = Some(info.status != "disabled");
         prepared.push(Candidate {
-            tombstone: replacement_backup_path(&source)?,
+            tombstone: swap_path_for(&source, SwapIntent::Removed)?,
             info,
             manifest,
             source,
@@ -1171,18 +1181,30 @@ pub(crate) fn delete_worker_and(
     })
 }
 
-fn replacement_backup_path(target: &Path) -> Result<PathBuf, CoreError> {
+/// A new path in `.edger-swaps` for `target`, whose name says why it is there.
+fn swap_path_for(target: &Path, intent: SwapIntent) -> Result<PathBuf, CoreError> {
     let parent = target
         .parent()
         .ok_or_else(|| deploy_io("worker target has no parent directory".into()))?;
+    let folder = target
+        .file_name()
+        .ok_or_else(|| deploy_io("worker target has no file name".into()))?;
     let swap_root = parent.join(".edger-swaps");
     fs::create_dir_all(&swap_root)
         .map_err(|error| deploy_io(format!("failed to create swap directory: {error}")))?;
-    let name = target
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("worker");
-    Ok(swap_root.join(format!("{name}-{}", uuid::Uuid::new_v4())))
+    Ok(swap_root.join(intent.name_for(folder)))
+}
+
+/// The moment a swap is confirmed: what was there before is not `previous-` any
+/// more, so the next start does not put it back.
+pub(crate) fn confirm_replacement(previous: &Path) -> std::io::Result<PathBuf> {
+    let folder = match previous.file_name().and_then(SwapIntent::read) {
+        Some((SwapIntent::Previous, folder)) => folder,
+        _ => return Err(std::io::Error::other("not the previous version of a swap")),
+    };
+    let removed = previous.with_file_name(SwapIntent::Removed.name_for(folder));
+    fs::rename(previous, &removed)?;
+    Ok(removed)
 }
 
 /// Diff workers on disk against the index; optionally apply the difference.

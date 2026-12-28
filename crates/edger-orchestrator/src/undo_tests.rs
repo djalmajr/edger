@@ -225,6 +225,28 @@ async fn a_replacement_whose_old_files_stay_is_a_success() {
 }
 
 #[tokio::test]
+async fn a_replacement_whose_old_files_stay_is_named_removed() {
+    let _plane = crate::deploy::TEST_MUTATION_PLANE_LOCK.lock().await;
+    let lab = Lab::new();
+    lab.install("", "a", "").await;
+    let (status, body) = lab.install("?force=true", "b", HEALTH).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    lab.assert_files_are_left();
+    let left = fs::read_dir(lab.root.path().join(".edger-swaps"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .file_name()
+        .into_string()
+        .unwrap();
+    assert!(
+        left.starts_with("removed-loja-"),
+        "the confirmed swap is removed-, not previous-: {left}"
+    );
+}
+
+#[tokio::test]
 async fn a_refused_version_whose_files_stay_is_out_of_its_place() {
     let _plane = crate::deploy::TEST_MUTATION_PLANE_LOCK.lock().await;
     for replaced in [false, true] {

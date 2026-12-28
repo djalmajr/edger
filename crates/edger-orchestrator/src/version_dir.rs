@@ -363,6 +363,18 @@ fn allow_removal_inside(dir: &OwnedFd) {
     }
 }
 
+/// Renames `from` in `from_dir` to `to` in `to_dir`. Neither descriptor is
+/// followed into: the entry itself is renamed, as a link would be.
+pub(crate) fn rename_entry(
+    from_dir: &OwnedFd,
+    from: &OsStr,
+    to_dir: &OwnedFd,
+    to: &OsStr,
+) -> std::io::Result<()> {
+    rustix::fs::renameat(from_dir, from, to_dir, to)?;
+    Ok(())
+}
+
 /// [`remove_entry`] by path, for a whole version directory: only `path` itself
 /// is not followed.
 pub(crate) fn remove_tree(path: &Path) -> std::io::Result<()> {

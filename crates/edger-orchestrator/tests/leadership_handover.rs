@@ -443,6 +443,43 @@ fn the_second_instance_serves_waits_and_takes_over() {
     assert_eq!(second.get("/next/").body, "next");
 }
 
+/// EDG-187: a swap left interrupted is cleaned only when an instance leads.
+/// On standby the folder does not move; after the takeover it is restored
+/// and the removed version is gone.
+#[test]
+fn interrupted_swaps_wait_for_the_leader() {
+    let volume = Volume::new();
+    let first = Edger::start(&volume);
+    let second = Edger::start(&volume);
+    assert!(!second.is_leader());
+    let swaps = volume.apps().join(".edger-swaps");
+    let previous = swaps.join("previous-loja-11111111-2222-3333-4444-555555555555");
+    fs::create_dir_all(&previous).unwrap();
+    fs::write(
+        previous.join("manifest.yaml"),
+        "name: loja\nversion: \"1.0.0\"\nkind: static\nentrypoint: index.html\n",
+    )
+    .unwrap();
+    fs::write(previous.join("index.html"), "previous page").unwrap();
+    let removed = swaps.join("removed-gone-11111111-2222-3333-4444-555555555555");
+    fs::create_dir_all(&removed).unwrap();
+    fs::write(removed.join("index.html"), "gone").unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(previous.exists());
+    assert!(removed.exists());
+    assert!(!volume.apps().join("loja").exists());
+
+    first.signal("-TERM");
+    second.wait_leader();
+    assert!(volume.apps().join("loja/index.html").exists());
+    assert_eq!(
+        fs::read_to_string(volume.apps().join("loja/index.html")).unwrap(),
+        "previous page"
+    );
+    assert!(!swaps.exists());
+    assert_eq!(second.get("/api/admin/workers").body.contains("loja"), true);
+}
+
 /// [boundary] Two on standby: one leads, the other one goes on waiting and
 /// leads after it. A signal ends an instance on standby at once.
 #[test]

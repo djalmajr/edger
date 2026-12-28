@@ -633,6 +633,13 @@ async fn run(instance: Option<InstanceLink>, setting: SpareSetting) -> anyhow::R
         Some(link) => BootRole::spare(&worker_dirs, &server.leadership(), link.takeover().clone()),
         None => BootRole::take(&worker_dirs, &server.leadership()),
     };
+    // (EDG-187) Only the leader leaves what an interrupted swap left, and
+    // before the index reads it: a previous version restored here is served.
+    if !role.is_standby() {
+        let mut roots: Vec<PathBuf> = worker_dirs.clone();
+        roots.push(core_overlay_dir_from_env());
+        edger_orchestrator::interrupted_swaps::clean_interrupted_swaps(&roots);
+    }
     let boot_wait = BootWait::new(BOOT_STORES_WAIT);
     let mut master_evidence = None;
     let app_secrets: Option<std::sync::Arc<edger_orchestrator::app_secrets::AppSecretVault>> = {
