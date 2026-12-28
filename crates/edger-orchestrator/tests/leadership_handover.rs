@@ -478,7 +478,7 @@ fn interrupted_swaps_wait_for_the_leader() {
         "previous page"
     );
     assert!(!swaps.exists());
-    assert_eq!(second.get("/api/admin/workers").body.contains("loja"), true);
+    assert!(second.get("/api/admin/workers").body.contains("loja"));
 }
 
 /// [boundary] Two on standby: one leads, the other one goes on waiting and
