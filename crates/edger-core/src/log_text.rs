@@ -64,9 +64,10 @@ fn has_server_path(text: &str) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
-/// `/index.ts:2:9`, or nothing when the last part has not the form of a file.
+/// `/index.ts:2:9`, or nothing when the last part has not the form of a file, or
+/// when what comes before it is shorter than the three dots that replace it.
 fn file_of(path: &str) -> Option<&str> {
-    let slash = path.rfind(['/', '\\'])?;
+    let slash = path.rfind(['/', '\\']).filter(|slash| *slash >= 3)?;
     let (stem, extension) = path[slash + 1..].split(':').next()?.rsplit_once('.')?;
     let known = [
         "cjs", "css", "html", "js", "json", "jsx", "mjs", "mts", "ts", "tsx", "wasm",
@@ -138,6 +139,9 @@ mod tests {
             "'/tmp/ana maria/app.ts' copied to /srv/ana maria/app.ts",
             r"'/tmp/app.ts' copied to D:\ana\app.ts",
             "'/tmp/app.ts' copied to '/srv/ana'",
+            // Shorter than what would replace it.
+            "'/tmp/a.ts' '/a.js'",
+            "'/tmp/a.ts' '/d/a.js'",
         ] {
             assert_eq!(without_server_folders(text), None, "{text}");
         }
@@ -145,7 +149,12 @@ mod tests {
 
     #[test]
     fn the_answer_is_never_longer_and_does_not_change_the_second_time() {
-        for text in ["'/tmp/a.ts'", "file:///a.ts ", "`/var/a.js:1`"] {
+        for text in [
+            "'/tmp/a.ts'",
+            "file:///a.ts ",
+            "`/var/a.js:1`",
+            "'/tmp/a.ts' '/de/b.ts'",
+        ] {
             let text = text.repeat(300);
             let shown = without_server_folders(&text).unwrap();
             assert!(shown.len() <= text.len());
