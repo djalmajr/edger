@@ -17,6 +17,7 @@ pub mod error;
 pub mod execution;
 pub mod hosts;
 pub mod isolate;
+pub mod log_text;
 pub mod manifest;
 pub mod mcp;
 pub mod principal;
@@ -48,6 +49,7 @@ pub use hosts::{
     principal_can_claim_host,
 };
 pub use isolate::{Isolate, TerminationOutcome, TerminationReport};
+pub use log_text::without_server_folders;
 pub use manifest::{
     CronJob, DenoCacheMode, DurationValue, EgressManifest, LogPathMode, WorkerHealthCheck,
     WorkerHealthCheckMode, WorkerIsolation, WorkerManifest, WorkerVisibility, WorkerWarmup,
