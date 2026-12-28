@@ -293,8 +293,9 @@ struct JsonCursor<'a> {
 }
 
 impl JsonCursor<'_> {
+    /// The four of JSON only: `is_ascii_whitespace` also takes a form feed.
     fn skip_ws(&mut self) {
-        while self.peek().is_some_and(|byte| byte.is_ascii_whitespace()) {
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
             self.index += 1;
         }
     }
@@ -618,5 +619,287 @@ fn utf8_width(byte: u8) -> Option<usize> {
         Some(4)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+
+    fn with_access(access: &str) -> String {
+        format!(r#"{{"name":"app","tenantAccess":{access}}}"#)
+    }
+
+    fn with_traffic(traffic: &str) -> String {
+        format!(
+            r#"{{"name":"app","tenantAccess":{{"mode":"allowlist","tenants":["acme"]}},"traffic":{traffic}}}"#
+        )
+    }
+
+    fn with_name(name_json: &str) -> String {
+        format!(
+            r#"{{"name":"{name_json}","tenantAccess":{{"mode":"allowlist","tenants":["acme"]}}}}"#
+        )
+    }
+
+    #[test]
+    fn routing_policy_rejected_policy_documents_name_the_reason() {
+        let mut cases: Vec<(String, &str)> = vec![
+            (String::new(), "routing policy document is empty"),
+            (" \n\t".into(), "routing policy document is empty"),
+            (with_access(r#"{"mode":"allowlist","tenants":[]}"#), "allowlist must name at least one tenant"),
+            (with_access(r#"{"mode":"allowlist","tenants":["Acme"]}"#), "tenant slug is invalid"),
+            (with_access(r#"{"mode":"allowlist","tenants":["acme","acme"]}"#), "duplicate tenant slug"),
+            (with_access(r#"{"mode":"public"}"#), "public access without traffic"),
+            (with_traffic(r#"{"versions":[]}"#), "traffic must list between 1 and 8 versions"),
+            (with_traffic(r#"{"versions":[{"version":"","weight":100}]}"#), "traffic version must be a non-empty version string"),
+            (with_traffic(r#"{"versions":[{"version":"a\u0000b","weight":100}]}"#), "traffic version must be a non-empty version string"),
+            (with_traffic(r#"{"versions":[{"version":"1","weight":100},{"version":"1","weight":1}]}"#), "duplicate traffic version"),
+            (with_traffic(r#"{"versions":[{"version":"1","weight":0},{"version":"2","weight":100}]}"#), "weight must be an integer from 1 to 100"),
+            (with_traffic(r#"{"versions":[{"version":"1","weight":101}]}"#), "weight must be an integer from 1 to 100"),
+            (with_traffic(r#"{"versions":[{"version":"1","weight":4294967296}]}"#), "weight must be an integer from 1 to 100"),
+            (with_traffic(r#"{"versions":[{"version":"1","weight":-1}]}"#), "weight must be an integer from 1 to 100"),
+            (with_traffic(r#"{"versions":[{"version":"1","weight":1.5}]}"#), "weight must be an integer from 1 to 100"),
+            (with_traffic(r#"{"versions":[{"version":"1","weight":"100"}]}"#), "weight must be an integer from 1 to 100"),
+            (with_traffic(r#"{"versions":[{"version":"1","weight":40},{"version":"2","weight":50}]}"#), "traffic weights must sum to 100"),
+            (with_access(r#"[]"#), "tenantAccess must be an object"),
+            (with_access(r#"{}"#), "tenantAccess.mode is required"),
+            (with_access(r#"{"mode":1}"#), "tenantAccess.mode is required"),
+            (with_access(r#"{"mode":"other"}"#), "tenantAccess.mode must be public or allowlist"),
+            (with_access(r#"{"mode":"public","tenants":[]}"#), "unknown field in public tenantAccess"),
+            (with_access(r#"{"mode":"allowlist","tenants":["acme"],"extra":true}"#), "unknown field `extra` in allowlist tenantAccess"),
+            (with_access(r#"{"mode":"allowlist"}"#), "allowlist tenants must be an array of slugs"),
+            (with_access(r#"{"mode":"allowlist","tenants":{}}"#), "allowlist tenants must be an array of slugs"),
+            (with_access(r#"{"mode":"allowlist","tenants":[1]}"#), "tenant slug must be a string"),
+            (r#"{"tenantAccess":{"mode":"allowlist","tenants":["acme"]}}"#.into(), "name"),
+            (r#"{"name":"app"}"#.into(), "tenantAccess"),
+            (r#"{"name":"app","tenantAccess":{"mode":"allowlist","tenants":["acme"]},"extra":true}"#.into(), "unknown field"),
+            (r#"{"name":"app","tenantAccess":{"mode":"allowlist","tenants":["acme"]},"traffic":{"versions":[],"extra":true}}"#.into(), "unknown field"),
+            (r#"{"name":"app","tenantAccess":{"mode":"allowlist","tenants":["acme"]},"traffic":{"versions":[{"version":"1","weight":100,"extra":true}]}}"#.into(), "unknown field"),
+            (r#"{"name":"","tenantAccess":{"mode":"allowlist","tenants":["acme"]}}"#.into(), "name must be a non-empty app name"),
+            (r#"{"name":"a\u0000b","tenantAccess":{"mode":"allowlist","tenants":["acme"]}}"#.into(), "name must be a non-empty app name"),
+            (r#"{"name":"app","name":"other","tenantAccess":{"mode":"allowlist","tenants":["acme"]}}"#.into(), "duplicate JSON key"),
+            (r#"{"name":"app","tenantAccess":{"mode":"allowlist","tenants":["acme"]},"\u006eame":"other"}"#.into(), "duplicate JSON key"),
+        ];
+        let nine_versions = (0..9)
+            .map(|index| {
+                let weight = if index == 0 { 92 } else { 1 };
+                format!(r#"{{"version":"0.0.{index}","weight":{weight}}}"#)
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        cases.push((
+            with_traffic(&format!(r#"{{"versions":[{nine_versions}]}}"#)),
+            "traffic must list between 1 and 8 versions",
+        ));
+
+        for (document, needle) in cases {
+            let error = parse_routing_policy(document.as_bytes()).unwrap_err();
+            assert!(
+                error.message.contains(needle),
+                "{document}: {error}; expected {needle}"
+            );
+        }
+    }
+
+    #[test]
+    fn routing_policy_rejected_json_documents_name_the_reason() {
+        let mut cases: Vec<(Vec<u8>, &str)> = vec![
+            (b"{".to_vec(), "truncated"),
+            (b"{\"a\":".to_vec(), "truncated"),
+            (b"{\"a\":1".to_vec(), "JSON is invalid"),
+            (b"\"abc".to_vec(), "truncated"),
+            (b"{\"a\":\"\\x\"}".to_vec(), "invalid escape"),
+            (b"{\"a\":\"\x01\"}".to_vec(), "unescaped control character"),
+            (b"{\"a\":\"\\u12x4\"}".to_vec(), "invalid unicode escape"),
+            (b"{\"a\":\"\\uDC00\"}".to_vec(), "invalid unicode escape"),
+            (b"{\"a\":\"\\uD800\"}".to_vec(), "invalid unicode escape"),
+            (b"{\"a\":\"\x80\"}".to_vec(), "not valid UTF-8"),
+            (b"{\"a\":\"\xF0\x9F\"}".to_vec(), "not valid UTF-8"),
+            (b"{\"a\":\"\xF0\x9F".to_vec(), "truncated"),
+            (b"null x".to_vec(), "trailing data"),
+            (b"01".to_vec(), "trailing data"),
+            (b"1.".to_vec(), "JSON is invalid"),
+            (b"-".to_vec(), "JSON is invalid"),
+            (b"1e".to_vec(), "JSON is invalid"),
+            (b"[1,]".to_vec(), "JSON is invalid"),
+            (b"{\"a\":1,}".to_vec(), "JSON is invalid"),
+            (b"{\"a\" 1}".to_vec(), "JSON is invalid"),
+            (b"@".to_vec(), "JSON is invalid"),
+            (b"tru".to_vec(), "JSON is invalid"),
+            (b"{\"a\":1,\"a\":2}".to_vec(), "duplicate JSON key"),
+            (b"{\"a\":1,\"\\u0061\":2}".to_vec(), "duplicate JSON key"),
+        ];
+        let deep = format!("{}null{}", "[".repeat(33), "]".repeat(33));
+        cases.push((deep.into_bytes(), "too deep"));
+
+        for (document, needle) in cases {
+            let error = reject_duplicate_json_keys(&document).unwrap_err();
+            assert!(
+                error.message.contains(needle),
+                "{document:?}: {error}; expected {needle}"
+            );
+        }
+    }
+
+    #[test]
+    fn routing_policy_accepted_documents_preserve_decoded_values() {
+        for (document, expected) in [
+            (with_name(r#"app\u002done"#), "app-one".to_string()),
+            (with_name(r#"\uD83D\uDE00"#), "\u{1F600}".to_string()),
+            (with_name("café"), "café".to_string()),
+            (with_name("€"), "€".to_string()),
+            (with_name("\u{1F600}"), "\u{1F600}".to_string()),
+            (
+                with_name(r#"a\"b\\c\/d\b\f\n\r\t"#),
+                "a\"b\\c/d\u{0008}\u{000c}\n\r\t".to_string(),
+            ),
+        ] {
+            let policy = parse_routing_policy(document.as_bytes()).unwrap();
+            assert_eq!(policy.name, expected, "{document}");
+        }
+
+        let spaced = format!(" \n\t{} \r\n", with_name("app"));
+        assert_eq!(parse_routing_policy(spaced.as_bytes()).unwrap().name, "app");
+
+        let one = parse_routing_policy(
+            with_traffic(
+                r#"{"versions":[{"version":"1","weight":1},{"version":"2","weight":99}]}"#,
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            one.traffic
+                .unwrap()
+                .versions
+                .iter()
+                .map(|v| v.weight)
+                .collect::<Vec<_>>(),
+            vec![1, 99]
+        );
+        let hundred = parse_routing_policy(
+            with_traffic(r#"{"versions":[{"version":"1","weight":100}]}"#).as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(hundred.traffic.unwrap().versions[0].weight, 100);
+
+        let eight_versions = (0..8)
+            .map(|index| {
+                let weight = if index == 0 { 93 } else { 1 };
+                format!(r#"{{"version":"0.0.{index}","weight":{weight}}}"#)
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let eight = parse_routing_policy(
+            with_traffic(&format!(r#"{{"versions":[{eight_versions}]}}"#)).as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(eight.traffic.unwrap().versions.len(), 8);
+    }
+
+    fn check_reader_parity(document: &[u8], reference_ok: bool, difference: Option<&str>) {
+        let reference = serde_json::from_slice::<Value>(document);
+        assert_eq!(
+            reference.is_ok(),
+            reference_ok,
+            "reference changed for {document:?}: {reference:?}"
+        );
+        match (reference, reject_duplicate_json_keys(document)) {
+            (Ok(_), Ok(())) => {
+                assert!(
+                    difference.is_none(),
+                    "reader accepted JSON with declared difference {difference:?}: {document:?}"
+                );
+            }
+            (Err(_), Err(_)) => {}
+            (Ok(_), Err(error)) => {
+                let difference = difference.unwrap_or_else(|| {
+                    panic!("reader rejected valid JSON without a declared difference: {document:?}")
+                });
+                assert!(
+                    error.message.contains(difference),
+                    "{document:?}: {error}; expected {difference}"
+                );
+            }
+            (Err(_), Ok(())) => panic!("reader accepted invalid JSON: {document:?}"),
+        }
+    }
+
+    #[test]
+    fn routing_policy_json_reader_matches_serde_json_except_declared_differences() {
+        for document in [
+            &b"null"[..],
+            &b"true"[..],
+            &b"false"[..],
+            &b"0"[..],
+            &b"-0"[..],
+            &b"1.25"[..],
+            &b"1e2"[..],
+            &b"\"text\""[..],
+            &b"[]"[..],
+            &b"[1,true,null]"[..],
+            &b"{}"[..],
+            &b"{\"a\":1}"[..],
+            &b" { \"a\" : [ 1, 2 ] } "[..],
+            &b"\"\\u0061\""[..],
+            &b"\"\\uD83D\\uDE00\""[..],
+        ] {
+            check_reader_parity(document, true, None);
+        }
+        for document in [
+            &b"{"[..],
+            &b"[1,]"[..],
+            &b"{\"a\":1,}"[..],
+            &b"\"\\x\""[..],
+            &b"01"[..],
+            &b"1."[..],
+            &b"true false"[..],
+            &b"\x0c1"[..],
+            &b"1\x0c"[..],
+            &b"{\"a\":\"\x80\"}"[..],
+        ] {
+            check_reader_parity(document, false, None);
+        }
+        check_reader_parity(b"{\"a\":1,\"a\":2}", true, Some("duplicate JSON key"));
+        check_reader_parity(b"{\"a\":1,\"\\u0061\":2}", true, Some("duplicate JSON key"));
+        let deep = format!("{}null{}", "[".repeat(33), "]".repeat(33));
+        check_reader_parity(deep.as_bytes(), true, Some("too deep"));
+
+        // Valid JSON values outside the policy schema are a deliberate policy
+        // difference, not a JSON syntax difference.
+        for document in ["null", "true", "123", "\"text\"", "[]", "{}"] {
+            assert!(serde_json::from_str::<Value>(document).is_ok());
+            let error = parse_routing_policy(document.as_bytes()).unwrap_err();
+            assert_eq!(error.code, "VALIDATION_ERROR", "{document}: {error}");
+        }
+
+        // The reader looks at the form of a number and not at its range, which
+        // `serde_json` refuses right after it.
+        assert!(reject_duplicate_json_keys(b"[1e999]").is_ok());
+        assert!(serde_json::from_slice::<Value>(b"[1e999]").is_err());
+
+        // The public parser also applies serde_json's number-range checks.
+        // A raw number outside the policy schema remains a schema difference.
+        for document in ["1e999", "18446744073709551616", "1e-999"] {
+            let reference = serde_json::from_slice::<Value>(document.as_bytes());
+            match (reference.is_ok(), parse_routing_policy(document.as_bytes())) {
+                (false, Err(error)) => {
+                    if document == "1e999" {
+                        assert_eq!(error.code, "PARSE_ERROR", "{document}: {error}");
+                        assert!(
+                            error.message.contains("number out of range"),
+                            "{document}: {error}"
+                        );
+                    }
+                }
+                (true, Err(error)) => {
+                    assert_eq!(error.code, "VALIDATION_ERROR", "{document}: {error}");
+                }
+                (false, Ok(_)) => panic!("public reader accepted an invalid number: {document}"),
+                (true, Ok(_)) => panic!("raw number outside the policy schema was accepted"),
+            }
+        }
     }
 }
