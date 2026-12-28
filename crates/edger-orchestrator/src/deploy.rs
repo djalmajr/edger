@@ -820,16 +820,14 @@ pub fn install_worker_from_zip(
         // `enabled: false` e um marcador `enabled=true` sobrevivente
         // reativaria a versão no boot).
         if let Err(error) = purge_enabled_marker(&target) {
-            let _ = version_dir::remove_tree(&target);
-            let _ = fs::rename(&backup, &target);
+            undo_replacement(&backup, &target);
             return Err(error);
         }
         // EDG-24 (F3): o marcador de release é estado do EdgeR — um
         // `.edger-release` que viaja no pacote (mesmo desembrulhado na raiz
         // efetiva) não pode suprimir a execução do release da versão nova.
         if let Err(error) = purge_release_marker(&target) {
-            let _ = version_dir::remove_tree(&target);
-            let _ = fs::rename(&backup, &target);
+            undo_replacement(&backup, &target);
             return Err(error);
         }
         manifest.enabled = Some(false);
@@ -837,8 +835,7 @@ pub fn install_worker_from_zip(
             match index.replace_installed(target.clone(), manifest.clone(), info.origin) {
                 Ok(entry) => entry,
                 Err(error) => {
-                    let _ = version_dir::remove_tree(&target);
-                    let _ = fs::rename(&backup, &target);
+                    undo_replacement(&backup, &target);
                     return Err(error);
                 }
             };
@@ -904,10 +901,7 @@ pub fn install_worker_from_zip(
     })
 }
 
-pub fn commit_install(
-    index: &ManifestIndex,
-    transaction: InstallTransaction,
-) -> Result<InstalledWorker, CoreError> {
+pub fn commit_install(index: &ManifestIndex, transaction: InstallTransaction) -> InstalledWorker {
     if let Some(replacement) = &transaction.replacement {
         // From here on the replaced version does not come back: what only it
         // declared is free, even if its files cannot be removed.
@@ -918,14 +912,56 @@ pub fn commit_install(
             &installed.version,
             Path::new(&installed.source),
         );
-        version_dir::remove_tree(&replacement.path).map_err(|error| {
-            deploy_io(format!(
-                "failed to remove replacement backup {}: {error}",
-                replacement.path.display()
-            ))
-        })?;
+        discard(&replacement.path);
     }
-    Ok(transaction.installed)
+    transaction.installed
+}
+
+/// Removes files that an operation already moved out of their place. The
+/// operation is done either way, so what cannot be removed is for the operator
+/// to look at, not an error of the operation (EDG-182).
+fn discard(path: &Path) {
+    if let Err(error) = version_dir::remove_tree(path) {
+        tracing::warn!(
+            path = %path.display(),
+            error = %error,
+            "files of a version that is not in use could not be removed; nothing reads them, remove them by hand"
+        );
+    }
+}
+
+/// [`put_back`] for an install that is already failing with another error.
+fn undo_replacement(backup: &Path, target: &Path) {
+    match put_back(backup, target) {
+        Ok(rejected) => discard(&rejected),
+        Err(error) => tracing::error!(
+            path = %target.display(),
+            backup = %backup.display(),
+            error = %error,
+            "the previous version could not be put back after a refused replacement"
+        ),
+    }
+}
+
+/// Puts the previous version, kept at `backup`, back at `target`, where the
+/// refused one is. The refused files leave by a rename, so that their place is
+/// free even when they cannot be removed.
+fn put_back(backup: &Path, target: &Path) -> Result<PathBuf, CoreError> {
+    let rejected = replacement_backup_path(target)?;
+    fs::rename(target, &rejected).map_err(|error| {
+        deploy_io(format!(
+            "failed to stage rejected replacement {}: {error}",
+            target.display()
+        ))
+    })?;
+    if let Err(error) = fs::rename(backup, target) {
+        let _ = fs::rename(&rejected, target);
+        return Err(deploy_io(format!(
+            "failed to restore previous deployment {}: {error}",
+            target.display()
+        )));
+    }
+    Ok(rejected)
 }
 
 pub fn rollback_install(
@@ -935,7 +971,10 @@ pub fn rollback_install(
     let target = PathBuf::from(&transaction.installed.source);
     let Some(replacement) = &transaction.replacement else {
         index.remove_worker(&transaction.installed.name, &transaction.installed.version)?;
-        version_dir::remove_tree(&target).map_err(|error| {
+        // Out of its place first: a refused version that stayed there would be
+        // served after the next start.
+        let rejected = replacement_backup_path(&target)?;
+        fs::rename(&target, &rejected).map_err(|error| {
             CoreError::new(
                 "DEPLOY_ROLLBACK_FAILED",
                 format!(
@@ -946,34 +985,18 @@ pub fn rollback_install(
                 ),
             )
         })?;
+        discard(&rejected);
         return Ok(());
     };
 
-    let rejected = replacement_backup_path(&target)?;
-    fs::rename(&target, &rejected).map_err(|error| {
-        deploy_io(format!(
-            "failed to stage rejected replacement {}: {error}",
-            target.display()
-        ))
-    })?;
-    if let Err(error) = fs::rename(&replacement.path, &target) {
-        let _ = fs::rename(&rejected, &target);
-        return Err(deploy_io(format!(
-            "failed to restore previous deployment {}: {error}",
-            target.display()
-        )));
-    }
+    let rejected = put_back(&replacement.path, &target)?;
     if let Err(error) = index.restore_replaced(&replacement.entry, &replacement.manifest) {
         let _ = fs::rename(&target, &replacement.path);
         let _ = fs::rename(&rejected, &target);
         return Err(error);
     }
-    version_dir::remove_tree(&rejected).map_err(|error| {
-        deploy_io(format!(
-            "failed to remove rejected replacement {}: {error}",
-            rejected.display()
-        ))
-    })
+    discard(&rejected);
+    Ok(())
 }
 
 pub fn delete_worker(
@@ -1090,12 +1113,7 @@ pub(crate) fn delete_worker_and(
     removed();
 
     for candidate in &prepared {
-        version_dir::remove_tree(&candidate.tombstone).map_err(|error| {
-            deploy_io(format!(
-                "failed to remove deleted worker files {}: {error}",
-                candidate.tombstone.display()
-            ))
-        })?;
+        discard(&candidate.tombstone);
     }
     if let Some(promoted_version) = promoted_version {
         if let Some(candidate) = prepared

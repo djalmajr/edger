@@ -83,6 +83,8 @@ pub(crate) enum Point {
     ReadResolved,
     /// An entry to read was seen as a file or a directory and is not open yet.
     ReadSeen,
+    /// The file of a routing policy is published; the index still has the old one.
+    PolicyPublished,
 }
 
 #[cfg(test)]
@@ -332,6 +334,7 @@ fn remove_or_enter(
         reached(Point::TreeDirSeen);
         match open_subdir(dir, name, READ_DIR) {
             Ok(inner) => {
+                allow_removal_inside(&inner);
                 let mut children = names(&inner)?;
                 if !children.is_empty() {
                     children.reverse();
@@ -345,6 +348,19 @@ fn remove_or_enter(
     }
     rustix::fs::unlinkat(dir, name, flags)?;
     Ok(None)
+}
+
+/// Gives back to the owner the permissions without which nothing in `dir` can be
+/// removed: a `release` may leave folders that are read-only, as the module cache
+/// of Go is (EDG-182). A failure shows in the removal itself.
+fn allow_removal_inside(dir: &OwnedFd) {
+    let Ok(stat) = rustix::fs::fstat(dir) else {
+        return;
+    };
+    let mode = Mode::from_raw_mode(stat.st_mode);
+    if !mode.contains(Mode::RWXU) {
+        let _ = rustix::fs::fchmod(dir, mode | Mode::RWXU);
+    }
 }
 
 /// [`remove_entry`] by path, for a whole version directory: only `path` itself

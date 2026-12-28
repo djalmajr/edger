@@ -1534,6 +1534,17 @@ async fn install_worker(
             .as_ref()
             .is_some_and(|check| check.mode == edger_core::WorkerHealthCheckMode::OnDeploy)
         {
+            if replaced_existing {
+                // Or a process of the replaced files would answer the check, and
+                // approve code that never ran (EDG-182).
+                state
+                    .pool
+                    .recycle_worker(
+                        &transaction.installed.name,
+                        Some(&transaction.installed.version),
+                    )
+                    .await;
+            }
             let check = match execute_worker_health_check(
                 &state,
                 &transaction.installed.name,
@@ -1612,7 +1623,7 @@ async fn install_worker(
             &transaction.installed.version,
         )
         .into();
-        let mut installed = commit_install(&state.index, transaction)?;
+        let mut installed = commit_install(&state.index, transaction);
         // The commit released the slot of the installed version.
         let retirement = retire_superseded_versions(
             &state,
@@ -1639,7 +1650,9 @@ async fn rollback_failed_install(
     state: &OrchestratorState,
     transaction: &crate::deploy::InstallTransaction,
 ) -> Result<(), CoreError> {
-    rollback_install(&state.index, transaction)?;
+    let undone = rollback_install(&state.index, transaction);
+    // Also when the files could not be put back: a process of the refused
+    // version must not go on answering.
     state
         .pool
         .recycle_worker(
@@ -1647,7 +1660,7 @@ async fn rollback_failed_install(
             Some(&transaction.installed.version),
         )
         .await;
-    Ok(())
+    undone
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -1703,13 +1716,17 @@ async fn delete_worker_route(
         require_visible_worker(&state, &principal, &name, query.version.as_deref())?;
         let version = query.version.as_deref();
         let errors = state.server.worker_errors();
+        let mut removed = false;
         let deleted = delete_worker_and(&state.index, &name, version, || {
             errors.forget(&name, version);
-        })?;
-        let recycled = state
-            .pool
-            .recycle_worker(&name, query.version.as_deref())
-            .await;
+            removed = true;
+        });
+        // Also when something failed after the versions left the index.
+        let recycled = match removed {
+            true => state.pool.recycle_worker(&name, version).await,
+            false => 0,
+        };
+        let deleted = deleted?;
         let mut body = json!({
             "name": deleted.name,
             "versions": deleted.versions,

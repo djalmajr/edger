@@ -4,6 +4,9 @@ All notable changes to EdgeR will be documented here.
 
 ## [Unreleased]
 
+- A forced install of a draft ends the processes of the files that it replaces before the `on-deploy` health check. One of them could answer the check, and code that had never run was approved (EDG-186).
+- Folders without write permission inside a version, which a `release` may leave, no longer keep EdgeR from removing it. Files that cannot be removed at all are a `warn` with their place, and not an error of an install, a refusal or a delete that is done; the refused version leaves its place by a rename, and the processes end in every case (EDG-186).
+
 - On Linux, a Deno process of an app ends when EdgeR is killed, also without `EDGER_SPARE`: one in a loop kept running outside a container (EDG-155).
 
 - An OIDC provider whose discovery document has another `issuer` than the configured one is refused, before its keys are read (EDG-182).

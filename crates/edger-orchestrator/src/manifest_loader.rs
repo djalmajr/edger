@@ -969,6 +969,7 @@ pub fn persist_routing_policy(
     })?;
     bytes.push(b'\n');
     publish_atomic(&directory, &file_name, &bytes)?;
+    crate::version_dir::reached(crate::version_dir::Point::PolicyPublished);
     if let Err(error) = index.apply_routing_policy(policy.clone()) {
         if let Err(restore_error) = restore_policy_file(&directory, &file_name, previous.as_deref())
         {
@@ -2594,6 +2595,77 @@ mod tests {
             reloaded.resolve_worker("hello", None).unwrap().version,
             "1.0.0"
         );
+    }
+
+    // EDG-182: the same failure when the operation also cleared the pointer to
+    // the default version: the next start has to find it as it was.
+    #[test]
+    fn persist_worker_enabled_restores_the_pointer_when_the_apply_fails() {
+        let _plane_lock = crate::deploy::TEST_MUTATION_PLANE_LOCK.blocking_lock();
+        let user = tempfile::tempdir().unwrap();
+        static_worker(user.path(), "hello@1.0.0", "hello", "1.0.0");
+        static_worker(user.path(), "hello@2.0.0", "hello", "2.0.0");
+        let index = load_manifests_from_roots(&[], None, &[user.path().to_path_buf()]).unwrap();
+        persist_default_version(&index, "hello", "1.0.0").unwrap();
+        let pointers = user.path().join(DEFAULT_VERSIONS_DIR);
+        let pointer = pointers.join(pointer_file_name("hello"));
+        let before = fs::read(&pointer).unwrap();
+
+        let seen = pointer.clone();
+        index.set_persist_worker_enabled_before_apply_for_test(Some(Box::new(
+            move |index: &ManifestIndex| {
+                assert!(!seen.exists(), "the operation clears it first");
+                index.poison_lock_for_test();
+            },
+        )));
+        let err = persist_worker_enabled(&index, "hello", Some("1.0.0"), false, None).unwrap_err();
+        assert_eq!(err.code, "LOCK_ERROR", "{err}");
+
+        assert_eq!(fs::read(&pointer).unwrap(), before);
+        assert_eq!(
+            fs::read_dir(&pointers).unwrap().count(),
+            1,
+            "a file is left"
+        );
+        let reloaded = load_manifests_from_roots(&[], None, &[user.path().to_path_buf()]).unwrap();
+        assert_eq!(reloaded.default_version("hello").as_deref(), Some("1.0.0"));
+    }
+
+    // EDG-182: a policy that the index did not take must not be on disk either,
+    // or it would be in effect after the next start.
+    #[test]
+    fn a_routing_policy_that_is_not_applied_leaves_the_file_as_it_was() {
+        use crate::version_dir::{testing, Point};
+        let _plane_lock = crate::deploy::TEST_MUTATION_PLANE_LOCK.blocking_lock();
+        for had_one in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            static_worker(root.path(), "app@1.0.0", "app", "1.0.0");
+            let index = load_manifests_from_roots(&[], None, &[root.path().to_path_buf()]).unwrap();
+            let old = allowlist_policy("app");
+            if had_one {
+                persist_routing_policy(&index, &old).unwrap();
+            }
+            let file = routing_policy_directory(&index, "app")
+                .unwrap()
+                .join(pointer_file_name("app"));
+            let before = fs::read(&file).ok();
+            assert_eq!(before.is_some(), had_one);
+
+            let new = parse_routing_policy(
+                br#"{"name":"app","tenantAccess":{"mode":"allowlist","tenants":["other"]}}"#,
+            )
+            .unwrap();
+            let (poisoned, seen, old_bytes) = (index.clone(), file.clone(), before.clone());
+            testing::at(Point::PolicyPublished, move || {
+                assert_ne!(fs::read(&seen).ok(), old_bytes, "the new one is published");
+                poisoned.poison_lock_for_test();
+            });
+            let err = persist_routing_policy(&index, &new).unwrap_err();
+            assert_eq!(err.code, "LOCK_ERROR", "{err}");
+            assert_eq!(fs::read(&file).ok(), before, "had one: {had_one}");
+            let left = fs::read_dir(file.parent().unwrap()).unwrap().count();
+            assert_eq!(left, usize::from(had_one), "a file is left");
+        }
     }
 
     // EDG-21 (amendment 1, finding 1): a cPanel toggle that must write TWO
