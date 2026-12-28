@@ -19,6 +19,7 @@ use edger_orchestrator::{
 };
 use edger_worker::{IsolateFactory, PoolConfig, WorkerPool};
 use tear_pbt::prelude::*;
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 const INSTANCES: usize = 3;
@@ -32,8 +33,9 @@ enum Action {
     Leave(usize, Option<u64>),
     /// The instance ends without any warning, with what it was doing.
     Die(usize),
-    /// The instance is asked to install a version.
-    Change(usize),
+    /// The instance is asked to install a version, by a client that waits for the
+    /// answer or by one that has already left.
+    Change(usize, bool),
     /// The oldest change writes its version and ends.
     End,
     /// Time passes, in seconds.
@@ -42,7 +44,8 @@ enum Action {
 
 fn action() -> Gen<Action> {
     use Action::*;
-    let instance = || gens::usize_range(0..=INSTANCES - 1);
+    // The oldest one, which leads most of the time, more often than the others.
+    let instance = || gens::constant_from(vec![0, 0, 0, 1, 2]);
     let limit = gens::constant_from(vec![None, Some(1), Some(10)]);
     gens::frequency([
         (2, gens::constant(Start)),
@@ -51,9 +54,12 @@ fn action() -> Gen<Action> {
             gens::tuple((instance(), limit)).map(|(instance, limit)| Leave(instance, limit)),
         ),
         (1, instance().map(Die)),
-        (4, instance().map(Change)),
+        (
+            4,
+            gens::tuple((instance(), gens::bool())).map(|(id, waits)| Change(id, waits)),
+        ),
         (4, gens::constant(End)),
-        (3, gens::constant_from(vec![1, 1, 5, 40]).map(Wait)),
+        (3, gens::constant_from(vec![1, 1, 5, 40, 400]).map(Wait)),
     ])
 }
 
@@ -69,8 +75,8 @@ struct Instance {
     leadership: Leadership,
     index: ManifestIndex,
     handover: Arc<Handover>,
-    /// The shutdown in progress.
-    leaving: Option<JoinHandle<()>>,
+    /// The shutdown in progress, and whether it has a limit.
+    leaving: Option<(JoinHandle<()>, bool)>,
 }
 
 impl Instance {
@@ -106,10 +112,31 @@ impl Instance {
     }
 }
 
-/// A change that an instance accepted and did not end.
+/// A change that an instance accepted and did not end. To drop it ends it.
 struct Change {
     instance: usize,
-    _permit: ChangePermit,
+    work: Work,
+}
+
+enum Work {
+    /// Its client waits, so an instance without a limit waits for it too.
+    Attended {
+        _end: oneshot::Sender<()>,
+    },
+    Unattended {
+        _permit: ChangePermit,
+    },
+}
+
+impl Work {
+    fn new(permit: ChangePermit, client_waits: bool) -> Self {
+        if !client_waits {
+            return Self::Unattended { _permit: permit };
+        }
+        let (end, ended) = oneshot::channel();
+        tokio::spawn(permit.cover(async { ended.await.ok() }));
+        Self::Attended { _end: end }
+    }
 }
 
 #[derive(Default)]
@@ -132,17 +159,21 @@ impl Lab {
 
     fn check(&mut self) -> Result<(), String> {
         for id in 0..self.instances.len() {
-            let Some(instance) = &self.instances[id] else {
+            let leaving = self.instances[id]
+                .as_ref()
+                .and_then(|instance| instance.leaving.as_ref());
+            let Some((_, limited)) = leaving.filter(|(task, _)| task.is_finished()) else {
                 continue;
             };
-            if instance
-                .leaving
-                .as_ref()
-                .is_some_and(JoinHandle::is_finished)
-            {
-                self.lock_kept |= self.changes.iter().any(|change| change.instance == id);
-                self.instances[id] = None;
+            for change in self.changes.iter().filter(|change| change.instance == id) {
+                if !limited && matches!(change.work, Work::Attended { .. }) {
+                    return Err(format!(
+                        "instance {id} left, and a client waits for its change"
+                    ));
+                }
+                self.lock_kept = true;
             }
+            self.instances[id] = None;
         }
         let leaders: Vec<_> = self
             .instances
@@ -217,10 +248,10 @@ async fn run(actions: &[Action]) -> Result<Vec<&'static str>, String> {
                 let instance = lab.instances[id].as_mut().unwrap();
                 if instance.leaving.is_none() {
                     let handover = instance.handover.clone();
+                    let limited = limit.is_some();
                     let limit = limit.map(Duration::from_secs);
-                    instance.leaving = Some(tokio::spawn(async move {
-                        handover.step_down(limit).await;
-                    }));
+                    let task = tokio::spawn(async move { handover.step_down(limit).await });
+                    instance.leaving = Some((task, limited));
                 }
             }
             Action::Die(position) => {
@@ -228,13 +259,13 @@ async fn run(actions: &[Action]) -> Result<Vec<&'static str>, String> {
                     continue;
                 };
                 let instance = lab.instances[id].take().unwrap();
-                if let Some(leaving) = instance.leaving {
+                if let Some((leaving, _)) = instance.leaving {
                     leaving.abort();
                     let _ = leaving.await;
                 }
                 lab.changes.retain(|change| change.instance != id);
             }
-            Action::Change(position) => {
+            Action::Change(position, client_waits) => {
                 let Some(id) = lab.alive(position) else {
                     continue;
                 };
@@ -250,7 +281,7 @@ async fn run(actions: &[Action]) -> Result<Vec<&'static str>, String> {
                 if let Ok(permit) = permit {
                     lab.changes.push(Change {
                         instance: id,
-                        _permit: permit,
+                        work: Work::new(permit, client_waits),
                     });
                 }
             }
@@ -268,7 +299,10 @@ async fn run(actions: &[Action]) -> Result<Vec<&'static str>, String> {
             }
             Action::Wait(seconds) => tokio::time::sleep(Duration::from_secs(seconds)).await,
         }
-        tokio::task::yield_now().await;
+        // What the action woke runs before anybody looks at it.
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
         lab.check()?;
     }
 
@@ -312,6 +346,12 @@ fn one_instance_at_a_time_changes_the_volume_and_it_knows_all_of_it() {
             Err(wrong) => panic!("{wrong}"),
         }
     })
+    // Longer than any limit of the server for a change that nobody waits for.
+    .example(vec![
+        Action::Change(0, true),
+        Action::Leave(0, None),
+        Action::Wait(400),
+    ])
     .cover("a version installed", 2.0)
     .cover("another instance took over", 2.0)
     // Each case starts real instances, and a busy machine takes long.
