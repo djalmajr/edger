@@ -7,7 +7,7 @@ generated inputs. A failure is reduced to the smallest input that shows it.
 cd tests/properties
 cargo test                                # a new search at every run
 PBT_SEED=1 cargo test                     # what CI runs on a pull request
-PBT_MAX_RUNS=200000 cargo test            # the weekly search
+./search.sh                               # the weekly search
 ```
 
 The report of a failure has the line `Replay natively: PBT_REPLAY=...`, which runs

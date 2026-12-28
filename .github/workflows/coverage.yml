@@ -112,7 +112,4 @@ jobs:
           retention-days: 90
       - name: Search longer for a case that breaks a rule
         if: ${{ !cancelled() }}
-        working-directory: tests/properties
-        env:
-          PBT_MAX_RUNS: "200000"
-        run: cargo test
+        run: tests/properties/search.sh
