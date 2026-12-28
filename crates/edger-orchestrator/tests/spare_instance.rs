@@ -141,9 +141,14 @@ fn a_killed_instance_costs_only_what_it_was_serving() {
     );
     assert_eq!(visits.refused, 0);
     assert!(visits.answered > 100 * kills.len());
+    let log = edger.log();
+    let takeovers: Vec<_> = log
+        .lines()
+        .filter(|l| l.contains("took its place"))
+        .collect();
     assert!(
         visits.slowest < Duration::from_secs(1),
-        "{:?}",
+        "{:?}; {takeovers:#?}",
         visits.slowest
     );
     assert!(visits.failures.len() <= 16 * kills.len());
@@ -348,7 +353,13 @@ fn an_instance_that_hangs_is_replaced() {
         };
         println!("runtime only: {runtime_only}, replaced after {answered:?}");
         assert!(answered > Duration::from_secs(8), "{answered:?}");
-        assert!(answered < Duration::from_secs(12), "{answered:?}");
+        // Each time that the guardian itself stopped, the count began again.
+        let late: Duration = edger
+            .fields("the guardian itself did not run", "late_ms")
+            .into_iter()
+            .map(|late| Duration::from_secs(10) + Duration::from_millis(late))
+            .sum();
+        assert!(answered < Duration::from_secs(12) + late, "{answered:?}");
         assert_ne!(edger.active(), hung);
         assert!(edger.log().contains("reason=\"hang\""), "{}", edger.log());
         drop(stopped);
@@ -637,6 +648,7 @@ fn the_wait_of_the_spare_does_not_hold_an_active_one() {
                 if edger.log().contains("takes the place of the active one") {
                     // The end was seen before the message: the spare was still whole.
                     assert_eq!(case, "memory and end at once");
+                    assert_eq!(edger.log().matches("the active instance ended").count(), 1);
                     return;
                 }
                 // The memory did not come back with it: the spare still waits.
@@ -648,6 +660,30 @@ fn the_wait_of_the_spare_does_not_hold_an_active_one() {
             });
         }
     });
+}
+
+/// Both were already gone when the guardian looked: the dead spare does not take
+/// the place, and another active one starts.
+#[test]
+fn a_spare_that_ended_with_the_active_one_does_not_take_the_place() {
+    let volume = Volume::new();
+    volume.page("page", "the page");
+    let edger = Edger::start(&volume, &[]);
+    edger.wait_spare();
+    let (active, spare) = (edger.active(), edger.spare().unwrap());
+    signal(edger.guardian(), "STOP");
+    signal(spare, "KILL");
+    signal(active, "KILL");
+    std::thread::sleep(Duration::from_millis(200));
+    let started = Instant::now();
+    signal(edger.guardian(), "CONT");
+    assert_eq!(edger.ok("GET", "/page/", b"").body, "the page");
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    let log = edger.log();
+    assert!(!log.contains("takes the place of the active one"), "{log}");
+    assert_eq!(log.matches("the active instance ended").count(), 1, "{log}");
+    edger.wait_metric("edger_spare_ready 1");
 }
 
 /// Z4 and Z5: an active one that never was ready, and both ends before any is.

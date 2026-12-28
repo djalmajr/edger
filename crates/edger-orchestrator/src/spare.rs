@@ -533,7 +533,14 @@ mod linux {
         /// Everything that ended since the last time. The answer is the exit
         /// code, when there is nothing left to guard.
         fn reap(&mut self) -> Option<u8> {
-            while let Ok(Some((pid, status))) = rustix::process::wait(WaitOptions::NOHANG) {
+            let mut ended = Vec::new();
+            while let Ok(Some(one)) = rustix::process::wait(WaitOptions::NOHANG) {
+                ended.push(one);
+            }
+            // With both gone, the end of the spare comes first: it must not take
+            // the place, nor lose its pause.
+            ended.sort_by_key(|(pid, _)| self.active.as_ref().is_some_and(|it| it.pid == *pid));
+            for (pid, status) in ended {
                 if self.active.as_ref().is_some_and(|it| it.pid == pid) {
                     let ended = self.active.take().expect("just seen");
                     if let Some(code) = self.active_ended(&ended, status) {
@@ -572,12 +579,21 @@ mod linux {
             if !ended.ready {
                 return Some(code);
             }
-            self.vacant = Some((reason, since));
+            self.vacate(ended.born, code, (reason, since));
+            None
+        }
+
+        /// The place of the active one is free: for the spare, or for a new one.
+        fn vacate(&mut self, born: Instant, code: u8, vacancy: (Reason, Instant)) {
+            if i32::from(code) == MEMORY_EXIT_CODE {
+                // It was already leaving as the spare when it got the place.
+                self.pause_for_memory(born);
+            }
+            self.vacant = Some(vacancy);
             if self.spare.is_none() {
                 self.start_active_soon();
             }
             self.fill_the_vacancy();
-            None
         }
 
         fn spare_ended(&mut self, ended: &Process, status: WaitStatus) -> Option<u8> {
@@ -603,11 +619,7 @@ mod linux {
                 self.start_later();
                 return None;
             }
-            if ended.born.elapsed() >= MEMORY_WAIT_FORGET {
-                self.memory.reset();
-            }
-            let wait = self.memory.next();
-            self.spare_after = Some(Instant::now() + wait);
+            let wait = self.pause_for_memory(ended.born);
             if self.active.is_none() {
                 // It gave way as a spare does, and did not fail.
                 self.start_active_soon();
@@ -615,6 +627,16 @@ mod linux {
                 self.start_spare_after(wait);
             }
             None
+        }
+
+        /// No spare for a while, longer each time.
+        fn pause_for_memory(&mut self, born: Instant) -> Duration {
+            if born.elapsed() >= MEMORY_WAIT_FORGET {
+                self.memory.reset();
+            }
+            let wait = self.memory.next();
+            self.spare_after = Some(Instant::now() + wait);
+            wait
         }
 
         fn instances(&self) -> Vec<Pid> {
@@ -790,7 +812,12 @@ mod linux {
         }
 
         fn look(&mut self, now: Instant, spare_ready: bool) -> Verdict {
-            if now.duration_since(std::mem::replace(&mut self.looked, now)) > LATE_LOOK {
+            let late = now.duration_since(std::mem::replace(&mut self.looked, now));
+            if late > LATE_LOOK {
+                tracing::info!(
+                    late_ms = late.as_millis() as u64,
+                    "the guardian itself did not run; the silence of the active instance counts again from now"
+                );
                 self.answered = now;
             }
             if now.duration_since(self.answered) < HUNG_AFTER {
@@ -1063,6 +1090,26 @@ mod linux {
                 } else {
                     assert_eq!(code, Some(1));
                 }
+            }
+        }
+
+        /// A spare that was already leaving for memory when it got the place ends
+        /// as the active one, and the next spare waits all the same.
+        #[tokio::test]
+        async fn an_active_one_that_was_leaving_as_the_spare_leaves_its_pause() {
+            for (code, pause) in [(MEMORY_EXIT_CODE as u8, Some(30)), (1, None)] {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let (messages, answers) =
+                    (mpsc::unbounded_channel().0, mpsc::unbounded_channel().0);
+                let mut guardian = Guardian::new(listener, messages, answers).unwrap();
+                let now = Instant::now();
+                guardian.vacate(now, code, (Reason::Crash, now));
+                let at = guardian.start_at.expect("another active one starts");
+                assert!(at <= Instant::now() + SECOND, "{:?}", at - now);
+                let left = guardian
+                    .spare_after
+                    .map(|at| (at - now).as_secs_f64().round() as u64);
+                assert_eq!(left, pause, "{code}");
             }
         }
 
