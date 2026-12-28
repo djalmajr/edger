@@ -141,6 +141,7 @@
 
 ## Verification gate
 - `VALIDATION.md` (EDG-171) has the layers with their commands and what each kind of change has to prove; `soho validate --plan` reads it. A new kind of test goes there too.
+- What CI tests (EDG-194) is decided by the job `plan`: `scripts/ci-plan.mjs`, with `scripts/tested-tree.mjs` for the files that already passed (a run in which every job passed leaves the artifact `tested-<tree>`). A pull request to `release/**` runs only what its files reach, a draft nothing slow, one to `main` everything; `main` and a tag do not repeat the same files. A path that no rule of `RULES` knows runs everything, so a new kind of file is safe by default. A new test job goes into the `needs` of `record` and of `publish`, and takes the `if` of the others, with `!cancelled()` first, so that an error of `plan` runs it. A test that starts the real `edger` is found by `scripts/process-tests.sh`, which a release repeats. When each thing runs: `VALIDATION.md`.
 - Rust gate: `cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings && cargo fmt -- --check`
 - `/agile-refinement` Mode 1 report clean (`planning/edger/status/evidence/refinement-report.txt`)
 - memory_lint (edger scope; orchestrator only; optional when server stable)
