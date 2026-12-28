@@ -433,6 +433,7 @@ async fn start_harness_factory_at_wall(
     let metrics = state.server.cron_metrics();
     let index_for_cron = state.index.clone();
     let app = build_pipeline(state);
+    capture_sink();
     let scheduler = CronScheduler::start(
         CronSchedulerConfig::new(root_key.map(str::to_owned))
             .with_reconcile_interval(reconcile)
@@ -611,6 +612,11 @@ static NO_ROOT_KEY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// Install the capture subscriber once per process and hand out the shared
 /// buffer. Every test filters on its own worker name / request id, so the
 /// shared buffer is safe.
+///
+/// A test calls this before it starts a scheduler, even when it reads no line:
+/// `tracing` turns off, for the whole process, a line that is used for the first
+/// time while the subscriber is being installed, and then the test that waits for
+/// that line never sees it (EDG-173).
 fn capture_sink() -> Arc<Mutex<Vec<CapturedEvent>>> {
     static SINK: std::sync::OnceLock<Arc<Mutex<Vec<CapturedEvent>>>> = std::sync::OnceLock::new();
     let sink: Arc<Mutex<Vec<CapturedEvent>>> = SINK
@@ -1540,6 +1546,7 @@ async fn removed_job_in_flight_dispatch_finishes_after_removal() {
             StatusCode::NO_CONTENT
         }
     });
+    capture_sink();
     let mut scheduler = CronScheduler::start(
         CronSchedulerConfig::new(Some("root-secret".into()))
             .with_reconcile_interval(Duration::from_millis(50)),
@@ -1611,6 +1618,7 @@ async fn removed_job_does_not_block_other_workers_reconcile() {
             StatusCode::NO_CONTENT
         }
     });
+    capture_sink();
     let mut scheduler = CronScheduler::start(
         CronSchedulerConfig::new(Some("root-secret".into()))
             .with_reconcile_interval(Duration::from_millis(50)),
@@ -1688,6 +1696,7 @@ async fn shutdown_does_not_leave_removed_jobs_dispatches_detached() {
             StatusCode::NO_CONTENT
         }
     });
+    capture_sink();
     let mut scheduler = CronScheduler::start(
         CronSchedulerConfig::new(Some("root-secret".into()))
             .with_reconcile_interval(Duration::from_millis(50)),
@@ -1773,6 +1782,7 @@ async fn fast_readd_of_same_key_does_not_overlap() {
             StatusCode::NO_CONTENT
         }
     });
+    capture_sink();
     let mut scheduler = CronScheduler::start(
         CronSchedulerConfig::new(Some("root-secret".into()))
             .with_reconcile_interval(Duration::from_millis(50)),
@@ -1874,6 +1884,7 @@ async fn review_second_remove_readd_preserves_exclusion() {
             StatusCode::NO_CONTENT
         }
     });
+    capture_sink();
     let mut scheduler = CronScheduler::start(
         CronSchedulerConfig::new(Some("root-secret".into())).with_reconcile_interval(RECONCILE),
         index.clone(),
@@ -1942,6 +1953,7 @@ async fn review_second_remove_preserves_shutdown_ownership() {
             StatusCode::NO_CONTENT
         }
     });
+    capture_sink();
     let mut scheduler = CronScheduler::start(
         CronSchedulerConfig::new(Some("root-secret".into())).with_reconcile_interval(RECONCILE),
         index.clone(),
@@ -2012,6 +2024,7 @@ async fn shutdown_during_active_reconcile_leaves_no_dispatch_and_zero_counters()
             StatusCode::NO_CONTENT
         }
     });
+    capture_sink();
     let mut scheduler = CronScheduler::start(
         CronSchedulerConfig::new(Some("root-secret".into())).with_reconcile_interval(RECONCILE),
         index.clone(),
@@ -2101,6 +2114,7 @@ async fn shutdown_reports_incomplete_when_a_child_does_not_yield() {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .len();
+    capture_sink();
     let mut scheduler = CronScheduler::start(
         CronSchedulerConfig::new(Some("test".into()))
             .with_reconcile_interval(Duration::from_millis(50))

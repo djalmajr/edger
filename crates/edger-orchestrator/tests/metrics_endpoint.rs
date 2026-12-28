@@ -565,6 +565,8 @@ async fn worker_dispatch_log_includes_correlation_fields_without_secrets() {
         .with_writer(logs.clone())
         .finish();
     let _ = tracing::subscriber::set_global_default(subscriber);
+    // See `cron_jobs_admin.rs`: a line used during the installation is off.
+    tracing::callsite::rebuild_interest_cache();
     let app = build_pipeline(test_state());
     let response = app
         .oneshot(

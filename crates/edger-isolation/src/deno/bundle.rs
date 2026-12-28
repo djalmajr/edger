@@ -2639,6 +2639,15 @@ export default () => new Response(message);
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
+        // A process that another test started while the script was being written
+        // has it open for writing until its own `exec`, and nobody can run it
+        // meanwhile. That would be memoized as `unknown`.
+        while Command::new(&fake)
+            .output()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::ExecutableFileBusy)
+        {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let candidates = vec![fake.to_string_lossy().into_owned()];
         let first = deno_version_for_candidates(&candidates);
         assert_eq!(first, "fake 1.0.0");
