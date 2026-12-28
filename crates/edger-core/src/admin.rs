@@ -140,9 +140,8 @@ pub struct CreateApiKeyRequest {
     #[serde(default)]
     pub hosts: Option<Vec<String>>,
     pub expires_at: Option<u64>,
-    /// `operator` por default. A autorização vem das permissions, com UMA
-    /// exceção viva: o health-check manual exige `role` igual a `admin` além de
-    /// `workers:read` — ver `follow-ups/api-keys-evolucoes.md`.
+    /// `operator` por default. A autorização vem das permissions; `role` é
+    /// guardado e mostrado, mas não autoriza nenhuma rota de chave.
     pub role: Option<String>,
 }
 

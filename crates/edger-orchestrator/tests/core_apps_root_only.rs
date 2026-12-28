@@ -873,7 +873,7 @@ async fn reading_and_calling_a_core_app_do_not_require_root() {
             assert_eq!(body, "app:webide@1.0.0", "{caller}: {uri}");
         }
     }
-    // The health check already asks for the admin role.
+    // The health check asks for `workers:invoke`, not for root.
     let admin = &callers
         .iter()
         .find(|(caller, _)| *caller == "admin session");

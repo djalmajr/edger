@@ -4,6 +4,8 @@ All notable changes to EdgeR will be documented here.
 
 ## [Unreleased]
 
+- A manual health check now requires the `workers:invoke` permission and the caller's worker scope; a key with `role` `admin` no longer passes on role alone, and HTTP MCP `tools/list` lists only the tools the credential's permissions allow (EDG-62).
+
 - The Logs of the console, and the log of the server, show where an app failed: a line with a path of the server was hidden as a whole, which is every line of the stack of an error; now only the folders of the path are hidden. A line that announces a secret stays hidden (EDG-193).
 
 - The Overview of the console speaks of the same versions in the table and in the health numbers: the enabled ones that exist. A deleted version no longer appears, and an enabled one without visits counts as unobserved (EDG-190).
