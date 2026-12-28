@@ -2,42 +2,42 @@
 
 Written by `node tools/coverage/summary.mjs`; do not edit it. What the numbers mean, and what they do not prove: `planning/edger/docs/coverage.md`.
 
-Commit `79002e6c0230`, with 69 files not committed. Measured from 2026-12-27 21:25 UTC to 2026-12-27 23:05 UTC.
+Commit `46a237514539`, with 1 files not committed. Measured from 2026-12-28 00:23 UTC to 2026-12-28 00:44 UTC.
 
 What the report warns about:
 
-- console: run 20261227T230537Z-jfF7Cm, of 2026-12-27 23:05: 1 page(s) of one process closed without counters: the numbers are lower than what ran
+- console: run 20261228T004109Z-D8lDJ1, of 2026-12-28 00:41: 1 page(s) of one process closed without counters: the numbers are lower than what ran
 
 ## operations of the Admin API
 
 | Source | Measured | used | outcomes | only it: used | only it: outcomes |
 | --- | --- | --- | --- | --- | --- |
-| `rust` | 2026-12-27 22:19 UTC | 50 of 50 (100.0%) | 136 of 150 (90.6%) | 19 | 89 |
-| `runtime` | 2026-12-27 21:25 UTC | 9 of 50 (18.0%) | 11 of 150 (7.3%) | 0 | 0 |
-| `sqld` | 2026-12-27 21:55 UTC | 6 of 50 (12.0%) | 10 of 150 (6.6%) | 0 | 0 |
-| `wasm` | 2026-12-27 21:59 UTC | 4 of 50 (8.0%) | 5 of 150 (3.3%) | 0 | 0 |
-| `workerd` | 2026-12-27 21:41 UTC | 12 of 50 (24.0%) | 13 of 150 (8.6%) | 0 | 0 |
-| `console` | 2026-12-27 23:05 UTC | 22 of 50 (44.0%) | 33 of 150 (22.0%) | 0 | 0 |
-| **all** |  | **50 of 50 (100.0%)** | **136 of 150 (90.6%)** |  |  |
+| `rust` | 2026-12-28 00:44 UTC | 52 of 52 (100.0%) | 140 of 156 (89.7%) | 19 | 90 |
+| `runtime` | 2026-12-28 00:23 UTC | 9 of 52 (17.3%) | 11 of 156 (7.0%) | 0 | 0 |
+| `sqld` | 2026-12-28 00:36 UTC | 6 of 52 (11.5%) | 10 of 156 (6.4%) | 0 | 0 |
+| `wasm` | 2026-12-28 00:38 UTC | 4 of 52 (7.6%) | 5 of 156 (3.2%) | 0 | 0 |
+| `workerd` | 2026-12-28 00:28 UTC | 16 of 52 (30.7%) | 20 of 156 (12.8%) | 0 | 2 |
+| `console` | 2026-12-28 00:41 UTC | 22 of 52 (42.3%) | 33 of 156 (21.1%) | 0 | 0 |
+| **all** |  | **52 of 52 (100.0%)** | **142 of 156 (91.0%)** |  |  |
 
 ## server (Rust)
 
 | Source | Measured | functions | lines | only it: functions | only it: lines |
 | --- | --- | --- | --- | --- | --- |
-| `rust` | 2026-12-27 22:19 UTC | 4558 of 5318 (85.7%) | 38161 of 43284 (88.1%) | 1362 | 11530 |
-| `runtime` | 2026-12-27 21:25 UTC | 2118 of 5318 (39.8%) | 17605 of 43284 (40.6%) | 6 | 165 |
-| `sqld` | 2026-12-27 21:55 UTC | 1932 of 5318 (36.3%) | 16056 of 43284 (37.0%) | 1 | 54 |
-| `wasm` | 2026-12-27 21:59 UTC | 1658 of 5318 (31.1%) | 13383 of 43284 (30.9%) | 0 | 1 |
-| `workerd` | 2026-12-27 21:41 UTC | 2115 of 5318 (39.7%) | 16747 of 43284 (38.6%) | 208 | 1385 |
-| `console` | 2026-12-27 23:05 UTC | 1534 of 5318 (28.8%) | 11619 of 43284 (26.8%) | 0 | 1 |
-| **all** |  | **4785 of 5318 (89.9%)** | **39846 of 43284 (92.0%)** |  |  |
+| `rust` | 2026-12-28 00:44 UTC | 4802 of 5678 (84.5%) | 39961 of 45869 (87.1%) | 1364 | 11616 |
+| `runtime` | 2026-12-28 00:23 UTC | 2256 of 5678 (39.7%) | 18553 of 45869 (40.4%) | 6 | 165 |
+| `sqld` | 2026-12-28 00:36 UTC | 1946 of 5678 (34.2%) | 16173 of 45869 (35.2%) | 1 | 54 |
+| `wasm` | 2026-12-28 00:38 UTC | 1665 of 5678 (29.3%) | 13447 of 45869 (29.3%) | 0 | 1 |
+| `workerd` | 2026-12-28 00:28 UTC | 2512 of 5678 (44.2%) | 19572 of 45869 (42.6%) | 301 | 2056 |
+| `console` | 2026-12-28 00:41 UTC | 1540 of 5678 (27.1%) | 11679 of 45869 (25.4%) | 0 | 1 |
+| **all** |  | **5122 of 5678 (90.2%)** | **42315 of 45869 (92.2%)** |  |  |
 
 ## console (TypeScript)
 
 | Source | Measured | functions | lines | branches | only it: functions | only it: lines | only it: branches |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `console` | 2026-12-27 23:05 UTC | 398 of 734 (54.2%) | 1081 of 1861 (58.0%) | 1024 of 1999 (51.2%) | 398 | 1081 | 1024 |
-| **all** |  | **398 of 734 (54.2%)** | **1081 of 1861 (58.0%)** | **1024 of 1999 (51.2%)** |  |  |  |
+| `console` | 2026-12-28 00:41 UTC | 398 of 734 (54.2%) | 1079 of 1861 (57.9%) | 1020 of 1999 (51.0%) | 398 | 1079 | 1020 |
+| **all** |  | **398 of 734 (54.2%)** | **1079 of 1861 (57.9%)** | **1020 of 1999 (51.0%)** |  |  |  |
 
 ## Not measured
 
@@ -53,16 +53,16 @@ What the report warns about:
 
 ## Never used
 
-0 operations and 135 functions with a name, and 734 without one.
+0 operations and 141 functions with a name, and 751 without one.
 
 ### Access and secrets (16)
 
 - `crates/edger-core/src/principal.rs:37` principal_can_access_namespace
 - `crates/edger-orchestrator/src/app_secrets.rs:877` lock_err
 - `crates/edger-orchestrator/src/auth.rs:38` fmt
-- `crates/edger-orchestrator/src/console_auth.rs:578` db_path
-- `crates/edger-orchestrator/src/console_auth.rs:1645` db_path
-- `crates/edger-orchestrator/src/console_auth.rs:1650` limiter
+- `crates/edger-orchestrator/src/console_auth.rs:574` db_path
+- `crates/edger-orchestrator/src/console_auth.rs:1611` db_path
+- `crates/edger-orchestrator/src/console_auth.rs:1616` limiter
 - `crates/edger-orchestrator/src/egress_database.rs:35` fmt
 - `crates/edger-orchestrator/src/egress_guard.rs:272` upstream_error
 - `crates/edger-orchestrator/src/egress_guard.rs:377` resolve
@@ -74,8 +74,9 @@ What the report warns about:
 - `crates/edger-orchestrator/src/oidc.rs:79` jwks
 - `crates/edger-orchestrator/src/oidc.rs:119` with_http_source
 
-### Data and state of the apps (30)
+### Data and state of the apps (31)
 
+- `crates/edger-isolation/src/workerd/data.rs:63` migrated
 - `crates/edger-orchestrator/src/managed_database_config.rs:60` fmt
 - `crates/edger-orchestrator/src/routing_policy.rs:612` utf8_width
 - `crates/edger-orchestrator/src/sqld_provision.rs:1127` fmt
@@ -113,11 +114,11 @@ What the report warns about:
 - `crates/edger-orchestrator/src/deploy.rs:1779` run_pending_releases
 - `crates/edger-orchestrator/src/deploy.rs:1785` run_pending_releases_with_events
 - `crates/edger-orchestrator/src/manifest_index_stub.rs:355` fmt
-- `crates/edger-orchestrator/src/manifest_index_stub.rs:1402` enabled_cron_jobs
+- `crates/edger-orchestrator/src/manifest_index_stub.rs:1463` enabled_cron_jobs
 - `crates/edger-orchestrator/src/manifest_loader.rs:727` restore_persisted_default_version
 - `crates/edger-orchestrator/src/manifest_loader.rs:1383` restore_policy_file
 
-### Execution of the apps (29)
+### Execution of the apps (30)
 
 - `crates/edger-isolation/src/deno/bundle.rs:115` load_eszip
 - `crates/edger-isolation/src/deno/bundle.rs:119` load_precompiled
@@ -133,7 +134,6 @@ What the report warns about:
 - `crates/edger-isolation/src/error.rs:57` from
 - `crates/edger-isolation/src/limits.rs:146` is_soft
 - `crates/edger-isolation/src/limits.rs:236` new
-- `crates/edger-isolation/src/memory_guard.rs:217` deref
 - `crates/edger-isolation/src/mock.rs:48` with_fail_on_terminate
 - `crates/edger-isolation/src/mock.rs:79` default
 - `crates/edger-isolation/src/multiproc.rs:385` total_bytes
@@ -141,13 +141,15 @@ What the report warns about:
 - `crates/edger-isolation/src/wasm/http.rs:80` fmt
 - `crates/edger-isolation/src/wasm/http.rs:93` fmt
 - `crates/edger-isolation/src/wire.rs:52` _core_error_bridge
-- `crates/edger-isolation/src/workerd/config.rs:319` expecting
-- `crates/edger-isolation/src/workerd/config.rs:335` visit_f64
-- `crates/edger-orchestrator/src/bin/edger.rs:1034` configure_tenant_identity
+- `crates/edger-isolation/src/workerd/config.rs:322` expecting
+- `crates/edger-isolation/src/workerd/config.rs:338` visit_f64
+- `crates/edger-isolation/src/workerd/still.rs:42` path
+- `crates/edger-isolation/src/workerd/still.rs:58` unusable
+- `crates/edger-orchestrator/src/bin/edger.rs:1103` configure_tenant_identity
 - `crates/edger-orchestrator/src/cron.rs:324` fmt
 - `crates/edger-worker/src/metrics.rs:188` identity
 - `crates/edger-worker/src/metrics.rs:240` label
-- `crates/edger-worker/src/pool.rs:380` new
+- `crates/edger-worker/src/pool.rs:382` new
 
 ### Console (36)
 
@@ -188,7 +190,7 @@ What the report warns about:
 - `workers/core/cpanel/src/main.tsx:1914` close
 - `workers/core/cpanel/src/main.tsx:2553` requireLogin
 
-### The rest (17)
+### The rest (21)
 
 - `crates/edger-core/src/wire.rs:253` fmt
 - `crates/edger-mcp/src/control_plane.rs:446` default_invoke_path
@@ -196,17 +198,21 @@ What the report warns about:
 - `crates/edger-mcp/src/discovery.rs:63` from_env
 - `crates/edger-mcp/src/discovery.rs:79` workspace_root
 - `crates/edger-mcp/src/main.rs:5` main
-- `crates/edger-orchestrator/src/admin_api.rs:1906` fmt
-- `crates/edger-orchestrator/src/admin_api.rs:2632` format_versions
-- `crates/edger-orchestrator/src/log_writer.rs:90` flush
-- `crates/edger-orchestrator/src/log_writer.rs:323` flush
+- `crates/edger-orchestrator/src/admin_api.rs:1917` fmt
+- `crates/edger-orchestrator/src/admin_api.rs:2809` format_versions
+- `crates/edger-orchestrator/src/instance.rs:443` leave
+- `crates/edger-orchestrator/src/log_writer.rs:106` flush
+- `crates/edger-orchestrator/src/log_writer.rs:340` flush
 - `crates/edger-orchestrator/src/mcp_http.rs:426` default_invoke_path
 - `crates/edger-orchestrator/src/mcp_http.rs:430` default_invoke_method
 - `crates/edger-orchestrator/src/mcp_http.rs:434` invoke_worker
 - `crates/edger-orchestrator/src/mcp_http.rs:535` observability_events
-- `crates/edger-orchestrator/src/metrics.rs:432` as_str
+- `crates/edger-orchestrator/src/metrics.rs:445` as_str
 - `crates/edger-orchestrator/src/server.rs:36` from_port
-- `crates/edger-orchestrator/src/server.rs:390` live
+- `crates/edger-orchestrator/src/server.rs:419` live
+- `crates/edger-orchestrator/src/workerd_backup.rs:61` fmt
+- `crates/edger-orchestrator/src/workerd_backup.rs:80` from
+- `crates/edger-orchestrator/src/workerd_data.rs:237` unavailable
 
 ## Operations that never ended in some way
 
