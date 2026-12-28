@@ -121,6 +121,10 @@ spec:
             - name: EDGER_ROOT_PASSWORD_FILE
               value: {{ include "edger.rootPasswordFilePath" . | quote }}
             {{- end }}
+            {{- if .Values.consoleAuth.rootUsername }}
+            - name: EDGER_ROOT_USERNAME
+              value: {{ .Values.consoleAuth.rootUsername | quote }}
+            {{- end }}
             {{- if and .Values.otel.enabled .Values.otel.headersSecret.name }}
             - name: OTEL_EXPORTER_OTLP_HEADERS
               valueFrom:

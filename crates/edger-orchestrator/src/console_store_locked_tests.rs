@@ -125,7 +125,10 @@ fn a_new_user_waits_for_the_other_writer() {
     drop(conn);
     fixture.session("ses-admin", id, 600).unwrap();
     let admin = ConsoleActor {
-        principal: user_principal(&fixture.store.user_by_id(id).unwrap().unwrap()),
+        principal: user_principal(
+            &fixture.store.user_by_id(id).unwrap().unwrap(),
+            &fixture.store.root_username,
+        ),
         session_hash: Some(hash_token("ses-admin")),
     };
     while_another_writes(&fixture.path, || {
@@ -360,7 +363,8 @@ fn a_read_that_fails_is_never_a_refusal() {
             |fixture, _| {
                 let admin = admin(fixture);
                 let conn = fixture.store.conn.read()?;
-                SqliteConsoleStore::revalidate_actor(&conn, &admin).map(drop)
+                SqliteConsoleStore::revalidate_actor(&conn, &admin, &fixture.store.root_username)
+                    .map(drop)
             },
         ),
         (
@@ -370,7 +374,8 @@ fn a_read_that_fails_is_never_a_refusal() {
             |fixture, _| {
                 let admin = admin(fixture);
                 let conn = fixture.store.conn.read()?;
-                SqliteConsoleStore::revalidate_actor(&conn, &admin).map(drop)
+                SqliteConsoleStore::revalidate_actor(&conn, &admin, &fixture.store.root_username)
+                    .map(drop)
             },
         ),
         ("the user to manage", users, UNREADABLE, |fixture, id| {
@@ -412,4 +417,66 @@ fn a_read_that_fails_is_never_a_refusal() {
             assert_eq!(password.as_deref(), Some(HASH), "{what}");
         }
     }
+}
+
+#[test]
+fn the_check_of_the_chosen_root_waits_for_the_other_connection() {
+    let (fixture, _) = Fixture::new();
+    let other = Connection::open(&fixture.path).unwrap();
+    other.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    let holder = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(400));
+        other.execute_batch("COMMIT").unwrap();
+    });
+    SqliteConsoleStore::check_root_account(&fixture.path, "op").unwrap();
+    holder.join().unwrap();
+}
+
+/// What a process killed in the middle of a write leaves next to the database.
+#[test]
+fn a_write_that_was_cut_does_not_stop_the_chosen_root() {
+    let (fixture, _) = Fixture::new();
+    let killed = fixture._dir.path().join("killed.db");
+    let journal = |path: &std::path::Path| {
+        let mut name = path.as_os_str().to_owned();
+        name.push("-journal");
+        PathBuf::from(name)
+    };
+    let other = Connection::open(&fixture.path).unwrap();
+    other
+        .execute_batch(
+            "PRAGMA cache_size = 1; PRAGMA cache_spill = 1; BEGIN IMMEDIATE;
+             UPDATE console_users SET active = 0;
+             CREATE TABLE big (v);
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500)
+             INSERT INTO big SELECT randomblob(4000) FROM n;",
+        )
+        .unwrap();
+    std::fs::copy(&fixture.path, &killed).unwrap();
+    std::fs::copy(journal(&fixture.path), journal(&killed)).unwrap();
+    other.execute_batch("ROLLBACK").unwrap();
+
+    let store = SqliteConsoleStore::open_with_root(&killed, "op").unwrap();
+    let conn = store.conn.read().unwrap();
+    SqliteConsoleStore::require_active_root(&conn, "op").unwrap();
+}
+
+/// Another instance can disable the account after the first check.
+#[test]
+fn the_chosen_root_is_checked_again_with_the_write() {
+    let (fixture, id) = Fixture::new();
+    let mut other = Connection::open(&fixture.path).unwrap();
+    other
+        .execute("UPDATE console_users SET active = 0 WHERE id = ?1", [id])
+        .unwrap();
+    let refused = SqliteConsoleStore::apply_root_display(&mut other, "op", true).unwrap_err();
+    assert!(refused.message.contains("is inactive"), "{refused:?}");
+    let shown: bool = other
+        .query_row(
+            "SELECT is_root FROM console_users WHERE id = ?1",
+            [id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!shown);
 }

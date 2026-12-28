@@ -81,6 +81,15 @@ The Auth fields are:
 - **Initial Root Password Secret Field** — field inside that existing Secret
   (default `password`). Leaving the Secret name empty disables password
   bootstrap.
+- **Console Root Username** (`consoleAuth.rootUsername`) — which existing
+  console account is the root (sets `EDGER_ROOT_USERNAME`). Empty keeps the
+  default `root` and renders no variable. A non-empty name must already exist
+  and be active in the console store, or the boot fails naming the variable;
+  the initial root password seed is not used for it. Choosing an account
+  changes only its `is_root` flag, never its stored role or scopes. The old
+  `root` account stays as a common admin account and can never be deleted.
+  The root token (`ROOT_API_KEY`) is a separate credential and is
+  unaffected.
 
 For a chart-created root key, retrieve it with:
 

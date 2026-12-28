@@ -49,11 +49,12 @@ use argon2::password_hash::{
 use argon2::Argon2;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
+use edger_core::root_principal;
 use edger_core::security::{
     console_actor_can_manage, console_actor_is_manager, validate_console_grant,
     validate_console_role,
 };
-use edger_core::{root_principal, ApiKeyPrincipal, CoreError};
+use edger_core::{ApiKeyPrincipal, CoreError};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -346,6 +347,53 @@ pub fn validate_username(username: &str) -> Result<(), CoreError> {
     Ok(())
 }
 
+/// Shape of the configured root account (`EDGER_ROOT_USERNAME`): the same
+/// shape as a user name, but case is free — the stored user names are
+/// lowercase and the comparison is case-insensitive. The reserved-name rule
+/// does not apply: `root` itself is the default.
+pub fn validate_root_username(username: &str) -> Result<(), CoreError> {
+    let len = username.chars().count();
+    if !(USERNAME_MIN_LEN..=USERNAME_ALLOWED_LEN).contains(&len) {
+        return Err(CoreError::new(
+            "VALIDATION_ERROR",
+            format!(
+                "EDGER_ROOT_USERNAME must be {USERNAME_MIN_LEN}-{USERNAME_ALLOWED_LEN} characters"
+            ),
+        ));
+    }
+    if username
+        .chars()
+        .any(|c| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')))
+    {
+        return Err(CoreError::new(
+            "VALIDATION_ERROR",
+            "EDGER_ROOT_USERNAME must use only [A-Za-z0-9._-]",
+        ));
+    }
+    let first = username
+        .chars()
+        .next()
+        .expect("username with 2+ characters");
+    if !first.is_ascii_alphanumeric() {
+        return Err(CoreError::new(
+            "VALIDATION_ERROR",
+            "EDGER_ROOT_USERNAME must start with a letter or digit",
+        ));
+    }
+    Ok(())
+}
+
+fn root_account_err(root_username: &str, reason: &str) -> CoreError {
+    CoreError::new(
+        "VALIDATION_ERROR",
+        format!("EDGER_ROOT_USERNAME: account '{root_username}' {reason}"),
+    )
+}
+
+fn is_default_root_name(username: &str) -> bool {
+    username.eq_ignore_ascii_case(ROOT_USERNAME)
+}
+
 /// Validação server-side do grant de um usuário adicional (antes de
 /// gastar hash ou tocar no banco): username normalizado e não reservado,
 /// entradas de escopo sem vazio/espaços nas pontas e permissões/escopos
@@ -445,10 +493,16 @@ struct UserRecord {
 }
 
 /// Metadados públicos a partir do registro (NUNCA hash/senha). O `role` do
-/// root é sempre `admin` (o restante do fluxo depende dele).
-fn user_principal(record: &UserRecord) -> ApiKeyPrincipal {
-    if record.username.eq_ignore_ascii_case(ROOT_USERNAME) {
-        return root_principal();
+/// root é sempre `admin` (o restante do fluxo depende dele). A autoridade é
+/// o nome configurado (case-insensitive), nunca a coluna `is_root`.
+fn user_principal(record: &UserRecord, root_username: &str) -> ApiKeyPrincipal {
+    if record.username.eq_ignore_ascii_case(root_username) {
+        // The root principal is the synthetic one (id 0, key_prefix `root`),
+        // with only the account name changed: it must never be confused
+        // with a key or a user row of the same number.
+        let mut principal = root_principal();
+        principal.name = record.username.clone();
+        return principal;
     }
     ApiKeyPrincipal {
         id: record.id as u64,
@@ -464,8 +518,8 @@ fn user_principal(record: &UserRecord) -> ApiKeyPrincipal {
     }
 }
 
-fn user_info(record: &UserRecord, actor: &ApiKeyPrincipal) -> ConsoleUserInfo {
-    let is_root = record.username.eq_ignore_ascii_case(ROOT_USERNAME);
+fn user_info(record: &UserRecord, actor: &ApiKeyPrincipal, root_username: &str) -> ConsoleUserInfo {
+    let is_root = record.username.eq_ignore_ascii_case(root_username);
     ConsoleUserInfo {
         id: record.id,
         username: record.username.clone(),
@@ -477,7 +531,7 @@ fn user_info(record: &UserRecord, actor: &ApiKeyPrincipal) -> ConsoleUserInfo {
         is_root,
         active: record.active,
         must_change_password: record.must_change_password,
-        manageable: console_actor_can_manage(actor, &user_principal(record)),
+        manageable: console_actor_can_manage(actor, &user_principal(record, root_username)),
         permissions: record.permissions.clone(),
         namespaces: record.namespaces.clone(),
         workers: record.workers.clone(),
@@ -540,28 +594,141 @@ fn new_session_token() -> Result<String, CoreError> {
 
 pub struct SqliteConsoleStore {
     conn: StoreConnection,
+    /// Configured root account name (`EDGER_ROOT_USERNAME`, default `root`).
+    /// Authority is this name, compared case-insensitively — never the
+    /// `is_root` column, which only carries what is shown.
+    root_username: String,
 }
 
 impl SqliteConsoleStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, CoreError> {
+        Self::open_with_root(path, ROOT_USERNAME)
+    }
+
+    pub fn open_with_root(path: impl AsRef<Path>, root_username: &str) -> Result<Self, CoreError> {
+        // Validate the shape before touching the file: a bad name must fail
+        // without writing anything.
+        validate_root_username(root_username)?;
         let path = path.as_ref();
+        let custom = !is_default_root_name(root_username);
+        if custom {
+            Self::check_root_account(path, root_username)?;
+        }
         let mut conn = Connection::open(path).map_err(store_err)?;
         // Dois stores escrevem no mesmo arquivo (api-keys + console): sem
         // busy timeout, uma escrita concorrente vira "database is locked".
         // Depois de aberto, quem cuida da espera é `StoreConnection`.
         set_wait(&mut conn, WAIT).map_err(store_err)?;
         Self::init_schema(&mut conn)?;
+        // The check is repeated inside the display transaction, so a change
+        // by another instance between the read-only check and the write
+        // cannot promote an account that left.
+        Self::apply_root_display(&mut conn, root_username, custom)?;
         Self::purge_expired(&mut conn)?;
         Ok(Self {
             conn: StoreConnection::with_reader(conn, path).map_err(store_err)?,
+            root_username: root_username.to_string(),
         })
     }
 
+    /// Refuse a chosen root before anything is written: the file is neither
+    /// created nor changed. The connection is not read-only, because SQLite
+    /// refuses to read through one what a process killed in the middle of a
+    /// write left to roll back, and the start would fail for ever.
+    fn check_root_account(path: &Path, root_username: &str) -> Result<(), CoreError> {
+        if !path.try_exists().map_err(store_err)? {
+            return Err(root_account_err(root_username, "does not exist"));
+        }
+        let flags =
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let mut conn = Connection::open_with_flags(path, flags).map_err(store_err)?;
+        set_wait(&mut conn, WAIT).map_err(store_err)?;
+        let table: bool = conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_master
+                 WHERE type = 'table' AND name = 'console_users')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(store_err)?;
+        if !table {
+            return Err(root_account_err(root_username, "does not exist"));
+        }
+        Self::require_active_root(&conn, root_username)
+    }
+
+    /// The chosen root is an active account of the store.
+    fn require_active_root(conn: &Connection, root_username: &str) -> Result<(), CoreError> {
+        let active: Option<bool> = conn
+            .query_row(
+                "SELECT active FROM console_users WHERE username = ?1 COLLATE NOCASE",
+                params![root_username],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(store_err)?;
+        match active {
+            Some(true) => Ok(()),
+            Some(false) => Err(root_account_err(root_username, "is inactive")),
+            None => Err(root_account_err(root_username, "does not exist")),
+        }
+    }
+
+    /// The displayed root flag in ONE transaction, and repeatable:
+    /// reopening with the same name writes the same state, and switching
+    /// names moves only the flag. Only `is_root` moves on a chosen root:
+    /// its stored role and scopes are never written, because `user_info`
+    /// and `user_principal` already answer by the name. The legacy `root`
+    /// row keeps the full root state the old migration wrote (role,
+    /// `is_root`, `"*"` scopes).
+    fn apply_root_display(
+        conn: &mut Connection,
+        root_username: &str,
+        require_active: bool,
+    ) -> Result<(), CoreError> {
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(store_err)?;
+        if require_active {
+            Self::require_active_root(&tx, root_username)?;
+        }
+        tx.execute(
+            "UPDATE console_users SET is_root = 0
+             WHERE is_root <> 0 AND username <> ?1 COLLATE NOCASE",
+            params![root_username],
+        )
+        .map_err(store_err)?;
+        if is_default_root_name(root_username) {
+            tx.execute(
+                "UPDATE console_users
+                 SET role = 'admin', is_root = 1, permissions = '[\"*\"]',
+                     namespaces = '[\"*\"]', workers = '[\"*\"]', updated_at = created_at
+                 WHERE username = ?1 COLLATE NOCASE",
+                params![root_username],
+            )
+            .map_err(store_err)?;
+        } else {
+            tx.execute(
+                "UPDATE console_users SET is_root = 1
+                 WHERE username = ?1 COLLATE NOCASE",
+                params![root_username],
+            )
+            .map_err(store_err)?;
+        }
+        tx.commit().map_err(store_err)
+    }
+
     pub fn in_memory() -> Result<Self, CoreError> {
+        Self::in_memory_with_root(ROOT_USERNAME)
+    }
+
+    pub fn in_memory_with_root(root_username: &str) -> Result<Self, CoreError> {
+        validate_root_username(root_username)?;
         let mut conn = Connection::open_in_memory().map_err(store_err)?;
         Self::init_schema(&mut conn)?;
         Ok(Self {
             conn: StoreConnection::in_memory(conn),
+            root_username: root_username.to_string(),
         })
     }
 
@@ -602,9 +769,8 @@ impl SqliteConsoleStore {
     /// (papel/permissões/escopos/timestamp) entram por `ALTER TABLE` quando
     /// ausentes — sem recriar tabela, sem perder root/sessões. Defaults
     /// seguros: `role='operator'`, `is_root=0`, `permissions='[]'` (nenhuma
-    /// capacidade) — e SOMENTE o registro `username='root'` recebe o estado
-    /// completo de root (role admin, permissões `"*"`); nenhum outro registro
-    /// é promovido.
+    /// capacidade). O estado exibido da root configurada é escrito depois,
+    /// em `apply_root_display`, só depois da validação do nome.
     ///
     /// Uma transação de escrita cobre a leitura das colunas e o `ALTER`, para
     /// que duas instâncias abrindo o mesmo arquivo não adicionem a mesma
@@ -672,16 +838,6 @@ impl SqliteConsoleStore {
             "updated_at",
             "updated_at INTEGER NOT NULL DEFAULT 0",
         )?;
-        // Estado completo do root da fatia anterior (idempotente: o UPDATE
-        // é estável — reabrir não repete nem estoura a migração).
-        conn.execute(
-            "UPDATE console_users
-             SET role = 'admin', is_root = 1, permissions = '[\"*\"]',
-                 namespaces = '[\"*\"]', workers = '[\"*\"]', updated_at = created_at
-             WHERE username = 'root'",
-            [],
-        )
-        .map_err(store_err)?;
         // `updated_at` zerado (coluna nova em registro antigo) alinha ao
         // `created_at` — apenas registros sem timestamp de atualização.
         conn.execute(
@@ -715,7 +871,7 @@ impl SqliteConsoleStore {
             .prepare("SELECT id, password_hash, active FROM console_users WHERE username = ?1")
             .map_err(store_err)?;
         let mut rows = stmt
-            .query_map(params![ROOT_USERNAME], |row| {
+            .query_map(params![self.root_username], |row| {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?))
             })
             .map_err(store_err)?;
@@ -809,13 +965,15 @@ impl SqliteConsoleStore {
     fn revalidate_actor(
         conn: &Connection,
         actor: &ConsoleActor,
+        root_username: &str,
     ) -> Result<ApiKeyPrincipal, CoreError> {
-        Self::current_actor(conn, actor).map_err(unreadable)
+        Self::current_actor(conn, actor, root_username).map_err(unreadable)
     }
 
     fn current_actor(
         conn: &Connection,
         actor: &ConsoleActor,
+        root_username: &str,
     ) -> Result<ApiKeyPrincipal, CoreError> {
         let Some(hash) = &actor.session_hash else {
             return if actor.principal.is_root {
@@ -834,7 +992,7 @@ impl SqliteConsoleStore {
             .map_err(store_err)?
             .ok_or_else(forbidden_err)?;
         let user = Self::user_by_id_locked(conn, id)?.ok_or_else(forbidden_err)?;
-        let current = user_principal(&user);
+        let current = user_principal(&user, root_username);
         if !user.active
             || !console_actor_is_manager(&current)
             || current.is_root != actor.principal.is_root
@@ -855,13 +1013,14 @@ impl SqliteConsoleStore {
         conn: &Connection,
         actor: &ApiKeyPrincipal,
         id: i64,
+        root_username: &str,
     ) -> Result<UserRecord, CoreError> {
         let target = Self::user_by_id_locked(conn, id)
             .map_err(unreadable)?
             .ok_or_else(|| user_not_found_err(id))?;
-        if !console_actor_can_manage(actor, &user_principal(&target)) {
+        if !console_actor_can_manage(actor, &user_principal(&target, root_username)) {
             return Err(
-                if actor.is_root && target.username.eq_ignore_ascii_case(ROOT_USERNAME) {
+                if actor.is_root && target.username.eq_ignore_ascii_case(root_username) {
                     user_immutable_err()
                 } else {
                     forbidden_err()
@@ -874,7 +1033,7 @@ impl SqliteConsoleStore {
     fn list_users(&self, actor: &ConsoleActor) -> Result<Vec<ConsoleUserInfo>, CoreError> {
         let mut conn = self.conn.read()?;
         let tx = conn.transaction().map_err(store_err)?;
-        let actor = Self::revalidate_actor(&tx, actor)?;
+        let actor = Self::revalidate_actor(&tx, actor, &self.root_username)?;
         let conn = &tx;
         let mut stmt = conn
             .prepare(
@@ -930,6 +1089,7 @@ impl SqliteConsoleStore {
                     updated_at,
                 },
                 &actor,
+                &self.root_username,
             ));
         }
         Ok(users)
@@ -948,7 +1108,7 @@ impl SqliteConsoleStore {
               created_at, updated_at, password_changed_at)
              VALUES (?1, ?2, 1, 'admin', 1, ?3, ?3, ?3, ?4, ?4, ?4)
              ON CONFLICT (username) DO NOTHING",
-                params![ROOT_USERNAME, hash, all, now],
+                params![self.root_username, hash, all, now],
             )
             .map_err(store_err)?;
         Ok(inserted > 0)
@@ -966,7 +1126,7 @@ impl SqliteConsoleStore {
     ) -> Result<ConsoleUserInfo, CoreError> {
         let mut conn = self.conn.write()?;
         let tx = conn.write().map_err(store_err)?;
-        let actor = Self::revalidate_actor(&tx, actor)?;
+        let actor = Self::revalidate_actor(&tx, actor, &self.root_username)?;
         validate_console_role(&actor, request.role.as_deref(), false)?;
         validate_user_grant(
             &actor,
@@ -975,6 +1135,12 @@ impl SqliteConsoleStore {
             &request.namespaces,
             &request.workers,
         )?;
+        if request.username.eq_ignore_ascii_case(&self.root_username) {
+            return Err(CoreError::new(
+                "VALIDATION_ERROR",
+                format!("username '{}' is reserved", request.username),
+            ));
+        }
         tx.execute(
             "INSERT INTO console_users
              (username, password_hash, active, role, is_root, permissions, namespaces, workers,
@@ -999,7 +1165,7 @@ impl SqliteConsoleStore {
         })?;
         let id = tx.last_insert_rowid();
         let record = Self::user_by_id_locked(&tx, id)?.expect("linha recém-criada existe");
-        let info = user_info(&record, &actor);
+        let info = user_info(&record, &actor, &self.root_username);
         tx.commit().map_err(store_err)?;
         Ok(info)
     }
@@ -1020,9 +1186,9 @@ impl SqliteConsoleStore {
     ) -> Result<ConsoleUserInfo, CoreError> {
         let mut conn = self.conn.write()?;
         let tx = conn.write().map_err(store_err)?;
-        let actor = Self::revalidate_actor(&tx, actor)?;
+        let actor = Self::revalidate_actor(&tx, actor, &self.root_username)?;
         validate_console_role(&actor, patch.role.as_deref(), true)?;
-        let old = Self::require_target(&tx, &actor, id)?;
+        let old = Self::require_target(&tx, &actor, id, &self.root_username)?;
         let old_permissions = old.permissions;
         let old_namespaces = old.namespaces;
         let old_workers = old.workers;
@@ -1074,7 +1240,7 @@ impl SqliteConsoleStore {
         let updated =
             Self::user_by_id_locked(&tx, id).map(|user| user.expect("linha atualizada existe"))?;
         tx.commit().map_err(store_err)?;
-        Ok(user_info(&updated, &actor))
+        Ok(user_info(&updated, &actor, &self.root_username))
     }
 
     /// Reset de senha transacional (UPDATE de `console_users` E revogação de
@@ -1088,8 +1254,8 @@ impl SqliteConsoleStore {
     ) -> Result<ConsoleUserInfo, CoreError> {
         let mut conn = self.conn.write()?;
         let tx = conn.write().map_err(store_err)?;
-        let actor = Self::revalidate_actor(&tx, actor)?;
-        Self::require_target(&tx, &actor, id)?;
+        let actor = Self::revalidate_actor(&tx, actor, &self.root_username)?;
+        Self::require_target(&tx, &actor, id, &self.root_username)?;
         tx.execute(
             "UPDATE console_users
              SET password_hash = ?1, password_changed_at = ?2, updated_at = ?2, must_change_password = 1
@@ -1105,7 +1271,7 @@ impl SqliteConsoleStore {
         let updated =
             Self::user_by_id_locked(&tx, id).map(|user| user.expect("linha do reset existe"))?;
         tx.commit().map_err(store_err)?;
-        Ok(user_info(&updated, &actor))
+        Ok(user_info(&updated, &actor, &self.root_username))
     }
 
     /// Exclusão transacional: sessões E usuário saem na mesma transação
@@ -1115,8 +1281,15 @@ impl SqliteConsoleStore {
     fn delete_user_tx(&self, actor: &ConsoleActor, id: i64) -> Result<(), CoreError> {
         let mut conn = self.conn.write()?;
         let tx = conn.write().map_err(store_err)?;
-        let actor = Self::revalidate_actor(&tx, actor)?;
-        Self::require_target(&tx, &actor, id)?;
+        let actor = Self::revalidate_actor(&tx, actor, &self.root_username)?;
+        let target = Self::require_target(&tx, &actor, id, &self.root_username)?;
+        // `root` is never deleted, whichever account is the root: its name is
+        // reserved, so nobody could create it again, and without it (and
+        // without a root token or OIDC) the default configuration would leave
+        // the control plane open.
+        if is_default_root_name(&target.username) {
+            return Err(user_immutable_err());
+        }
         tx.execute(
             "DELETE FROM console_sessions WHERE user_id = ?1",
             params![id],
@@ -1263,7 +1436,7 @@ impl SqliteConsoleStore {
     ) -> Result<(Vec<SessionInfo>, bool), CoreError> {
         let mut conn = self.conn.read()?;
         let tx = conn.transaction().map_err(store_err)?;
-        let current = Self::revalidate_actor(&tx, actor)?;
+        let current = Self::revalidate_actor(&tx, actor, &self.root_username)?;
         let caller_token_hash = actor.session_hash.as_deref();
         let conn = &tx;
         let mut stmt = conn
@@ -1308,7 +1481,7 @@ impl SqliteConsoleStore {
                 namespaces,
                 workers,
             ) = row.map_err(store_err)?;
-            let is_root = username.eq_ignore_ascii_case(ROOT_USERNAME);
+            let is_root = username.eq_ignore_ascii_case(&self.root_username);
             let target = ApiKeyPrincipal {
                 id: user_id as u64,
                 name: username.clone(),
@@ -1356,7 +1529,7 @@ impl SqliteConsoleStore {
     ) -> Result<RevokeSessionOutcome, CoreError> {
         let mut conn = self.conn.write()?;
         let tx = conn.write().map_err(store_err)?;
-        let current = Self::revalidate_actor(&tx, actor)?;
+        let current = Self::revalidate_actor(&tx, actor, &self.root_username)?;
         let caller_token_hash = actor.session_hash.as_deref();
         let target: Option<(String, i64)> = tx
             .query_row(
@@ -1376,7 +1549,7 @@ impl SqliteConsoleStore {
             .map_err(unreadable)?
             .ok_or_else(forbidden_err)?;
         if !current.is_root && current.id != user_id as u64 {
-            Self::require_target(&tx, &current, target.id)?;
+            Self::require_target(&tx, &current, target.id, &self.root_username)?;
         }
         let removed = tx
             .execute(
@@ -1513,8 +1686,18 @@ pub struct ConsoleAuthService {
 
 impl ConsoleAuthService {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, CoreError> {
+        Self::open_with_root_username(path, ROOT_USERNAME)
+    }
+
+    /// Open with a configured root account name (`EDGER_ROOT_USERNAME`).
+    /// A non-default name must already exist and be active; the open fails
+    /// before writing display data when it does not.
+    pub fn open_with_root_username(
+        path: impl AsRef<Path>,
+        root_username: &str,
+    ) -> Result<Self, CoreError> {
         Ok(Self {
-            store: Arc::new(SqliteConsoleStore::open(path)?),
+            store: Arc::new(SqliteConsoleStore::open_with_root(path, root_username)?),
             limiter: LoginLimiter::default_policy(),
             hash_slots: Arc::new(Semaphore::new(HASH_CONCURRENCY)),
             hash_acquire_timeout: HASH_ACQUIRE_TIMEOUT,
@@ -1524,14 +1707,23 @@ impl ConsoleAuthService {
     }
 
     pub fn in_memory() -> Result<Self, CoreError> {
+        Self::in_memory_with_root_username(ROOT_USERNAME)
+    }
+
+    pub fn in_memory_with_root_username(root_username: &str) -> Result<Self, CoreError> {
         Ok(Self {
-            store: Arc::new(SqliteConsoleStore::in_memory()?),
+            store: Arc::new(SqliteConsoleStore::in_memory_with_root(root_username)?),
             limiter: LoginLimiter::default_policy(),
             hash_slots: Arc::new(Semaphore::new(HASH_CONCURRENCY)),
             hash_acquire_timeout: HASH_ACQUIRE_TIMEOUT,
             hash_in_flight: Arc::new(AtomicUsize::new(0)),
             hash_peak: Arc::new(AtomicUsize::new(0)),
         })
+    }
+
+    /// The configured root account name (default `root`).
+    pub fn root_username(&self) -> &str {
+        &self.store.root_username
     }
 
     /// Limitador configurável (janela + budget) — usado por testes que
@@ -1604,6 +1796,11 @@ impl ConsoleAuthService {
     /// ignorada). `false` = não semeou (root já existe ou sem semente) —
     /// nunca erro.
     pub fn seed_root_if_empty(&self, password: Option<&str>) -> Result<bool, CoreError> {
+        // The seed only ever creates the default `root` account. A chosen
+        // root account is never created, and the seed is never used for it.
+        if !is_default_root_name(&self.store.root_username) {
+            return Ok(false);
+        }
         if self.store.root_user()?.is_some() {
             return Ok(false);
         }
@@ -1751,7 +1948,9 @@ impl ConsoleAuthService {
             .await
             .map_err(unreadable)?;
         Ok(match found {
-            SessionUser::Live(user) => user.active.then(|| user_principal(&user)),
+            SessionUser::Live(user) => user
+                .active
+                .then(|| user_principal(&user, &self.store.root_username)),
             SessionUser::None => None,
             SessionUser::Expired => {
                 if let Some(turn) = self.store.conn.free_write_turn() {
@@ -1772,7 +1971,9 @@ impl ConsoleAuthService {
             return None;
         }
         match self.store.session_user(raw_token).unwrap() {
-            SessionUser::Live(user) => user.active.then(|| user_principal(&user)),
+            SessionUser::Live(user) => user
+                .active
+                .then(|| user_principal(&user, &self.store.root_username)),
             SessionUser::None => None,
             SessionUser::Expired => {
                 self.store.delete_session(raw_token).unwrap();
@@ -1805,7 +2006,7 @@ impl ConsoleAuthService {
                 .map(hash_token),
         };
         let conn = self.store.conn.read()?;
-        SqliteConsoleStore::revalidate_actor(&conn, &actor)?;
+        SqliteConsoleStore::revalidate_actor(&conn, &actor, &self.store.root_username)?;
         Ok(actor)
     }
 
@@ -2013,7 +2214,8 @@ impl ConsoleAuthService {
         self.reading(move |console| {
             let (actor, request) = (&by, &asked);
             let conn = console.store.conn.read()?;
-            let current = SqliteConsoleStore::revalidate_actor(&conn, actor)?;
+            let current =
+                SqliteConsoleStore::revalidate_actor(&conn, actor, &console.store.root_username)?;
             validate_console_role(&current, request.role.as_deref(), false)?;
             validate_user_grant(
                 &current,
@@ -2055,8 +2257,10 @@ impl ConsoleAuthService {
         let by = actor.clone();
         self.reading(move |console| {
             let conn = console.store.conn.read()?;
-            let current = SqliteConsoleStore::revalidate_actor(&conn, &by)?;
-            SqliteConsoleStore::require_target(&conn, &current, id).map(drop)
+            let current =
+                SqliteConsoleStore::revalidate_actor(&conn, &by, &console.store.root_username)?;
+            SqliteConsoleStore::require_target(&conn, &current, id, &console.store.root_username)
+                .map(drop)
         })
         .await?;
         validate_password_policy(password)?;
@@ -2216,7 +2420,7 @@ fn user_not_found_err(id: i64) -> CoreError {
 fn user_immutable_err() -> CoreError {
     CoreError::new(
         "USER_IMMUTABLE",
-        "the reserved 'root' user cannot be modified",
+        "the reserved root user cannot be modified",
     )
 }
 
@@ -3945,6 +4149,461 @@ mod tests {
         assert_eq!(service.hash_in_flight.load(Ordering::Relaxed), 0);
         drop(permit);
         assert_eq!(service.hash_slots().available_permits(), 1);
+    }
+
+    /// Raw stored row (everything except display flag/role, which the
+    /// display write may move): `(id, username, hash, active, must_change,
+    /// permissions, namespaces, workers, created_at)`.
+    fn raw_user_row(
+        path: &std::path::Path,
+        username: &str,
+    ) -> (i64, String, String, bool, bool, String, String, String, i64) {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.query_row(
+            "SELECT id, username, password_hash, active, must_change_password,
+                    permissions, namespaces, workers, created_at
+             FROM console_users WHERE username = ?1 COLLATE NOCASE",
+            params![username],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get::<_, i64>(3)? == 1,
+                    row.get::<_, bool>(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                ))
+            },
+        )
+        .unwrap()
+    }
+
+    fn raw_display(path: &std::path::Path, username: &str) -> (String, bool) {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.query_row(
+            "SELECT role, is_root FROM console_users WHERE username = ?1 COLLATE NOCASE",
+            params![username],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
+        )
+        .unwrap()
+    }
+
+    fn open_root_err(path: &std::path::Path, name: &str) -> CoreError {
+        match ConsoleAuthService::open_with_root_username(path, name) {
+            Ok(_) => panic!("opening with root '{name}' should have failed"),
+            Err(err) => err,
+        }
+    }
+
+    /// File DB with `root` seeded and `boss` as an operator (scoped, so a
+    /// scope change on switch would show). Returns the tempdir guard.
+    fn db_with_boss() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("console.db");
+        let service = ConsoleAuthService::open(&path).unwrap();
+        service.seed_root_if_empty(Some(STRONG)).unwrap();
+        service
+            .store
+            .create_user_record(
+                &root_actor(),
+                &ConsoleUserCreate {
+                    username: "boss".to_string(),
+                    password: String::new(),
+                    role: None,
+                    permissions: vec!["workers:read".to_string()],
+                    namespaces: vec!["@acme".to_string()],
+                    workers: vec!["hello".to_string()],
+                },
+                &hash_password(OP_PASSWORD).unwrap(),
+                1_700_000_000,
+            )
+            .unwrap();
+        // `must_change_password` is set on creation; clear it so the boss
+        // can log in as an ordinary operator before the switch.
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute(
+                "UPDATE console_users SET must_change_password = 0 WHERE username = 'boss'",
+                [],
+            )
+            .unwrap();
+        }
+        drop(service);
+        (dir, path)
+    }
+
+    #[test]
+    fn configured_root_name_takes_over_authority_and_keeps_old_root_common() {
+        let (_dir, path) = db_with_boss();
+        let boss_before = raw_user_row(&path, "boss");
+        let root_before = raw_user_row(&path, "root");
+
+        let service = ConsoleAuthService::open_with_root_username(&path, "boss").unwrap();
+        assert_eq!(service.root_username(), "boss");
+
+        // The chosen account gets the root principal and presentation.
+        let boss_token = service.login(ip_a(), "boss", OP_PASSWORD).unwrap();
+        let boss_principal = service.authenticate_session(&boss_token).unwrap();
+        assert!(boss_principal.is_root);
+        assert_eq!(boss_principal.name, "boss");
+        assert_eq!(boss_principal.role, "admin");
+        assert_eq!(boss_principal.permissions, vec!["*".to_string()]);
+
+        // The old root still logs in, as a common admin account.
+        let root_token = service.login(ip_a(), "root", STRONG).unwrap();
+        let root_principal = service.authenticate_session(&root_token).unwrap();
+        assert!(!root_principal.is_root);
+        assert_eq!(root_principal.role, "admin");
+
+        let boss_info = user_by_name(&service, "boss");
+        assert!(boss_info.is_root);
+        assert_eq!(boss_info.role, "admin");
+        let root_info = user_by_name(&service, "root");
+        assert!(!root_info.is_root);
+        assert_eq!(root_info.role, "admin");
+        assert!(root_info.active);
+
+        // Stored data (id, name, hash, active, must_change, scopes,
+        // created_at) did not move; only display role/is_root did.
+        assert_eq!(raw_user_row(&path, "boss"), boss_before);
+        assert_eq!(raw_user_row(&path, "root"), root_before);
+        // Only the flag moves on the chosen account: its stored role stays
+        // `operator`; presentation still answers `admin` by name.
+        assert_eq!(raw_display(&path, "boss"), ("operator".to_string(), true));
+        assert_eq!(raw_display(&path, "root"), ("admin".to_string(), false));
+
+        // Protection follows the chosen root: it cannot be changed, and the
+        // new root can change the old root.
+        let boss_actor = service
+            .verified_actor(&boss_principal, Some(&boss_token))
+            .unwrap();
+        let boss_id = boss_info.id;
+        let err = service
+            .update_user(
+                &boss_actor,
+                boss_id,
+                &ConsoleUserPatch {
+                    disabled: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "USER_IMMUTABLE");
+        assert!(raw_user_row(&path, "boss").3, "chosen root stays active");
+        // The old root keeps its stored `"*"` scopes (decision 6), which
+        // are not a valid grant set: changing it needs an explicit valid
+        // final set, as for any common account.
+        let changed = service
+            .update_user(
+                &boss_actor,
+                root_info.id,
+                &ConsoleUserPatch {
+                    role: Some("operator".to_string()),
+                    permissions: Some(vec!["workers:read".to_string()]),
+                    namespaces: Some(vec!["*".to_string()]),
+                    workers: Some(vec!["*".to_string()]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(changed.role, "operator");
+        assert!(!changed.is_root);
+        drop(service);
+    }
+
+    #[test]
+    fn configured_root_name_matches_case_insensitively() {
+        let (_dir, path) = db_with_boss();
+        let service = ConsoleAuthService::open_with_root_username(&path, "BOSS").unwrap();
+        let token = service.login(ip_a(), "boss", OP_PASSWORD).unwrap();
+        let principal = service.authenticate_session(&token).unwrap();
+        assert!(principal.is_root);
+        assert_eq!(principal.name, "boss");
+        assert!(user_by_name(&service, "boss").is_root);
+        assert!(!user_by_name(&service, "root").is_root);
+    }
+
+    #[test]
+    fn configured_root_missing_account_fails_without_writing() {
+        let (_dir, path) = db_with_boss();
+        let before = std::fs::read(&path).unwrap();
+        let err = open_root_err(&path, "ghost");
+        assert!(
+            err.message.contains("EDGER_ROOT_USERNAME"),
+            "{}",
+            err.message
+        );
+        assert!(err.message.contains("does not exist"), "{}", err.message);
+        assert_eq!(std::fs::read(&path).unwrap(), before, "failed open wrote");
+        // The DB still opens with the real account afterwards.
+        assert!(ConsoleAuthService::open_with_root_username(&path, "boss").is_ok());
+    }
+
+    #[test]
+    fn configured_root_inactive_account_fails_without_writing() {
+        let (_dir, path) = db_with_boss();
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute(
+                "UPDATE console_users SET active = 0 WHERE username = 'boss'",
+                [],
+            )
+            .unwrap();
+        }
+        let before = std::fs::read(&path).unwrap();
+        let err = open_root_err(&path, "boss");
+        assert!(
+            err.message.contains("EDGER_ROOT_USERNAME"),
+            "{}",
+            err.message
+        );
+        assert!(err.message.contains("inactive"), "{}", err.message);
+        assert_eq!(std::fs::read(&path).unwrap(), before, "failed open wrote");
+    }
+
+    #[test]
+    fn invalid_root_username_fails_before_opening() {
+        for name in ["a", "bad name", "-boss", "boss!", ""] {
+            assert!(validate_root_username(name).is_err(), "{name:?}");
+        }
+        assert!(validate_root_username("boss").is_ok());
+        assert!(validate_root_username("BOSS-1").is_ok());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fresh.db");
+        let err = open_root_err(&path, "bad name");
+        assert!(
+            err.message.contains("EDGER_ROOT_USERNAME"),
+            "{}",
+            err.message
+        );
+        assert!(!path.exists(), "invalid name must not create the store");
+    }
+
+    #[test]
+    fn returning_to_default_root_restores_authority() {
+        let (_dir, path) = db_with_boss();
+        drop(ConsoleAuthService::open_with_root_username(&path, "boss").unwrap());
+        let service = ConsoleAuthService::open(&path).unwrap();
+        let root_token = service.login(ip_a(), "root", STRONG).unwrap();
+        assert!(service.authenticate_session(&root_token).unwrap().is_root);
+        let boss_token = service.login(ip_a(), "boss", OP_PASSWORD).unwrap();
+        assert!(!service.authenticate_session(&boss_token).unwrap().is_root);
+        assert!(user_by_name(&service, "root").is_root);
+        assert!(!user_by_name(&service, "boss").is_root);
+    }
+
+    #[test]
+    fn session_opened_before_switch_uses_authority_at_visit_time() {
+        let (_dir, path) = db_with_boss();
+        let (root_token, boss_token) = {
+            let service = ConsoleAuthService::open(&path).unwrap();
+            (
+                service.login(ip_a(), "root", STRONG).unwrap(),
+                service.login(ip_a(), "boss", OP_PASSWORD).unwrap(),
+            )
+        };
+        let service = ConsoleAuthService::open_with_root_username(&path, "boss").unwrap();
+        assert!(service.authenticate_session(&boss_token).unwrap().is_root);
+        assert!(!service.authenticate_session(&root_token).unwrap().is_root);
+    }
+
+    #[test]
+    fn seed_is_never_used_for_a_custom_root_name() {
+        let service = ConsoleAuthService::in_memory_with_root_username("boss").unwrap();
+        assert!(!service.seed_root_if_empty(Some(STRONG)).unwrap());
+        assert!(!service.has_root_user().unwrap());
+
+        let (_dir, path) = db_with_boss();
+        let before = raw_user_row(&path, "boss");
+        let service = ConsoleAuthService::open_with_root_username(&path, "boss").unwrap();
+        assert!(!service.seed_root_if_empty(Some(STRONG_2)).unwrap());
+        assert_eq!(raw_user_row(&path, "boss"), before);
+    }
+
+    #[test]
+    fn root_principal_is_the_synthetic_one_with_the_account_name() {
+        let service = seeded();
+        let token = service.login(ip_a(), "root", STRONG).unwrap();
+        let principal = service.authenticate_session(&token).unwrap();
+        assert_eq!(principal, root_principal());
+
+        let (_dir, path) = db_with_boss();
+        let service = ConsoleAuthService::open_with_root_username(&path, "boss").unwrap();
+        let token = service.login(ip_a(), "boss", OP_PASSWORD).unwrap();
+        let mut expected = root_principal();
+        expected.name = "boss".to_string();
+        assert_eq!(service.authenticate_session(&token).unwrap(), expected);
+    }
+
+    #[test]
+    fn configured_root_on_missing_file_creates_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("absent.db");
+        let err = open_root_err(&path, "boss");
+        assert!(
+            err.message.contains("EDGER_ROOT_USERNAME"),
+            "{}",
+            err.message
+        );
+        assert!(!path.exists(), "refused open must not create the file");
+    }
+
+    #[test]
+    fn configured_root_on_legacy_schema_refuses_without_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.db");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE console_users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                password_hash TEXT NOT NULL,
+                active INTEGER NOT NULL DEFAULT 1,
+                created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),
+                password_changed_at INTEGER NOT NULL DEFAULT (strftime('%s','now'))
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO console_users (username, password_hash, active, created_at, password_changed_at)
+             VALUES ('root', ?1, 1, 1_700_000_000, 1_700_000_000)",
+            raw_params![hash_password(STRONG).unwrap()],
+        )
+        .unwrap();
+        drop(conn);
+        let before = std::fs::read(&path).unwrap();
+        let err = open_root_err(&path, "boss");
+        assert!(err.message.contains("does not exist"), "{}", err.message);
+        assert_eq!(std::fs::read(&path).unwrap(), before, "refused open wrote");
+    }
+
+    #[test]
+    fn configured_root_on_legacy_schema_migrates_and_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.db");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE console_users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                password_hash TEXT NOT NULL,
+                active INTEGER NOT NULL DEFAULT 1,
+                created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),
+                password_changed_at INTEGER NOT NULL DEFAULT (strftime('%s','now'))
+            );",
+        )
+        .unwrap();
+        for (username, password) in [("root", STRONG), ("boss", OP_PASSWORD)] {
+            conn.execute(
+                "INSERT INTO console_users (username, password_hash, active, created_at, password_changed_at)
+                 VALUES (?1, ?2, 1, 1_700_000_000, 1_700_000_000)",
+                raw_params![username, hash_password(password).unwrap()],
+            )
+            .unwrap();
+        }
+        drop(conn);
+        let service = ConsoleAuthService::open_with_root_username(&path, "boss").unwrap();
+        let token = service.login(ip_a(), "boss", OP_PASSWORD).unwrap();
+        assert!(service.authenticate_session(&token).unwrap().is_root);
+        assert!(user_by_name(&service, "boss").is_root);
+        assert!(!user_by_name(&service, "root").is_root);
+    }
+
+    #[test]
+    fn chosen_operator_keeps_its_role_and_scopes_after_returning_to_default() {
+        let (_dir, path) = db_with_boss();
+        let before = raw_user_row(&path, "boss");
+        drop(ConsoleAuthService::open_with_root_username(&path, "boss").unwrap());
+        let service = ConsoleAuthService::open(&path).unwrap();
+        let info = user_by_name(&service, "boss");
+        assert!(!info.is_root);
+        assert_eq!(info.role, "operator");
+        assert_eq!(info.permissions, vec!["workers:read".to_string()]);
+        assert_eq!(info.namespaces, vec!["@acme".to_string()]);
+        assert_eq!(info.workers, vec!["hello".to_string()]);
+        let token = service.login(ip_a(), "boss", OP_PASSWORD).unwrap();
+        let principal = service.authenticate_session(&token).unwrap();
+        assert!(!principal.is_root);
+        assert_eq!(principal.role, "operator");
+        assert_eq!(raw_user_row(&path, "boss"), before);
+    }
+
+    #[test]
+    fn root_account_cannot_be_deleted_even_when_another_account_is_root() {
+        let (_dir, path) = db_with_boss();
+        let service = ConsoleAuthService::open_with_root_username(&path, "boss").unwrap();
+        let boss_token = service.login(ip_a(), "boss", OP_PASSWORD).unwrap();
+        let boss_principal = service.authenticate_session(&boss_token).unwrap();
+        let boss_actor = service
+            .verified_actor(&boss_principal, Some(&boss_token))
+            .unwrap();
+        let root_id = user_by_name(&service, "root").id;
+        let boss_id = user_by_name(&service, "boss").id;
+        // Deleting `root` is refused; the configured root is protected too.
+        assert_eq!(
+            service.delete_user(&boss_actor, root_id).unwrap_err().code,
+            "USER_IMMUTABLE"
+        );
+        assert_eq!(
+            service.delete_user(&boss_actor, boss_id).unwrap_err().code,
+            "USER_IMMUTABLE"
+        );
+        // Disabling `root` stays allowed for the new root (with an explicit
+        // valid final grant set, as for any common account).
+        let disabled = service
+            .update_user(
+                &boss_actor,
+                root_id,
+                &ConsoleUserPatch {
+                    disabled: Some(true),
+                    permissions: Some(vec!["workers:read".to_string()]),
+                    namespaces: Some(vec!["*".to_string()]),
+                    workers: Some(vec!["*".to_string()]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(!disabled.active);
+        assert!(!disabled.is_root);
+    }
+
+    #[test]
+    fn is_root_column_does_not_grant_authority() {
+        let service = seeded();
+        let alice_id = operator_user_id(&service);
+        // The column says root for a common account, written after opening.
+        {
+            let conn = service.store.conn.write().unwrap();
+            conn.execute(
+                "UPDATE console_users SET is_root = 1 WHERE username = 'alice'",
+                [],
+            )
+            .unwrap();
+        }
+        let token = service.login(ip_a(), "alice", OP_PASSWORD).unwrap();
+        let principal = service.authenticate_session(&token).unwrap();
+        assert!(!principal.is_root);
+        assert_eq!(principal.role, "operator");
+        let info = user_by_name(&service, "alice");
+        assert!(!info.is_root);
+        assert_eq!(info.role, "operator");
+        // Protections do not follow the column either: a root actor can
+        // still change the account.
+        let changed = service
+            .update_user(
+                &root_actor(),
+                alice_id,
+                &ConsoleUserPatch {
+                    role: Some("admin".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(changed.role, "admin");
+        assert!(!changed.is_root);
     }
 }
 
