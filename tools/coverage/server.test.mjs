@@ -16,7 +16,7 @@ import { linkTools, linkedTools } from "./external-tools.mjs"
 import { platformFiles, readDisk, readSurfaces } from "./measure.mjs"
 import { runSource } from "./run.mjs"
 import { testLines } from "./rust-lcov.mjs"
-import { COUNTERS, RELOCATION, parseShowEnv, productOf, profilesIn } from "./server.mjs"
+import { COUNTERS, RELOCATION, parseShowEnv, productOf, profilesIn, shownEnv } from "./server.mjs"
 
 function inFolder(work) {
   const dir = mkdtempSync(join(tmpdir(), "edger-coverage-"))
@@ -34,6 +34,14 @@ function inFolder(work) {
 
 const SOURCE = "fn product() {\n    a();\n}\n#[cfg(test)]\nmod tests {\n    fn b() {}\n}\n"
 const record = (file, ran) => `SF:${file}\nFN:1,product\nFN:6,b\nFNDA:${ran},product\nFNDA:1,b\nDA:1,${ran}\nDA:2,${ran}\nDA:6,1\nend_of_record\n`
+
+test("the programs of the property tests are counted, and not only the crates they use", () => {
+  const name = "__CARGO_LLVM_COV_RUSTC_WRAPPER_CRATE_NAMES"
+  const show = (cwd) => ({ RUSTC_WRAPPER: cwd, [name]: cwd === "." ? "edger_core" : "grants" })
+  assert.deepEqual(shownEnv("properties", show), { RUSTC_WRAPPER: ".", [name]: "edger_core,grants" })
+  assert.deepEqual(shownEnv("suite", show), show("."))
+  assert.throws(() => shownEnv("properties", () => ({})), /CRATE_NAMES/)
+})
 
 test("counts the product, and neither its tests nor other code", () => {
   const lcov = record("/w/crates/a/src/lib.rs", 3) + record("/w/crates/a/tests/a.rs", 3) + record("/home/registry/b/src/lib.rs", 3)

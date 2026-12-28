@@ -55,8 +55,23 @@ export function profilesIn(folder) {
   return names.map((name) => join(folder, name))
 }
 
-function measuredEnv(profiles) {
-  const shown = parseShowEnv(execFileSync("cargo", ["llvm-cov", "show-env", "--sh"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }))
+const CRATES = "__CARGO_LLVM_COV_RUSTC_WRAPPER_CRATE_NAMES"
+
+/**
+ * What the build of `part` needs. cargo-llvm-cov counts the crates of the package
+ * in the current folder only, and a program without counters writes nothing, even
+ * when the crates it uses have them: so `properties` needs the names of both.
+ */
+export function shownEnv(part, show) {
+  const shown = show(".")
+  if (part !== "properties") return shown
+  const names = [shown, show("tests/properties")].map((env) => env[CRATES])
+  if (names.includes(undefined)) throw new Error(`cargo llvm-cov show-env has no ${CRATES}: look at how this version chooses what it counts`)
+  return { ...shown, [CRATES]: names.join(",") }
+}
+
+function measuredEnv(part, profiles) {
+  const shown = shownEnv(part, (cwd) => parseShowEnv(execFileSync("cargo", ["llvm-cov", "show-env", "--sh"], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] })))
   const flags = [process.env.RUSTFLAGS, shown.RUSTFLAGS].filter(Boolean)
   // The counters need no debug information, and with it the build has about 70 GB.
   return { ...process.env, ...shown, ...linkedTools(), CARGO_INCREMENTAL: "0", CARGO_PROFILE_DEV_DEBUG: "0", LLVM_PROFILE_FILE: join(profiles, COUNTERS), RUSTFLAGS: [...new Set([...flags, RELOCATION])].join(" ") }
@@ -87,11 +102,11 @@ async function main([part, ...args]) {
   mkdirSync(building)
   mkdirSync(running)
   const list = `exec cargo test "$@" --no-run --message-format=json-render-diagnostics > ${JSON.stringify(listed)}`
-  const built = await start(["sh", "-c", list, "sh", ...(part === "properties" ? PROPERTIES : BUILD)], { env: measuredEnv(building) })
+  const built = await start(["sh", "-c", list, "sh", ...(part === "properties" ? PROPERTIES : BUILD)], { env: measuredEnv(part, building) })
   if (built !== 0) return built
   const programs = [...new Set(readFileSync(listed, "utf8").split("\n").filter((line) => line.startsWith("{")).map((line) => JSON.parse(line).executable).filter(Boolean))]
 
-  const env = { ...measuredEnv(running), REAL_TESTS_OUT: join(dir, "real-tests") }
+  const env = { ...measuredEnv(part, running), REAL_TESTS_OUT: join(dir, "real-tests") }
   const status = await start(commands[part](), { env })
 
   // A failed test does not take away what the others counted: the run says both.
