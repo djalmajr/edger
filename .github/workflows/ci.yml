@@ -4,20 +4,77 @@ on:
   push:
     branches: [main]
     tags: ["v*.*.*"]
+  # `edited` is for a change of the base: what a pull request to a release skipped has to run
+  # when it goes to `main`.
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, edited]
   workflow_dispatch:
 
 permissions:
   contents: read
   pull-requests: read
 
+# A new push ends the run of the same pull request. A run of `main`, of a tag or one asked
+# by hand is alone in its group: nothing ends it.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: true
 
 jobs:
+  # What this run has to test (EDG-194): see `scripts/ci-plan.mjs`. The jobs that ask it run
+  # also when it fails: `!cancelled()`. GitHub takes a skipped check for a green one: before a
+  # merge to `main`, read the run of that very commit, out of the draft.
+  plan:
+    name: What to test
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      browser: ${{ steps.plan.outputs.browser }}
+      passed: ${{ steps.plan.outputs.passed }}
+      real: ${{ steps.plan.outputs.real }}
+      rust: ${{ steps.plan.outputs.rust }}
+      skip: ${{ steps.plan.outputs.skip }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - id: plan
+        env:
+          BEFORE: ${{ github.event.before }}
+          DRAFT: ${{ github.event.pull_request.draft }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/ci-plan.mjs
+
+  # A pull request to a release: the tests that its files reach.
+  affected:
+    name: Affected tests
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.outputs.rust != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.99
+        with:
+          components: clippy,rustfmt
+      - uses: denoland/setup-deno@v2
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust
+          save-if: false
+      - env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+          COMMANDS: ${{ needs.plan.outputs.rust }}
+          PBT_SEED: "1"
+        run: bash -euxo pipefail -c "$COMMANDS"
+
   rust:
     name: Rust workspace
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -45,6 +102,8 @@ jobs:
   # Os grupos e o que fica de fora estão em scripts/real-tests.sh.
   real-binary:
     name: Tests with the real binary
+    needs: plan
+    if: ${{ !cancelled() && (needs.plan.outputs.skip != 'true' || needs.plan.outputs.real == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -104,6 +163,8 @@ jobs:
 
   otel:
     name: Optional OTLP integration
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -112,8 +173,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test -p edger-orchestrator --features otel
 
+  # Quick, so only files that already passed skip it.
   project-gates:
     name: cPanel and planning contracts
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.outputs.passed != 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -133,7 +197,7 @@ jobs:
       - name: Check the configuration of the coverage
         shell: bash
         run: |
-          node --test tools/coverage/*.test.mjs
+          node --test tools/coverage/*.test.mjs scripts/*.test.mjs
           status=0
           node tools/coverage/coverage.mjs report || status=$?
           # 3: valid, and nothing measured here. 1: the configuration or a journey is wrong.
@@ -155,6 +219,8 @@ jobs:
 
   browser:
     name: Browser tests
+    needs: plan
+    if: ${{ !cancelled() && (needs.plan.outputs.skip != 'true' || needs.plan.outputs.browser == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
@@ -234,6 +300,8 @@ jobs:
 
   image:
     name: Container image
+    needs: plan
+    if: ${{ !cancelled() && (needs.plan.outputs.skip != 'true' || github.ref_type == 'tag') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -250,6 +318,43 @@ jobs:
       - name: Visit an app on each JS engine of the image
         run: scripts/image-smoke.sh edger:ci
 
+  # A release whose files were already tested repeats only what depends on the machine too.
+  process-tests:
+    name: Tests of the real processes
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.outputs.passed == 'true' && github.ref_type == 'tag' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.99
+      - uses: denoland/setup-deno@v2
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust
+          save-if: false
+      - run: scripts/process-tests.sh
+
+  # Without an `if`: it runs only when every job of `needs` ran and passed, so a run that
+  # skipped the tests leaves no record.
+  record:
+    name: Record the tested files
+    needs: [rust, real-binary, otel, project-gates, browser, helm, image, secrets, dependencies]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - id: tree
+        run: |
+          tree="$(git rev-parse 'HEAD^{tree}')"
+          echo "tree=$tree" >>"$GITHUB_OUTPUT"
+          echo "$tree $GITHUB_SHA" >tested.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tested-${{ steps.tree.outputs.tree }}
+          path: tested.txt
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+
   # Publica a imagem no ghcr em tag SemVer e, em seguida, o chart como OCI em
   # oci://ghcr.io/<owner>/charts/edger com o digest dessa imagem gravado em
   # image.digest — o labdev instala o chart do ghcr e roda exatamente a imagem
@@ -257,9 +362,21 @@ jobs:
   # final; pré-release nunca o move.
   publish:
     name: Publish container image and Helm chart
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    # `record` says that every job passed here. Without it, the tests passed before with the
+    # same files, and what a tag repeats passed now. Never `!failure()`: an error of `plan`
+    # runs all the tests, and must not stop the release that they approved.
+    if: >-
+      ${{ !cancelled()
+      && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+      && (needs.record.result == 'success'
+      || (needs.plan.outputs.passed == 'true'
+      && needs.process-tests.result == 'success'
+      && needs.image.result == 'success'
+      && needs.helm.result == 'success'
+      && needs.secrets.result == 'success'
+      && needs.dependencies.result == 'success')) }}
     runs-on: ubuntu-latest
-    needs: [rust, real-binary, otel, project-gates, browser, helm, image, secrets, dependencies]
+    needs: [plan, process-tests, record, rust, real-binary, otel, project-gates, browser, helm, image, secrets, dependencies]
     permissions:
       contents: read
       packages: write
