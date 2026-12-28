@@ -70,6 +70,7 @@ describe("versionActions", () => {
       isDefault: true,
       isOnlyVersion: false,
       nextDefault: "1.0.0",
+      stopsAnswering: false,
     });
   });
 
@@ -81,6 +82,7 @@ describe("versionActions", () => {
       isDefault: false,
       isOnlyVersion: false,
       nextDefault: "1.0.1",
+      stopsAnswering: false,
     });
   });
 
@@ -92,6 +94,7 @@ describe("versionActions", () => {
       isDefault: false,
       isOnlyVersion: false,
       nextDefault: "1.0.1",
+      stopsAnswering: false,
     });
   });
 
@@ -103,6 +106,7 @@ describe("versionActions", () => {
       isDefault: false,
       isOnlyVersion: false,
       nextDefault: "1.0.1",
+      stopsAnswering: false,
     });
   });
 
@@ -114,6 +118,7 @@ describe("versionActions", () => {
       isDefault: false,
       isOnlyVersion: false,
       nextDefault: "1.0.1",
+      stopsAnswering: false,
     });
   });
 
@@ -125,6 +130,7 @@ describe("versionActions", () => {
       isDefault: true,
       isOnlyVersion: true,
       nextDefault: undefined,
+      stopsAnswering: true,
     });
   });
 
@@ -143,5 +149,18 @@ describe("versionActions", () => {
   it("computes nextDefault when deleting the default without a pointer", () => {
     const versions = [v("1.0.0"), v("1.0.1")];
     expect(versionActions(versions[1], versions).nextDefault).toBe("1.0.0");
+  });
+});
+
+describe("versionActions — stopsAnswering", () => {
+  it.each([
+    ["the only one", v("1.0.0"), [], true],
+    ["next to a staged one", v("1.0.0"), [v("2.0.0", { staged: true })], true],
+    ["next to an internal one", v("1.0.0"), [v("2.0.0", { visibility: "internal" })], true],
+    ["next to a disabled one", v("1.0.0"), [v("2.0.0", { status: "disabled" })], true],
+    ["next to another public one", v("2.0.0"), [v("1.0.0")], false],
+    ["a staged one that is alone", v("1.0.0", { staged: true }), [], false],
+  ] as const)("%s", (_, worker, others, expected) => {
+    expect(versionActions(worker, [worker, ...others]).stopsAnswering).toBe(expected);
   });
 });
