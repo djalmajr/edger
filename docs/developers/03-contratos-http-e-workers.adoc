@@ -176,9 +176,8 @@ Corpo do create:
 `name` (1 a 80 caracteres) e `permissions` são obrigatórios; `namespaces` e
 `workers` default para `["*"]`; `expiresAt` é epoch em segundos e precisa
 estar no futuro, e omiti-lo deixa a key sem expiração; `role` é rótulo,
-`operator` por default, e a autorização vem das permissions — a exceção é
-`POST /api/admin/workers/{name}/health-check`, que exige `role` igual a
-`admin` além de `workers:read`. Permission fora do catálogo do runtime
+`operator` por default, e não autoriza nada: a autorização vem só das
+permissions e do escopo. Permission fora do catálogo do runtime
 responde `400` com `VALIDATION_ERROR`. O escopo `workers` é ortogonal ao de
 `namespaces`: casa `"*"`, o nome exato ou um glob de sufixo como `p-abc*`.
 
@@ -384,7 +383,7 @@ transporte: o chamador não entrou.
 | Objeto vazio.
 
 | `tools/list`
-| Descritores das tools deste transporte.
+| Descritores das tools deste transporte que a credencial pode usar.
 
 | `tools/call`
 | Resultado da tool.

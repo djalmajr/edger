@@ -3277,11 +3277,9 @@ async fn run_health_check(
 ) -> Response {
     let result = async {
         let principal = authenticate(&state, &headers).await?;
-        require_permission(&principal, "workers:read")?;
+        require_permission(&principal, "workers:invoke")?;
         validate_admin_mutation_security("POST", &headers, &principal)?;
-        if principal.role != "admin" {
-            return Err(CoreError::new("FORBIDDEN", "admin role required"));
-        }
+        require_visible_worker(&state, &principal, &name, query.version.as_deref())?;
         let version = query
             .version
             .as_deref()

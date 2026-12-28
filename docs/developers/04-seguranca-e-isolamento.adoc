@@ -73,8 +73,7 @@ anti-escalada.
 | Permission | Libera
 
 | `workers:read`
-| Listagem de workers, erros e error summary. O health-check manual pede a
-  mesma permission e ainda exige `role: admin`.
+| Listagem de workers, erros e error summary.
 
 | `workers:install`
 | Install de pacote e rescan do index; no cPanel, o Deploy app e o Refresh.
@@ -91,6 +90,7 @@ anti-escalada.
 
 | `workers:invoke`
 | Invocação administrativa do worker, na raiz e por path.
+  Também o health-check manual.
 
 | `files:read`
 | Listagem e download dos arquivos de um worker; no cPanel, a navegação da
@@ -167,8 +167,8 @@ outros tenants.
 Rota que lê por nome sem passar por essa fonte vaza escopo mesmo com a
 permission certa — foi o que aconteceu com a leitura de erros recentes, que
 entregava mensagem e stack de worker alheio a qualquer key com `workers:read`.
-O health-check manual continua resolvendo o worker no índice inteiro, e hoje é
-segurado pela dupla `workers:read` mais `role: admin`.
+O health-check manual é uma visita ao app: exige `workers:invoke` e passa pela
+mesma fonte, com a versão.
 
 Rota agregada tem o mesmo problema por outro caminho: ela não recebe nome
 nenhum, então não há o que resolver contra o inventário. O resumo de erros

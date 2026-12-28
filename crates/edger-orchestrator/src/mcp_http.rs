@@ -18,10 +18,12 @@ use axum::Json;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use edger_core::mcp::{
-    capability_contract, http_tool_descriptors, initialize_result, json_rpc_error, json_rpc_ok,
-    parse_json_rpc, tool_error_result, tool_result, tools_list_result, HTTP_INSTRUCTIONS,
+    capability_contract, initialize_result, json_rpc_error, json_rpc_ok, parse_json_rpc,
+    tool_error_result, tool_result, tools_list_result, visible_http_tool_descriptors,
+    HTTP_INSTRUCTIONS,
 };
 use edger_core::AdminErrorResponse;
+use edger_core::{principal_has_permission, ApiKeyPrincipal};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -79,7 +81,7 @@ pub async fn handle(
     if let Value::Array(messages) = payload {
         let mut replies = Vec::new();
         for message in &messages {
-            if let Some(reply) = handle_message(&state, &headers, message).await {
+            if let Some(reply) = handle_message(&state, &headers, message, &principal).await {
                 replies.push(reply);
             }
         }
@@ -90,7 +92,7 @@ pub async fn handle(
         return Json(Value::Array(replies)).into_response();
     }
 
-    match handle_message(&state, &headers, &payload).await {
+    match handle_message(&state, &headers, &payload, &principal).await {
         Some(reply) => Json(reply).into_response(),
         None => StatusCode::ACCEPTED.into_response(),
     }
@@ -100,6 +102,7 @@ async fn handle_message(
     state: &OrchestratorState,
     headers: &HeaderMap,
     message: &Value,
+    principal: &ApiKeyPrincipal,
 ) -> Option<Value> {
     let request = match parse_json_rpc(message) {
         Ok(request) => request,
@@ -113,9 +116,14 @@ async fn handle_message(
             initialize_result("edger", env!("CARGO_PKG_VERSION"), HTTP_INSTRUCTIONS),
         ),
         "ping" => json_rpc_ok(id, json!({})),
-        "tools/list" => json_rpc_ok(id, tools_list_result(&http_tool_descriptors())),
+        "tools/list" => json_rpc_ok(
+            id,
+            tools_list_result(&visible_http_tool_descriptors(|permission| {
+                principal_has_permission(principal, permission)
+            })),
+        ),
         "tools/call" => {
-            let result = handle_tool_call(state, headers, request.params).await;
+            let result = handle_tool_call(state, headers, principal, request.params).await;
             json_rpc_ok(id, result)
         }
         method if method.starts_with("notifications/") => return None,
@@ -130,6 +138,7 @@ async fn handle_message(
 async fn handle_tool_call(
     state: &OrchestratorState,
     headers: &HeaderMap,
+    principal: &ApiKeyPrincipal,
     params: Option<Value>,
 ) -> Value {
     #[derive(Deserialize)]
@@ -147,7 +156,7 @@ async fn handle_tool_call(
             return tool_error_result(&format!("invalid tools/call params: {err}"), Some(400))
         }
     };
-    match dispatch_tool(state, headers, &call.name, call.arguments).await {
+    match dispatch_tool(state, headers, principal, &call.name, call.arguments).await {
         Ok(result) => result,
         Err(err) => tool_error_result(&err.message, err.status.map(|status| status.as_u16())),
     }
@@ -176,14 +185,19 @@ fn args_from<T: for<'de> Deserialize<'de>>(value: Value) -> Result<T, ToolError>
 async fn dispatch_tool(
     state: &OrchestratorState,
     headers: &HeaderMap,
+    principal: &ApiKeyPrincipal,
     name: &str,
     arguments: Value,
 ) -> Result<Value, ToolError> {
     match name {
         "edger.list_capabilities" => {
-            // O contrato do transporte HTTP anuncia as tools DELE.
+            // O contrato do transporte HTTP anuncia as tools DELE que a
+            // credencial pode chamar; a rota chamada continua a autoridade.
             let mut contract = capability_contract();
-            contract["tools"] = tools_list_result(&http_tool_descriptors())["tools"].clone();
+            contract["tools"] = tools_list_result(&visible_http_tool_descriptors(|permission| {
+                principal_has_permission(principal, permission)
+            }))["tools"]
+                .clone();
             Ok(tool_result(contract))
         }
         "edger.list_deployed_workers" => {
