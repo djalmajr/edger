@@ -1,12 +1,12 @@
-//! Processes that end with EdgeR, even when EdgeR is killed (EDG-164).
+//! Processes that end with EdgeR, even when EdgeR is killed (EDG-155, EDG-164).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static END_WITH_EDGER: AtomicBool = AtomicBool::new(false);
 
-/// From here on the kernel kills each new Deno process with EdgeR. For an
-/// `edger` whose place another one takes on the same machine: a process in a loop
-/// would never see that its EdgeR is gone.
+/// From here on the kernel kills each new Deno process with EdgeR (Linux only):
+/// one in a loop would never see that its EdgeR is gone. The `edger` program asks
+/// for it at its start.
 pub fn end_processes_with_edger() {
     END_WITH_EDGER.store(true, Ordering::Relaxed);
 }

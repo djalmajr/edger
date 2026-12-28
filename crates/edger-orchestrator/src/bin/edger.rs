@@ -543,9 +543,9 @@ fn main() -> ExitCode {
             Err(error) => Err(error),
         },
         Ok(instance) => {
+            edger_isolation::end_processes_with_edger();
             if let Some(link) = &instance {
                 log_writer::label_lines(&link.number().to_string());
-                edger_isolation::end_processes_with_edger();
             }
             run(instance, setting)
         }
