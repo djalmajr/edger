@@ -638,7 +638,11 @@ async fn run(instance: Option<InstanceLink>, setting: SpareSetting) -> anyhow::R
     if !role.is_standby() {
         let mut roots: Vec<PathBuf> = worker_dirs.clone();
         roots.push(core_overlay_dir_from_env());
-        edger_orchestrator::interrupted_swaps::clean_interrupted_swaps(&roots);
+        if role.has_the_lock() {
+            edger_orchestrator::interrupted_swaps::clean_interrupted_swaps(&roots);
+        } else {
+            edger_orchestrator::interrupted_swaps::report_interrupted_swaps(&roots);
+        }
     }
     let boot_wait = BootWait::new(BOOT_STORES_WAIT);
     let mut master_evidence = None;

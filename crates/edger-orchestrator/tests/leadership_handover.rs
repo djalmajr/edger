@@ -450,10 +450,8 @@ fn the_second_instance_serves_waits_and_takes_over() {
 fn interrupted_swaps_wait_for_the_leader() {
     let volume = Volume::new();
     let first = Edger::start(&volume);
-    let second = Edger::start(&volume);
-    assert!(!second.is_leader());
     let swaps = volume.apps().join(".edger-swaps");
-    let previous = swaps.join("previous-loja-11111111-2222-3333-4444-555555555555");
+    let previous = swaps.join("previous-loja-111122223333444455556666");
     fs::create_dir_all(&previous).unwrap();
     fs::write(
         previous.join("manifest.yaml"),
@@ -461,9 +459,12 @@ fn interrupted_swaps_wait_for_the_leader() {
     )
     .unwrap();
     fs::write(previous.join("index.html"), "previous page").unwrap();
-    let removed = swaps.join("removed-gone-11111111-2222-3333-4444-555555555555");
+    let removed = swaps.join("removed-gone-111122223333444455556666");
     fs::create_dir_all(&removed).unwrap();
     fs::write(removed.join("index.html"), "gone").unwrap();
+    // Its start and its wait: neither one touches them.
+    let second = Edger::start(&volume);
+    assert!(!second.is_leader());
     std::thread::sleep(Duration::from_millis(500));
     assert!(previous.exists());
     assert!(removed.exists());
@@ -787,6 +788,10 @@ fn an_instance_alone_leads_where_the_lock_does_not_work() {
     let volume = Volume::new();
     // In the way of the lock directory; the other databases go elsewhere.
     fs::write(volume.apps().join(".edger"), "").unwrap();
+    let swap = volume
+        .apps()
+        .join(".edger-swaps/removed-gone-111122223333444455556666");
+    fs::create_dir_all(&swap).unwrap();
     let vault = volume.path("vault.db");
     let edger = Edger::start_with(
         &volume,
@@ -800,6 +805,9 @@ fn an_instance_alone_leads_where_the_lock_does_not_work() {
     );
     assert_eq!(edger.install(&page_zip("app", "app", "")).status, 201);
     assert_eq!(edger.get("/app/").body, "app");
+    // Another one could be in the middle of this swap.
+    assert!(swap.exists());
+    assert!(edger.log().contains("without the leader lock nothing here"));
 }
 
 /// F3: a lock file that cannot be opened may be held. The instance stands by,

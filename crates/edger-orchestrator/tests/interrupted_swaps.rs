@@ -128,7 +128,7 @@ fn a_previous_version_without_destination_is_served_at_start() {
     let volume = tempfile::tempdir().unwrap();
     let apps = volume.path().join("apps");
     let swaps = apps.join(".edger-swaps");
-    let previous = swaps.join("previous-loja-11111111-2222-3333-4444-555555555555");
+    let previous = swaps.join("previous-loja-111122223333444455556666");
     fs::create_dir_all(&previous).unwrap();
     fs::write(
         previous.join("manifest.yaml"),

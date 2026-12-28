@@ -19,7 +19,7 @@ use edger_worker::{WorkerError, WorkerPool};
 use serde::Serialize;
 use tokio::sync::watch;
 
-use crate::interrupted_swaps::SwapIntent;
+use crate::interrupted_swaps::{confirm_swaps, rename_as, SwapIntent};
 use crate::js_engine::JsEngine;
 use crate::manifest_index_stub::{
     is_core_app, is_routable_version, require_core_root, ManifestEntry, ManifestIndex,
@@ -949,6 +949,19 @@ fn install_worker_from_zip_inner(
     })
 }
 
+/// The install is approved: from here on the next start keeps the new version. An
+/// error leaves the previous one as the version to put back, for the rollback.
+pub fn confirm_install(transaction: &mut InstallTransaction) -> Result<(), CoreError> {
+    let swap = transaction.replacement.as_mut().map(|swap| &mut swap.path);
+    confirm_swaps(Path::new(&transaction.installed.source), swap).map_err(|error| {
+        deploy_io(format!(
+            "failed to confirm {}@{}: {error}",
+            transaction.installed.name, transaction.installed.version
+        ))
+    })
+}
+
+/// After [`confirm_install`].
 pub fn commit_install(index: &ManifestIndex, transaction: InstallTransaction) -> InstalledWorker {
     if let Some(replacement) = &transaction.replacement {
         // From here on the replaced version does not come back: what only it
@@ -960,16 +973,7 @@ pub fn commit_install(index: &ManifestIndex, transaction: InstallTransaction) ->
             &installed.version,
             Path::new(&installed.source),
         );
-        // The swap is confirmed only when the name says so: a crash before
-        // the rename leaves `previous-`, and the next start puts it back.
-        match confirm_replacement(&replacement.path) {
-            Ok(confirmed) => discard(&confirmed),
-            Err(error) => tracing::warn!(
-                path = %replacement.path.display(),
-                error = %error,
-                "the replaced version is still named as the one to put back: remove this folder, or the next start undoes the install"
-            ),
-        }
+        discard(&replacement.path);
     }
     transaction.installed
 }
@@ -1046,9 +1050,17 @@ pub fn rollback_install(
         return Ok(());
     };
 
-    let rejected = put_back(&replacement.path, &target)?;
+    // Also after a confirmation: a crash between the two renames below must find it as
+    // the version to put back.
+    let backup = rename_as(&replacement.path, SwapIntent::Previous).map_err(|error| {
+        deploy_io(format!(
+            "failed to restore previous deployment {}: {error}",
+            target.display()
+        ))
+    })?;
+    let rejected = put_back(&backup, &target)?;
     if let Err(error) = index.restore_replaced(&replacement.entry, &replacement.manifest) {
-        let _ = fs::rename(&target, &replacement.path);
+        let _ = fs::rename(&target, &backup);
         let _ = fs::rename(&rejected, &target);
         return Err(error);
     }
@@ -1106,7 +1118,8 @@ pub(crate) fn delete_worker_and(
             load_worker_manifest_with_name_fallback(&source, Some(&info.name), index.js_engine())?;
         manifest.enabled = Some(info.status != "disabled");
         prepared.push(Candidate {
-            tombstone: swap_path_for(&source, SwapIntent::Removed)?,
+            // Until the deletion is done it is a version to put back.
+            tombstone: swap_path_for(&source, SwapIntent::Previous)?,
             info,
             manifest,
             source,
@@ -1131,11 +1144,32 @@ pub(crate) fn delete_worker_and(
         )?);
     }
 
+    fn put_files_back(prepared: &[Candidate]) {
+        for candidate in prepared.iter().rev() {
+            if let Err(error) = fs::rename(&candidate.tombstone, &candidate.source) {
+                tracing::error!(
+                    path = %candidate.source.display(),
+                    backup = %candidate.tombstone.display(),
+                    error = %error,
+                    "a version could not be put back after a deletion that failed; the next start tries again"
+                );
+            }
+        }
+    }
+    let index_again = |prepared: &[Candidate]| {
+        let mut mutable_index = index.clone();
+        for removed in prepared {
+            let _ = mutable_index.insert_with_origin(
+                removed.source.clone(),
+                removed.manifest.clone(),
+                removed.info.origin,
+            );
+        }
+    };
+
     for index in 0..prepared.len() {
         if let Err(error) = fs::rename(&prepared[index].source, &prepared[index].tombstone) {
-            for candidate in prepared[..index].iter().rev() {
-                let _ = fs::rename(&candidate.tombstone, &candidate.source);
-            }
+            put_files_back(&prepared[..index]);
             return Err(deploy_io(format!(
                 "failed to stage worker deletion {}: {error}",
                 prepared[index].source.display()
@@ -1145,18 +1179,21 @@ pub(crate) fn delete_worker_and(
 
     for (removed_count, candidate) in prepared.iter().enumerate() {
         if let Err(error) = index.remove_worker(&candidate.info.name, &candidate.info.version) {
-            for candidate in prepared.iter().rev() {
-                let _ = fs::rename(&candidate.tombstone, &candidate.source);
-            }
-            let mut mutable_index = index.clone();
-            for removed in &prepared[..removed_count] {
-                let _ = mutable_index.insert_with_origin(
-                    removed.source.clone(),
-                    removed.manifest.clone(),
-                    removed.info.origin,
-                );
-            }
+            put_files_back(&prepared);
+            index_again(&prepared[..removed_count]);
             return Err(error);
+        }
+    }
+    for position in 0..prepared.len() {
+        let candidate = &mut prepared[position];
+        if let Err(error) = confirm_swaps(&candidate.source, Some(&mut candidate.tombstone)) {
+            let message = format!(
+                "failed to confirm worker deletion {}: {error}",
+                candidate.source.display()
+            );
+            put_files_back(&prepared);
+            index_again(&prepared);
+            return Err(deploy_io(message));
         }
     }
     removed();
@@ -1193,18 +1230,6 @@ fn swap_path_for(target: &Path, intent: SwapIntent) -> Result<PathBuf, CoreError
     fs::create_dir_all(&swap_root)
         .map_err(|error| deploy_io(format!("failed to create swap directory: {error}")))?;
     Ok(swap_root.join(intent.name_for(folder)))
-}
-
-/// The moment a swap is confirmed: what was there before is not `previous-` any
-/// more, so the next start does not put it back.
-pub(crate) fn confirm_replacement(previous: &Path) -> std::io::Result<PathBuf> {
-    let folder = match previous.file_name().and_then(SwapIntent::read) {
-        Some((SwapIntent::Previous, folder)) => folder,
-        _ => return Err(std::io::Error::other("not the previous version of a swap")),
-    };
-    let removed = previous.with_file_name(SwapIntent::Removed.name_for(folder));
-    fs::rename(previous, &removed)?;
-    Ok(removed)
 }
 
 /// Diff workers on disk against the index; optionally apply the difference.

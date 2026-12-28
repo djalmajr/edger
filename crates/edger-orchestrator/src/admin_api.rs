@@ -36,9 +36,9 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 
 use crate::deploy::{
-    commit_install, delete_worker_and, extract_zip_entries, install_worker_from_zip,
-    refuse_change_before_release, rollback_install, run_worker_release_with_events,
-    with_bounded_message, Below, MAX_DEPLOY_PACKAGE_BYTES,
+    commit_install, confirm_install, delete_worker_and, extract_zip_entries,
+    install_worker_from_zip, refuse_change_before_release, rollback_install,
+    run_worker_release_with_events, with_bounded_message, Below, MAX_DEPLOY_PACKAGE_BYTES,
 };
 use crate::manifest_index_stub::{is_core_app, require_core_root, ManifestOwner};
 use crate::manifest_loader::{
@@ -1572,6 +1572,11 @@ async fn install_worker(
             transaction.installed.health = "passed".into();
         } else {
             transaction.installed.health = "not_configured".into();
+        }
+        // Before the activation, so that a refusal undoes no choice of the operator.
+        if let Err(error) = confirm_install(&mut transaction) {
+            rollback_failed_install(&state, &transaction).await?;
+            return Err(error);
         }
         let mut previous_default = None;
         if state.index.cpanel_version_is_older_than_active(
