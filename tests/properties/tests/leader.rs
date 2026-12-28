@@ -354,7 +354,8 @@ fn one_instance_at_a_time_changes_the_volume_and_it_knows_all_of_it() {
     ])
     .cover("a version installed", 2.0)
     .cover("another instance took over", 2.0)
-    // Each case starts real instances, and a busy machine takes long.
-    .total_generation_timeout_ms(Some(180_000))
+    // Each case starts real instances: the number of cases is the limit, and not
+    // the time that they take on a busy machine.
+    .total_generation_timeout_ms(None)
     .check();
 }
