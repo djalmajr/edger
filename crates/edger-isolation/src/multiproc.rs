@@ -128,7 +128,9 @@ fn sanitize_console_line(bytes: &[u8]) -> (String, bool) {
         return ("[redacted]".into(), truncated);
     }
     // The stack of an error has one path in each line (EDG-193).
-    let mut clean = edger_core::without_server_folders(&clean);
+    let Some(mut clean) = edger_core::without_server_folders(&clean) else {
+        return ("[redacted]".into(), truncated);
+    };
     if truncated {
         clean.push('…');
     }
@@ -3754,7 +3756,10 @@ mod console_tests {
         assert_eq!(line, "[redacted]");
 
         let (line, _) = sanitize_console_line(b"at file:///Users/operator/workers/app.ts:1");
-        assert_eq!(line, "at [path]/app.ts:1");
+        assert_eq!(line, "at .../app.ts:1");
+
+        let (line, _) = sanitize_console_line(b"at /Users/an operator/workers/app.ts:1");
+        assert_eq!(line, "[redacted]");
 
         let (line, _) = sanitize_console_line(b"bad token abc at file:///Users/operator/app.ts:1");
         assert_eq!(line, "[redacted]");

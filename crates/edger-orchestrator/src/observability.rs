@@ -632,8 +632,7 @@ fn sanitize_token(value: &str) -> String {
 
 /// What a message must not have. A word that announces a secret takes the whole
 /// message away, because nothing says where the secret ends. A path of the server
-/// only loses its folders (EDG-193): the stack of every JavaScript error has one,
-/// and the reason of the error is in the same message.
+/// loses its folders, and takes the message away only when its end is not certain.
 fn sanitize_message(value: &str) -> String {
     let lower = value.to_ascii_lowercase();
     if [
@@ -651,7 +650,10 @@ fn sanitize_message(value: &str) -> String {
     {
         return "[redacted]".into();
     }
-    without_server_folders(value)
+    let Some(shown) = without_server_folders(value) else {
+        return "[redacted]".into();
+    };
+    shown
         .chars()
         .filter(|ch| !ch.is_control() || *ch == ' ')
         .take(MAX_MESSAGE_LEN)
@@ -686,10 +688,14 @@ mod tests {
     }
 
     #[test]
-    fn the_limit_counts_what_is_shown() {
-        let long = format!("at /tmp/{}/a.ts {}", "d".repeat(600), "x".repeat(600));
+    fn a_path_of_the_server_loses_its_folders_or_hides_the_message() {
+        let long = format!("at file:///{}/a.ts:1 {}", "d".repeat(600), "x".repeat(600));
         let shown = sanitize_message(&long);
-        assert!(shown.starts_with("at [path]/a.ts xxx"), "{shown}");
+        assert!(shown.starts_with("at .../a.ts:1 xxx"), "{shown}");
         assert_eq!(shown.chars().count(), MAX_MESSAGE_LEN);
+        assert_eq!(
+            sanitize_message("cannot open /home/ana maria/x"),
+            "[redacted]"
+        );
     }
 }

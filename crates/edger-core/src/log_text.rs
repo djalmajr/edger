@@ -1,69 +1,77 @@
 //! What a text for the operator may say about the disk of the server.
 
-/// Leaves only the name of the file, with its line and column, of each path that
-/// starts in a folder of the server.
-pub fn without_server_folders(value: &str) -> String {
-    let mut kept = String::with_capacity(value.len());
-    let mut rest = value;
-    while !rest.is_empty() {
-        let quote = kept.chars().last().filter(|ch| "'\"`".contains(*ch));
-        // A path between quotes can have spaces in it.
-        let quoted = quote
-            .and_then(|quote| rest.find(quote))
-            .filter(|end| starts_a_path(rest) && is_server_path(&rest[..*end]));
-        let end = quoted.unwrap_or_else(|| {
-            rest.find(|ch: char| ch.is_whitespace() || "'\"`()[]{}<>,;".contains(ch))
-                .unwrap_or(rest.len())
-        });
-        let (word, after) = rest.split_at(end);
-        if is_server_path(word) {
-            kept.push_str(&file_of(word));
-        } else {
-            kept.push_str(word);
-        }
-        let next = after.chars().next().map_or(0, char::len_utf8);
-        kept.push_str(&after[..next]);
-        rest = &after[next..];
+/// The text without the folders of the server: `.../index.ts:2:9` for
+/// `file:///srv/apps/shop/index.ts:2:9`, as in the stack of an error. `None` when
+/// that is not certain, and then the text is not to be shown.
+///
+/// Two forms say where a path ends: a `file://` address, which has no space, and a
+/// path between quotes. Each one has to end in the name of a file, because the last
+/// part of another path can be the name of a user. The answer is never longer.
+pub fn without_server_folders(text: &str) -> Option<String> {
+    if !has_server_path(text) {
+        return Some(text.to_owned());
     }
-    kept
+    let mut kept = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut before = None;
+    while let Some(first) = rest.chars().next() {
+        let path = path_at(before, rest).filter(|path| has_server_path(path));
+        let taken = match path {
+            Some(path) => {
+                kept.push_str("...");
+                kept.push_str(file_of(path)?);
+                path.len()
+            }
+            None => {
+                kept.push(first);
+                first.len_utf8()
+            }
+        };
+        before = rest[..taken].chars().last();
+        rest = &rest[taken..];
+    }
+    (!has_server_path(&kept)).then_some(kept)
 }
 
-/// An apostrophe is not a quote: what comes after an opening one is the path itself.
-fn starts_a_path(text: &str) -> bool {
+/// The path that starts here and has a certain end.
+fn path_at(before: Option<char>, text: &str) -> Option<&str> {
     let bytes = text.as_bytes();
-    let scheme = bytes.get(..5);
-    bytes.first() == Some(&b'/')
-        || scheme.is_some_and(|scheme| scheme.eq_ignore_ascii_case(b"file:"))
-        || bytes.get(1..3) == Some(br":\")
-}
-
-fn is_server_path(word: &str) -> bool {
-    let lower = word.to_ascii_lowercase();
-    ["file:", "/users/", "/home/", "/var/", "/tmp/", "\\users\\"]
-        .iter()
-        .any(|needle| lower.contains(needle))
-}
-
-/// `index.ts:2:9` of `file:///srv/apps/shop/index.ts:2:9`. The last part is kept
-/// only when it has the form of a file: it can be a folder, or the name of a user.
-fn file_of(path: &str) -> String {
-    let name = path.rsplit(['/', '\\']).next().unwrap_or_default();
-    let is_file = name
-        .split(':')
-        .next()
-        .and_then(|name| name.rsplit_once('.'))
-        .is_some_and(|(stem, extension)| {
-            !stem.is_empty()
-                && [
-                    "cjs", "css", "html", "js", "json", "jsx", "mjs", "mts", "ts", "tsx", "wasm",
-                ]
-                .contains(&extension.to_ascii_lowercase().as_str())
-        });
-    if is_file {
-        format!("[path]/{name}")
-    } else {
-        "[path]".into()
+    if bytes
+        .get(..7)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case(b"file://"))
+    {
+        let end = text.find(|ch: char| ch.is_whitespace() || "'\"`()<>,;".contains(ch));
+        return Some(&text[..end.unwrap_or(text.len())]);
     }
+    let quote = before.filter(|ch| "'\"`".contains(*ch))?;
+    let starts = bytes.first() == Some(&b'/') || bytes.get(1..3) == Some(br":\");
+    let end = starts.then(|| text.find(quote)).flatten()?;
+    Some(&text[..end])
+}
+
+fn has_server_path(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "file://",
+        "/users/",
+        "/home/",
+        "/var/",
+        "/tmp/",
+        "\\users\\",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// `/index.ts:2:9`, or nothing when the last part has not the form of a file.
+fn file_of(path: &str) -> Option<&str> {
+    let slash = path.rfind(['/', '\\'])?;
+    let (stem, extension) = path[slash + 1..].split(':').next()?.rsplit_once('.')?;
+    let known = [
+        "cjs", "css", "html", "js", "json", "jsx", "mjs", "mts", "ts", "tsx", "wasm",
+    ];
+    let is_file = !stem.is_empty() && known.contains(&extension.to_ascii_lowercase().as_str());
+    is_file.then_some(&path[slash..])
 }
 
 #[cfg(test)]
@@ -71,29 +79,76 @@ mod tests {
     use super::without_server_folders;
 
     #[test]
-    fn the_folders_of_the_server_go_and_the_rest_of_the_text_stays() {
-        for (message, shown) in [
+    fn only_the_folders_of_the_server_go() {
+        for (text, shown) in [
             (
-                "Error: planned failure\n    at handler (file:///data/apps/shop/index.ts:2:9)\n    at file:///data/apps/shop/lib/a.js:7:1",
-                "Error: planned failure\n    at handler ([path]/index.ts:2:9)\n    at [path]/a.js:7:1",
+                "    at handler (file:///data/apps/shop/index.ts:2:9)",
+                "    at handler (.../index.ts:2:9)",
+            ),
+            (
+                "at file:///data/a.js:7:1\n at FILE:///data/%20b/c.JS,file:///d/e.ts",
+                "at .../a.js:7:1\n at .../c.JS,.../e.ts",
             ),
             (
                 "ENOENT: open '/home/ana maria/app/data.json'",
-                "ENOENT: open '[path]/data.json'",
+                "ENOENT: open '.../data.json'",
             ),
-            ("cannot read /tmp/edger-1/x", "cannot read [path]"),
-            // The last part can be a user, a key or a folder.
-            ("home is /home/ana.maria", "home is [path]"),
-            ("found /home/ana/.ssh/id_rsa", "found [path]"),
-            (r"C:\Users\Ana\app\main.ts:1", "[path]/main.ts:1"),
             (
-                "from=/tmp/a/b.ts,FILE:///VAR/lib/c.JS;",
-                "[path]/b.ts,[path]/c.JS;",
+                r#"it's in "C:\Users\Ana Maria\main.ts:1""#,
+                r#"it's in "...\main.ts:1""#,
             ),
-            ("it's in /var/lib/x and it's gone", "it's in [path] and it's gone"),
-            ("GET /shop/fail: não há ação", "GET /shop/fail: não há ação"),
+            // Nothing of the server.
+            ("profile: ready em ação", "profile: ready em ação"),
+            (
+                "GET 'https://example.com/a.js'",
+                "GET 'https://example.com/a.js'",
+            ),
+            ("'/shop/fail' and '", "'/shop/fail' and '"),
         ] {
-            assert_eq!(without_server_folders(message), shown, "{message}");
+            assert_eq!(
+                without_server_folders(text).as_deref(),
+                Some(shown),
+                "{text}"
+            );
         }
+    }
+
+    #[test]
+    fn a_path_without_a_certain_end_is_not_shown() {
+        for text in [
+            "ENOENT: open /home/ana maria/app/data.json",
+            "ENOENT: open '/home/ana maria/app/data.json",
+            "it's in /var/lib/x.ts and it's gone",
+            r"at C:\Users\Ana Maria\main.ts:1",
+            "https://example.com/tmp/a.js",
+            "from=/tmp/a/b.ts",
+            // The last part can be a user, a key or a folder.
+            "home is '/home/ana.maria'",
+            "found '/home/ana/.ssh/id_rsa'",
+            "file:///home/ana maria/app.ts",
+            "in '/tmp/'",
+            // One of them is enough.
+            "at file:///data/a.js:7:1 from /home/ana",
+        ] {
+            assert_eq!(without_server_folders(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn the_answer_is_never_longer_and_does_not_change_the_second_time() {
+        for text in ["'/tmp/a.ts'", "file:///a.ts ", "`/var/a.js:1`"] {
+            let text = text.repeat(300);
+            let shown = without_server_folders(&text).unwrap();
+            assert!(shown.len() <= text.len());
+            assert_eq!(without_server_folders(&shown).as_deref(), Some(&*shown));
+        }
+    }
+
+    #[test]
+    fn a_text_made_of_quotes_costs_little() {
+        let started = std::time::Instant::now();
+        let text = format!("{}/tmp/", "'/\"".repeat(100_000));
+        assert_eq!(without_server_folders(&text), None);
+        assert!(started.elapsed().as_secs() < 5);
     }
 }
