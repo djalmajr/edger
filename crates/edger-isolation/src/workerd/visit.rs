@@ -21,6 +21,7 @@ use hyper::body::Incoming;
 use hyper::header::{HeaderName, HeaderValue, CONTENT_LENGTH, HOST};
 use hyper::{HeaderMap, Method, Request, Response, Uri};
 use hyper_util::rt::TokioIo;
+use tokio::net::UnixStream;
 use tokio::sync::{mpsc, oneshot, watch, Semaphore};
 use tokio::time::Instant;
 
@@ -72,16 +73,26 @@ impl Drop for Connection {
     }
 }
 
+/// A request that has its connection, and of which nothing was sent yet.
+pub(super) struct Begun {
+    pub(super) process: Arc<WorkerdProcess>,
+    pub(super) visit: Visit,
+    pub(super) stream: UnixStream,
+}
+
 pub(super) async fn run(
-    process: Arc<WorkerdProcess>,
-    visit: Visit,
+    Begun {
+        process,
+        visit,
+        stream,
+    }: Begun,
     req: SerializedRequest,
     config: &WorkerConfig,
     streams: &WorkerdStreams,
 ) -> Result<StreamedResponse, IsolationError> {
     let timeout = Duration::from_millis(config.timeout_ms.max(1));
     let request = build_request(req)?;
-    let exchange = exchange(&process, visit, request);
+    let exchange = exchange(&process, visit, stream, request);
     let (connection, response) = match tokio::time::timeout(timeout, exchange).await {
         Ok(result) => result?,
         // The connection is already closed: it was inside `exchange`.
@@ -214,9 +225,9 @@ fn response_headers(headers: &HeaderMap, max_bytes: u64) -> Vec<(String, String)
 async fn exchange(
     process: &Arc<WorkerdProcess>,
     visit: Visit,
+    stream: UnixStream,
     request: Request<Full<Bytes>>,
 ) -> Result<(Connection, Response<Incoming>), IsolationError> {
-    let stream = process.connect().await?;
     let failed = |err: hyper::Error| process.failure(&format!("request failed: {err}"));
     let (mut sender, connection) = hyper::client::conn::http1::Builder::new()
         .max_headers(MAX_RESPONSE_HEADERS)

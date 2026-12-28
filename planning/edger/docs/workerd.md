@@ -502,6 +502,9 @@ crons também. O `cron[]` do manifesto não muda.
   Sem resposta em 5 s, ele é morto, e as outras visitas dele falham com
   `WORKERD_IO`; um `GET` é tentado de novo. Uma visita que chega durante a pergunta
   espera o fim dela, além do próprio `timeout`.
+- Quando o processo cai antes de aceitar a conexão de uma visita, nada foi enviado, e
+  a visita vai para o processo seguinte, também num `POST`. Uma visita que o app já
+  pode ter recebido não é repetida pelo motor.
 - `memoryMb` vale para o processo inteiro, com todas as visitas da versão. O
   workerd parado já ocupa dezenas de MB.
 - O processo termina com o EdgeR, também quando o EdgeR é morto (só no Linux). Um
