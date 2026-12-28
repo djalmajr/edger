@@ -60,6 +60,8 @@ pub mod state_export;
 mod state_file;
 pub mod tenant_identity;
 pub mod tracing_init;
+#[cfg(test)]
+mod undo_tests;
 mod version_dir;
 #[cfg(test)]
 mod version_dir_tests;
