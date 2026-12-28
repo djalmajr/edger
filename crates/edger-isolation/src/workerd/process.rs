@@ -643,48 +643,63 @@ async fn answers(socket: &Path, deadline: Instant) -> bool {
     matches!(tokio::time::timeout_at(deadline, answer).await, Ok(Ok(read)) if read > 0)
 }
 
+type Start = (
+    Command,
+    tokio::runtime::Handle,
+    tokio::sync::oneshot::Sender<std::io::Result<Child>>,
+);
+
+/// The threads that start processes and have nothing to do now.
+static IDLE_STARTERS: Mutex<Vec<std::sync::mpsc::Sender<Start>>> = Mutex::new(Vec::new());
+
 /// Start a process that ends with EdgeR, even when EdgeR is killed.
 ///
-/// workerd does not notice that nobody uses its socket any more. Linux can kill
-/// it when its parent dies, but what counts as the parent is the THREAD that
-/// started it, and the threads of the async runtime can end before EdgeR does:
-/// one thread that lives as long as EdgeR starts them all.
+/// A process may not notice that EdgeR is gone. Linux can kill it when its parent
+/// dies, but what counts as the parent is the THREAD that started it, and the
+/// threads of the async runtime can end before EdgeR does. So threads that live as
+/// long as EdgeR start them, one process at a time each: when all are busy another
+/// one begins, and a slow start holds no other app (EDG-155).
 pub(crate) async fn spawn_tied_to_edger(command: Command) -> std::io::Result<Child> {
-    type Job = (
-        Command,
-        tokio::runtime::Handle,
-        tokio::sync::oneshot::Sender<std::io::Result<Child>>,
-    );
-    static STARTER: std::sync::OnceLock<std::sync::mpsc::Sender<Job>> = std::sync::OnceLock::new();
-    let starter = STARTER.get_or_init(|| {
-        let (jobs, queue) = std::sync::mpsc::channel::<Job>();
-        std::thread::Builder::new()
-            .name("edger-workerd".into())
-            .spawn(move || {
-                while let Ok((mut command, runtime, reply)) = queue.recv() {
-                    let _entered = runtime.enter();
-                    kill_with_parent(&mut command);
-                    // A panic would end this thread, and every workerd with it.
-                    let child = catch_unwind(AssertUnwindSafe(|| command.spawn()));
-                    // With the copies of the descriptors that it gave to the
-                    // child: from here on only the child has them.
-                    drop(command);
-                    // Nobody waiting: the child is dropped here, which kills it.
-                    let _ = reply.send(child.unwrap_or_else(|_| {
-                        Err(std::io::Error::other("the start of the process failed"))
-                    }));
-                }
-            })
-            // Reported below, by the closed channel.
-            .ok();
-        jobs
-    });
-    let gone = || std::io::Error::other("the thread that starts workerd is gone");
+    let idle = idle_starters().pop();
+    let starter = match idle {
+        Some(starter) => starter,
+        None => new_starter()?,
+    };
+    let gone = || std::io::Error::other("the thread that starts processes is gone");
     let (reply, child) = tokio::sync::oneshot::channel();
     starter
         .send((command, tokio::runtime::Handle::current(), reply))
         .map_err(|_| gone())?;
     child.await.map_err(|_| gone())?
+}
+
+fn idle_starters() -> std::sync::MutexGuard<'static, Vec<std::sync::mpsc::Sender<Start>>> {
+    IDLE_STARTERS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A thread that never ends: it holds the channel that it reads.
+fn new_starter() -> std::io::Result<std::sync::mpsc::Sender<Start>> {
+    let (starts, queue) = std::sync::mpsc::channel::<Start>();
+    let itself = starts.clone();
+    std::thread::Builder::new()
+        .name("edger-starter".into())
+        .spawn(move || {
+            while let Ok((mut command, runtime, reply)) = queue.recv() {
+                let _entered = runtime.enter();
+                kill_with_parent(&mut command);
+                // A panic would end this thread, and every process of it too.
+                let child = catch_unwind(AssertUnwindSafe(|| command.spawn()));
+                // With the copies of the descriptors that it gave to the
+                // child: from here on only the child has them.
+                drop(command);
+                idle_starters().push(itself.clone());
+                // Nobody waiting: the child is dropped here, which kills it.
+                let _ = reply.send(child.unwrap_or_else(|_| {
+                    Err(std::io::Error::other("the start of the process failed"))
+                }));
+            }
+        })?;
+    Ok(starts)
 }
 
 #[cfg(target_os = "linux")]
@@ -733,5 +748,34 @@ mod tests {
         // SAFETY: the process is a child of this one, and nobody waited for it.
         unsafe { libc::kill(pid as i32, libc::SIGKILL) };
         assert!(stat.contains("(sleep) S"), "it ended: {stat:?}");
+    }
+
+    /// One app whose start hangs does not hold the others, and what they started
+    /// stays.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_slow_start_holds_no_other() {
+        let mut slow = Command::new("true");
+        // SAFETY: one system call, between `fork` and `exec`.
+        unsafe {
+            slow.pre_exec(|| {
+                libc::usleep(900_000);
+                Ok(())
+            });
+        }
+        let slow = tokio::spawn(spawn_tied_to_edger(slow));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let began = Instant::now();
+        let mut started = Vec::new();
+        for _ in 0..3 {
+            let mut command = Command::new("sleep");
+            command.arg("60").kill_on_drop(true);
+            started.push(spawn_tied_to_edger(command).await.unwrap());
+        }
+        assert!(began.elapsed() < Duration::from_millis(500));
+        assert!(!slow.is_finished());
+        assert!(slow.await.unwrap().unwrap().wait().await.unwrap().success());
+        for child in &mut started {
+            assert!(child.try_wait().unwrap().is_none());
+        }
     }
 }
