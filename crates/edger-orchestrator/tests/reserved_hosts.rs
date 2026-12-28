@@ -800,7 +800,7 @@ async fn losing_every_host_does_not_open_the_name_route() {
 // --- a `base` over the console paths ---------------------------------------
 
 /// Bases that cover a core app, as the router, a client or a proxy reads them.
-const CORE_BASES: [&str; 23] = [
+const CORE_BASES: [&str; 26] = [
     "/cpanel",
     "/cpanel/",
     "/cpanel/x",
@@ -821,6 +821,9 @@ const CORE_BASES: [&str; 23] = [
     "/%6%33panel",
     "/x%2f..%2fcpanel",
     "/x/%2e%2e/cpanel",
+    "/x%2fy/../cpanel",
+    "/../cpanel//..",
+    "../webide//../",
     "/cpanel@1.0.0",
     "/cpanel@latest/",
     "\\cpanel",
