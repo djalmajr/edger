@@ -83,8 +83,8 @@ use edger_isolation::workerd::{
     check_workerd_binary, workerd_slot_survives, WorkerdData, WorkerdRuntime, WorkerdStreams,
 };
 use edger_isolation::{
-    ConsoleLogContext, ConsoleLogSender, ConsoleStream, DenoFacade, DenoIsolate,
-    DenoProcessIsolate, MemoryGuard, StreamDetachBudget,
+    ConsoleLogContext, ConsoleLogSender, ConsoleStream, DenoIsolate, DenoProcessIsolate,
+    MemoryGuard, StreamDetachBudget,
 };
 use edger_orchestrator::boot_wait::BootWait;
 use edger_orchestrator::compression::{CompressionConfig, MIN_COMPRESSIBLE_BYTES};
@@ -414,7 +414,7 @@ impl IsolateFactory for RuntimeIsolateFactory {
                         "EDGER_JS_RUNTIME=bridge has no egress guard (only the persistent process runtime serves it)",
                     );
                 }
-                let inner = Box::new(DenoIsolate::new(DenoFacade::new()));
+                let inner = Box::new(DenoIsolate::new());
                 match &self.managed {
                     Some(managed) => Box::new(edger_orchestrator::managed_database_isolate::ManagedDatabaseIsolate::bridge(
                         inner, worker_ref, Arc::clone(managed.service()),

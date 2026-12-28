@@ -382,10 +382,6 @@ impl StreamDetachBudget {
         }
     }
 
-    pub fn total_bytes(&self) -> u64 {
-        self.total
-    }
-
     /// Bytes currently held by read-but-undelivered chunks (saturated to
     /// `usize` when `total` exceeds the pointer width).
     pub fn reserved_bytes(&self) -> u64 {

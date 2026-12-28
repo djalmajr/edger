@@ -11,7 +11,7 @@ use axum::Router;
 use edger_core::{
     ExecutionKind, Isolate, IsolationError, SerializedRequest, SerializedResponse, WorkerConfig,
 };
-use edger_isolation::{DenoFacade, DenoIsolate, WasmIsolate};
+use edger_isolation::{DenoIsolate, WasmIsolate};
 use edger_orchestrator::{
     build_pipeline, load_manifests_from_dirs, ControlAuth, OrchestratorState, ServerState,
 };
@@ -26,7 +26,7 @@ impl IsolateFactory for RuntimeFactory {
             ExecutionKind::WasmModule { .. } => {
                 Box::new(WasmIsolate::from_worker_config(&worker_ref.config))
             }
-            _ => Box::new(DenoIsolate::new(DenoFacade::new())),
+            _ => Box::new(DenoIsolate::new()),
         }
     }
 }

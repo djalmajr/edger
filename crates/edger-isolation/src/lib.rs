@@ -77,7 +77,7 @@ pub use quoted::shortened;
 pub use wire::{decode_frame, encode_frame, validate_request};
 
 #[cfg(feature = "deno")]
-pub use deno::{DenoFacade, DenoIsolate};
+pub use deno::DenoIsolate;
 
 #[cfg(feature = "multiproc")]
 pub use egress::{

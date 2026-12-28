@@ -40,19 +40,6 @@ pub enum IsolationBackendError {
     Internal(String),
 }
 
-impl IsolationBackendError {
-    pub fn into_core(self) -> CoreIsolationError {
-        let (code, message) = match self {
-            Self::Timeout(m) => ("TIMEOUT", m),
-            Self::MemoryExceeded(m) => ("MEMORY_EXCEEDED", m),
-            Self::ModuleLoad(m) => ("MODULE_LOAD", m),
-            Self::Wire(m) => ("WIRE", m),
-            Self::Internal(m) => ("INTERNAL", m),
-        };
-        CoreIsolationError::new(code, message)
-    }
-}
-
 impl From<edger_core::CoreError> for IsolationBackendError {
     fn from(err: edger_core::CoreError) -> Self {
         Self::Wire(err.message)

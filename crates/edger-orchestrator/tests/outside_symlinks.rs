@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use edger_core::{ExecutionKind, Isolate, SerializedRequest, WorkerRef};
-use edger_isolation::{DenoFacade, DenoIsolate, DenoProcessIsolate, WasmIsolate};
+use edger_isolation::{DenoIsolate, DenoProcessIsolate, WasmIsolate};
 use edger_orchestrator::manifest_loader::load_manifests_at_boot;
 use edger_orchestrator::{
     build_pipeline, load_manifests_from_roots, rescan_workers_and_prewarm, ControlAuth,
@@ -41,7 +41,7 @@ impl IsolateFactory for Factory {
             ExecutionKind::WasmModule { .. } => {
                 Box::new(WasmIsolate::from_worker_config(&worker.config))
             }
-            _ if worker.name.starts_with("bridge") => Box::new(DenoIsolate::new(DenoFacade::new())),
+            _ if worker.name.starts_with("bridge") => Box::new(DenoIsolate::new()),
             _ => Box::new(DenoProcessIsolate::new().with_per_worker_deno_cache_root(&self.cache)),
         }
     }

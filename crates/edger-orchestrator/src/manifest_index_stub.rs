@@ -10,8 +10,7 @@ use edger_core::{
     create_worker_ref, ignored_manifest_values, is_dns_name, normalize_host_alias,
     parse_namespaced_name, principal_can_access_optional_namespace, principal_can_access_worker,
     principal_can_claim_host, AdminWorkerHealthCheckInfo, AdminWorkerInfo, ApiKeyPrincipal,
-    CoreError, CronJob, WorkerHealthCheckMode, WorkerManifest, WorkerOrigin, WorkerRef,
-    WorkerVisibility,
+    CoreError, WorkerHealthCheckMode, WorkerManifest, WorkerOrigin, WorkerRef, WorkerVisibility,
 };
 
 use crate::apps_origin::{AppsUrl, HostSurface};
@@ -1460,25 +1459,6 @@ impl ManifestIndex {
                 .then_with(|| a.dir.cmp(&b.dir))
         });
         workers
-    }
-
-    pub fn enabled_cron_jobs(&self) -> Vec<(WorkerRef, Vec<CronJob>)> {
-        let Ok(state) = self.inner.read() else {
-            return Vec::new();
-        };
-        state
-            .entries
-            .values()
-            .flat_map(|entries| {
-                entries.iter().filter_map(|entry| {
-                    if entry.worker.config.enabled && !entry.worker.config.cron.is_empty() {
-                        Some((entry.worker.clone(), entry.worker.config.cron.clone()))
-                    } else {
-                        None
-                    }
-                })
-            })
-            .collect()
     }
 
     pub fn set_root_config(

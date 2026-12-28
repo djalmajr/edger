@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use edger_core::{parse_worker_config, Isolate, SerializedRequest, WorkerConfig, WorkerManifest};
-use edger_isolation::deno::{stop_bundling, BundleLimits, DenoFacade};
+use edger_isolation::deno::{stop_bundling, BundleLimits};
 use edger_isolation::{BundleEntry, DenoCliBundler, DenoIsolate, IsolationError};
 
 /// The turn is one per process: every test of this binary needs it for itself.
@@ -844,7 +844,7 @@ fn the_bridge_waits_its_turn_and_obeys_the_operator_limits() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     runtime.block_on(async {
         let fetch = |config: WorkerConfig| async move {
-            DenoIsolate::new(DenoFacade::default())
+            DenoIsolate::new()
                 .execute_fetch(request(), &config)
                 .await
                 .unwrap_err()

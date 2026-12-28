@@ -1,12 +1,4 @@
-//! Deno module bundling hooks (Edge Runtime `eszip_trait` alignment).
-//!
-//! The eszip/precompiled artifact-loading surface (`BundleFormat::Eszip` /
-//! `Precompiled`, `ModuleBundler::load_eszip` / `load_precompiled`,
-//! `load_existing_artifact`, and the `DenoCliBundler::new` constructor) mirrors
-//! the Edge Runtime eszip trait for a planned artifact-cache integration. It is
-//! deliberate API-shape scaffolding not yet wired to a caller, so allow the
-//! resulting dead-code here rather than collapsing the aligned surface.
-#![allow(dead_code)]
+//! Deno module bundling hooks.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
@@ -25,13 +17,15 @@ use tokio::sync::watch;
 mod bundle_limits;
 
 pub(crate) use bundle_limits::BundleCancel;
+pub use bundle_limits::BundleLimits;
 #[cfg(feature = "multiproc")]
 pub(crate) use bundle_limits::{evict_running_bundle, EvictedBundle};
 use bundle_limits::{
     is_limit_error, output_text, run_bounded, take_turn, take_turn_blocking, BundleRun, BundleTurn,
     RunError,
 };
-pub use bundle_limits::{stop_bundling, BundleLimits, BUNDLE_MEMORY_VAR, BUNDLE_TIMEOUT_VAR};
+#[cfg(feature = "deno")]
+pub use bundle_limits::{stop_bundling, BUNDLE_MEMORY_VAR, BUNDLE_TIMEOUT_VAR};
 
 /// Loaded module bundle metadata.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,9 +36,7 @@ pub struct ModuleBundle {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BundleFormat {
-    Eszip,
     JavaScript,
-    Precompiled,
 }
 
 /// Loads or builds worker module artifacts.
@@ -55,9 +47,6 @@ pub trait ModuleBundler: Send + Sync {
         entrypoint: &Path,
         output_dir: &Path,
     ) -> Result<ModuleBundle, IsolationError>;
-
-    fn load_eszip(&self, path: &str) -> Result<ModuleBundle, IsolationError>;
-    fn load_precompiled(&self, path: &str) -> Result<ModuleBundle, IsolationError>;
 }
 
 /// Bundles a worker entrypoint into one ESM artifact through the Deno CLI.
@@ -110,14 +99,6 @@ impl ModuleBundler for DenoCliBundler {
             self.limits().timeout,
             BundleCancel::default(),
         )
-    }
-
-    fn load_eszip(&self, path: &str) -> Result<ModuleBundle, IsolationError> {
-        load_existing_artifact(path, BundleFormat::Eszip)
-    }
-
-    fn load_precompiled(&self, path: &str) -> Result<ModuleBundle, IsolationError> {
-        load_existing_artifact(path, BundleFormat::Precompiled)
     }
 }
 
@@ -2414,19 +2395,6 @@ fn resolve_relative_import(from: &Path, specifier: &str) -> Result<PathBuf, Isol
         "DENO_BUNDLE_FALLBACK_IMPORT",
         format!("relative import not found: {specifier}"),
     ))
-}
-
-fn load_existing_artifact(
-    path: &str,
-    format: BundleFormat,
-) -> Result<ModuleBundle, IsolationError> {
-    let path = Path::new(path).canonicalize().map_err(|err| {
-        IsolationError::new("DENO_BUNDLE_ARTIFACT", format!("invalid artifact: {err}"))
-    })?;
-    Ok(ModuleBundle {
-        path: path.to_string_lossy().into_owned(),
-        format,
-    })
 }
 
 fn bundle_file_name(entrypoint: &Path) -> String {

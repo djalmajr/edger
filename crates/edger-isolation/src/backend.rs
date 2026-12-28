@@ -5,7 +5,7 @@ use edger_core::{Isolate, WorkerConfig};
 use crate::mock::MockIsolate;
 
 #[cfg(feature = "deno")]
-use crate::deno::{DenoFacade, DenoIsolate};
+use crate::deno::DenoIsolate;
 
 #[cfg(feature = "wasm")]
 use crate::wasm::WasmIsolate;
@@ -28,7 +28,7 @@ pub fn create_isolate(backend: IsolationBackend, config: &WorkerConfig) -> Box<d
     match backend {
         IsolationBackend::Mock => Box::new(MockIsolate::new()),
         #[cfg(feature = "deno")]
-        IsolationBackend::Deno => Box::new(DenoIsolate::new(DenoFacade::new())),
+        IsolationBackend::Deno => Box::new(DenoIsolate::new()),
         #[cfg(feature = "wasm")]
         IsolationBackend::Wasm => Box::new(WasmIsolate::from_worker_config(config)),
     }

@@ -1,7 +1,7 @@
 //! Wire validation and IPC framing (types canonical in edger-core).
 
 use edger_core::{
-    effective_max_body_size_bytes, validate_headers, CoreError, IsolationError, SerializedRequest,
+    effective_max_body_size_bytes, validate_headers, IsolationError, SerializedRequest,
     WorkerConfig,
 };
 
@@ -46,9 +46,4 @@ pub fn decode_frame(frame: &[u8]) -> Result<SerializedRequest, IsolationError> {
     }
     postcard::from_bytes(&frame[4..4 + len])
         .map_err(|e| IsolationError::new("WIRE_DECODE", e.to_string()))
-}
-
-#[allow(dead_code)]
-fn _core_error_bridge(err: CoreError) -> IsolationError {
-    IsolationError::new(&err.code, err.message)
 }
