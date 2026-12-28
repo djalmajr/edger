@@ -341,6 +341,13 @@ questions:
     default: password
     group: Auth
 
+  - variable: consoleAuth.rootUsername
+    label: Console Root Username
+    description: Which existing console account is the root (EDGER_ROOT_USERNAME). Empty keeps the default root account. A non-empty name must already exist and be active, or the boot fails.
+    type: string
+    default: ""
+    group: Auth
+
   - variable: oidc.enabled
     label: Enable OIDC
     description: Expose EDGER_OIDC_* configuration for control-plane auth phase 2.

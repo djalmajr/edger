@@ -195,6 +195,11 @@ rootKey:
 # consumed to seed root when the console user store is empty, never used as a
 # release value or written to the ConfigMap.
 consoleAuth:
+  # Console root account name (EDGER_ROOT_USERNAME). Empty keeps the default
+  # `root` and renders no variable. A non-empty name must already exist and
+  # be active in the console store, or the boot fails; the initial root
+  # password seed is not used for it.
+  rootUsername: ""
   rootPasswordSecret:
     name: ""
     key: password
