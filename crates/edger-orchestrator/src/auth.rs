@@ -584,8 +584,9 @@ mod tests {
 
         #[async_trait]
         impl JwksSource for StaticJwks {
-            async fn discovery(&self, _issuer: &str) -> Result<OidcDiscovery, OidcError> {
+            async fn discovery(&self, issuer: &str) -> Result<OidcDiscovery, OidcError> {
                 Ok(OidcDiscovery {
+                    issuer: issuer.into(),
                     jwks_uri: "https://issuer.example.test/jwks".into(),
                 })
             }

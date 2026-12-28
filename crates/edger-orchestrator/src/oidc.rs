@@ -30,6 +30,7 @@ pub struct OidcConfig {
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct OidcDiscovery {
+    pub issuer: String,
     pub jwks_uri: String,
 }
 
@@ -175,10 +176,10 @@ impl OidcValidator {
         let jwks_uri = if reuse_discovery {
             match cached_uri {
                 Some(uri) => uri,
-                None => self.source.discovery(&self.config.issuer).await?.jwks_uri,
+                None => self.discover().await?,
             }
         } else {
-            self.source.discovery(&self.config.issuer).await?.jwks_uri
+            self.discover().await?
         };
         let jwks = self.source.jwks(&jwks_uri).await?;
         let mut cache = self.cache.write().await;
@@ -186,6 +187,19 @@ impl OidcValidator {
         cache.jwks_uri = Some(jwks_uri);
         cache.last_successful_refresh = Some(Instant::now());
         Ok(jwks)
+    }
+
+    /// Where the keys are. The document has to be of the issuer that was asked for,
+    /// or the keys of another one would be trusted (OpenID Connect Discovery, 4.3).
+    async fn discover(&self) -> Result<String, OidcError> {
+        let discovery = self.source.discovery(&self.config.issuer).await?;
+        if discovery.issuer != self.config.issuer {
+            return Err(OidcError::new(format!(
+                "OIDC discovery is of another issuer: {:?}, and {:?} is configured",
+                discovery.issuer, self.config.issuer
+            )));
+        }
+        Ok(discovery.jwks_uri)
     }
 
     async fn decode_with_jwks(&self, token: &str, jwks: &JwkSet) -> Result<Value, OidcError> {
@@ -362,6 +376,12 @@ mod tests {
     use rsa::{RsaPrivateKey, RsaPublicKey};
     use serde_json::json;
 
+    use axum::extract::State as HttpState;
+    use axum::http::StatusCode;
+    use axum::response::{IntoResponse, Response};
+    use axum::routing::get;
+    use axum::{Json, Router};
+
     use super::*;
 
     const AUDIENCE: &str = "edger-control";
@@ -395,6 +415,7 @@ mod tests {
         async fn discovery(&self, issuer: &str) -> Result<OidcDiscovery, OidcError> {
             assert_eq!(issuer, ISSUER);
             Ok(OidcDiscovery {
+                issuer: issuer.into(),
                 jwks_uri: JWKS_URI.into(),
             })
         }
@@ -476,6 +497,136 @@ mod tests {
             "nbf": now.saturating_sub(1),
             "sub": "user-1"
         })
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ProviderMode {
+        Normal,
+        Discovery500,
+        DiscoveryInvalid,
+        Jwks500,
+        JwksInvalid,
+        Hang,
+        WrongIssuer,
+    }
+
+    struct HttpProviderState {
+        issuer: String,
+        jwks_uri: String,
+        mode: Mutex<ProviderMode>,
+        keys: Mutex<Vec<TestKey>>,
+        discovery_calls: AtomicUsize,
+        jwks_calls: AtomicUsize,
+    }
+
+    struct HttpProvider {
+        state: Arc<HttpProviderState>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl HttpProvider {
+        async fn start(keys: Vec<TestKey>) -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let issuer = format!("http://{address}");
+            let state = Arc::new(HttpProviderState {
+                jwks_uri: format!("{issuer}/jwks"),
+                issuer,
+                mode: Mutex::new(ProviderMode::Normal),
+                keys: Mutex::new(keys),
+                discovery_calls: AtomicUsize::new(0),
+                jwks_calls: AtomicUsize::new(0),
+            });
+            let app = Router::new()
+                .route("/.well-known/openid-configuration", get(http_discovery))
+                .route("/jwks", get(http_jwks))
+                .with_state(state.clone());
+            let server = tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            Self { state, server }
+        }
+
+        fn config(&self) -> OidcConfig {
+            OidcConfig {
+                issuer: self.state.issuer.clone(),
+                ..oidc_config()
+            }
+        }
+
+        fn token(&self, key: &TestKey) -> String {
+            token(key, http_claims(&self.state.issuer))
+        }
+
+        fn set_mode(&self, mode: ProviderMode) {
+            *self.state.mode.lock().unwrap() = mode;
+        }
+
+        fn set_keys(&self, keys: Vec<TestKey>) {
+            *self.state.keys.lock().unwrap() = keys;
+        }
+
+        fn discovery_calls(&self) -> usize {
+            self.state.discovery_calls.load(Ordering::SeqCst)
+        }
+
+        fn jwks_calls(&self) -> usize {
+            self.state.jwks_calls.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Drop for HttpProvider {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    fn http_claims(issuer: &str) -> Value {
+        let mut claims = base_claims();
+        claims["iss"] = json!(issuer);
+        claims
+    }
+
+    async fn http_discovery(HttpState(state): HttpState<Arc<HttpProviderState>>) -> Response {
+        state.discovery_calls.fetch_add(1, Ordering::SeqCst);
+        let mode = *state.mode.lock().unwrap();
+        match mode {
+            ProviderMode::Hang => std::future::pending::<Response>().await,
+            ProviderMode::Discovery500 => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({
+                    "issuer": state.issuer.clone(),
+                    "jwks_uri": state.jwks_uri.clone(),
+                })),
+            )
+                .into_response(),
+            ProviderMode::DiscoveryInvalid => (StatusCode::OK, "not-json").into_response(),
+            ProviderMode::WrongIssuer => Json(json!({
+                "issuer": "https://other-issuer.example.test",
+                "jwks_uri": state.jwks_uri,
+            }))
+            .into_response(),
+            _ => Json(json!({
+                "issuer": state.issuer,
+                "jwks_uri": state.jwks_uri,
+            }))
+            .into_response(),
+        }
+    }
+
+    async fn http_jwks(HttpState(state): HttpState<Arc<HttpProviderState>>) -> Response {
+        state.jwks_calls.fetch_add(1, Ordering::SeqCst);
+        let mode = *state.mode.lock().unwrap();
+        match mode {
+            ProviderMode::Hang => std::future::pending::<Response>().await,
+            ProviderMode::Jwks500 => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            ProviderMode::JwksInvalid => (StatusCode::OK, "not-json").into_response(),
+            _ => {
+                let keys = state.keys.lock().unwrap();
+                let refs = keys.iter().collect::<Vec<_>>();
+                Json(jwks(&refs)).into_response()
+            }
+        }
     }
 
     #[tokio::test]
@@ -735,5 +886,110 @@ mod tests {
         let err = validator.validate_token(&old_token).await.unwrap_err();
         assert!(err.to_string().contains("does not contain kid"));
         assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn oidc_http_source_fetches_once_and_reuses_cached_jwks() {
+        let key = test_key("http-kid");
+        let provider = HttpProvider::start(vec![key.clone()]).await;
+        let validator = OidcValidator::with_http_source(provider.config()).unwrap();
+        let token = provider.token(&key);
+
+        validator.validate_token(&token).await.unwrap();
+        validator.validate_token(&token).await.unwrap();
+
+        assert_eq!(provider.discovery_calls(), 1);
+        assert_eq!(provider.jwks_calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn oidc_http_source_rejects_bad_responses_and_recovers() {
+        let key = test_key("http-recovery-kid");
+        let provider = HttpProvider::start(vec![key.clone()]).await;
+
+        for mode in [
+            ProviderMode::Discovery500,
+            ProviderMode::DiscoveryInvalid,
+            ProviderMode::Jwks500,
+            ProviderMode::JwksInvalid,
+        ] {
+            provider.set_mode(mode);
+            let validator = OidcValidator::with_http_source(provider.config()).unwrap();
+            let err = validator
+                .validate_token(&provider.token(&key))
+                .await
+                .unwrap_err();
+            assert!(!err.to_string().is_empty());
+
+            provider.set_mode(ProviderMode::Normal);
+            validator
+                .validate_token(&provider.token(&key))
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn oidc_http_source_times_out_when_provider_does_not_respond() {
+        let key = test_key("http-hang-kid");
+        let provider = HttpProvider::start(vec![key.clone()]).await;
+        provider.set_mode(ProviderMode::Hang);
+        let validator = OidcValidator::with_http_source(provider.config()).unwrap();
+
+        let started = Instant::now();
+        let result = tokio::time::timeout(
+            // Only to end the test: the provider never answers.
+            Duration::from_secs(30),
+            validator.validate_token(&provider.token(&key)),
+        )
+        .await;
+        let elapsed = started.elapsed();
+
+        match result {
+            Ok(Err(err)) => {
+                assert!(elapsed >= Duration::from_secs(4), "elapsed: {elapsed:?}");
+                assert!(
+                    err.to_string().contains("OIDC discovery request failed"),
+                    "{err}"
+                );
+            }
+            Ok(Ok(_)) => panic!("a hanging provider produced a principal"),
+            Err(_) => panic!("validation outlived the HTTP deadline: {elapsed:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn oidc_http_source_rejects_discovery_issuer_mismatch() {
+        let key = test_key("http-issuer-kid");
+        let provider = HttpProvider::start(vec![key.clone()]).await;
+        provider.set_mode(ProviderMode::WrongIssuer);
+        let validator = OidcValidator::with_http_source(provider.config()).unwrap();
+
+        let err = validator
+            .validate_token(&provider.token(&key))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("another issuer"), "{err}");
+        assert_eq!(provider.jwks_calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn oidc_http_source_accepts_a_new_key_after_rotation() {
+        let old_key = test_key("http-old-kid");
+        let new_key = test_key("http-new-kid");
+        let provider = HttpProvider::start(vec![old_key.clone()]).await;
+        let validator = OidcValidator::with_http_source(provider.config()).unwrap();
+        validator
+            .validate_token(&provider.token(&old_key))
+            .await
+            .unwrap();
+
+        provider.set_keys(vec![new_key.clone()]);
+        validator
+            .validate_token(&provider.token(&new_key))
+            .await
+            .unwrap();
+
+        assert_eq!(provider.jwks_calls(), 2);
     }
 }
