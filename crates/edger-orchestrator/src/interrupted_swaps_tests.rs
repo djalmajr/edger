@@ -261,6 +261,31 @@ fn names_from_an_older_edger_are_left_for_the_operator() {
 }
 
 #[test]
+fn a_name_that_only_looks_like_a_new_one_is_left_alone() {
+    let root = tempfile::tempdir().unwrap();
+    let names = [
+        // The old name of an app that starts with the word.
+        "removed-notes".to_owned(),
+        // As long as a uuid, and not one.
+        format!("removed-notes-{}", "x".repeat(36)),
+        format!("previous-notes-{}", "11111111-2222-3333-4444-55555555555g"),
+        // No folder.
+        format!("removed-{UUID}"),
+        format!("removed--{UUID}"),
+        format!("Removed-notes-{UUID}"),
+    ];
+    for name in &names {
+        swap(root.path(), name, "", &[("index.ts", "only copy")]);
+    }
+    clean(&root);
+    for name in &names {
+        let kept = root.path().join(".edger-swaps").join(name).join("index.ts");
+        assert!(kept.exists(), "{name}");
+    }
+    assert!(entries(root.path()).is_empty());
+}
+
+#[test]
 fn a_swaps_link_is_never_followed() {
     let root = tempfile::tempdir().unwrap();
     let target = root.path().join("target");
