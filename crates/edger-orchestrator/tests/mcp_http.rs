@@ -795,6 +795,21 @@ async fn tools_list_follows_the_permission_of_each_key() {
     assert_eq!(list_tool_names(&app, &full).await, all);
     assert_eq!(list_tool_names(&app, ROOT_KEY).await, all);
 
+    // The instructions name tools that this key does not see, so they say when
+    // those tools apply.
+    let (_, opened) = rpc(
+        app.clone(),
+        Some(&read_only),
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+    )
+    .await;
+    let instructions = opened["result"]["instructions"].as_str().unwrap();
+    let flow = instructions.find("edger.install_worker").unwrap();
+    assert!(
+        instructions[..flow].contains("when these tools are listed"),
+        "{instructions}"
+    );
+
     // `list_capabilities` announces the same filtered set.
     let caps = tool(&app, &read_only, 1, "edger.list_capabilities", json!({})).await;
     let announced: Vec<String> = caps["result"]["structuredContent"]["tools"]
