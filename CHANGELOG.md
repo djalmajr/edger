@@ -4,6 +4,8 @@ All notable changes to EdgeR will be documented here.
 
 ## [Unreleased]
 
+- On Linux, a Deno process of an app ends when EdgeR is killed, also without `EDGER_SPARE`: one in a loop kept running outside a container (EDG-155).
+
 - Experimental: with `EDGER_JS_RUNTIME=workerd`, the output of `vite build` with the Cloudflare plugin installs as it is. `wranglerConfig` of the manifest is the path of a `wrangler.json` or `wrangler.jsonc` inside the version (without it, the root, as before); the paths of that file are relative to its folder, and `..` is accepted while the path stays in the version, also after its links. A field that EdgeR does not accept passes when it is empty (`null`, `[]`, `{}` or an object with only that), and any content of it, `false`, `0` and an empty text included, is refused by its name. The fields that a build writes about itself have no effect, and `rules` is accepted only in its default form. A D1 database, a KV namespace or an R2 bucket without an id uses the name of its binding, as workerd does; when that is the declared id of another one of the same kind, the package is refused. To declare another id later opens an empty store, and the data stay under the old one. `ai` and `send_email` are still refused. The configuration, wherever it is, cannot be in the public folder (EDG-165).
 
 - The image has workerd (`/usr/local/bin/workerd`), and the chart accepts `runtime.jsRuntime: workerd` for a release of its own; any other unknown engine fails the render. `EDGER_JS_RUNTIME=process`, which the image and the chart set, is the Deno engine without a warning. `workerd` is found on `PATH` without `EDGER_WORKERD_BIN`, which did not work before (EDG-154).

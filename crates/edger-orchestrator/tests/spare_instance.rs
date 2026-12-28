@@ -1062,15 +1062,18 @@ fn without_the_option_there_is_one_process() {
 
 // --- with Deno -------------------------------------------------------------
 
-/// W5 and Z8: an app in a loop does not see that its EdgeR is gone.
+/// W5 and Z8: an app in a loop does not see that its EdgeR is gone. Without the
+/// option too (EDG-155).
 #[test]
 #[ignore = "needs deno"]
 fn an_app_in_a_loop_ends_with_its_instance() {
-    for (engine, guardian_too) in [
-        ("deno", false),
-        ("deno", true),
-        ("bridge", false),
-        ("bridge", true),
+    for (engine, killed) in [
+        ("deno", "active"),
+        ("deno", "guardian"),
+        ("deno", "alone"),
+        ("bridge", "active"),
+        ("bridge", "guardian"),
+        ("bridge", "alone"),
     ] {
         let volume = Volume::new();
         volume.app(
@@ -1086,9 +1089,15 @@ fn an_app_in_a_loop_ends_with_its_instance() {
             ("EDGER_JS_RUNTIME", engine.to_string()),
         ];
         let env = env.each_ref().map(|(name, value)| (*name, value.as_str()));
-        let mut edger = Edger::start(&volume, &env);
-        edger.wait_spare();
-        let active = edger.active();
+        let (mut edger, active);
+        if killed == "alone" {
+            edger = Edger::start_alone(&volume, &env);
+            active = edger.guardian();
+        } else {
+            edger = Edger::start(&volume, &env);
+            edger.wait_spare();
+            active = edger.active();
+        }
         // The request stays open, or EdgeR would end the process by itself.
         let mut looping = TcpStream::connect((Ipv4Addr::LOCALHOST, edger.port())).unwrap();
         looping
@@ -1102,17 +1111,17 @@ fn an_app_in_a_loop_ends_with_its_instance() {
             assert!(sockets(*pid).is_disjoint(&private));
         }
         let started = Instant::now();
-        if guardian_too {
-            edger.kill_guardian();
-        } else {
+        if killed == "active" {
             edger.kill_active();
+        } else {
+            edger.kill_guardian();
         }
         let gone = || !below.iter().any(|pid| is_alive(*pid));
         wait_until("the end of the app", gone, || edger.log());
         let took = started.elapsed();
-        println!("{engine}, guardian too: {guardian_too}, gone after {took:?}");
+        println!("{engine}, {killed}: gone after {took:?}");
         assert!(took < Duration::from_secs(1), "{took:?}");
-        if !guardian_too {
+        if killed == "active" {
             assert_eq!(edger.ok("GET", "/loop/", b"").body, "fine");
         }
     }

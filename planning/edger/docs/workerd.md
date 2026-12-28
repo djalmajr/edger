@@ -507,8 +507,8 @@ crons também. O `cron[]` do manifesto não muda.
   pode ter recebido não é repetida pelo motor.
 - `memoryMb` vale para o processo inteiro, com todas as visitas da versão. O
   workerd parado já ocupa dezenas de MB.
-- O processo termina com o EdgeR, também quando o EdgeR é morto (só no Linux). Um
-  processo do Deno em laço fica vivo nesse segundo caso; o do workerd, não.
+- O processo termina com o EdgeR, também quando o EdgeR é morto (só no Linux). O mesmo
+  vale para os processos do Deno.
 
 ## Limites
 
