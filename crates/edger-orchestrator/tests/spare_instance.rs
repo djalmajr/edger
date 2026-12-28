@@ -686,6 +686,22 @@ fn a_spare_that_ended_with_the_active_one_does_not_take_the_place() {
     edger.wait_metric("edger_spare_ready 1");
 }
 
+/// The silence that the guardian could not hear does not count, and it says so.
+#[test]
+fn a_guardian_that_did_not_run_says_so_and_replaces_nobody() {
+    let volume = Volume::new();
+    let edger = Edger::start(&volume, &[]);
+    edger.wait_spare();
+    let active = edger.active();
+    signal(edger.guardian(), "STOP");
+    std::thread::sleep(Duration::from_millis(2500));
+    signal(edger.guardian(), "CONT");
+    let late = || edger.fields("the guardian itself did not run", "late_ms");
+    wait_until("the late look", || !late().is_empty(), || edger.log());
+    assert!(late()[0] >= 2400, "{:?}", late());
+    assert_eq!(edger.active(), active);
+}
+
 /// Z4 and Z5: an active one that never was ready, and both ends before any is.
 #[test]
 fn the_guardian_ends_when_nobody_can_serve() {
