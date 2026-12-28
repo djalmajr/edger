@@ -753,11 +753,13 @@ dependencies = [
  "async-trait",
  "base64 0.23.1",
  "edger-core",
+ "edger-isolation",
  "edger-orchestrator",
  "edger-worker",
  "http",
  "serde_json",
  "tear-pbt",
+ "tempfile",
  "tokio",
  "url",
 ]

@@ -12,11 +12,13 @@ publish = false
 async-trait = "0.1"
 base64 = "0.23"
 edger-core = { path = "../../crates/edger-core" }
+edger-isolation = { path = "../../crates/edger-isolation" }
 edger-orchestrator = { path = "../../crates/edger-orchestrator" }
 edger-worker = { path = "../../crates/edger-worker" }
 http = "1"
 serde_json = "1"
 # v0.4.0
 tear-pbt = { git = "https://github.com/anomalyco/tear", rev = "5826b5cf4a0fd8bbbca91c3977c6ddde7ec1e434" }
+tempfile = "3"
 tokio = { version = "1", features = ["full", "test-util"] }
 url = "2"
