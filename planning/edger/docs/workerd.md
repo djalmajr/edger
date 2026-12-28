@@ -88,7 +88,7 @@ outro arquivo, com caminhos absolutos, numa pasta só daquele processo.
 | `$schema`, `name` | Aceitos, sem efeito. |
 | `observability`, `routes`, `route`, `workers_dev`, `preview_urls`, `account_id`, `limits`, `placement` | Ignorados, com um `warn` por versão. |
 | `d1_databases`, `kv_namespaces`, `r2_buckets`, `durable_objects`, `migrations`, `queues`, `triggers` | Aceitos em parte: ver "Dados". |
-| `configPath`, `userConfigPath`, `topLevelName`, `definedEnvironments`, `targetEnvironment`, `jsx_factory`, `jsx_fragment`, `dev`, `python_modules` | Aceitos, sem efeito e sem `warn`: o build os escreve sobre si mesmo. O valor nunca aparece em log nem em erro. |
+| `configPath`, `userConfigPath`, `topLevelName`, `definedEnvironments`, `targetEnvironment`, `jsx_factory`, `jsx_fragment`, `dev`, `python_modules`, `upload_source_maps`, `minify`, `keep_names`, `tsconfig`, `build`, `send_metrics`, `dependencies_instrumentation`, `keep_vars` | Aceitos, sem efeito e sem `warn`: só dizem como o pacote foi gerado ou como vai para a Cloudflare. O EdgeR não executa o comando de `build`. O valor nunca aparece em log nem em erro. |
 | `rules` | Só a forma padrão: `ESModule` para `**/*.js` e `**/*.mjs`. |
 | `workflows` | Recusado com conteúdo: ainda não aceito. |
 | Qualquer outro com conteúdo, ou uma chave repetida | Recusado pelo nome. |
@@ -158,7 +158,7 @@ Um `dist/server/wrangler.json` do build, encurtado:
   "r2_buckets": [{ "binding": "ARQUIVOS", "bucket_name": "loja" }],
   "d1_databases": [{
     "binding": "DB",
-    "database_id": "principal",
+    "database_name": "loja",
     "migrations_dir": "../../migrations"
   }],
   "workflows": [],
@@ -170,11 +170,10 @@ Um `dist/server/wrangler.json` do build, encurtado:
   `wrangler.json` ou `wrangler.jsonc`. Um link no lugar do arquivo é recusado. Com o campo, o
   arquivo da raiz não é lido, nem quando o declarado não existe: a versão é recusada. Os
   outros motores não olham para este campo.
-- **`database_id` é obrigatório.** O build só o escreve quando ele está no `wrangler.jsonc`
-  do app. Se faltar, declare ali um nome fixo e gere de novo. Ele escolhe o banco dentro
-  dos dados do app: trocá-lo depois abre um banco vazio.
-- **Mudar `wranglerConfig`** pela rota `files` só vale depois de um install com `force` ou de
-  um reinício do EdgeR. O conteúdo do arquivo declarado vale no processo seguinte.
+- **`database_id` pode faltar,** como no exemplo. Vale então o nome do `binding`: ver
+  "Um armazenamento sem id".
+- **Mudar `wranglerConfig`,** ou o conteúdo do arquivo, pela rota `files` vale no processo
+  seguinte. Faça um recycle para valer na hora.
 
 ### O que tirar: `ai` e `send_email`
 
@@ -232,9 +231,9 @@ Um app pode guardar dados e trabalhar sem visitas:
 
 | Campo | Subcampos aceitos |
 |---|---|
-| `d1_databases` | `binding`, `database_id`, `migrations_dir`, `migrations_table`; `database_name` sem efeito |
-| `kv_namespaces` | `binding`, `id` |
-| `r2_buckets` | `binding`, `bucket_name` |
+| `d1_databases` | `binding`, `database_id` (opcional), `migrations_dir`, `migrations_table`; `database_name` sem efeito |
+| `kv_namespaces` | `binding`, `id` (opcional) |
+| `r2_buckets` | `binding`, `bucket_name` (opcional) |
 | `durable_objects.bindings` | `name`, `class_name` |
 | `migrations` | `tag`, `new_sqlite_classes`, `new_classes`, `renamed_classes` (`from`, `to`), `deleted_classes` |
 | `queues.producers` | `binding`, `queue` |
@@ -257,6 +256,26 @@ mesmo `database_id` não enxergam os dados um do outro. No mesmo app:
 - mudar o `name` do `wrangler.json` ou o `database_name` não muda nada;
 - renomear uma classe de Durable Object exige `renamed_classes`; sem ele, os objetos
   começam vazios.
+
+### Um armazenamento sem id
+
+Sem `database_id`, `id` ou `bucket_name`, o EdgeR usa o nome do `binding` como id, como o
+workerd e o `wrangler dev`. O `database_name` não conta.
+
+**Declarar depois um id diferente do `binding` abre um armazenamento vazio.** Os dados
+antigos continuam na pasta e voltam quando o id sai. Para declarar um id e manter os dados,
+use o próprio nome do `binding`:
+
+```json
+"d1_databases": [{ "binding": "DB", "database_id": "DB" }]
+```
+
+Mudar o nome de um `binding` sem id também abre um vazio. Para renomeá-lo, declare como id o
+nome antigo.
+
+Um `binding` sem id não pode ter o nome que é o id declarado de outro do mesmo tipo: os dois
+abririam os mesmos dados sem querer. O pacote é recusado, com o nome dos dois. Um id vazio
+(`""`) também é recusado.
 
 ### Uma versão por vez
 

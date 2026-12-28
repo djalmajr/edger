@@ -52,10 +52,11 @@ const PUBLISH_ONLY_FIELDS: [&str; 8] = [
     "placement",
 ];
 
-/// (EDG-165) Fields that a build writes about itself: without an effect in a
-/// package that is built. They may have a path of the machine of the build, so
-/// no value of them goes to a log or to an error.
-const BUILD_ONLY_FIELDS: [&str; 9] = [
+/// (EDG-165) Fields about how the package was built or is sent to Cloudflare:
+/// without an effect in one that is built. EdgeR never runs the command of
+/// `build`. They may have a path of the machine of the build, so no value of them
+/// goes to a log or to an error.
+const BUILD_ONLY_FIELDS: [&str; 17] = [
     "configPath",
     "userConfigPath",
     "topLevelName",
@@ -65,6 +66,14 @@ const BUILD_ONLY_FIELDS: [&str; 9] = [
     "jsx_fragment",
     "dev",
     "python_modules",
+    "upload_source_maps",
+    "minify",
+    "keep_names",
+    "tsconfig",
+    "build",
+    "send_metrics",
+    "dependencies_instrumentation",
+    "keep_vars",
 ];
 
 /// Fields that EdgeR means to support later.

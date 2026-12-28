@@ -555,6 +555,16 @@ async fn the_package_of_a_build_is_judged_the_same_wherever_it_comes_in() {
             built("", &[("assets", json!({ "directory": "." }))]),
             "assets.directory",
         ),
+        (
+            built(
+                "",
+                &[(
+                    "r2_buckets",
+                    json!([{ "binding": "ONE" }, { "binding": "TWO", "bucket_name": "ONE" }]),
+                )],
+            ),
+            "\"ONE\" has no bucket_name, so its name is used, and that is the bucket_name of \"TWO\"",
+        ),
     ];
     for (files, reason) in bad {
         let lab = Lab::new(JsEngine::Workerd, |_| {});
@@ -566,7 +576,7 @@ async fn the_package_of_a_build_is_judged_the_same_wherever_it_comes_in() {
         assert!(
             text.contains(r#""isError":true"#)
                 && text.contains(r#""status":400"#)
-                && text.contains(reason.trim_matches('"'))
+                && text.contains(json!(reason).to_string().trim_matches(['"', '\\']))
                 && !text.contains("someone"),
             "{reason}: {text}"
         );
@@ -710,4 +720,42 @@ async fn the_other_engines_do_not_look_at_the_declared_configuration() {
             assert_eq!(status, StatusCode::CREATED, "{place}: {body}");
         }
     }
+}
+
+#[tokio::test]
+async fn an_upload_that_only_changes_the_declared_place_is_followed() {
+    let files = {
+        let mut files = built("", &[]);
+        let crons = ("triggers", json!({ "crons": ["0 3 * * *"] }));
+        let secrets = ("secrets", json!({ "required": ["TOKEN"] }));
+        let other = built("", &[crons, secrets]).pop().unwrap().1;
+        files.push(("dist/server/wrangler.jsonc", other));
+        files.push(("wrangler.json", wrangler().to_string()));
+        files.push(("dist/worker.js", "export default {}".into()));
+        files
+    };
+    let lab = Lab::new(JsEngine::Workerd, |apps| write(apps, "demo", &files));
+    let config = || lab.index.worker_refs().remove(0).config;
+    assert!(config().workerd_data.stores && !config().workerd_data.crons);
+    let place = format!("wranglerConfig: {PLACE}\n");
+    let upload = async |line: &str| {
+        let manifest = files[0].1.replace(&place, line);
+        let uri = "/api/admin/workers/demo/files?version=1.0.0";
+        let package = zip(&vec![("manifest.yaml", manifest)]);
+        let (status, body) = lab.post(uri, "test-root", package).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    };
+    upload("wranglerConfig: dist/server/wrangler.jsonc\n").await;
+    let now = config();
+    assert_eq!(
+        now.wrangler_config.as_deref(),
+        Some("dist/server/wrangler.jsonc")
+    );
+    assert!(now.workerd_data.crons);
+    assert_eq!(now.workerd_secrets, ["TOKEN"]);
+    // Without the line it is the one of the root, which keeps nothing.
+    upload("").await;
+    let now = config();
+    assert_eq!(now.wrangler_config, None);
+    assert!(!now.workerd_data.stores && now.workerd_secrets.is_empty());
 }
