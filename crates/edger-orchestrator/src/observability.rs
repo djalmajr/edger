@@ -7,7 +7,10 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use edger_core::{principal_can_access_namespace, principal_can_access_worker, ApiKeyPrincipal};
+use edger_core::{
+    principal_can_access_namespace, principal_can_access_worker, without_server_folders,
+    ApiKeyPrincipal,
+};
 use serde::Serialize;
 use tokio::sync::broadcast;
 
@@ -627,6 +630,10 @@ fn sanitize_token(value: &str) -> String {
         .collect()
 }
 
+/// What a message must not have. A word that announces a secret takes the whole
+/// message away, because nothing says where the secret ends. A path of the server
+/// only loses its folders (EDG-193): the stack of every JavaScript error has one,
+/// and the reason of the error is in the same message.
 fn sanitize_message(value: &str) -> String {
     let lower = value.to_ascii_lowercase();
     if [
@@ -638,19 +645,13 @@ fn sanitize_message(value: &str) -> String {
         "api_key",
         "api-key",
         "body",
-        "file://",
-        "/users/",
-        "/home/",
-        "/var/",
-        "/tmp/",
-        "\\users\\",
     ]
     .iter()
     .any(|needle| lower.contains(needle))
     {
         return "[redacted]".into();
     }
-    value
+    without_server_folders(value)
         .chars()
         .filter(|ch| !ch.is_control() || *ch == ' ')
         .take(MAX_MESSAGE_LEN)
@@ -662,4 +663,33 @@ fn now_ms() -> u128 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{sanitize_message, MAX_MESSAGE_LEN};
+
+    #[test]
+    fn a_message_that_announces_a_secret_does_not_appear_at_all() {
+        for message in [
+            "Error: bad password hunter2 at file:///data/apps/shop/index.ts:2:9",
+            "Authorization: Bearer abc",
+            "Set-Cookie: a=b",
+            "SECRET=abc",
+            "invalid TOKEN abc",
+            "api_key=abc",
+            "x-api-key: abc",
+            "request body: abc",
+        ] {
+            assert_eq!(sanitize_message(message), "[redacted]", "{message}");
+        }
+    }
+
+    #[test]
+    fn the_limit_counts_what_is_shown() {
+        let long = format!("at /tmp/{}/a.ts {}", "d".repeat(600), "x".repeat(600));
+        let shown = sanitize_message(&long);
+        assert!(shown.starts_with("at [path]/a.ts xxx"), "{shown}");
+        assert_eq!(shown.chars().count(), MAX_MESSAGE_LEN);
+    }
 }
