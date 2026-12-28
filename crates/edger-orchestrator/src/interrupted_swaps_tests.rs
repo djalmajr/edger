@@ -6,10 +6,14 @@ use std::fs;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
-use crate::interrupted_swaps::clean_interrupted_swaps;
+use crate::interrupted_swaps::{
+    clean_interrupted_swaps, confirm_swaps, report_interrupted_swaps, SwapIntent,
+};
 
+const ID: &str = "111122223333444455556666";
+const ID2: &str = "aaaabbbbccccddddeeeeffff";
+/// Of a name from a version before EDG-187.
 const UUID: &str = "11111111-2222-3333-4444-555555555555";
-const UUID2: &str = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
 
 fn version(dir: &Path, marker: &str, contents: &[(&str, &str)]) {
     fs::create_dir_all(dir).unwrap();
@@ -46,7 +50,7 @@ fn force_after_first_rename_restores_previous() {
     let root = tempfile::tempdir().unwrap();
     swap(
         root.path(),
-        &format!("previous-loja-{UUID}"),
+        &format!("previous-loja-{ID}"),
         "enabled=true",
         &[("index.ts", "old"), ("manifest.yaml", "old")],
     );
@@ -73,7 +77,7 @@ fn force_after_second_rename_restores_previous_and_removes_new() {
     );
     swap(
         root.path(),
-        &format!("previous-loja-{UUID}"),
+        &format!("previous-loja-{ID}"),
         "enabled=true",
         &[("index.ts", "old")],
     );
@@ -92,7 +96,7 @@ fn force_after_confirmation_rename_removes_the_old_version() {
     version(&root.path().join("loja"), "", &[("index.ts", "new")]);
     swap(
         root.path(),
-        &format!("removed-loja-{UUID}"),
+        &format!("removed-loja-{ID}"),
         "",
         &[("index.ts", "old")],
     );
@@ -110,7 +114,7 @@ fn force_removal_halfway_removes_the_rest() {
     version(&root.path().join("loja"), "", &[("index.ts", "new")]);
     let left = swap(
         root.path(),
-        &format!("removed-loja-{UUID}"),
+        &format!("removed-loja-{ID}"),
         "",
         &[("index.ts", "old")],
     );
@@ -129,13 +133,13 @@ fn rollback_after_staging_removes_refused_and_restores_previous() {
     let root = tempfile::tempdir().unwrap();
     swap(
         root.path(),
-        &format!("previous-loja-{UUID}"),
+        &format!("previous-loja-{ID}"),
         "",
         &[("index.ts", "old")],
     );
     swap(
         root.path(),
-        &format!("removed-loja-{UUID2}"),
+        &format!("removed-loja-{ID2}"),
         "",
         &[("index.ts", "refused")],
     );
@@ -153,7 +157,7 @@ fn rollback_after_restoring_previous_removes_refused() {
     version(&root.path().join("loja"), "", &[("index.ts", "old")]);
     swap(
         root.path(),
-        &format!("removed-loja-{UUID}"),
+        &format!("removed-loja-{ID}"),
         "",
         &[("index.ts", "refused")],
     );
@@ -170,7 +174,7 @@ fn deletion_after_rename_removes_it_without_restoring() {
     let root = tempfile::tempdir().unwrap();
     swap(
         root.path(),
-        &format!("removed-loja-{UUID}"),
+        &format!("removed-loja-{ID}"),
         "",
         &[("index.ts", "gone")],
     );
@@ -184,7 +188,7 @@ fn deletion_removal_halfway_removes_the_rest() {
     let root = tempfile::tempdir().unwrap();
     let left = swap(
         root.path(),
-        &format!("removed-loja-{UUID}"),
+        &format!("removed-loja-{ID}"),
         "",
         &[("index.ts", "gone")],
     );
@@ -215,13 +219,13 @@ fn two_previous_for_one_folder_are_left_alone() {
     version(&root.path().join("loja"), "", &[("index.ts", "new")]);
     swap(
         root.path(),
-        &format!("previous-loja-{UUID}"),
+        &format!("previous-loja-{ID}"),
         "",
         &[("index.ts", "first")],
     );
     swap(
         root.path(),
-        &format!("previous-loja-{UUID2}"),
+        &format!("previous-loja-{ID2}"),
         "",
         &[("index.ts", "second")],
     );
@@ -266,13 +270,15 @@ fn a_name_that_only_looks_like_a_new_one_is_left_alone() {
     let names = [
         // The old name of an app that starts with the word.
         "removed-notes".to_owned(),
-        // As long as a uuid, and not one.
-        format!("removed-notes-{}", "x".repeat(36)),
-        format!("previous-notes-{}", "11111111-2222-3333-4444-55555555555g"),
+        format!("removed-notes-{UUID}"),
+        format!("previous-notes-{UUID}"),
+        // As long as an id, and not one.
+        format!("removed-notes-{}", "x".repeat(24)),
+        format!("previous-notes-{}", "11112222333344445555666G"),
         // No folder.
-        format!("removed-{UUID}"),
-        format!("removed--{UUID}"),
-        format!("Removed-notes-{UUID}"),
+        format!("removed-{ID}"),
+        format!("removed--{ID}"),
+        format!("Removed-notes-{ID}"),
     ];
     for name in &names {
         swap(root.path(), name, "", &[("index.ts", "only copy")]);
@@ -291,7 +297,7 @@ fn a_swaps_link_is_never_followed() {
     let target = root.path().join("target");
     version(&target, "", &[("index.ts", "real")]);
     // A removed- entry behind the link: following it would delete this.
-    let behind = target.join(format!("removed-loja-{UUID}"));
+    let behind = target.join(format!("removed-loja-{ID}"));
     version(&behind, "", &[("index.ts", "behind")]);
     std::os::unix::fs::symlink(&target, root.path().join(".edger-swaps")).unwrap();
     clean(&root);
@@ -313,7 +319,7 @@ fn a_folder_with_non_utf8_bytes_comes_back() {
             .into_iter()
             .chain(folder.as_bytes().iter().copied())
             .chain(b"-".iter().copied())
-            .chain(UUID.as_bytes().iter().copied())
+            .chain(ID.as_bytes().iter().copied())
             .collect(),
     );
     let dir = root.path().join(".edger-swaps").join(&name);
@@ -332,13 +338,13 @@ fn every_root_is_cleaned_in_order() {
     let second = tempfile::tempdir().unwrap();
     swap(
         first.path(),
-        &format!("removed-a-{UUID}"),
+        &format!("removed-a-{ID}"),
         "",
         &[("index.ts", "x")],
     );
     swap(
         second.path(),
-        &format!("removed-b-{UUID}"),
+        &format!("removed-b-{ID}"),
         "",
         &[("index.ts", "x")],
     );
@@ -358,37 +364,124 @@ fn a_cleaned_root_without_swaps_is_untouched() {
     );
 }
 
+/// What the next start finds after a confirmed operation on `loja`: nothing to put back,
+/// also from an earlier operation that failed.
 #[test]
-fn confirming_a_replacement_renames_it_to_removed() {
+fn a_confirmation_leaves_nothing_of_its_folder_to_put_back() {
     let root = tempfile::tempdir().unwrap();
-    let previous = swap(
+    version(&root.path().join("loja"), "", &[("index.ts", "new")]);
+    let mut own = swap(
         root.path(),
-        &format!("previous-loja-{UUID}"),
+        &format!("previous-loja-{ID}"),
         "",
-        &[("index.ts", "old")],
+        &[("a", "")],
     );
-    let confirmed = crate::deploy::confirm_replacement(&previous).unwrap();
-    assert!(confirmed
-        .file_name()
-        .unwrap()
-        .as_bytes()
-        .starts_with(b"removed-loja-"));
-    assert!(!previous.exists());
-    assert_eq!(
-        fs::read_to_string(confirmed.join("index.ts")).unwrap(),
-        "old"
+    let stale = swap(
+        root.path(),
+        &format!("previous-loja-{ID2}"),
+        "",
+        &[("a", "")],
     );
+    let other = swap(
+        root.path(),
+        &format!("previous-loja-x-{ID}"),
+        "",
+        &[("a", "")],
+    );
+    confirm_swaps(&root.path().join("loja"), Some(&mut own)).unwrap();
+    assert!(own.ends_with(format!("removed-loja-{ID}")) && own.exists());
+    assert!(!stale.exists() && other.exists());
+
+    clean(&root);
+    let page = fs::read_to_string(root.path().join("loja/index.ts")).unwrap();
+    assert_eq!(page, "new");
+    assert!(root.path().join("loja-x/a").exists());
 }
 
 #[test]
-fn confirming_a_name_that_is_not_previous_fails_without_touching_it() {
+fn a_confirmation_that_fails_gives_the_name_that_the_swap_has() {
     let root = tempfile::tempdir().unwrap();
-    let entry = swap(
+    let own = swap(
         root.path(),
-        &format!("removed-loja-{UUID}"),
+        &format!("previous-loja-{ID}"),
         "",
-        &[("index.ts", "x")],
+        &[("a", "")],
     );
-    assert!(crate::deploy::confirm_replacement(&entry).is_err());
-    assert!(entry.exists());
+    // In the way of the new name.
+    swap(root.path(), &format!("removed-loja-{ID}"), "", &[("a", "")]);
+    let mut now = own.clone();
+    assert!(confirm_swaps(&root.path().join("loja"), Some(&mut now)).is_err());
+    assert_eq!(now, own);
+
+    let mut own = swap(
+        root.path(),
+        &format!("previous-loja-{ID2}"),
+        "",
+        &[("a", "")],
+    );
+    assert!(confirm_swaps(&root.path().join("loja"), Some(&mut own)).is_err());
+    assert!(own.exists(), "{own:?}");
+}
+
+#[test]
+fn a_name_is_not_longer_than_the_one_of_an_older_edger() {
+    let longest = "a".repeat(255 - UUID.len() - 1);
+    for intent in [SwapIntent::Previous, SwapIntent::Removed] {
+        let name = intent.name_for(longest.as_ref());
+        assert!(name.len() <= 255, "{}", name.len());
+        assert_eq!(SwapIntent::read(&name), Some((intent, longest.as_ref())));
+    }
+}
+
+/// Its swaps are next to it, in a directory that is not of this instance alone.
+#[test]
+fn a_root_that_is_an_app_comes_back_and_its_neighbours_stay() {
+    let parent = tempfile::tempdir().unwrap();
+    let root = parent.path().join("loja");
+    let neighbour = swap(
+        parent.path(),
+        &format!("previous-blog-{ID}"),
+        "",
+        &[("a", "")],
+    );
+    let gone = swap(
+        parent.path(),
+        &format!("removed-blog-{ID2}"),
+        "",
+        &[("a", "")],
+    );
+    let staging = parent.path().join(".edger-install-x");
+    fs::create_dir(&staging).unwrap();
+    for new_version_in_place in [false, true] {
+        if new_version_in_place {
+            fs::write(root.join("index.ts"), "new").unwrap();
+        }
+        swap(
+            parent.path(),
+            &format!("previous-loja-{ID}"),
+            "",
+            &[("index.ts", "old")],
+        );
+        clean_interrupted_swaps(std::slice::from_ref(&root));
+        assert_eq!(fs::read_to_string(root.join("index.ts")).unwrap(), "old");
+        assert!(neighbour.exists() && gone.exists() && staging.exists());
+        assert_eq!(
+            fs::read_dir(neighbour.parent().unwrap()).unwrap().count(),
+            2
+        );
+    }
+}
+
+#[test]
+fn a_report_changes_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    let previous = swap(
+        root.path(),
+        &format!("previous-loja-{ID}"),
+        "",
+        &[("a", "")],
+    );
+    let removed = swap(root.path(), &format!("removed-blog-{ID}"), "", &[("a", "")]);
+    report_interrupted_swaps(&[root.path().to_path_buf()]);
+    assert!(previous.exists() && removed.exists());
 }

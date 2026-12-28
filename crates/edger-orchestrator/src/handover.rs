@@ -137,6 +137,11 @@ impl BootRole {
     pub fn is_standby(&self) -> bool {
         matches!(self, Self::Standby(_) | Self::Spare(..))
     }
+
+    /// Whether nobody else can be changing the volume.
+    pub fn has_the_lock(&self) -> bool {
+        matches!(self, Self::Leader(Some(_)))
+    }
 }
 
 /// What the processes of this instance start from and another instance can
@@ -464,7 +469,7 @@ impl Successor {
             tokio::select! {
                 biased;
                 _ = stop.changed() => return Duty::default(),
-                taken = self.take_over(&mut unread_since, Some(&takeover)) => match taken {
+                taken = self.take_over(false, &mut unread_since, Some(&takeover)) => match taken {
                     Ok(unread) => {
                         return self.lead(None, unread, Some(&takeover)).await;
                     }
@@ -648,7 +653,7 @@ impl Successor {
                     }
                     return Duty::default();
                 }
-                taken = self.take_over(&mut unread_since, takeover.as_ref()) => taken,
+                taken = self.take_over(true, &mut unread_since, takeover.as_ref()) => taken,
             };
             match taken {
                 Ok(unread) => return self.lead(Some(held), unread, takeover.as_ref()).await,
@@ -683,12 +688,13 @@ impl Successor {
     /// could not be read.
     async fn take_over(
         &mut self,
+        has_the_lock: bool,
         unread_since: &mut Option<Instant>,
         takeover: Option<&Takeover>,
     ) -> Result<Option<CoreError>, CoreError> {
         let started = Instant::now();
-        // (EDG-187) Only here, with the lock, before the volume is served
-        // again: never on standby and never in catch_up.
+        // (EDG-187) Only here, before the volume is served again: never on
+        // standby and never in catch_up.
         let roots: Vec<PathBuf> = self
             .state
             .index
@@ -698,7 +704,11 @@ impl Successor {
             .map(|(root, _)| root)
             .collect();
         let _ = tokio::task::spawn_blocking(move || {
-            crate::interrupted_swaps::clean_interrupted_swaps(&roots);
+            if has_the_lock {
+                crate::interrupted_swaps::clean_interrupted_swaps(&roots);
+            } else {
+                crate::interrupted_swaps::report_interrupted_swaps(&roots);
+            }
         })
         .await;
         // Nobody else changes them any more: this instance has the lock.
@@ -1395,12 +1405,12 @@ mod tests {
                 .execute_batch("DROP TABLE app_secrets")
                 .unwrap();
             let mut since = None;
-            assert!(successor.take_over(&mut since, None).await.is_err());
+            assert!(successor.take_over(true, &mut since, None).await.is_err());
             assert!(since.is_some());
             tokio::time::advance(OUTSIDE_STATE_WAIT - Duration::from_millis(1)).await;
-            assert!(successor.take_over(&mut since, None).await.is_err());
+            assert!(successor.take_over(true, &mut since, None).await.is_err());
             tokio::time::advance(Duration::from_millis(1)).await;
-            let unread = successor.take_over(&mut since, None).await.unwrap();
+            let unread = successor.take_over(true, &mut since, None).await.unwrap();
             assert!(unread.is_some());
         }
 

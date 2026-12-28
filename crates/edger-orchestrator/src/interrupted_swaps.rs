@@ -17,8 +17,10 @@ const SWAPS: &str = ".edger-swaps";
 const INSTALL_PREFIX: &[u8] = b".edger-install-";
 
 /// Why an entry is in `.edger-swaps`, written in front of its name:
-/// `previous-<folder>-<uuid>` or `removed-<folder>-<uuid>`. The folder can have any
-/// byte that the file system takes.
+/// `previous-<folder>-<id>` or `removed-<folder>-<id>`. The folder can have any
+/// byte that the file system takes. The id is [`ID_LEN`] hexadecimal digits: the name
+/// is not longer than `<folder>-<uuid>`, the one of the versions before EDG-187, so it
+/// fits wherever that one did, and that one never reads as one of these.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SwapIntent {
     /// The version to put back when the swap does not finish.
@@ -39,8 +41,18 @@ impl SwapIntent {
     pub(crate) fn name_for(self, folder: &OsStr) -> OsString {
         let mut name = OsStr::from_bytes(self.prefix()).to_os_string();
         name.push(folder);
-        name.push(format!("-{}", uuid::Uuid::new_v4()));
+        name.push("-");
+        name.push(&uuid::Uuid::new_v4().simple().to_string()[..ID_LEN]);
         name
+    }
+
+    /// `path`, which has a name of [`Self::name_for`], with this intent.
+    fn renamed(self, path: &Path) -> Option<PathBuf> {
+        let name = path.file_name()?;
+        let (now, _) = Self::read(name)?;
+        let mut renamed = self.prefix().to_vec();
+        renamed.extend_from_slice(&name.as_bytes()[now.prefix().len()..]);
+        Some(path.with_file_name(OsStr::from_bytes(&renamed)))
     }
 
     /// The intent and the folder of a name made by [`Self::name_for`].
@@ -49,23 +61,91 @@ impl SwapIntent {
         let (intent, rest) = [Self::Previous, Self::Removed]
             .into_iter()
             .find_map(|intent| Some((intent, bytes.strip_prefix(intent.prefix())?)))?;
-        let (folder, id) = rest.split_at(rest.len().checked_sub(UUID_LEN + 1)?);
-        let id = std::str::from_utf8(id.strip_prefix(b"-")?).ok()?;
-        uuid::Uuid::try_parse(id).ok()?;
-        (!folder.is_empty()).then(|| (intent, OsStr::from_bytes(folder)))
+        let (folder, id) = rest.split_at(rest.len().checked_sub(ID_LEN + 1)?);
+        let is_id = id
+            .strip_prefix(b"-")?
+            .iter()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+        (is_id && !folder.is_empty()).then(|| (intent, OsStr::from_bytes(folder)))
     }
 }
 
-const UUID_LEN: usize = 36;
+const ID_LEN: usize = 24;
 
-/// Clean every root, in the order given. Never fails.
+/// The moment an install or a deletion of `target` is done: no `previous-` of its folder
+/// is left, or the next start would put it back over what was done. That takes in the
+/// one of an earlier operation that failed and could not put it back. `swap` is the one
+/// of this operation; after an error it has the name that the entry has.
+pub(crate) fn confirm_swaps(target: &Path, swap: Option<&mut PathBuf>) -> std::io::Result<()> {
+    if let Some(swap) = swap {
+        *swap = rename_as(swap, SwapIntent::Removed)?;
+    }
+    let (Some(parent), Some(folder)) = (target.parent(), target.file_name()) else {
+        return Err(std::io::Error::other("a version without a folder"));
+    };
+    let entries = match std::fs::read_dir(parent.join(SWAPS)) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        entries => entries?,
+    };
+    for entry in entries {
+        let path = entry?.path();
+        if path.file_name().and_then(SwapIntent::read) == Some((SwapIntent::Previous, folder)) {
+            rename_as(&path, SwapIntent::Removed)?;
+        }
+    }
+    Ok(())
+}
+
+/// Gives the entry the name of another intent. One that has it already stays.
+pub(crate) fn rename_as(path: &Path, intent: SwapIntent) -> std::io::Result<PathBuf> {
+    let renamed = intent
+        .renamed(path)
+        .ok_or_else(|| std::io::Error::other("not the name of a swap"))?;
+    if renamed != path {
+        std::fs::rename(path, &renamed)?;
+    }
+    Ok(renamed)
+}
+
+/// Where the leader lock does not work, nothing says that this instance is alone, and a
+/// swap of another one in progress looks like an interrupted one: only tell the operator.
+pub fn report_interrupted_swaps(roots: &[PathBuf]) {
+    for (dir, _) in roots.iter().map(|root| swaps_place(root)) {
+        let swaps = dir.join(SWAPS);
+        if std::fs::read_dir(&swaps).is_ok_and(|mut entries| entries.next().is_some()) {
+            tracing::warn!(
+                path = %swaps.display(),
+                "interrupted swaps: without the leader lock nothing here is restored or removed; look at it by hand"
+            );
+        }
+    }
+}
+
+/// Clean every root, in the order given. Never fails. Only with the leader lock.
 pub fn clean_interrupted_swaps(roots: &[PathBuf]) {
-    for root in roots {
-        clean_root(root);
+    for (dir, only) in roots.iter().map(|root| swaps_place(root)) {
+        clean_root(&dir, only.as_deref());
     }
 }
 
-fn clean_root(root: &Path) {
+/// The directory where the swaps of a root are. A root that is itself an app has them
+/// next to it, where its operations put them, and only the ones of its folder are its
+/// own. One that is not there may be an app that a swap took out of its place.
+fn swaps_place(root: &Path) -> (PathBuf, Option<OsString>) {
+    let is_app = !root.exists() || crate::manifest_loader::is_worker_dir(root);
+    match (root.parent(), root.file_name()) {
+        (Some(parent), Some(folder)) if is_app => {
+            let here = parent.as_os_str().is_empty();
+            let parent = if here { Path::new(".") } else { parent };
+            (parent.to_path_buf(), Some(folder.to_os_string()))
+        }
+        _ => (root.to_path_buf(), None),
+    }
+}
+
+/// `only` is the folder to look at in a directory that is not a root: the rest there is
+/// not of this instance.
+fn clean_root(root: &Path, only: Option<&OsStr>) {
     // A listing needs a real descriptor: the one that follows a link to
     // the root is opened with O_PATH, and a listing consumes its offset.
     let canonical = match std::fs::canonicalize(root) {
@@ -96,11 +176,13 @@ fn clean_root(root: &Path) {
                     "interrupted swaps: .edger-swaps is a link or a file, not a directory; leaving it"
                 );
             } else {
-                clean_swaps(&root_dir, &swaps);
+                clean_swaps(&root_dir, &swaps, only);
             }
         }
     }
-    clean_install_temps(&root_dir, root);
+    if only.is_none() {
+        clean_install_temps(&root_dir, root);
+    }
 }
 
 fn clean_install_temps(root_dir: &std::os::fd::OwnedFd, root: &Path) {
@@ -126,9 +208,9 @@ fn clean_install_temps(root_dir: &std::os::fd::OwnedFd, root: &Path) {
     }
 }
 
-fn clean_swaps(root_dir: &std::os::fd::OwnedFd, swaps: &Path) {
-    restore_previous(root_dir, swaps);
-    remove_removed(swaps);
+fn clean_swaps(root_dir: &std::os::fd::OwnedFd, swaps: &Path, only: Option<&OsStr>) {
+    restore_previous(root_dir, swaps, only);
+    remove_removed(swaps, only);
     let empty = version_dir::open_canonical_dir(swaps)
         .and_then(|swaps_dir| version_dir::names(&swaps_dir))
         .is_ok_and(|names| names.is_empty());
@@ -159,7 +241,7 @@ fn open_swaps(swaps: &Path) -> Option<std::os::fd::OwnedFd> {
     }
 }
 
-fn restore_previous(root_dir: &std::os::fd::OwnedFd, swaps: &Path) {
+fn restore_previous(root_dir: &std::os::fd::OwnedFd, swaps: &Path, only: Option<&OsStr>) {
     let Some(swaps_dir) = open_swaps(swaps) else {
         return;
     };
@@ -176,6 +258,7 @@ fn restore_previous(root_dir: &std::os::fd::OwnedFd, swaps: &Path) {
             (SwapIntent::Previous, folder) => Some((name, folder)),
             _ => None,
         })
+        .filter(|(_, folder)| only.is_none_or(|only| *folder == only))
         .collect();
     let mut counts: HashMap<&OsStr, usize> = HashMap::new();
     for (_, folder) in &previous {
@@ -250,7 +333,7 @@ fn restore_one(root_dir: &std::os::fd::OwnedFd, swaps: &Path, name: &OsStr, dest
     }
 }
 
-fn remove_removed(swaps: &Path) {
+fn remove_removed(swaps: &Path, only: Option<&OsStr>) {
     let Some(swaps_dir) = open_swaps(swaps) else {
         return;
     };
@@ -259,7 +342,11 @@ fn remove_removed(swaps: &Path) {
     };
     for name in names {
         let path = swaps.join(&name);
-        match SwapIntent::read(&name) {
+        let read = SwapIntent::read(&name);
+        if only.is_some() && read.map(|(_, folder)| folder) != only {
+            continue;
+        }
+        match read {
             Some((SwapIntent::Removed, _)) => match version_dir::remove_entry(&swaps_dir, &name) {
                 Ok(()) => tracing::info!(
                     path = %path.display(),

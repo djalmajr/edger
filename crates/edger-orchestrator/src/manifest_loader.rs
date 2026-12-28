@@ -1610,7 +1610,7 @@ fn is_edger_staging_dir(path: &Path) -> bool {
         })
 }
 
-fn is_worker_dir(path: &Path) -> bool {
+pub(crate) fn is_worker_dir(path: &Path) -> bool {
     MANIFEST_CANDIDATES
         .iter()
         .any(|name| path.join(name).is_file())

@@ -155,8 +155,12 @@ impl Lab {
     }
 
     async fn install(&self, query: &str, file: &str, extra: &str) -> (StatusCode, String) {
+        let (version, extra) = match extra.strip_prefix("version: ") {
+            Some(version) => (version, ""),
+            None => ("1.0.0", extra),
+        };
         let manifest = format!(
-            "name: loja\nversion: \"1.0.0\"\nentrypoint: index.ts\nkind: fetch\nttl: 5m\nvisibility: internal\n{extra}"
+            "name: loja\nversion: \"{version}\"\nentrypoint: index.ts\nkind: fetch\nttl: 5m\nvisibility: internal\n{extra}"
         );
         let mut cursor = std::io::Cursor::new(Vec::new());
         let mut writer = zip::ZipWriter::new(&mut cursor);
@@ -276,4 +280,113 @@ async fn a_rollback_that_fails_ends_the_processes_of_the_refused_version() {
     assert!(!status.is_success(), "{body}");
     assert!(body.contains("DEPLOY_IO"), "{body}");
     assert_eq!(lab.processes(), 0);
+}
+
+const ID: &str = "111122223333444455556666";
+
+impl Lab {
+    /// In the way of the last rename of the next operation on `loja`: a swap of an
+    /// earlier one, whose new name is taken.
+    fn block_the_confirmation(&self) {
+        for name in ["previous", "removed"] {
+            let dir = self
+                .root
+                .path()
+                .join(format!(".edger-swaps/{name}-loja-{ID}"));
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("stale"), "").unwrap();
+        }
+    }
+
+    fn next_start(&self) {
+        crate::interrupted_swaps::clean_interrupted_swaps(&[self.root.path().to_path_buf()]);
+    }
+
+    fn has(&self, file: &str) -> bool {
+        self.root.path().join("loja").join(file).exists()
+    }
+}
+
+/// (EDG-187) The answer and the next start agree, whatever failed.
+#[tokio::test]
+async fn an_install_that_cannot_be_confirmed_is_refused_and_undone() {
+    let _plane = crate::deploy::TEST_MUTATION_PLANE_LOCK.lock().await;
+    let lab = Lab::new();
+    lab.install("", "a", "").await;
+    lab.block_the_confirmation();
+    let (status, body) = lab.install("?force=true", "b", "").await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert!(body.contains("failed to confirm loja@1.0.0"), "{body}");
+    assert!(lab.has("a") && !lab.has("b"));
+    assert_eq!(lab.visit().await, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn an_install_whose_folder_fails_at_the_end_goes_back_at_the_next_start() {
+    let _plane = crate::deploy::TEST_MUTATION_PLANE_LOCK.lock().await;
+    let lab = Lab::new();
+    lab.install("", "a", "").await;
+    let extra = format!("{HEALTH}env:\n  HOLD_NOW: \"1\"\n");
+    let (status, body) = lab.install("?force=true", "b", &extra).await;
+    assert!(!status.is_success(), "{body}");
+    set_mode(&lab.root.path().join(".edger-swaps"), 0o755);
+    lab.next_start();
+    assert!(lab.has("a") && !lab.has("b"));
+}
+
+#[tokio::test]
+async fn a_deletion_that_cannot_be_confirmed_puts_the_version_back() {
+    let _plane = crate::deploy::TEST_MUTATION_PLANE_LOCK.lock().await;
+    let lab = Lab::new();
+    lab.install("", "a", "").await;
+    lab.block_the_confirmation();
+    let uri = "/api/admin/workers/loja?version=1.0.0";
+    let (status, body) = lab.send("DELETE", uri, vec![]).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert!(lab.has("a"));
+    assert_eq!(lab.visit().await, StatusCode::OK);
+}
+
+/// After a success, a version that an earlier failure left behind is not put back.
+#[tokio::test]
+async fn a_success_settles_what_an_earlier_failure_left() {
+    let _plane = crate::deploy::TEST_MUTATION_PLANE_LOCK.lock().await;
+    for operation in ["install", "force", "delete"] {
+        let lab = Lab::new();
+        if operation != "install" {
+            lab.install("", "a", "").await;
+        }
+        let left = lab
+            .root
+            .path()
+            .join(format!(".edger-swaps/previous-loja-{ID}"));
+        fs::create_dir_all(&left).unwrap();
+        fs::write(left.join("stale"), "").unwrap();
+        let (status, body) = match operation {
+            "install" => lab.install("", "b", "").await,
+            "force" => lab.install("?force=true", "b", "").await,
+            _ => {
+                let uri = "/api/admin/workers/loja?version=1.0.0";
+                lab.send("DELETE", uri, vec![]).await
+            }
+        };
+        assert!(status.is_success(), "{operation}: {body}");
+        lab.next_start();
+        assert!(!lab.has("stale"), "{operation}");
+        assert_eq!(lab.has("b"), operation != "delete", "{operation}");
+    }
+}
+
+/// The activation comes after the confirmation, and can still refuse.
+#[tokio::test]
+async fn an_install_refused_after_its_confirmation_puts_the_previous_version_back() {
+    let _plane = crate::deploy::TEST_MUTATION_PLANE_LOCK.lock().await;
+    let lab = Lab::new();
+    lab.install("", "a", "").await;
+    lab.install("", "other", "version: 2.0.0").await;
+    let _busy =
+        crate::deploy::claim_worker_mutation_slot(lab.root.path(), "loja", "2.0.0").unwrap();
+    let (_, body) = lab.install("?force=true", "b", "").await;
+    assert!(body.contains("DEPLOY_IN_PROGRESS"), "{body}");
+    assert!(lab.has("a") && !lab.has("b"));
 }
