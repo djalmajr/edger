@@ -115,4 +115,4 @@ jobs:
         working-directory: tests/properties
         env:
           PBT_MAX_RUNS: "200000"
-        run: cargo test --locked
+        run: cargo test

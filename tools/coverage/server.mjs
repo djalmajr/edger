@@ -24,7 +24,7 @@ import { start } from "./start.mjs"
 
 // The same options as scripts/real-tests.sh, so that all the sources share one build.
 const BUILD = ["--config", 'profile.dev.package."*".opt-level=1', "--workspace"]
-const PROPERTIES = ["--locked", "--manifest-path", "tests/properties/Cargo.toml"]
+const PROPERTIES = ["--manifest-path", "tests/properties/Cargo.toml"]
 export const RELOCATION = "-C llvm-args=-runtime-counter-relocation"
 export const COUNTERS = "%p-%c%m.profraw"
 const MB = 1024 * 1024
