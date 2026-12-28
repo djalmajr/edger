@@ -2390,28 +2390,24 @@ fn claimable_base(
 /// (`/cpanel@1.0.0`) or anything below. The router matches a base literally
 /// but skips empty segments when it looks for an app name, and a client or a
 /// proxy may resolve `.`, `..`, `\` and percent escapes, so the first segment
-/// is checked both as written and after resolving the path. Case matters, as
-/// in the router.
+/// is checked in the decoded path. What a `..` removes depends on who resolves
+/// it (whether `//` and `%2f` separate segments), so with one of them the name
+/// of a core app counts in any segment (EDG-188). Case matters, as in the router.
 fn claims_core_path(base: &str) -> bool {
     let decoded = percent_decode_fully(base).replace('\\', "/");
-    let segments = decoded
+    let segments: Vec<&str> = decoded
         .split('/')
-        .filter(|segment| !segment.is_empty() && *segment != ".");
-    let mut resolved = Vec::new();
-    for segment in segments.clone() {
-        if segment == ".." {
-            resolved.pop();
-        } else {
-            resolved.push(segment);
-        }
-    }
-    segments
-        .take(1)
-        .chain(resolved.first().copied())
-        .any(|segment| {
-            let name = segment.split('@').next().unwrap_or_default();
-            CORE_APP_NAMES.contains(&name)
-        })
+        .filter(|segment| !segment.is_empty() && *segment != ".")
+        .collect();
+    let checked = if segments.contains(&"..") {
+        segments.len()
+    } else {
+        1
+    };
+    segments.iter().take(checked).any(|segment| {
+        let name = segment.split('@').next().unwrap_or_default();
+        CORE_APP_NAMES.contains(&name)
+    })
 }
 
 /// Decode percent escapes, nested ones included, in a single pass.
