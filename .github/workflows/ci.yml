@@ -29,6 +29,16 @@ jobs:
       - run: cargo test --workspace
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo fmt -- --check
+      # The same cases at every run; the weekly workflow looks for new ones.
+      - name: Property tests of the pure rules
+        working-directory: tests/properties
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+          PBT_SEED: "1"
+        run: |
+          cargo test --locked
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo fmt -- --check
 
   # Os testes `#[ignore]`: sobem o `edger` com Deno, sqld, workerd e módulos Go de verdade.
   # Os grupos e o que fica de fora estão em scripts/real-tests.sh.
