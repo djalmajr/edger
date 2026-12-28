@@ -641,12 +641,15 @@ function Workers({
                             candidate.version === worker.version,
                         );
                         const isCore = worker.origin !== "user";
+                        const actions = versionActions(worker, group.versions);
                         const isSoleEnabled =
                           worker.status !== "disabled" &&
                           group.versions.filter(
                             (candidate) => candidate.status !== "disabled",
                           ).length <= 1;
-                        const actions = versionActions(worker, group.versions);
+                        // A staged or an internal version never takes the address.
+                        const stopsAnswering =
+                          actions.isDefault && actions.nextDefault === undefined;
                         // A menu item only renders when both the session
                         // permission and the version rule allow it; with no
                         // visible item the "..." trigger disappears entirely.
@@ -802,7 +805,7 @@ function Workers({
                                         ) : (
                                           <DropdownMenuItem
                                             onClick={() =>
-                                              isSoleEnabled
+                                              stopsAnswering
                                                 ? setDisableTarget(worker)
                                                 : toggleMutation.mutate({
                                                     enable: false,
@@ -928,7 +931,7 @@ function Workers({
           }
           cancelLabel="Cancel"
           confirmLabel="Disable"
-          description={`Disable ${disableTarget.name}@${disableTarget.version}? It is the only enabled version: the app URL stops responding.`}
+          description={`Disable ${disableTarget.name}@${disableTarget.version}? No other version can answer: the app URL stops responding.`}
           key={`${disableTarget.name}@${disableTarget.version}`}
           onClose={() => setDisableTarget(null)}
           onDone={() => {
@@ -2060,13 +2063,17 @@ function AccountMenu({
   apiKey,
   logout,
   onNewSession,
+  onPasswordNoticeSeen,
   onRequireLogin,
+  passwordChanged,
   principal,
 }: {
   apiKey: string;
   logout(): void;
   onNewSession(token: string): void;
+  onPasswordNoticeSeen(): void;
   onRequireLogin(): void;
+  passwordChanged: boolean;
   principal: RuntimeData["principal"];
 }) {
   const { t } = useI18n();
@@ -2074,7 +2081,6 @@ function AccountMenu({
   const initials = name.slice(0, 2).toLocaleUpperCase();
   const namespaces = principal.namespaces?.join(", ") || "*";
   const [passwordOpen, setPasswordOpen] = React.useState(false);
-  const [passwordChanged, setPasswordChanged] = React.useState(false);
   // Only `ses-` session credentials may change a password: root keys,
   // egk_ and OIDC tokens are not user sessions and never see the item.
   const canChangePassword = isSessionToken(apiKey);
@@ -2122,7 +2128,7 @@ function AccountMenu({
           <>
             <DropdownMenuItem
               onClick={() => {
-                setPasswordChanged(false);
+                onPasswordNoticeSeen();
                 setPasswordOpen(true);
               }}
             >
@@ -2139,7 +2145,6 @@ function AccountMenu({
       </DropdownMenuContent>
       <ChangePasswordDialog
         apiKey={apiKey}
-        onChanged={() => setPasswordChanged(true)}
         onNewSession={onNewSession}
         onOpenChange={setPasswordOpen}
         onRequireLogin={onRequireLogin}
@@ -2155,14 +2160,19 @@ function Shell({
   data,
   logout,
   onNewSession,
+  onPasswordNoticeSeen,
   onRequireLogin,
+  passwordChanged,
   staleSince,
 }: {
   apiKey: string;
   data: RuntimeData;
   logout(): void;
   onNewSession(token: string): void;
+  onPasswordNoticeSeen(): void;
   onRequireLogin(): void;
+  /** The person has just changed their own password. */
+  passwordChanged: boolean;
   /** When `data` was read, set only while it is not up to date. */
   staleSince?: number;
 }) {
@@ -2330,7 +2340,9 @@ function Shell({
               apiKey={apiKey}
               logout={logout}
               onNewSession={onNewSession}
+              onPasswordNoticeSeen={onPasswordNoticeSeen}
               onRequireLogin={onRequireLogin}
+              passwordChanged={passwordChanged}
               principal={data.principal}
             />
           </div>
@@ -2553,6 +2565,7 @@ function CpanelApp() {
   // next attempt; this one stays until there is data.
   const [firstError, setFirstError] = React.useState<Error | null>(null);
   const [refused, setRefused] = React.useState(false);
+  const [passwordChanged, setPasswordChanged] = React.useState(false);
   const checkedAgain = React.useRef<Error | null>(null);
   React.useEffect(() => {
     if (!apiKey) return;
@@ -2607,6 +2620,7 @@ function CpanelApp() {
     queryClient.removeQueries({ queryKey: ["cpanel"] });
     setFirstError(null);
     setRefused(false);
+    setPasswordChanged(false);
     sessionStorage.setItem(SESSION_KEY, token);
     setApiKey(token);
   }
@@ -2614,6 +2628,7 @@ function CpanelApp() {
     queryClient.removeQueries({ queryKey: ["cpanel"] });
     setFirstError(null);
     setRefused(false);
+    setPasswordChanged(false);
     sessionStorage.removeItem(SESSION_KEY);
     setApiKey("");
   }
@@ -2628,6 +2643,9 @@ function CpanelApp() {
     // captured by an older render is still rejected after logout).
     if (credentialRef.current !== fromCredential) return;
     applyCredential(newToken);
+    // Only a password change brings a new session. The notice lives here
+    // because the shell is mounted again with the new credential.
+    setPasswordChanged(true);
   }
   if (!apiKey)
     return (
@@ -2668,6 +2686,8 @@ function CpanelApp() {
       data={runtime$.data}
       logout={logout}
       onNewSession={(token) => onNewSession(token, apiKey)}
+      onPasswordNoticeSeen={() => setPasswordChanged(false)}
+      passwordChanged={passwordChanged}
       onRequireLogin={() => requireLogin(apiKey)}
       staleSince={dataStaleSince(
         queryClient,

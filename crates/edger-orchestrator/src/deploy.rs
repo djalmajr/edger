@@ -545,10 +545,9 @@ pub struct RescanReport {
 }
 
 /// Extract a zip package into the configured worker root, validate it with the
-/// same rules as boot loading, then atomically install or replace it. A
-/// refusal never carries the staging directory it inspected in: paths under
-/// a `.edger-install-*` dir become paths relative to the package, so the
-/// answer names no folder on this machine (EDG-191). The error code is kept.
+/// same rules as boot loading, then atomically install or replace it. A refusal
+/// speaks of the files of the package, never of the directory where they were
+/// looked at (EDG-191).
 pub fn install_worker_from_zip(
     index: &ManifestIndex,
     principal: &ApiKeyPrincipal,
@@ -558,6 +557,7 @@ pub fn install_worker_from_zip(
     staged: bool,
     expected_revision: Option<&str>,
 ) -> Result<InstallTransaction, CoreError> {
+    let mut staging_dirs = Vec::new();
     install_worker_from_zip_inner(
         index,
         principal,
@@ -566,50 +566,27 @@ pub fn install_worker_from_zip(
         force,
         staged,
         expected_revision,
+        &mut staging_dirs,
     )
     .map_err(|mut error| {
-        error.message = redact_install_paths(&error.message);
+        error.message = without_staging_dirs(error.message, &staging_dirs);
         error
     })
 }
 
-/// Drop the directory that holds a `.edger-install-*` staging dir from every
-/// path in `message`, keeping the path from the staging dir on: an absolute
-/// staging path becomes the package-relative path it named.
-fn redact_install_paths(message: &str) -> String {
-    const MARKER: &str = "/.edger-install-";
-    let mut out = String::with_capacity(message.len());
-    let mut rest = message;
-    loop {
-        let Some(at) = rest.find(MARKER) else {
-            out.push_str(rest);
-            break;
-        };
-        // The path starts at the first non-path byte before the marker:
-        // drop the whole absolute path, not just the staging component.
-        let mut start = at;
-        while start > 0
-            && !matches!(
-                rest.as_bytes()[start - 1],
-                b' ' | b'\t' | b'\n' | b'"' | b'\'' | b'('
-            )
-        {
-            start -= 1;
-        }
-        out.push_str(&rest[..start]);
-        // `tempfile` names the directory with letters and digits. What follows a
-        // slash is the path inside it, kept as written; without one, the message
-        // speaks of the directory itself.
-        let after =
-            rest[at + MARKER.len()..].trim_start_matches(|c: char| c.is_ascii_alphanumeric());
-        rest = after.strip_prefix('/').unwrap_or_else(|| {
-            out.push_str("the package");
-            after
-        });
-    }
-    out
+/// `manifest.yaml` for `<staging dir>/manifest.yaml`. The whole path of each
+/// directory is compared, because it can have a space in it and the package can
+/// have a text that looks like one.
+fn without_staging_dirs(message: String, staging_dirs: &[PathBuf]) -> String {
+    staging_dirs.iter().fold(message, |message, dir| {
+        let dir = dir.display().to_string();
+        message
+            .replace(&format!("{dir}/"), "")
+            .replace(&dir, "the package")
+    })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn install_worker_from_zip_inner(
     index: &ManifestIndex,
     principal: &ApiKeyPrincipal,
@@ -618,12 +595,14 @@ fn install_worker_from_zip_inner(
     force: bool,
     staged: bool,
     expected_revision: Option<&str>,
+    staging_dirs: &mut Vec<PathBuf>,
 ) -> Result<InstallTransaction, CoreError> {
     let package_name_hint = package_name_hint.and_then(package_name_from_hint);
     let inspection = tempfile::Builder::new()
         .prefix(".edger-install-")
         .tempdir()
         .map_err(|err| deploy_io(format!("failed to create staging dir: {err}")))?;
+    staging_dirs.push(inspection.path().to_path_buf());
 
     extract_zip(bytes, inspection.path(), true)?;
     let inspected_package_dir = package_root(inspection.path())?;
@@ -692,6 +671,7 @@ fn install_worker_from_zip_inner(
         .prefix(".edger-install-")
         .tempdir_in(&root)
         .map_err(|err| deploy_io(format!("failed to create staging dir: {err}")))?;
+    staging_dirs.push(staging.path().to_path_buf());
     extract_zip(bytes, staging.path(), true)?;
     let package_dir = package_root(staging.path())?;
 
@@ -3040,38 +3020,36 @@ mod release_tests {
 }
 
 #[cfg(test)]
-mod redact_install_paths_tests {
+mod staging_dirs_tests {
     use super::*;
 
     #[test]
-    fn redact_install_paths_strips_the_staging_dir_and_keeps_the_rest() {
-        assert_eq!(
-            redact_install_paths("failed to parse /tmp/.edger-install-AbC/manifest.yaml: bad"),
-            "failed to parse manifest.yaml: bad"
-        );
-        assert_eq!(
-            redact_install_paths(
-                "failed to parse /srv/workers/.edger-install-9/sub/manifest.yaml: bad"
+    fn a_refusal_names_the_files_of_the_package_and_no_staging_dir() {
+        let dirs = [
+            PathBuf::from("/tmp/my stuff/.edger-install-AbC"),
+            PathBuf::from("/srv/ação/.edger-install-9"),
+        ];
+        for (message, shown) in [
+            (
+                "failed to parse /tmp/my stuff/.edger-install-AbC/manifest.yaml: bad",
+                "failed to parse manifest.yaml: bad",
             ),
-            "failed to parse sub/manifest.yaml: bad"
-        );
-        assert_eq!(
-            redact_install_paths("failed to read /tmp/.edger-install-X: io"),
-            "failed to read the package: io"
-        );
-        assert_eq!(
-            redact_install_paths("cannot read '/srv/.edger-install-X': no space on /dev/sda"),
-            "cannot read 'the package': no space on /dev/sda"
-        );
-        // No staging path: untouched, including a bare relative path.
-        assert_eq!(
-            redact_install_paths("failed to parse manifest.yaml: bad"),
-            "failed to parse manifest.yaml: bad"
-        );
-        assert_eq!(
-            redact_install_paths("duplicate worker shop@1.0.0"),
-            "duplicate worker shop@1.0.0"
-        );
+            (
+                "failed to parse /srv/ação/.edger-install-9/sub/manifest.yaml: bad",
+                "failed to parse sub/manifest.yaml: bad",
+            ),
+            (
+                "cannot read '/srv/ação/.edger-install-9': no space on /dev/sda",
+                "cannot read 'the package': no space on /dev/sda",
+            ),
+            // A text of the package.
+            (
+                "unknown kind: see /docs/.edger-install-notes/a.md",
+                "unknown kind: see /docs/.edger-install-notes/a.md",
+            ),
+        ] {
+            assert_eq!(without_staging_dirs(message.into(), &dirs), shown);
+        }
     }
 }
 
