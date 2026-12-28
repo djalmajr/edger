@@ -154,8 +154,25 @@ fn links_below(folder: &Path, found: &mut Vec<PathBuf>) {
     }
 }
 
+/// Where a link ends, also when nothing is there: the folder of the last name is
+/// the one that the system finds. `None` for a cycle and without that folder.
+fn end_of(link: &Path) -> Option<PathBuf> {
+    let mut at = link.to_path_buf();
+    for _ in 0..40 {
+        if let Ok(end) = at.canonicalize() {
+            return Some(end);
+        }
+        let folder = at.parent()?;
+        at = match fs::read_link(&at) {
+            Ok(target) => folder.join(target),
+            Err(_) => return Some(folder.canonicalize().ok()?.join(at.file_name()?)),
+        };
+    }
+    None
+}
+
 /// An app does not start with a link that ends outside, however many links are on
-/// the way, and starts when all of them end inside.
+/// the way and even if nothing is there, and starts when all of them end inside.
 #[tear_pbt::test(runs = 1_000)]
 fn a_link_that_leaves_the_version_is_always_seen() {
     property(gens::vec(link(), 1..=4), |cx, links| {
@@ -163,22 +180,24 @@ fn a_link_that_leaves_the_version_is_always_seen() {
         let version = volume.version();
         let mut found = Vec::new();
         links_below(&version, &mut found);
-        let ends: Vec<_> = found.iter().map(|link| link.canonicalize()).collect();
+        let ends: Vec<_> = found.iter().map(|link| end_of(link)).collect();
         let leaves = ends.iter().flatten().any(|end| !end.starts_with(&version));
-        let all_inside = !leaves && ends.iter().all(Result::is_ok);
+        let all_inside = !leaves && ends.iter().all(Option::is_some);
+        let broken = ends.iter().flatten().any(|end| !end.exists());
         if leaves {
-            cx.collect("one leaves");
+            cx.collect(if broken { "leaves, broken" } else { "leaves" });
         }
-        if all_inside && !found.is_empty() {
-            cx.collect("all inside");
+        if all_inside {
+            cx.collect(if broken { "inside, broken" } else { "inside" });
         }
-        // Nothing is said about a link that ends nowhere.
         let accepted = refuse_outside_links(&version).is_ok();
         prop_assert!(!(leaves && accepted), "accepted");
         prop_assert!(!all_inside || accepted, "refused");
     })
-    .cover("one leaves", 5.0)
-    .cover("all inside", 5.0)
+    .cover("leaves", 5.0)
+    .cover("leaves, broken", 2.0)
+    .cover("inside", 5.0)
+    .cover("inside, broken", 2.0)
     .check();
 }
 
