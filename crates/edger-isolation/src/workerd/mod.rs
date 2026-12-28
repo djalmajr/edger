@@ -31,6 +31,7 @@ mod still;
 mod visit;
 
 use std::collections::{HashMap, HashSet};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -55,10 +56,11 @@ pub use data::{
 };
 pub(crate) use process::spawn_tied_to_edger;
 pub use process::ProcessEnd;
-use process::{DataHeld, ProcessData, ProcessIdentity, Visit, WorkerdProcess};
+use process::{DataHeld, ProcessData, ProcessIdentity, WorkerdProcess};
 pub use still::{DataRemoval, StillData};
 use tokio::sync::watch;
 use tokio::time::Instant;
+use visit::Begun;
 
 use crate::multiproc::{ConsoleLogContext, ConsoleLogSender, StreamDetachBudget};
 use crate::MemoryGuard;
@@ -69,6 +71,10 @@ pub const WORKERD_SPAWN_FAILED: &str = "WORKERD_SPAWN_FAILED";
 pub const WORKERD_IO: &str = "WORKERD_IO";
 /// The code of a request that ran out of time, as in the Deno process.
 const TIMEOUT_CODE: &str = "UDS_TIMEOUT";
+
+/// Processes that may end, one after the other, before they accept the connection
+/// of one request.
+const MAX_GONE: u32 = 2;
 
 const VERSION_TIMEOUT: Duration = Duration::from_secs(10);
 /// Between two tries to get the data of an app.
@@ -905,16 +911,43 @@ impl WorkerdIsolate {
         })
     }
 
-    /// The process, with this request counted in it.
-    async fn begin_visit(
-        &mut self,
-        config: &WorkerConfig,
-    ) -> Result<(Arc<WorkerdProcess>, Visit), IsolationError> {
+    /// The process, with this request counted in it, and its connection. A process
+    /// that ends before it accepts one received nothing, so the request goes to the
+    /// next one (EDG-185). After the connection it is never repeated.
+    async fn begin_visit(&mut self, config: &WorkerConfig) -> Result<Begun, IsolationError> {
+        let mut gone = 0;
         loop {
             let process = self.process(config).await?;
-            if let Some(visit) = process.begin_visit() {
-                return Ok((process, visit));
+            let Some(visit) = process.begin_visit() else {
+                continue;
+            };
+            let err = match process.connect().await {
+                Ok(stream) => {
+                    return Ok(Begun {
+                        process,
+                        visit,
+                        stream,
+                    })
+                }
+                Err(err) => err,
+            };
+            // Nobody listens, or nobody accepted it before the end. Any other error
+            // is of EdgeR, such as no more open files, and says nothing about the
+            // process.
+            let unheard = matches!(
+                err.kind(),
+                ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset | ErrorKind::NotFound
+            );
+            if unheard && process.ends_soon().await {
+                gone += 1;
+                if gone <= MAX_GONE {
+                    continue;
+                }
+            } else if unheard {
+                // It runs and cannot be reached: without an answer it is replaced.
+                process.suspect();
             }
+            return Err(process.not_connected(&err));
         }
     }
 
@@ -942,8 +975,8 @@ impl WorkerdIsolate {
         req: SerializedRequest,
         config: &WorkerConfig,
     ) -> Result<edger_core::StreamedResponse, IsolationError> {
-        let (process, visit) = self.begin_visit(config).await?;
-        visit::run(process, visit, req, config, &self.runtime.streams).await
+        let begun = self.begin_visit(config).await?;
+        visit::run(begun, req, config, &self.runtime.streams).await
     }
 
     async fn buffered(

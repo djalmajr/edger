@@ -42,6 +42,8 @@ const DATA_VISITS_LIMIT: Duration = Duration::from_secs(10);
 const DATA_STOP_LIMIT: Duration = Duration::from_secs(1);
 /// (EDG-163) How long a process may take to stop where it is.
 const FREEZE_LIMIT: Duration = Duration::from_secs(1);
+/// How long a process that refused a connection may take to end.
+const REFUSED_LIMIT: Duration = Duration::from_secs(1);
 /// Between two looks at a process that is starting or ending.
 const LOOK_AGAIN: Duration = Duration::from_millis(5);
 
@@ -404,10 +406,19 @@ impl WorkerdProcess {
         }
     }
 
-    pub(super) async fn connect(&self) -> Result<UnixStream, IsolationError> {
-        UnixStream::connect(&self.socket)
-            .await
-            .map_err(|err| self.failure(&format!("connect failed: {err}")))
+    pub(super) async fn connect(&self) -> std::io::Result<UnixStream> {
+        UnixStream::connect(&self.socket).await
+    }
+
+    pub(super) fn not_connected(&self, err: &std::io::Error) -> IsolationError {
+        self.failure(&format!("connect failed: {err}"))
+    }
+
+    /// Whether the process ends in a moment. The system closes its socket before it
+    /// can be seen as gone.
+    pub(super) async fn ends_soon(&self) -> bool {
+        let ended = Running::ended(self.child());
+        tokio::time::timeout(REFUSED_LIMIT, ended).await.is_ok()
     }
 
     /// The error of a request that lost its connection.

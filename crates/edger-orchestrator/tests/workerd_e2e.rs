@@ -1016,3 +1016,113 @@ async fn no_setting_of_an_app_makes_the_process_send_traces() {
     let none = collector.accept().unwrap_err();
     assert_eq!(none.kind(), std::io::ErrorKind::WouldBlock);
 }
+
+// --- a process that ends as a request arrives (EDG-185) ------------------------
+
+fn kill(pid: u32) {
+    let pid = rustix::process::Pid::from_raw(pid as i32).unwrap();
+    rustix::process::kill_process(pid, rustix::process::Signal::KILL).unwrap();
+}
+
+/// The socket of the only process that runs.
+fn remove_socket(volume: &Volume) {
+    let sockets: Vec<_> = fs::read_dir(volume.path("tmp"))
+        .unwrap()
+        .map(|dir| dir.unwrap().path().join("w.sock"))
+        .filter(|socket| socket.exists())
+        .collect();
+    assert_eq!(sockets.len(), 1, "{sockets:?}");
+    fs::remove_file(&sockets[0]).unwrap();
+}
+
+/// A `POST`, which the pipeline never repeats: it does it once for a `GET`.
+fn post(edger: &Edger, path: &str) -> tokio::task::JoinHandle<(u16, String)> {
+    let request = edger.request(Method::POST, path);
+    tokio::spawn(async move {
+        let response = request.send().await.unwrap();
+        let status = response.status().as_u16();
+        (status, response.text().await.unwrap())
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs workerd"]
+async fn a_request_that_the_process_never_received_goes_to_the_next_one() {
+    let volume = Volume::with_app("");
+    let edger = Edger::start(&volume).await;
+    // Nobody accepts, and the process is seen as gone only later.
+    let id = edger.text("/w/id").await;
+    let pid = edger.workerds()[0];
+    remove_socket(&volume);
+    let visits = [(); 8].map(|()| post(&edger, "/w/id"));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    kill(pid);
+    for visit in visits {
+        let (status, body) = visit.await.unwrap();
+        assert_eq!(status, 200, "{body}");
+        assert_ne!(body, id);
+    }
+
+    // As it happens: some visits lose their connection, and none is refused.
+    for _ in 0..25 {
+        edger.text("/w/id").await;
+        kill(edger.workerds()[0]);
+        for visit in [(); 8].map(|()| post(&edger, "/w/id")) {
+            let (_, body) = visit.await.unwrap();
+            assert!(!body.contains("connect failed"), "{body}");
+        }
+    }
+    let log = fs::read_to_string(volume.path("edger.log")).unwrap();
+    assert!(!log.contains("connect failed"), "{log}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs workerd"]
+async fn a_request_that_the_process_received_is_not_repeated() {
+    let volume = Volume::with_app("");
+    let module = "export default { async fetch(request) {
+        if (new URL(request.url).pathname !== '/order') return new Response('ok');
+        console.log('an order began');
+        await new Promise((done) => setTimeout(done, 60000));
+    } };";
+    fs::write(volume.path("apps/w/dist/worker.js"), module).unwrap();
+    let edger = Edger::start(&volume).await;
+    edger.text("/w/").await;
+    let order = post(&edger, "/w/order");
+    let orders = || async {
+        let events = edger.admin(Method::GET, "/observability/events?worker=w");
+        let events = edger.admin_ok(events).await.to_string();
+        events.matches("an order began").count()
+    };
+    let deadline = Instant::now() + PATIENCE;
+    while orders().await == 0 {
+        assert!(Instant::now() < deadline, "the order never began");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    kill(edger.workerds()[0]);
+    let (status, body) = order.await.unwrap();
+    assert_eq!(status, 500, "{body}");
+    edger.text("/w/").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(orders().await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs workerd"]
+async fn a_process_that_nobody_can_reach_is_replaced() {
+    let volume = Volume::with_app("");
+    let edger = Edger::start(&volume).await;
+    // With one slot, the request that fails ends the process itself.
+    edger.fill_two_slots().await;
+    let id = edger.text("/w/id").await;
+    let pid = edger.workerds()[0];
+    remove_socket(&volume);
+    let started = Instant::now();
+    let (status, body) = post(&edger, "/w/id").await.unwrap();
+    assert_eq!(status, 500, "{body}");
+    let (status, body) = post(&edger, "/w/id").await.unwrap();
+    assert_eq!(status, 200, "{body}");
+    assert_ne!(body, id);
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(!is_running(pid));
+}

@@ -620,7 +620,10 @@ async fn ask(
         error: Option<String>,
     }
     let exchange = async {
-        let stream = process.connect().await.map_err(|err| err.message)?;
+        let stream = process
+            .connect()
+            .await
+            .map_err(|err| process.not_connected(&err).message)?;
         let failed = |err: hyper::Error| process.failure(&err.to_string()).message;
         let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
             .await
