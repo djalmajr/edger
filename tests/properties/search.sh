@@ -8,6 +8,7 @@ for file in tests/*.rs; do
   test="$(basename "$file" .rs)"
   case "$test" in
     leader) cases=2000 ;; # each one starts instances over a real directory
+    files) cases=50000 ;; # each one writes a directory
     *) cases=200000 ;;
   esac
   PBT_MAX_RUNS="$cases" cargo test --test "$test" || status=1
