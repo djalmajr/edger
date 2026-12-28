@@ -197,9 +197,7 @@ exit 0
             graph = graph,
         );
         let fake = root.path().join("fake-deno");
-        std::fs::write(&fake, script).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_script::write_script(&fake, &script);
 
         let manifest = WorkerManifest {
             name: "bridge-worker".into(),

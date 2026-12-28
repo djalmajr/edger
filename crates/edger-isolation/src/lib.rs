@@ -28,6 +28,9 @@ mod outside_links;
 pub mod precompress;
 mod quoted;
 pub mod static_spa;
+#[cfg(all(test, unix, any(feature = "deno", feature = "multiproc")))]
+#[path = "../tests/support/test_script.rs"]
+mod test_script;
 pub mod wire;
 #[cfg(feature = "multiproc")]
 pub mod workerd;
