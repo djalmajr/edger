@@ -6,7 +6,8 @@
 ///
 /// Two forms say where a path ends: a `file://` address, which has no space, and a
 /// path between quotes. Each one has to end in the name of a file, because the last
-/// part of another path can be the name of a user. The answer is never longer.
+/// part of another path can be the name of a user. No other slash may be in the
+/// text, because it can be of a second path. The answer is never longer.
 pub fn without_server_folders(text: &str) -> Option<String> {
     if !has_server_path(text) {
         return Some(text.to_owned());
@@ -15,13 +16,13 @@ pub fn without_server_folders(text: &str) -> Option<String> {
     let mut rest = text;
     let mut before = None;
     while let Some(first) = rest.chars().next() {
-        let path = path_at(before, rest).filter(|path| has_server_path(path));
-        let taken = match path {
+        let taken = match path_at(before, rest) {
             Some(path) => {
                 kept.push_str("...");
                 kept.push_str(file_of(path)?);
                 path.len()
             }
+            None if matches!(first, '/' | '\\') => return None,
             None => {
                 kept.push(first);
                 first.len_utf8()
@@ -30,7 +31,7 @@ pub fn without_server_folders(text: &str) -> Option<String> {
         before = rest[..taken].chars().last();
         rest = &rest[taken..];
     }
-    (!has_server_path(&kept)).then_some(kept)
+    Some(kept)
 }
 
 /// The path that starts here and has a certain end.
@@ -97,6 +98,10 @@ mod tests {
                 r#"it's in "C:\Users\Ana Maria\main.ts:1""#,
                 r#"it's in "...\main.ts:1""#,
             ),
+            (
+                "'/tmp/a.ts' copied to '/srv/ana maria/b.ts'",
+                "'.../a.ts' copied to '.../b.ts'",
+            ),
             // Nothing of the server.
             ("profile: ready em ação", "profile: ready em ação"),
             (
@@ -127,8 +132,12 @@ mod tests {
             "found '/home/ana/.ssh/id_rsa'",
             "file:///home/ana maria/app.ts",
             "in '/tmp/'",
-            // One of them is enough.
+            // One of them is enough, in any folder.
             "at file:///data/a.js:7:1 from /home/ana",
+            "Cannot rename file:///data/a.ts to /data/ana/a.ts.bak",
+            "'/tmp/ana maria/app.ts' copied to /srv/ana maria/app.ts",
+            r"'/tmp/app.ts' copied to D:\ana\app.ts",
+            "'/tmp/app.ts' copied to '/srv/ana'",
         ] {
             assert_eq!(without_server_folders(text), None, "{text}");
         }
