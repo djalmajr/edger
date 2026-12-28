@@ -3,6 +3,7 @@
 // `product.lcov` and the uses of the Admin API.
 //
 //   node tools/coverage/server.mjs suite             cargo test --workspace
+//   node tools/coverage/server.mjs properties        the package tests/properties
 //   node tools/coverage/server.mjs group <name>      scripts/real-tests.sh <name>
 //   node tools/coverage/server.mjs run <program...>  a program that starts target/debug/edger
 //
@@ -23,6 +24,7 @@ import { start } from "./start.mjs"
 
 // The same options as scripts/real-tests.sh, so that all the sources share one build.
 const BUILD = ["--config", 'profile.dev.package."*".opt-level=1', "--workspace"]
+const PROPERTIES = ["--locked", "--manifest-path", "tests/properties/Cargo.toml"]
 export const RELOCATION = "-C llvm-args=-runtime-counter-relocation"
 export const COUNTERS = "%p-%c%m.profraw"
 const MB = 1024 * 1024
@@ -70,11 +72,12 @@ async function main([part, ...args]) {
   const dir = process.env.COVERAGE_DIR && resolve(process.env.COVERAGE_DIR)
   const commands = {
     suite: () => ["cargo", "test", ...BUILD, "--no-fail-fast", ...args],
+    properties: () => ["cargo", "test", ...PROPERTIES, "--no-fail-fast", ...args],
     group: () => ["bash", "scripts/real-tests.sh", ...args],
     run: () => args,
   }
-  if (!dir || !Object.hasOwn(commands, part) || (part !== "suite" && args.length === 0)) {
-    console.error("usage: node tools/coverage/coverage.mjs run --only <source>; it starts server.mjs suite | group <name> | run <program...>")
+  if (!dir || !Object.hasOwn(commands, part) || (!["suite", "properties"].includes(part) && args.length === 0)) {
+    console.error("usage: node tools/coverage/coverage.mjs run --only <source>; it starts server.mjs suite | properties | group <name> | run <program...>")
     return 2
   }
   const llvm = llvmTools()
@@ -84,7 +87,7 @@ async function main([part, ...args]) {
   mkdirSync(building)
   mkdirSync(running)
   const list = `exec cargo test "$@" --no-run --message-format=json-render-diagnostics > ${JSON.stringify(listed)}`
-  const built = await start(["sh", "-c", list, "sh", ...BUILD], { env: measuredEnv(building) })
+  const built = await start(["sh", "-c", list, "sh", ...(part === "properties" ? PROPERTIES : BUILD)], { env: measuredEnv(building) })
   if (built !== 0) return built
   const programs = [...new Set(readFileSync(listed, "utf8").split("\n").filter((line) => line.startsWith("{")).map((line) => JSON.parse(line).executable).filter(Boolean))]
 

@@ -89,6 +89,21 @@
       ],
       "built": false
     },
+    "properties": {
+      "title": "property tests of the pure rules",
+      "command": [
+        "node",
+        "tools/coverage/server.mjs",
+        "properties"
+      ],
+      "inputs": [
+        {
+          "platform": "server",
+          "files": "product.lcov"
+        }
+      ],
+      "built": false
+    },
     "runtime": {
       "title": "real tests with Deno",
       "command": [
