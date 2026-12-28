@@ -1050,10 +1050,10 @@ mod tests {
     #[test]
     fn cached_key_is_rejected_and_removed_after_it_expires() {
         let service = ApiKeyService::in_memory().unwrap();
-        // 1 s lifetime: the deadline passes INSIDE the 60 s cache TTL, so
+        // 5 s lifetime, enough for the first use on a busy machine: the deadline passes INSIDE the 60 s cache TTL, so
         // the warmed entry must be rejected by the re-check.
         let mut req = request("curta-cache", &["workers:read"]);
-        req.expires_at = Some(now_epoch().unwrap() + 1);
+        req.expires_at = Some(now_epoch().unwrap() + 5);
         let created = service.create(&root_principal(), req).unwrap();
 
         // Warming: the first authentication (while the key is valid)
@@ -1064,7 +1064,7 @@ mod tests {
         // The deadline passes (epoch-second granularity: wait past the
         // next second boundary, with margin); the entry is still inside
         // the 60 s cache TTL.
-        std::thread::sleep(std::time::Duration::from_millis(2_500));
+        std::thread::sleep(std::time::Duration::from_millis(6_000));
 
         // The warmed entry must be rejected — not served — and the entry
         // removed so the next lookup does not serve it either.

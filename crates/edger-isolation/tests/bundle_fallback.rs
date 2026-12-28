@@ -35,6 +35,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use edger_isolation::{bundle_cache_stats, DenoCliBundler};
+use test_script::write_script;
+
+#[path = "support/test_script.rs"]
+mod test_script;
 
 static COUNTER_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -79,7 +83,6 @@ fn cache_staging_dirs(worker: &Path) -> Vec<String> {
 /// counting every `bundle` attempt in `state`.
 #[cfg(unix)]
 fn write_fake_deno_broken_output_graph(root: &Path, state: &Path) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let script = format!(
         r#"#!/bin/sh
 STATE='{state}'
@@ -116,8 +119,7 @@ esac
         state = state.display(),
     );
     let fake = root.join("fake-deno");
-    fs::write(&fake, script).unwrap();
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    write_script(&fake, &script);
     fake
 }
 
@@ -127,7 +129,6 @@ esac
 /// counting every `bundle` attempt in `state`.
 #[cfg(unix)]
 fn write_fake_deno_delegating_info(root: &Path, state: &Path, real_deno: &str) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let script = format!(
         r#"#!/bin/sh
 STATE='{state}'
@@ -157,8 +158,7 @@ esac
         real_deno = real_deno,
     );
     let fake = root.join("fake-deno");
-    fs::write(&fake, script).unwrap();
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    write_script(&fake, &script);
     fake
 }
 
@@ -182,7 +182,6 @@ fn real_deno_executable() -> Option<String> {
 /// stderr, counting every `bundle` attempt in `state`.
 #[cfg(unix)]
 fn write_fake_deno(root: &Path, state: &Path) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let script = format!(
         r#"#!/bin/sh
 STATE='{state}'
@@ -211,8 +210,7 @@ esac
         state = state.display(),
     );
     let fake = root.join("fake-deno");
-    fs::write(&fake, script).unwrap();
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    write_script(&fake, &script);
     fake
 }
 

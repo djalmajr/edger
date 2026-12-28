@@ -2489,6 +2489,7 @@ mod tests {
     }
 
     use super::*;
+    use crate::test_script::write_script;
 
     /// A small two-file worker whose entrypoint imports a relative module:
     /// enough to exercise the key without a real `deno` binary.
@@ -2633,25 +2634,11 @@ export default () => new Response(message);
         // per process lifetime, so rewriting the script must NOT change the
         // memoized value for the same executable path.
         let fake = root.path().join("fake-deno");
-        std::fs::write(&fake, "#!/bin/sh\necho 'fake 1.0.0'\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        // A process that another test started while the script was being written
-        // has it open for writing until its own `exec`, and nobody can run it
-        // meanwhile. That would be memoized as `unknown`.
-        while Command::new(&fake)
-            .output()
-            .is_err_and(|error| error.kind() == std::io::ErrorKind::ExecutableFileBusy)
-        {
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        write_script(&fake, "#!/bin/sh\necho 'fake 1.0.0'\n");
         let candidates = vec![fake.to_string_lossy().into_owned()];
         let first = deno_version_for_candidates(&candidates);
         assert_eq!(first, "fake 1.0.0");
-        std::fs::write(&fake, "#!/bin/sh\necho 'fake 2.0.0'\n").unwrap();
+        write_script(&fake, "#!/bin/sh\necho 'fake 2.0.0'\n");
         let second = deno_version_for_candidates(&candidates);
         assert_eq!(second, "fake 1.0.0", "computed once per process lifetime");
 
@@ -3171,9 +3158,7 @@ exit 0
             output_graph = output_graph,
         );
         let fake = root.join("fake-deno");
-        std::fs::write(&fake, script).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_script(&fake, &script);
         fake
     }
 
@@ -3681,7 +3666,6 @@ exit 0
     #[cfg(unix)]
     #[test]
     fn fallback_output_status_error_refuses_only_file_causes() {
-        use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
         let out = root.path().join("out");
         std::fs::create_dir_all(&out).unwrap();
@@ -3689,12 +3673,10 @@ exit 0
         let output_path = out.join("index.bundle.mjs");
 
         let file_cause = root.path().join("deno-file-cause");
-        std::fs::write(
+        write_script(
             &file_cause,
             "#!/bin/sh\nprintf 'error: Module not found \"file:///staging/x.js\" (imported from \"file:///staging/index.bundle.mjs\")\\n' 1>&2\nexit 1\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&file_cause, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let err =
             validate_fallback_output(&file_cause.to_string_lossy(), &output_path, &test_run())
                 .expect_err("a non-zero deno info naming a file: module refuses the output");
@@ -3705,12 +3687,10 @@ exit 0
         );
 
         let remote_cause = root.path().join("deno-remote-cause");
-        std::fs::write(
+        write_script(
             &remote_cause,
             "#!/bin/sh\nprintf 'error: Failed to download https://registry.npmjs.org/lib\\n' 1>&2\nexit 1\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&remote_cause, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         validate_fallback_output(&remote_cause.to_string_lossy(), &output_path, &test_run())
             .expect("a non-file: deno info failure keeps the previous behavior (served)");
     }

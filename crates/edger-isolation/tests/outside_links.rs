@@ -14,6 +14,10 @@ use edger_core::{parse_worker_config, SerializedRequest, WorkerConfig, WorkerMan
 use edger_isolation::static_spa::serve_static_spa;
 use edger_isolation::{refuse_outside_links, try_serve_fullstack_asset};
 
+#[cfg(feature = "deno")]
+#[path = "support/test_script.rs"]
+mod test_script;
+
 const CODE: &str = "WORKER_SYMLINK_OUTSIDE";
 const OUTSIDE_TEXT: &str = "text of another app";
 
@@ -354,6 +358,7 @@ fn fullstack_assets_refuse_the_file_and_serve_the_others() {
 
 #[cfg(feature = "deno")]
 mod bridge {
+    use super::test_script::write_script;
     use super::*;
     use edger_isolation::deno::DenoCliRunner;
 
@@ -364,15 +369,13 @@ mod bridge {
         let lab = lab();
         let mark = lab.base.join("started");
         let fake = lab.base.join("fake-deno");
-        fs::write(
+        write_script(
             &fake,
-            format!(
+            &format!(
                 "#!/bin/sh\necho x >> '{}'\ncat > /dev/null\nprintf '__EDGER_RESPONSE__{{\"status\":200,\"headers\":[],\"body\":null}}\\n'\n",
                 mark.display()
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let runner = DenoCliRunner::new(fake.to_string_lossy().into_owned());
         let config = config(&lab.app, "index.ts");
 
