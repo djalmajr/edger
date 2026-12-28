@@ -28,6 +28,8 @@ export type VersionActions = {
   isDefault: boolean;
   isOnlyVersion: boolean;
   nextDefault: string | undefined;
+  /** Without this version nothing answers at the address of the app. */
+  stopsAnswering: boolean;
 };
 
 // Per-version row actions. Promote re-enables a disabled version, so
@@ -39,6 +41,9 @@ export function versionActions(
   versions: Worker[],
 ): VersionActions {
   const isDefault = worker.version === servingVersion(versions);
+  const nextDefault = servingVersion(
+    versions.filter((candidate) => candidate.version !== worker.version),
+  );
   return {
     canDelete: worker.origin === "user",
     canSetDefault:
@@ -47,8 +52,7 @@ export function versionActions(
       !isDefault,
     isDefault,
     isOnlyVersion: versions.length === 1,
-    nextDefault: servingVersion(
-      versions.filter((candidate) => candidate.version !== worker.version),
-    ),
+    nextDefault,
+    stopsAnswering: isDefault && nextDefault === undefined,
   };
 }

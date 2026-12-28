@@ -8,7 +8,8 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 // principal — the Shell must offer the full navigation, including Users,
 // Active sessions and Settings. The app instance and its query client
 // persist across the tests below, so the tests are ordered by design.
-const { configure, screen } = await import("@testing-library/react");
+const { configure, screen, within } = await import("@testing-library/react");
+const { default: userEvent } = await import("@testing-library/user-event");
 
 configure({ asyncUtilTimeout: 10000 });
 const { SESSION_KEY } = await import("./lib/api");
@@ -94,6 +95,16 @@ app.workersByToken["ses-restored"] = [
     version: "1.0.0",
     visibility: "internal",
   },
+  ...[false, true].map((staged) => ({
+    kind: "fetch",
+    name: "webide",
+    origin: "core_overlay",
+    source: "core",
+    staged,
+    status: "enabled",
+    version: staged ? "2.0.0" : "1.0.0",
+    visibility: "public",
+  })),
 ];
 installFetch();
 await import("./main");
@@ -111,5 +122,18 @@ describe("review: Shell navigation matrix — root", () => {
     expect(screen.queryByRole("button", { name: "Users" })).not.toBeNull();
     expect(screen.queryByRole("button", { name: "Active sessions" })).not.toBeNull();
     expect(screen.queryByRole("button", { name: "Settings" })).not.toBeNull();
+  }, 30000);
+
+  it("does not offer to turn off the core version that answers, with a staged one next to it", async () => {
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Workers" }));
+    const header = await screen.findByRole("button", { name: /webide.*Fetch/i });
+    await user.click(header);
+    const card = header.closest<HTMLElement>('[data-slot="card"]');
+    const row = card && within(card).getByText(/\/webide$/).closest("tr");
+    if (!row) throw new Error("no row for webide@1.0.0");
+    await user.click(within(row).getByRole("button", { name: "Worker actions" }));
+    await screen.findByRole("menuitem", { name: "Default required" });
+    expect(screen.queryByRole("menuitem", { name: "Disable version" })).toBeNull();
   }, 30000);
 });

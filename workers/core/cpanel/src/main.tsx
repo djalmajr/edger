@@ -642,14 +642,6 @@ function Workers({
                         );
                         const isCore = worker.origin !== "user";
                         const actions = versionActions(worker, group.versions);
-                        const isSoleEnabled =
-                          worker.status !== "disabled" &&
-                          group.versions.filter(
-                            (candidate) => candidate.status !== "disabled",
-                          ).length <= 1;
-                        // A staged or an internal version never takes the address.
-                        const stopsAnswering =
-                          actions.isDefault && actions.nextDefault === undefined;
                         // A menu item only renders when both the session
                         // permission and the version rule allow it; with no
                         // visible item the "..." trigger disappears entirely.
@@ -797,7 +789,7 @@ function Workers({
                                             <RotateCcwIcon />
                                             Enable version
                                           </DropdownMenuItem>
-                                        ) : isCore && isSoleEnabled ? (
+                                        ) : isCore && actions.stopsAnswering ? (
                                           <DropdownMenuItem disabled>
                                             <ShieldCheckIcon />
                                             Default required
@@ -805,7 +797,7 @@ function Workers({
                                         ) : (
                                           <DropdownMenuItem
                                             onClick={() =>
-                                              stopsAnswering
+                                              actions.stopsAnswering
                                                 ? setDisableTarget(worker)
                                                 : toggleMutation.mutate({
                                                     enable: false,
