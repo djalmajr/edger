@@ -789,7 +789,7 @@ async fn warmed_expired_key_gets_401_at_the_endpoint() {
             "permissions": ["observability:read"],
             "namespaces": ["*"],
             "workers": ["cron-exp"],
-            "expiresAt": now + 1
+            "expiresAt": now + 5
         }),
     )
     .await;
@@ -799,10 +799,12 @@ async fn warmed_expired_key_gets_401_at_the_endpoint() {
     let (status, _json, _text) = send(app.clone(), Some(&key)).await;
     assert_eq!(status, StatusCode::OK, "the valid key warms the cache");
 
-    // The absolute expiration passes (epoch-second granularity: wait past
-    // the boundary, with margin); the entry is still inside the 60 s
-    // cache TTL.
-    std::thread::sleep(Duration::from_millis(2_500));
+    // The warm request must happen before the absolute expiration. A one-second
+    // lifetime can expire while the request is queued; five seconds keeps the
+    // warming request inside the valid window even with the forced scheduling
+    // delay. Wait past the boundary (epoch-second granularity, with margin);
+    // the entry is still inside the 60 s cache TTL.
+    std::thread::sleep(Duration::from_millis(6_000));
 
     let (status, _json, text) = send(app, Some(&key)).await;
     assert_eq!(
@@ -921,6 +923,9 @@ async fn newline_method_is_refused_and_scheduler_lines_stay_on_one_physical_line
         .with_writer(move || BufferWriter(out.clone()))
         .finish();
     tracing::subscriber::set_global_default(subscriber).unwrap();
+    // A line that another test used for the first time during the installation is
+    // off for the whole process until this (EDG-173).
+    tracing::callsite::rebuild_interest_cache();
 
     let root = tempfile::tempdir().unwrap();
     let mut index = ManifestIndex::new();

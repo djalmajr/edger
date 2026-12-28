@@ -1403,6 +1403,8 @@ fn ensure_global_warn_capture() -> &'static Arc<GlobalWarnCapture> {
         if tracing::subscriber::set_global_default(capture.clone()).is_err() {
             panic!("a global tracing subscriber was already installed in this test binary; the WARN capture cannot be installed twice");
         }
+        // A line that another test used during the installation is off until this.
+        tracing::callsite::rebuild_interest_cache();
         capture
     })
 }

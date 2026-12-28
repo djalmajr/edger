@@ -1053,6 +1053,8 @@ fn log_sink() -> Arc<Mutex<Vec<u8>>> {
             .with_max_level(tracing::Level::INFO)
             .with_writer(LogSink(sink.clone()))
             .try_init();
+        // See `cron_jobs_admin.rs`: a line used during the installation is off.
+        tracing::callsite::rebuild_interest_cache();
     });
     sink
 }
