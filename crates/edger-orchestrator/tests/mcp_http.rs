@@ -7,8 +7,10 @@ use std::sync::{Arc, Mutex};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::Router;
+use edger_core::mcp::http_tool_descriptors;
 use edger_core::{
-    Isolate, IsolationError, SerializedRequest, SerializedResponse, WorkerConfig, WorkerManifest,
+    security::PERMISSION_CATALOG, Isolate, IsolationError, SerializedRequest, SerializedResponse,
+    WorkerConfig, WorkerManifest,
 };
 use edger_isolation::MockIsolate;
 use edger_orchestrator::observability::{
@@ -758,4 +760,145 @@ async fn revoked_key_loses_the_transport() {
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+async fn list_tool_names(app: &Router, key: &str) -> Vec<String> {
+    let (_, body) = rpc(
+        app.clone(),
+        Some(key),
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+    )
+    .await;
+    body["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn tools_list_follows_the_permission_of_each_key() {
+    let app = build_pipeline(keyed_state());
+    let all: Vec<String> = http_tool_descriptors()
+        .iter()
+        .map(|tool| tool.name.to_string())
+        .collect();
+
+    let read_only = create_key(&app, "read-only", &["workers:read"], Some(&["hello"])).await;
+    assert_eq!(
+        list_tool_names(&app, &read_only).await,
+        vec!["edger.list_capabilities", "edger.list_deployed_workers"]
+    );
+
+    let full = create_key(&app, "full", PERMISSION_CATALOG, Some(&["*"])).await;
+    assert_eq!(list_tool_names(&app, &full).await, all);
+    assert_eq!(list_tool_names(&app, ROOT_KEY).await, all);
+
+    // `list_capabilities` announces the same filtered set.
+    let caps = tool(&app, &read_only, 1, "edger.list_capabilities", json!({})).await;
+    let announced: Vec<String> = caps["result"]["structuredContent"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        announced,
+        vec!["edger.list_capabilities", "edger.list_deployed_workers"]
+    );
+}
+
+fn denied_by_route(body: &Value) -> bool {
+    body["result"]["isError"] == json!(true) && body["result"]["_meta"]["status"] == json!(403)
+        || body["result"]["structuredContent"]["status"] == json!(403)
+}
+
+fn probe_arguments(name: &str) -> Value {
+    match name {
+        "edger.install_worker" => json!({"zipBase64": "AAAA"}),
+        "edger.list_deployed_workers" => json!({}),
+        "edger.enable_worker" | "edger.disable_worker" => {
+            json!({"name": "missing", "version": "1.0.0"})
+        }
+        "edger.delete_worker" => json!({"name": "missing", "version": "1.0.0"}),
+        "edger.promote_worker" => json!({"name": "missing", "version": "1.0.0"}),
+        "edger.invoke_worker" => json!({"name": "missing", "path": "/", "method": "GET"}),
+        "edger.list_observability_events" => json!({}),
+        "edger.list_api_keys" => json!({}),
+        "edger.create_api_key" => json!({"name": "probe", "permissions": ["keys:manage"]}),
+        "edger.revoke_api_key" => json!({"id": 999_999}),
+        other => panic!("no probe for {other}"),
+    }
+}
+
+#[tokio::test]
+async fn each_http_tool_matches_the_permission_its_route_requires() {
+    let app = build_pipeline(keyed_state());
+    for descriptor in http_tool_descriptors() {
+        let Some(permission) = descriptor.permission else {
+            continue;
+        };
+        let other = if permission == "workers:read" {
+            "workers:invoke"
+        } else {
+            "workers:read"
+        };
+        let with = create_key(
+            &app,
+            &format!("with-{permission}"),
+            &[permission],
+            Some(&["*"]),
+        )
+        .await;
+        let without = create_key(
+            &app,
+            &format!("without-{permission}"),
+            &[other],
+            Some(&["*"]),
+        )
+        .await;
+        assert!(
+            list_tool_names(&app, &with)
+                .await
+                .contains(&descriptor.name.to_string()),
+            "{} should be listed for {permission}",
+            descriptor.name
+        );
+        assert!(
+            !list_tool_names(&app, &without)
+                .await
+                .contains(&descriptor.name.to_string()),
+            "{} should not be listed without {permission}",
+            descriptor.name
+        );
+        // The route is the authority: with the permission the call is not a
+        // 403, without it the route refuses with 403.
+        let granted = tool(
+            &app,
+            &with,
+            1,
+            descriptor.name,
+            probe_arguments(descriptor.name),
+        )
+        .await;
+        assert!(
+            !denied_by_route(&granted),
+            "{} with {permission}: {granted}",
+            descriptor.name
+        );
+        let refused = tool(
+            &app,
+            &without,
+            2,
+            descriptor.name,
+            probe_arguments(descriptor.name),
+        )
+        .await;
+        assert!(
+            denied_by_route(&refused),
+            "{} without {permission}: {refused}",
+            descriptor.name
+        );
+    }
 }

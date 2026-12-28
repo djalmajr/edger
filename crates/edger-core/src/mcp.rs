@@ -42,6 +42,10 @@ pub struct ToolDescriptor {
     pub name: &'static str,
     pub description: &'static str,
     pub input_schema: Value,
+    /// Permission of the route the tool calls, for the HTTP transport only.
+    /// `None` means the tool is always listed (the capability contract).
+    /// The stdio transport ignores it and lists every descriptor.
+    pub permission: Option<&'static str>,
 }
 
 /// Tools do transporte stdio: authoring local + control plane + keys.
@@ -51,32 +55,38 @@ pub fn tool_descriptors() -> Vec<ToolDescriptor> {
             name: "edger.list_capabilities",
             description: "List AI-native edger capability contracts and safety limits.",
             input_schema: object_schema(vec![]),
+            permission: None,
         },
         ToolDescriptor {
             name: "edger.list_workers",
             description: "Load worker manifests from local worker dirs and return safe inventory.",
             input_schema: worker_dirs_schema(),
+            permission: None,
         },
         ToolDescriptor {
             name: "edger.inspect_worker",
             description: "Inspect one local worker by name and optional version.",
             input_schema: inspect_worker_schema(),
+            permission: None,
         },
         ToolDescriptor {
             name: "edger.write_worker_file",
             description:
                 "Create or replace a worker file inside the workspace, dry-run by default.",
             input_schema: write_worker_file_schema(),
+            permission: None,
         },
         ToolDescriptor {
             name: "edger.validate_local",
             description: "Run local in-process edger validation for worker manifests.",
             input_schema: worker_dirs_schema(),
+            permission: None,
         },
         ToolDescriptor {
             name: "edger.prepare_commit",
             description: "Prepare a local git change summary and suggested commit metadata.",
             input_schema: object_schema(vec![optional_string("workspaceRoot")]),
+            permission: None,
         },
     ];
     tools.extend(control_plane_tool_descriptors(install_worker_schema()));
@@ -92,10 +102,21 @@ pub fn http_tool_descriptors() -> Vec<ToolDescriptor> {
         name: "edger.list_capabilities",
         description: "List AI-native edger capability contracts and safety limits.",
         input_schema: object_schema(vec![]),
+        permission: None,
     }];
     tools.extend(control_plane_tool_descriptors(install_worker_http_schema()));
     tools.extend(api_key_tool_descriptors());
     tools
+}
+
+/// The HTTP tools a credential may use: a descriptor with no permission is
+/// always listed; the others only when the credential holds their permission.
+/// The route called by each tool remains the authority for `tools/call`.
+pub fn visible_http_tool_descriptors(has_permission: impl Fn(&str) -> bool) -> Vec<ToolDescriptor> {
+    http_tool_descriptors()
+        .into_iter()
+        .filter(|tool| tool.permission.is_none_or(&has_permission))
+        .collect()
 }
 
 fn control_plane_tool_descriptors(install_schema: Value) -> Vec<ToolDescriptor> {
@@ -104,41 +125,49 @@ fn control_plane_tool_descriptors(install_schema: Value) -> Vec<ToolDescriptor> 
             name: "edger.install_worker",
             description: "Install a worker ZIP through the EdgeR admin control plane.",
             input_schema: install_schema,
+            permission: Some("workers:install"),
         },
         ToolDescriptor {
             name: "edger.list_deployed_workers",
             description: "List workers currently indexed by the EdgeR admin control plane.",
             input_schema: control_connection_schema(),
+            permission: Some("workers:read"),
         },
         ToolDescriptor {
             name: "edger.enable_worker",
             description: "Enable one deployed worker version through the control plane.",
             input_schema: worker_action_schema(),
+            permission: Some("workers:toggle"),
         },
         ToolDescriptor {
             name: "edger.disable_worker",
             description: "Disable one deployed worker version through the control plane.",
             input_schema: worker_action_schema(),
+            permission: Some("workers:toggle"),
         },
         ToolDescriptor {
             name: "edger.delete_worker",
             description: "Delete one worker version or every version plus its runtime processes.",
             input_schema: delete_worker_schema(),
+            permission: Some("workers:delete"),
         },
         ToolDescriptor {
             name: "edger.promote_worker",
             description: "Select an immutable public worker version as the durable default.",
             input_schema: promote_worker_schema(),
+            permission: Some("workers:promote"),
         },
         ToolDescriptor {
             name: "edger.invoke_worker",
             description: "Invoke a worker through the authenticated control plane.",
             input_schema: invoke_worker_schema(),
+            permission: Some("workers:invoke"),
         },
         ToolDescriptor {
             name: "edger.list_observability_events",
             description: "Query operational events, optionally filtered by worker.",
             input_schema: observability_events_schema(),
+            permission: Some("observability:read"),
         },
     ]
 }
@@ -149,17 +178,20 @@ fn api_key_tool_descriptors() -> Vec<ToolDescriptor> {
             name: "edger.list_api_keys",
             description: "List control-plane API keys (previews only; requires keys:manage).",
             input_schema: object_schema(vec![]),
+            permission: Some("keys:manage"),
         },
         ToolDescriptor {
             name: "edger.create_api_key",
             description: "Create a scoped API key. The raw key is returned ONCE. A non-root \
                 caller can only grant a subset of its own permissions/namespaces/workers/hosts.",
             input_schema: create_api_key_schema(),
+            permission: Some("keys:manage"),
         },
         ToolDescriptor {
             name: "edger.revoke_api_key",
             description: "Revoke an API key by id. Revocation is terminal.",
             input_schema: revoke_api_key_schema(),
+            permission: Some("keys:manage"),
         },
     ]
 }
@@ -659,6 +691,38 @@ fn optional_string(name: &'static str) -> (&'static str, Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn visible_http_tools_follow_the_credential_permission() {
+        let names = |has: fn(&str) -> bool| -> Vec<&str> {
+            visible_http_tool_descriptors(has)
+                .iter()
+                .map(|tool| tool.name)
+                .collect()
+        };
+        assert_eq!(
+            names(|permission| permission == "workers:read"),
+            vec!["edger.list_capabilities", "edger.list_deployed_workers"]
+        );
+        assert_eq!(names(|_| false), vec!["edger.list_capabilities"]);
+        let all: Vec<&str> = http_tool_descriptors()
+            .iter()
+            .map(|tool| tool.name)
+            .collect();
+        assert_eq!(
+            names(|permission| crate::security::PERMISSION_CATALOG.contains(&permission)),
+            all
+        );
+        // Every tool but the contract carries the permission of its route.
+        for tool in http_tool_descriptors() {
+            assert_eq!(
+                tool.permission.is_some(),
+                tool.name != "edger.list_capabilities",
+                "{}",
+                tool.name
+            );
+        }
+    }
 
     #[test]
     fn http_subset_has_no_local_tools() {

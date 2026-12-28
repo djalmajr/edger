@@ -5,6 +5,7 @@
 ## Core
 - Product label is **"EdgeR"** in user-facing surfaces (UI titles, brand text, docs prose). Technical identifiers stay lowercase `edger` (crates, binary, env vars, paths, URLs).
 - Core (edger-core or lib) is pure vocabulary: no I/O.
+- A manual health check requires `workers:invoke` and the caller's worker scope; HTTP MCP `tools/list` lists only tools whose route permission the credential holds (EDG-62).
 - Always run the Rust gate before claiming complete: `cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings && cargo fmt -- --check`.
 - A test that starts the `edger` binary takes its port from `crates/edger-orchestrator/tests/support/edger_port.rs` (EDG-158): `Port` holds it, so no other test gets it, and `start`/`launch` accept an answer only after the `edger listening` line of that same process.
 - Real tests (`#[ignore]`: Deno, sqld, workerd and Go modules; EDG-126): `scripts/build-wasm-fixtures.sh <dir>`, export the variables it prints plus `EDGER_SQLD_BIN`, `EDGER_WORKERD_BIN` and `EDGER_DENO_BIN`, then `scripts/real-tests.sh [runtime|sqld|wasm|workerd]`. CI runs them on every pull request; a new ignored test in a target that is in no group there fails until it goes into a group or, with the reason, into `EXCLUDED`.

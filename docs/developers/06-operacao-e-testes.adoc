@@ -631,8 +631,7 @@ Permissions atribuíveis:
 | Permission | Concede
 
 | `workers:read`
-| Inventário de workers, erros recentes e o health-check manual, que além
-  dela exige principal com `role` `admin`.
+| Inventário de workers e erros recentes.
 
 | `workers:install`
 | Install por zip e rescan.
@@ -648,6 +647,7 @@ Permissions atribuíveis:
 
 | `workers:invoke`
 | Invocação de worker pelo control plane.
+  Também o health-check manual.
 
 | `files:read`
 | Leitura e download de arquivos de worker.
@@ -708,8 +708,8 @@ do ZIP.
 A rota de erros por worker também passa pelo filtro. Ela lia pelo nome cru e
 era o único ponto por onde o escopo vazava: uma key com `workers:read` recebia
 `200` com a mensagem e o stack de worker alheio. O
-`POST /api/admin/workers/{name}/health-check` não resolve o worker pelo
-inventário, mas é barrado antes disso pelo `role` `admin`.
+`POST /api/admin/workers/{name}/health-check` exige `workers:invoke` e resolve
+o worker e a versão pelo mesmo inventário.
 
 A criação é anti-escalada: as permissions concedidas precisam estar no
 catálogo e ser subconjunto das do criador, e cada namespace ou worker
