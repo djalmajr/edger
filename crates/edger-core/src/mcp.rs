@@ -20,8 +20,10 @@ pub const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
 
 /// Instructions do `initialize` HTTP: curtas e apontando para a tool de
 /// contrato, no lugar de despejar o catálogo inteiro no handshake.
-pub const HTTP_INSTRUCTIONS: &str = "Call edger.list_capabilities first: it returns the \
-capability contract, safety limits and every tool schema. Deploy flow: \
+pub const HTTP_INSTRUCTIONS: &str = "Call edger.list_capabilities first: it returns what \
+this server can do, its safety limits and the schema of the tools that your \
+credential may use. A tool that is not in that list needs a permission that \
+the credential does not have. Deploy flow, when these tools are listed: \
 edger.install_worker (zipBase64; staged=true for a public version that only \
 serves version-pinned traffic) then edger.promote_worker to make it the \
 default. edger.invoke_worker exercises a deployed worker through the \
