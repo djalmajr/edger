@@ -2862,8 +2862,9 @@ struct WorkerErrorsQuery {
 struct ObservabilityEventsQuery {
     before: Option<u64>,
     limit: Option<usize>,
-    since_ms: Option<u128>,
-    until_ms: Option<u128>,
+    // `u64`: the query string decoder has no `u128` and refuses the request.
+    since_ms: Option<u64>,
+    until_ms: Option<u64>,
     namespace: Option<String>,
     worker: Option<String>,
     version: Option<String>,
@@ -2902,8 +2903,8 @@ impl From<ObservabilityEventsQuery> for crate::observability::OperationalEventQu
         Self {
             before: query.before,
             limit: query.limit,
-            since_ms: query.since_ms,
-            until_ms: query.until_ms,
+            since_ms: query.since_ms.map(u128::from),
+            until_ms: query.until_ms.map(u128::from),
             namespace: query.namespace,
             worker: query.worker,
             version: query.version,
