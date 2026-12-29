@@ -159,6 +159,14 @@ compression:
   minBytes: 1024
   level: default
 
+# A second EdgeR process, loaded and ready in the same pod (EDGER_SPARE): when
+# the active one dies or hangs it takes over, and the port never closes. It is
+# not a second replica: it does not cover the loss of the pod, of the node or of
+# the volume. Both processes and their apps share resources.limits.memory, so
+# count each app with `minProcesses` twice before turning it on.
+spare:
+  enabled: false
+
 # When the default version of an app changes (promote, or an install that
 # becomes the default), keep enabled only the new default and the previous
 # one; the older versions are disabled (never deleted) and release their

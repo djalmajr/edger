@@ -32,6 +32,12 @@ if grep -F 'EDGER_DENO_CACHE_ROOT' "$tmp/default.yaml"; then
   echo 'FAIL: EDGER_DENO_CACHE_ROOT present without denoCache.persistent' >&2
   exit 1
 fi
+if grep -F 'EDGER_SPARE' "$tmp/default.yaml"; then
+  echo 'FAIL: EDGER_SPARE present without spare.enabled' >&2
+  exit 1
+fi
+render --set spare.enabled=true >"$tmp/spare.yaml"
+require 'EDGER_SPARE: "on"' "$tmp/spare.yaml"
 render --set denoCache.persistent=true >"$tmp/deno-cache.yaml"
 require 'EDGER_DENO_CACHE_ROOT: "/app/workers/.edger/deno-cache"' "$tmp/deno-cache.yaml"
 render --set denoCache.persistent=true --set-string runtime.workerDirs='/first:/second' >"$tmp/deno-cache-two-roots.yaml"

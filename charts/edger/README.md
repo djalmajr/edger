@@ -763,6 +763,29 @@ apps only.
 The simple way out is to deploy the server already bundled in a single file:
 EdgeR then runs it as it is, and these limits do not apply.
 
+## Spare process
+
+`spare.enabled: true` (off by default) sets `EDGER_SPARE=on`: the pod keeps a
+second EdgeR process loaded, and when the active one dies or hangs the second
+takes over while the port stays open. It covers the process only. The loss of
+the pod, of the node or of the volume, and the whole container killed for
+memory, are as before, and `replicaCount` stays 1.
+
+Before you turn it on:
+
+- **Memory.** Both processes and their apps share `resources.limits.memory`.
+  Count each app with `minProcesses` twice, and raise the limit if the sum does
+  not stay below 85% of it: above that the spare leaves, and there is no spare
+  until it is back.
+- **Probes.** The ones of this chart fit. A liveness probe of your own has to
+  give up after more than 15 s in total, or it restarts the container before the
+  spare can replace a hung process.
+- **Alert.** `edger_spare_ready` in `/metrics` is 1 when a process can take over
+  now. Alert when it stays at 0.
+
+`terminationGracePeriodSeconds` and `updateStrategy` do not change. How a
+takeover works, and what it loses: `planning/edger/docs/spare-instance.md`.
+
 ## Deno cache
 
 By default each Pod starts with an empty Deno module cache in `/tmp`, and a
