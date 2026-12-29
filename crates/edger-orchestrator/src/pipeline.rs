@@ -1633,7 +1633,7 @@ async fn fetch_with_retry(
                 request_id = %request_id,
                 worker_name = %worker.name,
                 worker_version = %worker.version,
-                error = %err,
+                error = %crate::known_secrets::redact(&err.to_string()),
                 "retrying idempotent worker request after transient transport failure"
             );
             state
@@ -1690,7 +1690,7 @@ async fn run_sse_execution(
                 request_id = %request_id,
                 worker_name = %worker.name,
                 worker_version = %worker.version,
-                error = %err,
+                error = %crate::known_secrets::redact(&err.to_string()),
                 "retrying idempotent worker request after transient transport failure"
             );
             state
@@ -2171,7 +2171,11 @@ fn json_error(status: StatusCode, code: &str, message: &str) -> Response<Body> {
 }
 
 fn error_response(status: StatusCode, err: &CoreError) -> Response<Body> {
-    let mut response = json_error(status, &err.code, &err.message);
+    // (EDG-64) A known secret in a worker error never reaches the
+    // answer, including a stderr tail cut at the beginning of one.
+    let redacted = crate::known_secrets::redact(&err.message);
+    let message = crate::known_secrets::redact_truncated_tail(&redacted);
+    let mut response = json_error(status, &err.code, &message);
     set_retry_after(&mut response, err);
     response
 }
@@ -2192,6 +2196,21 @@ pub(crate) fn set_retry_after(response: &mut Response<Body>, err: &CoreError) {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[tokio::test]
+    async fn error_response_never_carries_a_known_secret() {
+        let canary = "pipe-canary-5b02-ww";
+        crate::known_secrets::register_known_secret(canary);
+        let err = CoreError::new("WORKER_ERROR", format!("boom {canary} marker"));
+        let response = error_response(StatusCode::INTERNAL_SERVER_ERROR, &err);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        assert!(!text.contains(canary), "{text}");
+        assert!(text.contains("[redacted]"), "{text}");
+        assert!(text.contains("boom") && text.contains("marker"), "{text}");
+    }
 
     #[test]
     fn forwarded_prefix_is_normalized_and_charset_checked() {

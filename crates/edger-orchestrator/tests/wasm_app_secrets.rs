@@ -467,6 +467,28 @@ async fn absent_and_unavailable_vaults_fail_closed_without_failing_the_execution
     drop((wat_dir, wat_dir2, wat_dir3));
 }
 
+/// EDG-64: resolving a secret for a WASM execution makes the value known,
+/// so EdgeR surfaces redact it afterwards (the same registration the
+/// process backend gets, at the single vault decryption point).
+#[tokio::test]
+async fn resolving_a_wasm_secret_makes_it_known() {
+    let canary = "wasm-known-canary-6a41";
+    let dir = tempfile::tempdir().unwrap();
+    let vault = Arc::new(real_vault(&dir, 1));
+    vault.set("wasm-app", "KNOWN_SECRET", canary).unwrap();
+    let (wat_dir, manifest) = wasm_fixture("wasm-app", &["KNOWN_SECRET"], &[]);
+    let worker_ref = trusted_worker_ref(wat_dir.path(), &manifest);
+    let mut isolate = assemble_wasm_isolate(&worker_ref, Some(vault.clone()), None);
+    let env = dump_env(&mut isolate, &worker_ref.config).await;
+    assert_eq!(first_value(&env, "KNOWN_SECRET"), Some(canary));
+
+    assert_eq!(
+        edger_orchestrator::known_secrets::redact(&format!("leaked {canary} tail")),
+        "leaked [redacted] tail"
+    );
+    drop(wat_dir);
+}
+
 /// Secret injection leaves the public config surface intact with the real
 /// vault: the per-call `WorkerConfig` (env/secrets) is not mutated by the
 /// execution, and neither the `WasiConfig` (derived `Debug` is public) nor

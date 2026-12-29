@@ -28,6 +28,7 @@ runtime  edger-orchestrator/compression_e2e
 runtime  edger-orchestrator/conditional_e2e
 runtime  edger-orchestrator/egress_e2e
 runtime  edger-orchestrator/framework_compat
+runtime  edger-orchestrator/known_secrets
 runtime  edger-orchestrator/leadership_handover
 runtime  edger-orchestrator/min_processes_e2e
 runtime  edger-orchestrator/outside_symlinks
