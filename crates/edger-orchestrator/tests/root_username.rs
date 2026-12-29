@@ -171,7 +171,9 @@ fn configured_root_name_serves_is_root_on_session() {
     drop(running);
 
     // `boss` is the root account, with and without a root token. The password
-    // file is still there: it is ignored, and the log says so once.
+    // file is still there and no longer valid: it is ignored, and the log says
+    // so once.
+    fs::write(&password_file, "short").unwrap();
     let root_key = [("ROOT_API_KEY", "test-root")];
     for auth in [&[][..], &root_key[..]] {
         let mut extra = vec![
