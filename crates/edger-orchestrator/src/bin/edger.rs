@@ -857,22 +857,24 @@ async fn run(instance: Option<InstanceLink>, setting: SpareSetting) -> anyhow::R
     // não bloqueiam a semente); arquivo configurado e inválido/vazio/fora da
     // política de força falha o boot — nunca senha default nem root
     // token como senha.
+    //
+    // (EDG-58) With another account as the root the file is not even read.
+    let root_username = root_username_from_env()?;
+    let custom_root =
+        !root_username.eq_ignore_ascii_case(edger_orchestrator::console_auth::ROOT_USERNAME);
     let console_seed = match non_empty_env("EDGER_ROOT_PASSWORD_FILE").map(PathBuf::from) {
+        Some(_) if custom_root => {
+            tracing::warn!(
+                "EDGER_ROOT_PASSWORD_FILE ignored: EDGER_ROOT_USERNAME names an existing account"
+            );
+            None
+        }
         Some(path) => match edger_orchestrator::console_auth::load_seed_password(&path) {
             Ok(seed) => seed,
             Err(err) => anyhow::bail!("EDGER_ROOT_PASSWORD_FILE: {err}"),
         },
         None => None,
     };
-    // (EDG-58) Configured console root account, read once at boot.
-    let root_username = root_username_from_env()?;
-    let custom_root =
-        !root_username.eq_ignore_ascii_case(edger_orchestrator::console_auth::ROOT_USERNAME);
-    if custom_root && console_seed.is_some() {
-        tracing::warn!(
-            "EDGER_ROOT_PASSWORD_FILE ignored: EDGER_ROOT_USERNAME names an existing account"
-        );
-    }
     let db_path = std::env::var("EDGER_API_KEYS_DB")
         .ok()
         .filter(|value| !value.trim().is_empty())

@@ -492,6 +492,17 @@ struct UserRecord {
     updated_at: i64,
 }
 
+/// `root` keeps the `"*"` that its row has when another account is the root. The
+/// catalog has no such permission: for an account that is not the root it is
+/// every permission by name, which can be shown, changed and granted.
+fn explicit_permissions(stored: &[String]) -> Vec<String> {
+    if stored.iter().any(|permission| permission == "*") {
+        let all = edger_core::security::PERMISSION_CATALOG;
+        return all.iter().map(|name| name.to_string()).collect();
+    }
+    stored.to_vec()
+}
+
 /// Metadados públicos a partir do registro (NUNCA hash/senha). O `role` do
 /// root é sempre `admin` (o restante do fluxo depende dele). A autoridade é
 /// o nome configurado (case-insensitive), nunca a coluna `is_root`.
@@ -509,7 +520,7 @@ fn user_principal(record: &UserRecord, root_username: &str) -> ApiKeyPrincipal {
         name: record.username.clone(),
         key_prefix: "ses".into(),
         role: record.role.clone(),
-        permissions: record.permissions.clone(),
+        permissions: explicit_permissions(&record.permissions),
         namespaces: record.namespaces.clone(),
         workers: record.workers.clone(),
         hosts: None,
@@ -532,7 +543,11 @@ fn user_info(record: &UserRecord, actor: &ApiKeyPrincipal, root_username: &str) 
         active: record.active,
         must_change_password: record.must_change_password,
         manageable: console_actor_can_manage(actor, &user_principal(record, root_username)),
-        permissions: record.permissions.clone(),
+        permissions: if is_root {
+            record.permissions.clone()
+        } else {
+            explicit_permissions(&record.permissions)
+        },
         namespaces: record.namespaces.clone(),
         workers: record.workers.clone(),
         created_at: record.created_at,
@@ -1189,7 +1204,7 @@ impl SqliteConsoleStore {
         let actor = Self::revalidate_actor(&tx, actor, &self.root_username)?;
         validate_console_role(&actor, patch.role.as_deref(), true)?;
         let old = Self::require_target(&tx, &actor, id, &self.root_username)?;
-        let old_permissions = old.permissions;
+        let old_permissions = explicit_permissions(&old.permissions);
         let old_namespaces = old.namespaces;
         let old_workers = old.workers;
         let permissions = patch
@@ -4581,6 +4596,43 @@ mod tests {
             .unwrap();
         assert!(!disabled.active);
         assert!(!disabled.is_root);
+    }
+
+    /// The changes as the console sends them: only what changes, or the
+    /// permissions as the list shows them.
+    #[test]
+    fn the_chosen_root_disables_and_demotes_the_old_one() {
+        let (_dir, path) = db_with_boss();
+        let service = ConsoleAuthService::open_with_root_username(&path, "boss").unwrap();
+        let shown = user_by_name(&service, "root");
+        assert_eq!(shown.permissions, edger_core::security::PERMISSION_CATALOG);
+        let old_root = service.login(ip_a(), "root", STRONG).unwrap();
+        let old_root = service.authenticate_session(&old_root).unwrap();
+        assert_eq!(old_root.permissions, shown.permissions);
+
+        let change = |patch: ConsoleUserPatch| {
+            service
+                .update_user(&root_actor(), shown.id, &patch)
+                .unwrap()
+        };
+        let disabled = change(ConsoleUserPatch {
+            disabled: Some(true),
+            ..Default::default()
+        });
+        assert!(!disabled.active);
+        let demoted = change(ConsoleUserPatch {
+            role: Some("operator".to_string()),
+            permissions: Some(shown.permissions.clone()),
+            ..Default::default()
+        });
+        assert_eq!(demoted.role, "operator");
+        drop(service);
+
+        // Back to the default, `root` has what it had, but is not enabled.
+        let service = ConsoleAuthService::open(&path).unwrap();
+        let back = user_by_name(&service, "root");
+        assert!(back.is_root && !back.active);
+        assert_eq!(back.permissions, vec!["*".to_string()]);
     }
 
     #[test]
