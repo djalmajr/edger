@@ -1671,6 +1671,11 @@ async fn token_is_renewed_inside_the_last_hour_and_when_authenticated_but_expire
         .resolve_secret(o.worker(), SQLD_TOKEN_SECRET)
         .await
         .unwrap();
+    // (EDG-64) Before anything reads it from the vault.
+    assert_eq!(
+        edger_orchestrator::known_secrets::redact(&format!("<{t2}>")),
+        "<[redacted]>"
+    );
     assert_ne!(t2, t1);
     assert_eq!(claims_of(&t2)["exp"], json!(T0 + 11 * HOUR + 1 + 12 * HOUR));
     assert_eq!(env.token(&o).unwrap(), t2);

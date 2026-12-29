@@ -63,17 +63,14 @@ impl WorkerErrorLog {
         // piece of it survives the limit. A message ending with the
         // beginning of a known value (a stderr tail cut at 4 KiB) is
         // replaced too.
-        let mut trimmed = crate::known_secrets::redact_truncated_tail(
-            &crate::known_secrets::redact(&strip_ansi(message.trim())),
-        )
-        .into_owned();
+        let mut trimmed = crate::known_secrets::redact_message(&strip_ansi(message.trim()));
         if trimmed.len() > MAX_MESSAGE_LEN {
-            trimmed.truncate(MAX_MESSAGE_LEN);
+            trimmed.truncate(trimmed.floor_char_boundary(MAX_MESSAGE_LEN));
             trimmed.push('…');
         }
         let entry = WorkerErrorEntry {
             version: version.to_string(),
-            request_id: request_id.to_string(),
+            request_id: crate::known_secrets::redact(request_id).into_owned(),
             status,
             code: code.to_string(),
             message: trimmed,
@@ -199,5 +196,18 @@ mod tests {
             "{}",
             entries[0].message
         );
+        log.record("app", "1.0.0", canary, 500, "WORKER_ERROR", "boom");
+        assert_eq!(log.recent("app", 1)[0].request_id, "[redacted]");
+    }
+
+    /// The limit is in bytes, and a letter can have more than one.
+    #[test]
+    fn a_long_message_is_cut_between_two_letters() {
+        let log = WorkerErrorLog::default();
+        let message = format!("x{}", "\u{e3}".repeat(MAX_MESSAGE_LEN));
+        log.record("app", "1.0.0", "req-1", 500, "WORKER_ERROR", &message);
+        let kept = &log.recent("app", 1)[0].message;
+        assert_eq!(kept.len(), MAX_MESSAGE_LEN - 1 + "…".len());
+        assert!(kept.ends_with("\u{e3}…"), "{kept}");
     }
 }

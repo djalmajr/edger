@@ -166,7 +166,7 @@ async fn handle_tool_call(
 /// known-secret redaction happens here, at the call sites. Status and
 /// code are unchanged.
 fn redacted_tool_error(message: &str, status: Option<u16>) -> Value {
-    tool_error_result(&crate::known_secrets::redact(message), status)
+    tool_error_result(&crate::known_secrets::redact_message(message), status)
 }
 
 struct ToolError {

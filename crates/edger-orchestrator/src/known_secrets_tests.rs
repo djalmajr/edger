@@ -222,6 +222,23 @@ fn a_failed_build_still_redacts_value_by_value() {
         known.redact("leak build-failure-canary-1 build-failure-canary-1"),
         "leak [redacted] [redacted]"
     );
+    // One value that begins inside another leaves no piece, as with it.
+    super::force_next_build_failure();
+    let known = with(&["abcdefgh", "ghijklmnop"]);
+    super::force_next_build_failure();
+    known.register("another-canary");
+    assert_eq!(known.redact("<abcdefghijklmnop>"), "<[redacted]>");
+}
+
+/// Kept and not built: the automaton of such a value takes minutes in this
+/// profile, and a value of the vault has at most 16 KiB.
+#[test]
+fn a_value_above_the_byte_limit_is_known_all_the_same() {
+    let known = with(&["first-canary-00"]);
+    let huge = "k".repeat(super::MAX_KNOWN_BYTES + 1);
+    assert!(known.enter(&huge).is_some());
+    assert_eq!(known.known_count(), 1);
+    assert_eq!(known.forms()[0][0].len(), huge.len());
 }
 
 #[test]
@@ -241,6 +258,11 @@ fn a_truncated_tail_that_starts_a_value_is_redacted() {
     assert_eq!(
         known.redact_truncated_tail("prefix abcdefghijklmn…"),
         "prefix [redacted]…"
+    );
+    // Cut twice on its way.
+    assert_eq!(
+        known.redact_truncated_tail("prefix abcdefghijklmn……"),
+        "prefix [redacted]……"
     );
 }
 
