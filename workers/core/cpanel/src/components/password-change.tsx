@@ -140,7 +140,10 @@ export function PasswordChangeScreen({
                   id="forced-current-password"
                   type="password"
                   value={current}
-                  onChange={(event) => setCurrent(event.target.value)}
+                  onChange={(event) => {
+                    setCurrent(event.target.value);
+                    setError("");
+                  }}
                 />
               </div>
               <div className="grid gap-2">
@@ -152,7 +155,10 @@ export function PasswordChangeScreen({
                   id="forced-new-password"
                   type="password"
                   value={next}
-                  onChange={(event) => setNext(event.target.value)}
+                  onChange={(event) => {
+                    setNext(event.target.value);
+                    setError("");
+                  }}
                 />
                 <p className="text-xs text-muted-foreground">
                   {t("users.passwordHint")}
@@ -172,7 +178,10 @@ export function PasswordChangeScreen({
                   id="forced-confirm-password"
                   type="password"
                   value={confirm}
-                  onChange={(event) => setConfirm(event.target.value)}
+                  onChange={(event) => {
+                    setConfirm(event.target.value);
+                    setError("");
+                  }}
                 />
                 {!confirmOk && (
                   <p className="text-sm text-destructive" role="alert">

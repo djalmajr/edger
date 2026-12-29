@@ -23,6 +23,21 @@ export function StaleNotice({ since }: { since: number | undefined }) {
 }
 
 /**
+ * Forgets the refusal of a form when one of its `values` changes: it spoke of what was
+ * sent. The caller always gives the same number of values.
+ */
+export function useForgetRefusal(
+  mutation: { isError: boolean; reset(): void },
+  values: readonly unknown[],
+): void {
+  const latest = React.useRef(mutation);
+  latest.current = mutation;
+  React.useEffect(() => {
+    if (latest.current.isError) latest.current.reset();
+  }, values);
+}
+
+/**
  * Why an action failed. The focus goes to it, except from where the person is
  * writing or from a dialog that is open over it.
  */

@@ -46,7 +46,7 @@ import {
 } from "./data-grid";
 import { ConfirmDialog } from "./confirm-dialog";
 import { EditKeyDialog } from "./edit-key-dialog";
-import { ActionError, FailedRead, MissingPermission } from "./live-state";
+import { ActionError, FailedRead, MissingPermission, useForgetRefusal } from "./live-state";
 import { PermissionBadges } from "./permission-badges";
 import {
   apiJson,
@@ -570,6 +570,7 @@ function CreateKeyDialog({
     },
   });
 
+  useForgetRefusal(create, [name, permissions, namespaces, workers, hosts, expiryDays]);
   const { reset: forgetError } = create;
   React.useEffect(() => {
     if (!open) {

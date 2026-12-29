@@ -8,9 +8,11 @@ const { cleanup, fireEvent, render, screen, waitFor, within } = await import(
 );
 const { default: userEvent } = await import("@testing-library/user-event");
 const { QueryClient, QueryClientProvider } = await import("@tanstack/react-query");
+const { ThemeProvider } = await import("@edger/ui/lib/theme");
 const { I18nProvider } = await import("../lib/i18n");
 const { PERMISSION_CATALOG, SESSION_KEY } = await import("../lib/api");
 const { ChangePasswordDialog, ConsoleUsers } = await import("./console-users");
+const { PasswordChangeScreen } = await import("./password-change");
 
 const originalFetch = globalThis.fetch;
 const fetchMock = vi.fn();
@@ -286,6 +288,9 @@ describe("ConsoleUsers", () => {
     expect(
       (within(screen.getByRole("dialog")).getByLabelText("Password") as HTMLInputElement).value,
     ).toBe("str0ng!passw0rd");
+    // The refusal spoke of what was sent: another name takes it away.
+    await user.type(within(dialog).getByLabelText("Username"), "2");
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 
   it("refuses an invalid username and a weak password before any request", async () => {
@@ -407,6 +412,25 @@ describe("ConsoleUsers", () => {
     expect(screen.queryByText("Password reset.")).toBeNull();
   });
 
+  it.each(["New user", "Disable", "Delete", "Enable"])(
+    "takes the notice of a reset password away with %s",
+    async (action) => {
+      globalThis.fetch = fetchMock;
+      stubJson(fetchMock, { users: [makeUser({ disabled: action === "Enable" })] });
+      renderUsers();
+      const user = userEvent.setup();
+      await screen.findByText("analyst-01");
+      await user.click(screen.getByRole("button", { name: "Reset password" }));
+      const dialog = await screen.findByRole("dialog");
+      await user.type(within(dialog).getByLabelText("Password"), "an0ther!strongPass");
+      await user.click(within(dialog).getByRole("button", { name: "Reset" }));
+      await screen.findByText("Password reset.");
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      await user.click(screen.getByRole("button", { name: action }));
+      await waitFor(() => expect(screen.queryByText("Password reset.")).toBeNull());
+    },
+  );
+
   it("sends the new password once, even with Enter pressed again meanwhile", async () => {
     globalThis.fetch = fetchMock;
     stubJson(fetchMock, listBody);
@@ -421,7 +445,9 @@ describe("ConsoleUsers", () => {
       "an0ther!strongPass{Enter}",
     );
     await within(dialog).findByRole("button", { name: /Resetting|Saving/ });
-    await user.type(within(dialog).getByLabelText("Password"), "{Enter}{Enter}");
+    // A change meanwhile does not let go of the request in flight.
+    await user.type(within(dialog).getByLabelText("Password"), "{Enter}2{Enter}");
+    expect(within(dialog).getByRole("button", { name: /Resetting|Saving/ })).toBeTruthy();
     expect(
       fetchMock.mock.calls.filter(([, init]) => (init?.method ?? "GET") !== "GET").length,
     ).toBe(1);
@@ -595,6 +621,26 @@ describe("ConsoleUsers", () => {
         within(screen.getByRole("dialog")).getByLabelText("Password") as HTMLInputElement
       ).value,
     ).toBe("an0ther!strongPass");
+    await user.type(within(dialog).getByLabelText("Password"), "2");
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("forgets the refusal of an edit when the form changes", async () => {
+    globalThis.fetch = fetchMock;
+    fetchMock.mockImplementation(async (_input: RequestInfo | URL, init?: RequestInit) =>
+      init?.method === "PATCH"
+        ? jsonResponse({ code: "VALIDATION_ERROR", message: "unknown worker" }, 400)
+        : jsonResponse(listBody),
+    );
+    renderUsers();
+    const user = userEvent.setup();
+    await screen.findByText("analyst-01");
+    await user.click(screen.getByRole("button", { name: "Edit" }));
+    const dialog = await screen.findByRole("dialog");
+    await user.click(within(dialog).getByRole("button", { name: "Save" }));
+    expect((await screen.findByRole("alert")).textContent).toBe("unknown worker");
+    await user.click(within(dialog).getByRole("checkbox", { name: "workers:toggle" }));
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 
   it("edits the grants and sends only the editable fields", async () => {
@@ -1254,7 +1300,51 @@ describe("ChangePasswordDialog", () => {
     ).toBe("new!Passw0rd123");
     expect(onNewSession).not.toHaveBeenCalled();
     expect(onRequireLogin).not.toHaveBeenCalled();
+    await user.type(screen.getByLabelText("Current password"), "4");
+    expect(screen.queryByText("The current password is not valid.")).toBeNull();
   });
+});
+
+describe("PasswordChangeScreen", () => {
+  beforeAll(() => {
+    ensureConsoleUsersDom();
+  });
+  afterEach(() => {
+    cleanup();
+    fetchMock.mockReset();
+    globalThis.fetch = originalFetch;
+    localStorage.clear();
+  });
+
+  it.each(["Current password", "New password", "Confirm new password"])(
+    "forgets the refusal when %s changes",
+    async (field) => {
+      globalThis.fetch = fetchMock;
+      localStorage.setItem("edger.cpanel.locale", "en-US");
+      stubJson(fetchMock, { message: "invalid credentials" }, 401);
+      const unused = vi.fn();
+      render(
+        <ThemeProvider>
+          <I18nProvider>
+            <PasswordChangeScreen
+              apiKey="ses-temporary"
+              onLogout={unused}
+              onNewSession={unused}
+              onRequireLogin={unused}
+            />
+          </I18nProvider>
+        </ThemeProvider>,
+      );
+      const user = userEvent.setup();
+      await user.type(screen.getByLabelText("Current password"), "old!Passw0rd123");
+      await user.type(screen.getByLabelText("New password"), "new!Passw0rd123");
+      await user.type(screen.getByLabelText("Confirm new password"), "new!Passw0rd123");
+      await user.click(screen.getByRole("button", { name: "Change password" }));
+      await screen.findByText("The current password is not valid.");
+      await user.type(screen.getByLabelText(field), "4");
+      expect(screen.queryByText("The current password is not valid.")).toBeNull();
+    },
+  );
 });
 
 afterAll(() => {

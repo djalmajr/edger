@@ -298,7 +298,11 @@ export function AdminLogin({
             <button
               className="justify-self-start text-xs text-muted-foreground underline-offset-2 hover:underline"
               type="button"
-              onClick={() => setTokenOpen((value) => !value)}
+              onClick={() => {
+                setTokenOpen((value) => !value);
+                setPasswordError("");
+                setTokenError("");
+              }}
             >
               {t("auth.enterWithToken")}
             </button>
