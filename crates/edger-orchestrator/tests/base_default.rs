@@ -685,6 +685,21 @@ async fn an_undone_upload_leaves_no_owner() {
     fixture.assert_taken("kept", "hosts: [loja.test]\n").await;
 }
 
+/// (EDG-195) An upload that ends before its first effect has reserved nothing.
+#[tokio::test]
+async fn an_upload_that_cannot_read_the_revision_leaves_no_owner() {
+    let mut dir = std::path::PathBuf::new();
+    let fixture = boot(|root| {
+        dir = write_app(root, "loja", "1.0.0", "hosts: [loja.test]\n");
+    });
+    std::os::unix::fs::symlink("nowhere", dir.join(".edger-revision")).unwrap();
+    let text = manifest("loja", "1.0.0", NEW_HOST);
+    let files = [("manifest.yaml", text.as_str())];
+    let (status, body) = fixture.upload("loja", "1.0.0", &files).await;
+    assert!(!status.is_success(), "{status} {body}");
+    fixture.assert_free("refused", NEW_HOST).await;
+}
+
 #[tokio::test]
 async fn an_upload_that_keeps_the_hosts_changes_nothing() {
     let fixture = boot(|root| {

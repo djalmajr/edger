@@ -706,8 +706,10 @@ impl Successor {
         let _ = tokio::task::spawn_blocking(move || {
             if has_the_lock {
                 crate::interrupted_swaps::clean_interrupted_swaps(&roots);
+                crate::interrupted_uploads::clean_interrupted_uploads(&roots);
             } else {
                 crate::interrupted_swaps::report_interrupted_swaps(&roots);
+                crate::interrupted_uploads::report_interrupted_uploads(&roots);
             }
         })
         .await;
