@@ -41,6 +41,11 @@ for engine in process workerd; do
     docker logs "$name" 2>&1 | tail -40 >&2
     exit 1
   fi
+  if ! docker exec "$name" sh -c 'edger admin workers list' >/dev/null 2>&1; then
+    echo "FAIL: $engine edger admin workers list" >&2
+    docker logs "$name" 2>&1 | tail -40 >&2
+    exit 1
+  fi
   if docker logs "$name" 2>&1 | grep -F 'EDGER_JS_RUNTIME' >&2; then
     echo "FAIL: $engine is not a known engine for this image" >&2
     exit 1

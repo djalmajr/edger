@@ -6,6 +6,9 @@
 #![allow(clippy::double_must_use)]
 
 pub mod admin_api;
+pub mod admin_cli;
+#[cfg(test)]
+mod admin_cli_tests;
 pub mod api_keys;
 pub mod app_secrets;
 mod app_secrets_file;
