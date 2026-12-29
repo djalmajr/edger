@@ -4,6 +4,8 @@ All notable changes to EdgeR will be documented here.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-29
+
 Before you update from 0.3.2:
 
 - An app on Deno that does not declare `allowNet` no longer reaches any address. The log of 0.3.2 names these apps with `open network`. Declare the hosts that each one uses in its manifest, or set `EDGER_DENO_ALLOW_NET` to a list, or to `true` for the network as it was (EDG-68).
