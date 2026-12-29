@@ -4,7 +4,7 @@
 //! source of truth; external exporters consume the same envelope later.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use edger_core::{
@@ -13,6 +13,8 @@ use edger_core::{
 };
 use serde::Serialize;
 use tokio::sync::broadcast;
+
+use crate::saved_output::{SavedApp, SavedLine, SavedOutput};
 
 const MAX_MESSAGE_LEN: usize = 500;
 
@@ -259,6 +261,7 @@ pub struct OperationalStore {
     config: OperationalStoreConfig,
     inner: Arc<Mutex<OperationalStoreInner>>,
     notifier: broadcast::Sender<u64>,
+    saved: Arc<OnceLock<SavedOutput>>,
 }
 
 impl Default for OperationalStore {
@@ -277,7 +280,17 @@ impl OperationalStore {
             },
             inner: Arc::new(Mutex::new(OperationalStoreInner::default())),
             notifier,
+            saved: Arc::default(),
         }
+    }
+
+    /// (EDG-43) From here on the console of the apps also goes to the volume.
+    pub fn keep_output(&self, saved: SavedOutput) {
+        let _ = self.saved.set(saved);
+    }
+
+    pub fn saved_output(&self) -> Option<&SavedOutput> {
+        self.saved.get()
     }
 
     /// An app process killed for its memory (EDG-111).
@@ -388,9 +401,31 @@ impl OperationalStore {
             inner.evicted = inner.evicted.saturating_add(1);
         }
         drop(inner);
+        self.save(&event);
         emit_operational_event(&event);
         let _ = self.notifier.send(id);
         Some(id)
+    }
+
+    /// The event, and not the input: what is kept has no known secret either.
+    fn save(&self, event: &OperationalEvent) {
+        let (Some(saved), OperationalEventSource::Console, Some(worker)) =
+            (self.saved.get(), event.source, event.worker.as_deref())
+        else {
+            return;
+        };
+        saved.save(
+            SavedApp::new(worker),
+            SavedLine {
+                at_ms: event.at_ms as u64,
+                level: event.level.label().into(),
+                version: event.version.clone().unwrap_or_default(),
+                process_id: event.process_id.clone(),
+                message: event.message.clone().unwrap_or_default(),
+                truncated: event.truncated,
+                dropped_count: event.dropped_count,
+            },
+        );
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<u64> {

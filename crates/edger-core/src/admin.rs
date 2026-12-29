@@ -47,6 +47,9 @@ pub struct AdminSessionResponse {
     pub apps_url: Option<String>,
     pub principal: ApiKeyPrincipal,
     pub must_change_password: bool,
+    /// (EDG-43) The console of the apps is kept on the volume.
+    #[serde(default)]
+    pub saved_output_enabled: bool,
     pub tenant_routing_enabled: bool,
     pub weighted_routing_enabled: bool,
 }

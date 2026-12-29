@@ -54,6 +54,17 @@ A troca por `[redacted]` acontece antes de guardar e antes de cortar no tamanho 
 - Store, captura de console, SSE e exporter usam filas bounded.
 - Capacidade global, capacidade por identidade, TTL, truncamento e dropped/evicted counters são configuráveis e testados.
 - O store atual mantém até 2.000 eventos globais e 200 por identidade no processo atual. Reiniciar o EdgeR limpa a retenção.
+- Com `EDGER_CONSOLE_LOGS_PERSIST=on` (EDG-43, desligado por padrão), o console dos apps também fica no volume, com cota por app. Ver "Console guardado no volume".
+
+### Console guardado no volume (EDG-43)
+
+- Cada linha do console vai para `<primeira raiz>/.edger/console-logs/<app>/`, em arquivos (segmentos) de até 1 MiB, um objeto JSON por linha. A pasta tem o nome do app e um resumo do nome completo, para dois nomes parecidos nunca dividirem uma pasta.
+- `EDGER_CONSOLE_LOGS_MAX_MB` (20, de 1 a 200) é a cota de um app, com todas as versões; `EDGER_CONSOLE_LOGS_DAYS` (7, de 1 a 90) é por quanto tempo uma linha fica. Valor inválido avisa e usa o padrão. Quando a cota enche, sai o segmento mais antigo daquele app, nunca o de outro.
+- O que se guarda é o evento, não a linha crua: já sem os segredos conhecidos (EDG-64), com as linhas que anunciam segredo mascaradas e com no máximo 500 caracteres. Só o console vai para o disco; os eventos do EdgeR (`dispatch`, ciclo de vida) continuam em memória e na saída padrão. A linha de `dispatch` não ganhou a query nem o user-agent, que podem levar dado pessoal.
+- Uma thread escreve, e ninguém espera por ela. A fila tem 8 MiB; o que não cabe, ou que o disco recusa, conta em `edger_saved_output_lost_lines_total`, e a linha seguinte daquele app diz quantas faltam em `droppedCount`. No desligamento o EdgeR espera até 200 ms pelas últimas; um `SIGKILL` perde o que está na fila.
+- Cada instância escreve só nos seus segmentos, então a troca de uma instância por outra não precisa de trava, e a leitura junta os de todas em uma ordem só.
+- `GET /api/admin/observability/output?worker=<nome>` lê do mais novo para o mais antigo: `version`, `level`, `search`, `sinceMs`, `untilMs`, `limit` (100, até 200) e `before` (o `nextCursor` da página anterior). Pede `observability:read` e o app no escopo da credencial; com a opção desligada responde `enabled: false`. Uma busca por vez: outra espera até 5 s e recebe 503 `SAVED_OUTPUT_BUSY`.
+- Apagar o app não apaga as linhas dele: elas saem pelo prazo. A exportação de estado não as leva.
 
 ### Log na saída padrão
 

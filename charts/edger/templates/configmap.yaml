@@ -49,6 +49,12 @@ data:
   EDGER_SPARE: "on"
   {{- end }}
   EDGER_AUTO_DISABLE_OLD_VERSIONS: {{ if .Values.autoDisableOldVersions }}"on"{{ else }}"off"{{ end }}
+  {{- if .Values.consoleLogs.persistent }}
+  # Console of the apps on the volume (EDG-43).
+  EDGER_CONSOLE_LOGS_PERSIST: "on"
+  EDGER_CONSOLE_LOGS_MAX_MB: {{ int .Values.consoleLogs.maxMbPerApp | quote }}
+  EDGER_CONSOLE_LOGS_DAYS: {{ int .Values.consoleLogs.days | quote }}
+  {{- end }}
   {{- with .Values.reservedHosts }}
   # Hosts no app may declare (EDG-103). The Rancher form sends one
   # comma-separated string instead of a list.

@@ -660,6 +660,10 @@ async fn run(instance: Option<InstanceLink>, setting: SpareSetting) -> anyhow::R
             edger_orchestrator::interrupted_uploads::report_interrupted_uploads(&roots);
         }
     }
+    // (EDG-43) Also on standby: each instance writes only to files of its own.
+    if console_sender.is_some() {
+        keep_the_output(&server, &worker_dirs);
+    }
     let boot_wait = BootWait::new(BOOT_STORES_WAIT);
     let mut master_evidence = None;
     let app_secrets: Option<std::sync::Arc<edger_orchestrator::app_secrets::AppSecretVault>> = {
@@ -1165,6 +1169,10 @@ async fn run(instance: Option<InstanceLink>, setting: SpareSetting) -> anyhow::R
     if let Some(drain) = server.shutdown_pool() {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(15), drain).await;
     }
+    // (EDG-43) What the apps said at their end.
+    if let Some(saved) = server.operational_events().saved_output() {
+        saved.finish();
+    }
     serve_result
 }
 
@@ -1303,6 +1311,23 @@ fn start_console_capture(server: &ServerState) -> Option<ConsoleLogSender> {
         }
     });
     Some(sender)
+}
+
+/// A volume that does not take the output never stops the boot.
+fn keep_the_output(server: &ServerState, worker_dirs: &[PathBuf]) {
+    use edger_orchestrator::saved_output::{SavedOutput, SavedOutputSettings};
+
+    let Some(settings) = SavedOutputSettings::from_env() else {
+        return;
+    };
+    let Some(first_root) = worker_dirs.first() else {
+        tracing::warn!("the console output is not kept: there is no worker directory");
+        return;
+    };
+    match SavedOutput::start(first_root, settings) {
+        Ok(saved) => server.operational_events().keep_output(saved),
+        Err(error) => tracing::warn!(%error, "the console output cannot be kept on the volume"),
+    }
 }
 
 fn start_lifecycle_capture(server: &ServerState) -> LifecycleEventSender {

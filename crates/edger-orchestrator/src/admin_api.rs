@@ -100,6 +100,7 @@ pub fn router(state: OrchestratorState) -> Router<OrchestratorState> {
         .route("/api/admin/workers/{name}/errors", get(worker_errors))
         .route("/api/admin/observability/events", get(observability_events))
         .route("/api/admin/observability/series", get(observability_series))
+        .route("/api/admin/observability/output", get(saved_output))
         .route("/api/admin/cron/jobs", get(list_cron_jobs))
         .route(
             "/api/admin/observability/events/stream",
@@ -621,6 +622,7 @@ async fn session(State(state): State<OrchestratorState>, headers: HeaderMap) -> 
             apps_url: state.index.apps_url(),
             principal,
             must_change_password: state.auth.must_change_password(&headers).await?,
+            saved_output_enabled: state.server.operational_events().saved_output().is_some(),
             tenant_routing_enabled: state.server.tenant_routing_enabled(),
             weighted_routing_enabled: state.server.weighted_routing_enabled(),
         })
@@ -3094,6 +3096,85 @@ async fn observability_events(
             Json(state.server.operational_events().query(event_query)).into_response()
         }
         Err(err) => admin_error(map_error_status(&err), &err, &headers),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SavedOutputParams {
+    worker: String,
+    version: Option<String>,
+    level: Option<String>,
+    search: Option<String>,
+    since_ms: Option<u64>,
+    until_ms: Option<u64>,
+    before: Option<String>,
+    limit: Option<usize>,
+}
+
+/// (EDG-43) What an app wrote on its console, from the volume, the newest first.
+/// An app that wrote nothing and one that does not exist answer the same.
+async fn saved_output(
+    State(state): State<OrchestratorState>,
+    headers: HeaderMap,
+    Query(params): Query<SavedOutputParams>,
+) -> Response {
+    use crate::saved_output::{Cursor, SavedApp, SavedOutputPage, SavedOutputQuery};
+
+    let result = async {
+        let principal = authenticate(&state, &headers).await?;
+        require_permission(&principal, "observability:read")?;
+        if !crate::manifest_index_stub::ManifestIndex::principal_can_access_worker_name(
+            &principal,
+            &params.worker,
+        ) {
+            return Err(CoreError::new(
+                "FORBIDDEN",
+                "the credential does not have this app in its scope",
+            ));
+        }
+        let before = match params.before.as_deref() {
+            Some(cursor) => Some(Cursor::parse(cursor).ok_or_else(|| {
+                CoreError::new("VALIDATION_ERROR", "before is not a cursor of this route")
+            })?),
+            None => None,
+        };
+        let events = state.server.operational_events();
+        let Some(saved) = events.saved_output() else {
+            return Ok(json!({ "enabled": false, "lines": [], "nextCursor": null }));
+        };
+        let query = SavedOutputQuery {
+            version: params.version,
+            level: params.level,
+            search: params.search.filter(|text| !text.is_empty()),
+            since_ms: params.since_ms,
+            until_ms: params.until_ms,
+            before,
+            limit: params.limit,
+        };
+        let app = SavedApp::new(&params.worker);
+        let SavedOutputPage { lines, next_cursor } = saved.page(app, query).await?;
+        let settings = saved.settings();
+        Ok(json!({
+            "enabled": true,
+            "keepDays": settings.keep.as_secs() / 86_400,
+            "maxBytes": settings.max_bytes_per_app,
+            "lines": lines,
+            "nextCursor": next_cursor,
+        }))
+    }
+    .await;
+    match result {
+        Ok(body) => ([(CACHE_CONTROL, "no-store")], Json(body)).into_response(),
+        Err(err) => {
+            let status = match err.code.as_str() {
+                "SAVED_OUTPUT_BUSY" => StatusCode::SERVICE_UNAVAILABLE,
+                "SAVED_OUTPUT_UNREADABLE" => StatusCode::INTERNAL_SERVER_ERROR,
+                "VALIDATION_ERROR" => StatusCode::BAD_REQUEST,
+                _ => map_error_status(&err),
+            };
+            admin_error(status, &err, &headers)
+        }
     }
 }
 
