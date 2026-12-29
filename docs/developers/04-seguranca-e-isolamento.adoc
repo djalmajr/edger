@@ -506,11 +506,10 @@ Proteções atuais:
 * timeout mata o processo quando excede `WorkerConfig.timeout_ms`;
 * `deno.json` / `deno.jsonc` local é carregado para import maps e config do
   worker;
-* rede do Deno persistente respeita `manifest.allowNet` quando configurado,
-  senão `EDGER_DENO_ALLOW_NET`; quando nenhum dos dois existe, mantém
-  `--allow-net` aberto por compatibilidade retroativa e registra no log, uma vez
-  por versão, o aviso `open network`. Uma versão futura do EdgeR vai fechar a
-  rede do app que não declara `allowNet`;
+* rede do Deno, no processo persistente e na bridge, respeita `manifest.allowNet`
+  quando configurado, senão `EDGER_DENO_ALLOW_NET` (`true` abre, uma lista
+  restringe); quando nenhum dos dois existe, nega rede e registra no log, uma
+  vez por versão, a linha `closed network` (só o processo persistente);
 * `manifest.allowNet: []` nega rede para o worker;
 * `DENO_DIR` do processo persistente usa cache dedicado por worker por padrão
   (`denoCacheMode: per-worker`), sob `EDGER_DENO_CACHE_ROOT` ou diretório
@@ -592,9 +591,9 @@ revogada.
 * Reserve o host do console em `EDGER_RESERVED_HOSTS` e dê aos apps sem domínio
   um endereço separado em `EDGER_APPS_URL`.
 * Não injete segredos em manifests sem uma política de env allowlist.
-* Configure `allowNet` por worker ou `EDGER_DENO_ALLOW_NET` global antes de
-  operar em ambiente multi-tenant; a ausência de allowlist deixa a rede aberta
-  apenas por compatibilidade.
+* Declare em `allowNet` só os endereços que o worker usa. Não use
+  `EDGER_DENO_ALLOW_NET=true` em ambiente multi-tenant: ela abre a rede de todo
+  app que não declara a sua.
 * Use o cache Deno por worker como padrão; escolha `denoCacheMode: shared`
   somente quando o ganho de cold-start justificar o cache compartilhado.
 * Não exponha workers protegidos sem TLS em ambiente compartilhado.

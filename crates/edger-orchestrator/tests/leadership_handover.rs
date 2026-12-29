@@ -1093,7 +1093,7 @@ impl Witness {
 fn a_job_never_runs_in_both_instances() {
     let witness = Witness::start();
     let volume = Volume::new();
-    let manifest = "name: job\nversion: 1.0.0\nkind: fetch\nentrypoint: index.ts\ntimeout: 30s\ncron:\n  - schedule: \"@every 1s\"\n    path: /run\n";
+    let manifest = "name: job\nversion: 1.0.0\nkind: fetch\nentrypoint: index.ts\ntimeout: 30s\nallowNet: [127.0.0.1]\ncron:\n  - schedule: \"@every 1s\"\n    path: /run\n";
     let source = format!(
         "Deno.serve(async () => {{
            await fetch('http://127.0.0.1:{port}/start');
@@ -1131,7 +1131,7 @@ fn a_job_never_runs_in_both_instances() {
 fn a_job_that_does_not_end_keeps_the_lock_until_the_exit() {
     let witness = Witness::start();
     let volume = Volume::new();
-    let manifest = "name: job\nversion: 1.0.0\nkind: fetch\nentrypoint: index.ts\ntimeout: 60s\ncron:\n  - schedule: \"@every 1s\"\n    path: /run\n";
+    let manifest = "name: job\nversion: 1.0.0\nkind: fetch\nentrypoint: index.ts\ntimeout: 60s\nallowNet: [127.0.0.1]\ncron:\n  - schedule: \"@every 1s\"\n    path: /run\n";
     let source = format!(
         "Deno.serve(async () => {{
            await fetch('http://127.0.0.1:{}/start');
@@ -1449,7 +1449,7 @@ fn a_secret_changed_while_the_standby_boots_reaches_the_new_leader() {
                 "manifest.yaml",
                 &secret_manifest(
                     "early",
-                    "minProcesses: 1\ntimeout: 30s\nwarmup:\n  path: /\n",
+                    "minProcesses: 1\ntimeout: 30s\nwarmup:\n  path: /\nallowNet: [127.0.0.1]\n",
                 ),
             ),
             ("index.ts", &source),

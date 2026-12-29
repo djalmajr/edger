@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::deno_bundle::{
     default_deno_executable, entry_needs_bundle, BundleCancel, DenoCliBundler,
 };
+use crate::deno_network::deno_network_permission_args;
 
 const RESPONSE_PREFIX: &str = "__EDGER_RESPONSE__";
 
@@ -48,6 +49,7 @@ struct BridgeRun<'a> {
     timeout: Duration,
     max_response_body_bytes: u64,
     manifest_env: &'a std::collections::HashMap<String, String>,
+    allow_net: Option<&'a [String]>,
 }
 
 impl Default for DenoCliRunner {
@@ -136,6 +138,7 @@ impl DenoCliRunner {
             timeout: Duration::from_millis(config.timeout_ms),
             max_response_body_bytes: effective_max_body_size_bytes(config),
             manifest_env: &config.env,
+            allow_net: config.allow_net.as_deref(),
         })?;
         let bridge = parse_bridge_response(&output)?;
         Ok(SerializedResponse {
@@ -154,7 +157,7 @@ impl DenoCliRunner {
             .arg("--no-check")
             .arg("--no-prompt")
             .env_clear();
-        apply_permission_flags(&mut command, run.worker_dir, run.bundle_dir);
+        apply_permission_flags(&mut command, run.worker_dir, run.bundle_dir, run.allow_net);
         inject_runtime_env(&mut command);
         inject_manifest_env(&mut command, run.manifest_env);
         if let Some(config_path) = deno_config_path(run.worker_dir) {
@@ -281,11 +284,16 @@ fn create_bundle_dir(worker_dir: &Path) -> Result<tempfile::TempDir, IsolationEr
 }
 
 /// Sandbox policy for worker execution: read access to the worker dir only
-/// and network per `EDGER_DENO_ALLOW_NET` (default: allowed). Env access is
+/// and the network of `deno_network_permission_args`. Env access is
 /// unrestricted because the child environment is cleared and rebuilt from the
 /// filtered manifest keys — Buntime semantics expect a filtered variable to
 /// read as `undefined`, not to throw. Write, run, ffi and sys stay denied.
-fn apply_permission_flags(command: &mut Command, worker_dir: &Path, bundle_dir: Option<&Path>) {
+fn apply_permission_flags(
+    command: &mut Command,
+    worker_dir: &Path,
+    bundle_dir: Option<&Path>,
+    allow_net: Option<&[String]>,
+) {
     let mut read_paths = vec![worker_dir.display().to_string()];
     if let Some(bundle_dir) = bundle_dir.filter(|path| !path.starts_with(worker_dir)) {
         read_paths.push(bundle_dir.display().to_string());
@@ -293,18 +301,10 @@ fn apply_permission_flags(command: &mut Command, worker_dir: &Path, bundle_dir: 
     command.arg(format!("--allow-read={}", read_paths.join(",")));
     command.arg("--allow-env");
 
-    match std::env::var("EDGER_DENO_ALLOW_NET")
-        .map(|value| value.trim().to_string())
-        .as_deref()
-    {
-        Ok("false") | Ok("0") | Ok("none") => {}
-        Ok("") | Ok("true") | Ok("1") | Err(_) => {
-            command.arg("--allow-net");
-        }
-        Ok(hosts) => {
-            command.arg(format!("--allow-net={hosts}"));
-        }
-    }
+    command.args(deno_network_permission_args(
+        allow_net,
+        std::env::var("EDGER_DENO_ALLOW_NET").ok().as_deref(),
+    ));
 }
 
 fn inject_runtime_env(command: &mut Command) {

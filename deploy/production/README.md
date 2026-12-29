@@ -188,7 +188,7 @@ curl -fsS -X POST http://127.0.0.1:9090/v1/namespaces/cinzel/create \
 #    token do banco, e no manifest do worker
 #    allowNet: ["cinzel.edger.svc.cluster.local"]
 #    (allowNet é a allowlist de egress do Deno persistente; lista
-#    vazia nega rede; sem allowNet vale EDGER_DENO_ALLOW_NET/global)
+#    vazia nega rede; sem allowNet vale EDGER_DENO_ALLOW_NET e, sem ela, nenhuma)
 ```
 
 O sqld escolhe o banco pelo primeiro rótulo do Host. Por port-forward

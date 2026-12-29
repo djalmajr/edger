@@ -5,54 +5,12 @@ use edger_core::DenoCacheMode;
 #[cfg(feature = "multiproc")]
 use edger_core::IsolationError;
 
+use crate::deno_network::deno_network_permission_args;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DenoDirSelection {
     pub(crate) env_dir: Option<PathBuf>,
     pub(crate) read_dirs: Vec<PathBuf>,
-}
-
-pub(crate) fn deno_network_permission_args(
-    manifest_allow_net: Option<&[String]>,
-    env_allow_net: Option<&str>,
-) -> Vec<String> {
-    if let Some(hosts) = manifest_allow_net {
-        let hosts = normalize_hosts(hosts);
-        return if hosts.is_empty() {
-            Vec::new()
-        } else {
-            vec![format!("--allow-net={}", hosts.join(","))]
-        };
-    }
-
-    match env_allow_net.map(str::trim) {
-        Some("false" | "0" | "none") => Vec::new(),
-        Some("") | Some("true") | Some("1") | None => vec!["--allow-net".to_string()],
-        Some(hosts) => vec![format!("--allow-net={hosts}")],
-    }
-}
-
-/// Whether the app reaches any address only because nobody said which ones: neither its
-/// manifest nor the operator (EDG-68).
-#[cfg(feature = "multiproc")]
-pub(crate) fn network_is_open_by_default(
-    manifest_allow_net: Option<&[String]>,
-    env_allow_net: Option<&str>,
-) -> bool {
-    manifest_allow_net.is_none()
-        && deno_network_permission_args(None, env_allow_net) == ["--allow-net"]
-}
-
-/// Says it once for each version. The next release closes the network of these apps.
-#[cfg(feature = "multiproc")]
-pub(crate) fn warn_open_network_once(worker: &str, version: &str) {
-    static WARNED: crate::once::OncePerVersion = crate::once::OncePerVersion::new();
-    if WARNED.first(worker, version) {
-        tracing::warn!(
-            worker = %worker,
-            version = %version,
-            "open network: the manifest does not declare allowNet, so this app may reach any address; declare the hosts that it uses, or [] for none, because a later version of EdgeR will close the network of an app that does not declare it"
-        );
-    }
 }
 
 /// `--allow-net` for a persistent process: the manifest/env hosts plus the
@@ -253,16 +211,6 @@ fn default_deno_cache_dirs(home: &str) -> Vec<PathBuf> {
     ]
 }
 
-fn normalize_hosts(hosts: &[String]) -> Vec<String> {
-    hosts
-        .iter()
-        .flat_map(|host| host.split(','))
-        .map(str::trim)
-        .filter(|host| !host.is_empty())
-        .map(str::to_string)
-        .collect()
-}
-
 /// The name of the per-worker Deno cache directory below the cache root.
 /// The spawn computes it from the canonical worker directory
 /// (`select_deno_dir`), and the boot cleanup in `edger-orchestrator` uses
@@ -319,7 +267,7 @@ mod tests {
     }
 
     #[test]
-    fn spawn_args_preserve_open_network_without_allow_net() {
+    fn spawn_args_close_the_network_without_allow_net() {
         let config = parse_worker_config(&WorkerManifest {
             name: "open-net".into(),
             ..Default::default()
@@ -327,7 +275,7 @@ mod tests {
 
         let args = deno_network_permission_args(config.allow_net.as_deref(), None);
 
-        assert_eq!(args, vec!["--allow-net"]);
+        assert_eq!(args, Vec::<String>::new());
     }
 
     #[cfg(feature = "multiproc")]
@@ -350,7 +298,7 @@ mod tests {
         );
         assert_eq!(
             deno_network_permission_args_with_uds(None, None, socket, None),
-            vec!["--allow-net"]
+            vec!["--allow-net=unix:/tmp/edger/worker.sock"]
         );
     }
 
@@ -404,20 +352,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "multiproc")]
-    #[test]
-    fn the_network_is_open_by_default_only_when_nobody_declared_it() {
-        let hosts = ["api.example.com".to_string()];
-        for env in [None, Some(""), Some("true"), Some(" 1 ")] {
-            assert!(network_is_open_by_default(None, env), "{env:?}");
-            assert!(!network_is_open_by_default(Some(&[]), env), "{env:?}");
-            assert!(!network_is_open_by_default(Some(&hosts), env), "{env:?}");
-        }
-        for env in ["false", "0", "none", "api.example.com"] {
-            assert!(!network_is_open_by_default(None, Some(env)), "{env}");
-        }
-    }
-
     /// (EDG-38) an open network (`--allow-net` without hosts) already allows
     /// the guard; the arg stays bare.
     #[cfg(feature = "multiproc")]
@@ -426,7 +360,7 @@ mod tests {
         let socket = Path::new("/tmp/edger/w.sock");
         let guard = Path::new("/tmp/edger/guard.sock");
         assert_eq!(
-            deno_network_permission_args_with_uds(None, None, socket, Some(guard)),
+            deno_network_permission_args_with_uds(None, Some("true"), socket, Some(guard)),
             vec!["--allow-net"]
         );
     }

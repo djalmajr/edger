@@ -33,9 +33,9 @@ use tokio::time::Instant as TokioInstant;
 use crate::deno_bundle::{
     bundle_cache_stats, default_deno_executable, entry_needs_bundle, BundleEntry, DenoCliBundler,
 };
+use crate::deno_network::{network_is_closed_by_default, say_closed_network_once};
 use crate::deno_sandbox_policy::{
-    deno_network_permission_args_with_uds, network_is_open_by_default, prepare_deno_dir,
-    read_allowlist, select_deno_dir, warn_open_network_once,
+    deno_network_permission_args_with_uds, prepare_deno_dir, read_allowlist, select_deno_dir,
 };
 use crate::egress::{
     check_managed_origin, warn_egress_unavailable_once, EgressBinding, EgressListenerContext,
@@ -3446,9 +3446,9 @@ impl DenoProcessIsolate {
             )
             .await?;
             let env_allow_net = std::env::var("EDGER_DENO_ALLOW_NET").ok();
-            if network_is_open_by_default(config.allow_net.as_deref(), env_allow_net.as_deref()) {
+            if network_is_closed_by_default(config.allow_net.as_deref(), env_allow_net.as_deref()) {
                 if let Some(app) = &self.console_context {
-                    warn_open_network_once(&app.worker, &app.version);
+                    say_closed_network_once(&app.worker, &app.version);
                 }
             }
             self.process = Some(process);
