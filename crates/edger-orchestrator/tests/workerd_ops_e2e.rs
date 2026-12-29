@@ -230,6 +230,24 @@ fn log(volume: &Volume) -> String {
     fs::read_to_string(volume.path("edger.log")).unwrap()
 }
 
+/// The first line with `part`. The log is written by a thread of its own, so an
+/// answer can arrive before the line about it.
+async fn logged_line(volume: &Volume, part: &str) -> String {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        // The last line may still be on its way.
+        let text = log(volume);
+        let mut lines = text
+            .split_inclusive('\n')
+            .filter(|line| line.ends_with('\n'));
+        if let Some(line) = lines.find(|line| line.contains(part)) {
+            return line.to_owned();
+        }
+        assert!(Instant::now() < deadline, "no line with {part:?}: {text}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 fn failures(volume: &Volume) -> usize {
     log(volume)
         .matches("a migration of a database of the app failed")
@@ -1434,9 +1452,8 @@ async fn the_data_of_an_app_that_did_not_load_are_not_deleted() {
         body.contains("WORKERD_DATA_IN_USE") && !body.contains("closed"),
         "{body}"
     );
-    let log = log(&volume);
-    let line = log.lines().find(|line| line.contains("are not deleted"));
-    assert!(line.unwrap().contains("apps/closed"), "{line:?}");
+    let line = logged_line(&volume, "are not deleted").await;
+    assert!(line.contains("apps/closed"), "{line}");
     assert!(data_folder(&volume, "gone").join("d1").is_dir());
     fs::rename(data_folder(&volume, "gone"), data_folder(&volume, "odd")).unwrap();
     fs::remove_dir(&closed).unwrap();
