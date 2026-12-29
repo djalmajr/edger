@@ -103,7 +103,8 @@ describe("Overview localization", () => {
       const url = String(input);
       if (url.includes("/api/admin/observability/series")) {
         return jsonResponse({
-          points: [{ durationP95Ms: 18, errorCount: 1, requestCount: 12 }],
+          durationP95Ms: 18,
+          points: [{ durationP95Ms: 0, errorCount: 1, requestCount: 12 }],
         });
       }
       if (url.includes("/api/admin/observability/events")) {

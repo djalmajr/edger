@@ -324,6 +324,7 @@ async fn series_api_is_root_only_and_returns_reset_aware_buckets() {
     assert_eq!(json["windowMs"], 60_000);
     assert_eq!(json["bucketMs"], 15_000);
     assert_eq!(json["partialWindow"], true);
+    assert!(json["durationP95Ms"].is_u64(), "{text}");
     assert_eq!(
         json["points"]
             .as_array()

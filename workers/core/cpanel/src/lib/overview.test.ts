@@ -64,15 +64,18 @@ describe("buildOverviewSummary", () => {
       },
     });
 
-    const summary = buildOverviewSummary(data, [
-      { durationP95Ms: 34, errorCount: 2, requestCount: 9 },
-      { durationP95Ms: 21, errorCount: 0, requestCount: 4 },
-    ]);
+    const summary = buildOverviewSummary(data, {
+      durationP95Ms: 34,
+      points: [
+        { errorCount: 2, requestCount: 9 },
+        { errorCount: 0, requestCount: 4 },
+      ],
+    });
 
     expect(summary.status).toBe("critical");
     expect(summary.requests5m).toBe(13);
     expect(summary.errors5m).toBe(2);
-    expect(summary.p95Ms).toBe(21);
+    expect(summary.p95Ms).toBe(34);
     expect(summary.health.failing).toBe(1);
     expect(summary.processes).toEqual({
       active: 2,
@@ -98,7 +101,7 @@ describe("buildOverviewSummary", () => {
       workers: [makeWorker()],
     });
 
-    const summary = buildOverviewSummary(data, []);
+    const summary = buildOverviewSummary(data);
 
     expect(summary.status).toBe("degraded");
     expect(summary.health.unobserved).toBe(1);
@@ -134,7 +137,7 @@ describe("buildOverviewSummary", () => {
       ],
     });
 
-    const summary = buildOverviewSummary(data, []);
+    const summary = buildOverviewSummary(data);
 
     expect(summary.health).toEqual({
       degraded: 0,
@@ -155,7 +158,7 @@ describe("buildOverviewSummary", () => {
       workers: [makeWorker({ name: "quiet" })],
     });
 
-    const summary = buildOverviewSummary(data, []);
+    const summary = buildOverviewSummary(data);
 
     expect(summary.health.unobserved).toBe(1);
     expect(summary.topWorkers.map((worker) => worker.name)).toEqual(["quiet"]);
@@ -184,7 +187,7 @@ describe("buildOverviewSummary", () => {
       ],
     });
 
-    const summary = buildOverviewSummary(data, []);
+    const summary = buildOverviewSummary(data);
 
     expect(summary.topWorkers.map((worker) => worker.name)).toEqual([
       "busy",
