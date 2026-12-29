@@ -22,7 +22,7 @@ const EVERY = [
   ...server("admin_api.rs", "api_keys.rs", "auth.rs", "console_auth.rs", "leadership.rs", "manifest_index_stub.rs", "oidc.rs", "operational_log.rs", "pipeline.rs", "security.rs", "server.rs", "sqlite_store.rs", "workerd_data.rs"),
 ]
 // Which apps and versions there are, and which one answers.
-const VERSIONS = server("apps_origin.rs", "deploy.rs", "js_engine.rs", "manifest_loader.rs", "router.rs", "routing_policy.rs", "version_dir.rs")
+const VERSIONS = ["edger-isolation/src/version_dir.rs", ...server("apps_origin.rs", "deploy.rs", "js_engine.rs", "manifest_loader.rs", "router.rs", "routing_policy.rs")]
 // The process of an app: its start, its stop and the visit to it.
 const PROCESSES = ["edger-isolation/src/", "edger-worker/src/", ...server("bin/", "egress_database.rs", "egress_guard.rs", "egress_wasm_bridge.rs", "managed_database_config.rs", "managed_database_egress.rs", "managed_database_isolate.rs", "observability.rs", "sqld_provision.rs", "sqld_registry.rs")]
 const SECRETS = server("app_secrets.rs", "app_secrets_file.rs", "state_file.rs")
