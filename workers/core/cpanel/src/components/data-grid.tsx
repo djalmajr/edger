@@ -23,7 +23,7 @@ import {
   ChevronsUpDown,
   ChevronUpIcon,
 } from "@edger/ui/icons/lucide";
-import { useI18n } from "../lib/i18n";
+import { fill, useI18n } from "../lib/i18n";
 
 export const DEFAULT_PAGE_SIZE = 15;
 export const PAGE_SIZE_OPTIONS = [15, 30, 60] as const;
@@ -175,7 +175,6 @@ function DataGridPagination<TData>({
 }: {
   table: TanstackTable<TData>;
 }) {
-  const { t } = useI18n();
   const pageCount = Math.max(table.getPageCount(), 1);
   const pageIndex = table.getState().pagination.pageIndex;
   const pageSize = table.getState().pagination.pageSize;
@@ -191,28 +190,9 @@ function DataGridPagination<TData>({
       pageCount={pageCount}
       pageIndex={pageIndex}
       pageSize={pageSize}
-      labels={{
-        firstPage: t("grid.firstPage"),
-        lastPage: t("grid.lastPage"),
-        nextPage: t("grid.nextPage"),
-        pageSummary: t("grid.pageSummary")
-          .replace("{page}", String(pageIndex + 1))
-          .replace("{count}", String(pageCount)),
-        previousPage: t("grid.previousPage"),
-        rowsPerPage: t("grid.rowsPerPage"),
-      }}
     />
   );
 }
-
-type PaginationLabels = {
-  firstPage: string;
-  lastPage: string;
-  nextPage: string;
-  pageSummary: string;
-  previousPage: string;
-  rowsPerPage: string;
-};
 
 export function PaginationControls({
   canNextPage,
@@ -225,7 +205,6 @@ export function PaginationControls({
   pageCount,
   pageIndex,
   pageSize,
-  labels,
 }: {
   canNextPage: boolean;
   canPreviousPage: boolean;
@@ -237,15 +216,18 @@ export function PaginationControls({
   pageCount: number;
   pageIndex: number;
   pageSize: number;
-  labels?: PaginationLabels;
 }) {
-  const resolvedLabels: PaginationLabels = labels ?? {
-    firstPage: "First page",
-    lastPage: "Last page",
-    nextPage: "Next page",
-    pageSummary: `Page ${pageIndex + 1} of ${pageCount}`,
-    previousPage: "Previous page",
-    rowsPerPage: "Rows per page",
+  const { t } = useI18n();
+  const labels = {
+    firstPage: t("grid.firstPage"),
+    lastPage: t("grid.lastPage"),
+    nextPage: t("grid.nextPage"),
+    pageSummary: fill(t("grid.pageSummary"), {
+      count: pageCount,
+      page: pageIndex + 1,
+    }),
+    previousPage: t("grid.previousPage"),
+    rowsPerPage: t("grid.rowsPerPage"),
   };
   const sizeOptions = PAGE_SIZE_OPTIONS.map((value) => ({
     label: String(value),
@@ -254,11 +236,11 @@ export function PaginationControls({
   return (
     <div className="flex w-full flex-wrap items-center justify-end gap-3 overflow-auto p-1 sm:gap-4">
       <div className="font-medium text-sm">
-        {resolvedLabels.pageSummary}
+        {labels.pageSummary}
       </div>
       <div className="flex items-center gap-2">
         <Button
-          aria-label={resolvedLabels.firstPage}
+          aria-label={labels.firstPage}
           className="hidden size-8 lg:inline-flex"
           disabled={!canPreviousPage}
           onClick={onFirstPage}
@@ -268,7 +250,7 @@ export function PaginationControls({
           <ChevronsLeftIcon />
         </Button>
         <Button
-          aria-label={resolvedLabels.previousPage}
+          aria-label={labels.previousPage}
           className="size-8"
           disabled={!canPreviousPage}
           onClick={onPreviousPage}
@@ -278,7 +260,7 @@ export function PaginationControls({
           <ChevronLeftIcon />
         </Button>
         <Button
-          aria-label={resolvedLabels.nextPage}
+          aria-label={labels.nextPage}
           className="size-8"
           disabled={!canNextPage}
           onClick={onNextPage}
@@ -288,7 +270,7 @@ export function PaginationControls({
           <ChevronRightIcon />
         </Button>
         <Button
-          aria-label={resolvedLabels.lastPage}
+          aria-label={labels.lastPage}
           className="hidden size-8 lg:inline-flex"
           disabled={!canNextPage}
           onClick={onLastPage}
@@ -299,7 +281,7 @@ export function PaginationControls({
         </Button>
       </div>
       <Combobox
-        aria-label={resolvedLabels.rowsPerPage}
+        aria-label={labels.rowsPerPage}
         contentClassName="w-max! min-w-max! max-w-none!"
         onValueChange={(value) => onPageSizeChange(Number(value))}
         options={sizeOptions}

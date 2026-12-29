@@ -165,6 +165,7 @@ import { AdminLogin } from "./components/login";
 import { ChangePasswordDialog, ConsoleUsers } from "./components/console-users";
 import { LanguageMenu, ThemeMenu } from "./components/preference-menus";
 import {
+  fill,
   I18nProvider,
   type TranslationKey,
   useI18n,
@@ -290,7 +291,7 @@ const NAVIGATION = [
   },
 ];
 
-function formatBytes(bytes: number) {
+function formatBytes(bytes: number, locale?: string) {
   if (!bytes) return "0 B";
   const units = ["B", "KB", "MB", "GB"];
   let value = bytes;
@@ -299,7 +300,23 @@ function formatBytes(bytes: number) {
     value /= 1024;
     unit += 1;
   }
-  return `${unit === 0 ? value : value.toFixed(1)} ${units[unit]}`;
+  const formatted = new Intl.NumberFormat(locale, {
+    maximumFractionDigits: unit === 0 ? 0 : 1,
+    minimumFractionDigits: unit === 0 ? 0 : 1,
+  }).format(value);
+  return `${formatted} ${units[unit]}`;
+}
+
+function formatCount(locale: string | undefined, count: number) {
+  return new Intl.NumberFormat(locale).format(count);
+}
+
+function isSameLocalDay(a: Date, b: Date) {
+  return (
+    a.getFullYear() === b.getFullYear() &&
+    a.getMonth() === b.getMonth() &&
+    a.getDate() === b.getDate()
+  );
 }
 
 function bytesBody(bytes: Uint8Array): ArrayBuffer {
@@ -395,7 +412,7 @@ function Workers({
   const [deleteTarget, setDeleteTarget] = React.useState<Worker | null>(null);
   const [disableTarget, setDisableTarget] = React.useState<Worker | null>(null);
   const queryClient = useQueryClient();
-  const { plural } = useI18n();
+  const { locale, plural, t } = useI18n();
   const principal = data.principal;
   // The routing policy section only exists while at least one runtime
   // routing feature is on: with both flags off the panel is not mounted at
@@ -473,13 +490,21 @@ function Workers({
       : undefined;
   const deleteDescription = (() => {
     if (!deleteTarget) return "";
-    const text = `Delete ${deleteTarget.name}@${deleteTarget.version}? Its files are removed and this cannot be undone.`;
+    const text = fill(t("workers.delete.description"), {
+      name: deleteTarget.name,
+      version: deleteTarget.version,
+    });
     if (deleteActions?.isOnlyVersion)
-      return `${text} It is the only version: the app URL stops responding.`;
+      return `${text} ${t("workers.delete.onlyVersion")}`;
     if (deleteActions?.isDefault)
       return deleteActions.nextDefault
-        ? `${text} It is the default version: ${deleteTarget.name} will be served by ${deleteActions.nextDefault}.`
-        : `${text} It is the default version: no other version will serve ${deleteTarget.name}.`;
+        ? `${text} ${fill(t("workers.delete.isDefaultNext"), {
+            name: deleteTarget.name,
+            nextDefault: deleteActions.nextDefault,
+          })}`
+        : `${text} ${fill(t("workers.delete.isDefaultNone"), {
+            name: deleteTarget.name,
+          })}`;
     return text;
   })();
   return (
@@ -490,8 +515,8 @@ function Workers({
             <SearchIcon />
           </InputGroupAddon>
           <InputGroupInput
-            aria-label="Search workers"
-            placeholder="Search applications…"
+            aria-label={t("workers.search")}
+            placeholder={t("workers.search.placeholder")}
             value={query}
             onChange={(event) => {
               setQuery(event.currentTarget.value);
@@ -506,12 +531,12 @@ function Workers({
             setPage(0);
           }}
         >
-          <SelectTrigger aria-label="Filter by worker kind" className="w-44">
-            <SelectValue>{kind === "all" ? "All kinds" : kind}</SelectValue>
+          <SelectTrigger aria-label={t("workers.filterKind")} className="w-44">
+            <SelectValue>{kind === "all" ? t("workers.allKinds") : kind}</SelectValue>
           </SelectTrigger>
           <SelectContent>
             <SelectGroup>
-              <SelectItem value="all">All kinds</SelectItem>
+              <SelectItem value="all">{t("workers.allKinds")}</SelectItem>
               {kinds.map((value) => (
                 <SelectItem key={value} value={value}>
                   {value}
@@ -524,13 +549,13 @@ function Workers({
           {canDeploy && (
             <Button onClick={() => void onRefresh()} variant="outline">
               <RefreshCwIcon />
-              Refresh
+              {t("workers.refresh")}
             </Button>
           )}
           {canDeploy && (
             <Button onClick={() => setDeployOpen(true)}>
               <UploadCloudIcon />
-              Deploy app
+              {t("workers.deploy")}
             </Button>
           )}
         </div>
@@ -561,7 +586,7 @@ function Workers({
           ).length;
           const errors = data.workerErrors[group.name]?.count ?? 0;
           const showBadge = disabled > 0 || errors > 0;
-          const badgeDescription = `${plural(disabled, "workers.badge.disabled.one", "workers.badge.disabled.other").replace("{count}", String(disabled))} · ${plural(errors, "workers.badge.errors.one", "workers.badge.errors.other").replace("{count}", String(errors))}`;
+          const badgeDescription = `${plural(disabled, "workers.badge.disabled.one", "workers.badge.disabled.other")} · ${plural(errors, "workers.badge.errors.one", "workers.badge.errors.other")}`;
           const headerButton = (
             <button
               className="flex min-w-0 flex-1 items-center gap-3 text-left"
@@ -584,8 +609,7 @@ function Workers({
                 <strong className="block truncate">{group.name}</strong>
                 <small className="text-muted-foreground">
                   {kindLabel(group.versions[0].kind)} ·{" "}
-                  {group.versions.length} version
-                  {group.versions.length === 1 ? "" : "s"}
+                  {plural(group.versions.length, "workers.versions.one", "workers.versions.other")}
                 </small>
               </span>
               {defaultVersion && (
@@ -618,17 +642,17 @@ function Workers({
                   <Table>
                     <TableHeader>
                       <TableRow>
-                        <TableHead>Version</TableHead>
-                        <TableHead>Pathname</TableHead>
-                        <TableHead>Routing</TableHead>
+                        <TableHead>{t("workers.table.version")}</TableHead>
+                        <TableHead>{t("workers.table.pathname")}</TableHead>
+                        <TableHead>{t("workers.table.routing")}</TableHead>
                         {canObserve && (
                           <>
-                            <TableHead>Health</TableHead>
-                            <TableHead>Processes</TableHead>
+                            <TableHead>{t("workers.table.health")}</TableHead>
+                            <TableHead>{t("workers.table.processes")}</TableHead>
                           </>
                         )}
                         <TableHead>
-                          <span className="sr-only">Actions</span>
+                          <span className="sr-only">{t("workers.table.actions")}</span>
                         </TableHead>
                       </TableRow>
                     </TableHeader>
@@ -676,14 +700,14 @@ function Workers({
                             <TableCell>
                               {worker.status === "disabled" ? (
                                 <span className="text-muted-foreground">
-                                  Disabled
+                                  {t("workers.status.disabled")}
                                 </span>
                               ) : latest ? (
                                 <span className="text-emerald-700">
-                                  Default
+                                  {t("workers.status.default")}
                                 </span>
                               ) : (
-                                <span className="text-primary">Enabled</span>
+                                <span className="text-primary">{t("workers.status.enabled")}</span>
                               )}
                             </TableCell>
                             {canObserve && (
@@ -695,7 +719,10 @@ function Workers({
                                 </TableCell>
                                 <TableCell>
                                   {runtime
-                                    ? `${runtime.activeProcesses ?? 0} active · ${runtime.idleProcesses ?? 0} idle`
+                                    ? fill(t("workers.processes.activeIdle"), {
+                                        active: formatCount(locale, runtime.activeProcesses ?? 0),
+                                        idle: formatCount(locale, runtime.idleProcesses ?? 0),
+                                      })
                                     : "—"}
                                 </TableCell>
                               </>
@@ -704,7 +731,7 @@ function Workers({
                               <div className="flex justify-end">
                                 {canBrowseFiles && (
                                   <ActionButton
-                                    label="Browse files"
+                                    label={t("workers.action.browseFiles")}
                                     onClick={() => onOpen(worker, "files")}
                                   >
                                     <FolderOpenIcon />
@@ -712,7 +739,7 @@ function Workers({
                                 )}
                                 <ActionButton
                                   disabled={!canOpenUrl}
-                                  label="Open URL"
+                                  label={t("workers.action.openUrl")}
                                   onClick={() =>
                                     window.open(
                                       workerUrl(worker, latest, data.appsUrl),
@@ -728,7 +755,7 @@ function Workers({
                                     <DropdownMenuTrigger
                                       render={
                                         <Button
-                                          aria-label="Worker actions"
+                                          aria-label={t("workers.actions.aria")}
                                           size="icon-sm"
                                           variant="ghost"
                                         />
@@ -748,7 +775,7 @@ function Workers({
                                             }
                                           >
                                             <HeartPulseIcon />
-                                            Observability
+                                            {t("workers.menu.observability")}
                                           </DropdownMenuItem>
                                           <DropdownMenuItem
                                             onClick={() =>
@@ -756,7 +783,7 @@ function Workers({
                                             }
                                           >
                                             <ScrollTextIcon />
-                                            View logs
+                                            {t("workers.menu.viewLogs")}
                                           </DropdownMenuItem>
                                         </>
                                       )}
@@ -773,7 +800,7 @@ function Workers({
                                           }
                                         >
                                           <StarIcon />
-                                          Set as default
+                                          {t("workers.menu.setDefault")}
                                         </DropdownMenuItem>
                                       )}
                                       {showToggle &&
@@ -787,12 +814,12 @@ function Workers({
                                             }
                                           >
                                             <RotateCcwIcon />
-                                            Enable version
+                                            {t("workers.menu.enableVersion")}
                                           </DropdownMenuItem>
                                         ) : isCore && actions.stopsAnswering ? (
                                           <DropdownMenuItem disabled>
                                             <ShieldCheckIcon />
-                                            Default required
+                                            {t("workers.menu.defaultRequired")}
                                           </DropdownMenuItem>
                                         ) : (
                                           <DropdownMenuItem
@@ -806,7 +833,7 @@ function Workers({
                                             }
                                           >
                                             <PowerOffIcon />
-                                            Disable version
+                                            {t("workers.menu.disableVersion")}
                                           </DropdownMenuItem>
                                         ))}
                                       {(showSetDefault || showToggle) &&
@@ -819,7 +846,7 @@ function Workers({
                                           onClick={() => setDeleteTarget(worker)}
                                         >
                                           <Trash2Icon />
-                                          Delete version
+                                          {t("workers.menu.deleteVersion")}
                                         </DropdownMenuItem>
                                       )}
                                     </DropdownMenuContent>
@@ -852,22 +879,26 @@ function Workers({
         {rows.length === 0 && (
           <Card>
             <CardContent className="py-12 text-center text-muted-foreground">
-              No workers match the current filters.
+              {t("workers.empty")}
             </CardContent>
           </Card>
         )}
       </div>
       <div className="flex flex-wrap items-center justify-between gap-3 text-sm text-muted-foreground">
         <span>
-          {plural(
-            visible.length,
-            "workers.showing.one",
-            "workers.showing.other",
-          )
-            .replace("{shown}", String(Math.min((page + 1) * pageSize, visible.length)))
-            .replace("{total}", String(visible.length))}
+          {fill(
+            plural(
+              visible.length,
+              "workers.showing.one",
+              "workers.showing.other",
+            ),
+            {
+              shown: formatCount(locale, Math.min((page + 1) * pageSize, visible.length)),
+              total: formatCount(locale, visible.length),
+            },
+          )}
         </span>
-        <nav aria-label="Workers pagination">
+        <nav aria-label={t("workers.pagination")}>
           <PaginationControls
             canNextPage={page < pages - 1}
             canPreviousPage={page > 0}
@@ -900,8 +931,8 @@ function Workers({
               { method: "DELETE" },
             )
           }
-          cancelLabel="Cancel"
-          confirmLabel="Delete"
+          cancelLabel={t("workers.confirm.cancel")}
+          confirmLabel={t("workers.confirm.delete")}
           description={deleteDescription}
           key={`${deleteTarget.name}@${deleteTarget.version}`}
           onClose={() => setDeleteTarget(null)}
@@ -909,7 +940,7 @@ function Workers({
             setActionError(null);
             void showChange();
           }}
-          title="Delete version"
+          title={t("workers.delete.title")}
         />
       )}
       {disableTarget && (
@@ -921,16 +952,19 @@ function Workers({
               { method: "POST" },
             )
           }
-          cancelLabel="Cancel"
-          confirmLabel="Disable"
-          description={`Disable ${disableTarget.name}@${disableTarget.version}? No other version can answer: the app URL stops responding.`}
+          cancelLabel={t("workers.confirm.cancel")}
+          confirmLabel={t("workers.confirm.disable")}
+          description={fill(t("workers.disable.description"), {
+            name: disableTarget.name,
+            version: disableTarget.version,
+          })}
           key={`${disableTarget.name}@${disableTarget.version}`}
           onClose={() => setDisableTarget(null)}
           onDone={() => {
             setActionError(null);
             void showChange();
           }}
-          title="Disable version"
+          title={t("workers.disable.title")}
         />
       )}
     </div>
@@ -938,6 +972,7 @@ function Workers({
 }
 
 function Health({ health }: { health?: RuntimeWorker["health"] }) {
+  const { t } = useI18n();
   const status = health?.status ?? "unobserved";
   const color =
     status === "healthy"
@@ -950,7 +985,13 @@ function Health({ health }: { health?: RuntimeWorker["health"] }) {
   return (
     <span className="inline-flex items-center gap-2 text-sm capitalize">
       <span className={`size-2 rounded-full ${color}`} />
-      {status}
+      {status === "healthy"
+        ? t("workers.health.healthy")
+        : status === "failing"
+          ? t("workers.health.failing")
+          : status === "degraded"
+            ? t("workers.health.degraded")
+            : t("workers.health.unobserved")}
     </span>
   );
 }
@@ -966,7 +1007,7 @@ function Observability({
   staleSince?: number;
   target?: Target;
 }) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
   const seriesQuery = useLiveQuery({
     queryKey: ["cpanel", "series", apiKey, target],
     queryFn: () =>
@@ -988,9 +1029,9 @@ function Observability({
   const points = seriesQuery.data?.points ?? [];
   // A count is a fact about the app, so it waits for the first answer.
   const measured = (value: string) =>
-    seriesQuery.data ? value : seriesQuery.error ? "No data" : undefined;
+    seriesQuery.data ? value : seriesQuery.error ? t("observability.noData") : undefined;
   const chartData = points.map((point) => ({
-    at: new Date(point.startMs).toLocaleTimeString([], {
+    at: new Date(point.startMs).toLocaleTimeString(locale, {
       minute: "2-digit",
       second: "2-digit",
     }),
@@ -1018,9 +1059,9 @@ function Observability({
     [...points].reverse().find((point) => point.durationP95Ms)?.durationP95Ms ??
     0;
   const config = {
-    requests: { color: "var(--chart-2)", label: "Requests" },
-    errors: { color: "var(--chart-5)", label: "Errors" },
-    latency: { color: "var(--chart-4)", label: "P95 latency" },
+    requests: { color: "var(--chart-2)", label: t("observability.requests.label") },
+    errors: { color: "var(--chart-5)", label: t("observability.errors.label") },
+    latency: { color: "var(--chart-4)", label: t("observability.latency.label") },
   } satisfies ChartConfig;
   return (
     <div className="grid gap-4">
@@ -1044,40 +1085,45 @@ function Observability({
       />
       <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
         <MetricCard
-          description="Five-minute local window"
+          description={t("observability.requests.description")}
           icon={GaugeIcon}
-          label="Requests"
-          value={measured(String(requests))}
+          label={t("observability.requests.label")}
+          value={measured(formatCount(locale, requests))}
         />
         <MetricCard
-          description="Latest observed bucket"
+          description={t("observability.latency.description")}
           icon={ActivityIcon}
-          label="P95 latency"
-          value={measured(p95 ? `${p95} ms` : "No data")}
+          label={t("observability.latency.label")}
+          value={measured(p95 ? `${formatCount(locale, p95)} ms` : t("observability.noData"))}
         />
         <MetricCard
-          description="Failed dispatches"
+          description={t("observability.errors.description")}
           icon={CircleAlertIcon}
-          label="Errors"
-          value={measured(String(errors))}
+          label={t("observability.errors.label")}
+          value={measured(formatCount(locale, errors))}
         />
         <MetricCard
-          description="Current process snapshot"
+          description={t("observability.processes.description")}
           icon={CpuIcon}
-          label="Processes"
+          label={t("observability.processes.label")}
           value={
-            data.metricsStats ? `${active} active · ${idle} idle` : "No data"
+            data.metricsStats
+              ? fill(t("observability.processes.activeIdle"), {
+                  active: formatCount(locale, active),
+                  idle: formatCount(locale, idle),
+                })
+              : t("observability.noData")
           }
         />
       </div>
       <Card>
         <CardHeader>
-          <CardTitle>Runtime signals</CardTitle>
+          <CardTitle>{t("observability.title")}</CardTitle>
           <CardDescription>
-            Short, bounded series collected by this EdgeR instance.
+            {t("observability.description")}
           </CardDescription>
           <CardAction>
-            <Badge variant="outline">Live · 5 minutes</Badge>
+            <Badge variant="outline">{t("observability.liveBadge")}</Badge>
           </CardAction>
         </CardHeader>
         <CardContent>
@@ -1122,7 +1168,7 @@ function Observability({
 }
 
 function Logs({ apiKey, target }: { apiKey: string; target?: Target }) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
   const [levels, setLevels] = React.useState<string[]>([]);
   const [query, setQuery] = React.useState("");
   const [selectedEvent, setSelectedEvent] =
@@ -1131,10 +1177,16 @@ function Logs({ apiKey, target }: { apiKey: string; target?: Target }) {
     { desc: true, id: "atMs" },
   ]);
   const levelLabels: Record<string, string> = {
-    all: "All levels",
-    error: "Error",
-    info: "Info",
-    warn: "Warning",
+    all: t("logs.level.all"),
+    error: t("logs.level.error"),
+    info: t("logs.level.info"),
+    warn: t("logs.level.warn"),
+  };
+  const formatLogTime = (atMs: number) => {
+    const date = new Date(atMs);
+    return isSameLocalDay(date, new Date())
+      ? date.toLocaleTimeString(locale)
+      : date.toLocaleString(locale);
   };
   const eventsQuery = useLiveQuery({
     queryKey: ["cpanel", "events", apiKey, target],
@@ -1163,18 +1215,18 @@ function Logs({ apiKey, target }: { apiKey: string; target?: Target }) {
       {
         accessorKey: "atMs",
         header: ({ column }) => (
-          <DataGridColumnHeader column={column} label="Time" />
+          <DataGridColumnHeader column={column} label={t("logs.table.time")} />
         ),
         cell: ({ row }) => (
           <span className="text-muted-foreground">
-            {new Date(Number(row.original.atMs)).toLocaleTimeString()}
+            {formatLogTime(Number(row.original.atMs))}
           </span>
         ),
       },
       {
         accessorKey: "level",
         header: ({ column }) => (
-          <DataGridColumnHeader column={column} label="Level" />
+          <DataGridColumnHeader column={column} label={t("logs.table.level")} />
         ),
         cell: ({ row }) => (
           <Badge
@@ -1187,7 +1239,7 @@ function Logs({ apiKey, target }: { apiKey: string; target?: Target }) {
             }
             variant="outline"
           >
-            {row.original.level ?? "info"}
+            {levelLabels[row.original.level ?? "info"] ?? row.original.level ?? t("logs.level.info")}
           </Badge>
         ),
       },
@@ -1195,7 +1247,7 @@ function Logs({ apiKey, target }: { apiKey: string; target?: Target }) {
         accessorFn: (event) =>
           event.worker ? `${event.worker}@${event.version}` : "runtime",
         header: ({ column }) => (
-          <DataGridColumnHeader column={column} label="Worker" />
+          <DataGridColumnHeader column={column} label={t("logs.table.worker")} />
         ),
         id: "worker",
         cell: ({ getValue }) => (
@@ -1205,30 +1257,31 @@ function Logs({ apiKey, target }: { apiKey: string; target?: Target }) {
       {
         accessorFn: (event) => event.kind ?? event.source ?? "-",
         header: ({ column }) => (
-          <DataGridColumnHeader column={column} label="Event" />
+          <DataGridColumnHeader column={column} label={t("logs.table.event")} />
         ),
         id: "event",
       },
       {
         accessorFn: (event) => event.outcome ?? event.status ?? "-",
         header: ({ column }) => (
-          <DataGridColumnHeader column={column} label="Outcome" />
+          <DataGridColumnHeader column={column} label={t("logs.table.outcome")} />
         ),
         id: "outcome",
       },
       {
         accessorFn: (event) => event.durationMs,
         header: ({ column }) => (
-          <DataGridColumnHeader column={column} label="Duration" />
+          <DataGridColumnHeader column={column} label={t("logs.table.duration")} />
         ),
         id: "durationMs",
         cell: ({ row }) =>
           row.original.durationMs == null
             ? "-"
-            : `${row.original.durationMs} ms`,
+            : `${formatCount(locale, row.original.durationMs)} ms`,
       },
     ],
-    [],
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- levelLabels and formatLogTime are recreated with locale through t
+    [locale, t],
   );
   const table = useReactTable({
     autoResetPageIndex: false,
@@ -1248,34 +1301,39 @@ function Logs({ apiKey, target }: { apiKey: string; target?: Target }) {
   }, [levels, query, table]);
   const detailFields = selectedEvent
     ? [
-        ["ID", selectedEvent.id],
+        [t("logs.detail.id"), selectedEvent.id],
         [
-          "Timestamp",
+          t("logs.detail.timestamp"),
           selectedEvent.atMs == null
             ? undefined
-            : new Date(selectedEvent.atMs).toLocaleString(),
+            : new Date(selectedEvent.atMs).toLocaleString(locale),
         ],
-        ["Source", selectedEvent.source],
-        ["Level", selectedEvent.level],
-        ["Namespace", selectedEvent.namespace],
-        ["Worker", selectedEvent.worker],
-        ["Version", selectedEvent.version],
-        ["Event", selectedEvent.kind],
-        ["Outcome", selectedEvent.outcome],
-        ["Status", selectedEvent.status],
+        [t("logs.detail.source"), selectedEvent.source],
         [
-          "Duration",
+          t("logs.detail.level"),
+          selectedEvent.level
+            ? (levelLabels[selectedEvent.level] ?? selectedEvent.level)
+            : undefined,
+        ],
+        [t("logs.detail.namespace"), selectedEvent.namespace],
+        [t("logs.detail.worker"), selectedEvent.worker],
+        [t("logs.detail.version"), selectedEvent.version],
+        [t("logs.detail.event"), selectedEvent.kind],
+        [t("logs.detail.outcome"), selectedEvent.outcome],
+        [t("logs.detail.status"), selectedEvent.status],
+        [
+          t("logs.detail.duration"),
           selectedEvent.durationMs == null
             ? undefined
-            : `${selectedEvent.durationMs} ms`,
+            : `${formatCount(locale, selectedEvent.durationMs)} ms`,
         ],
-        ["Process ID", selectedEvent.processId],
-        ["Request ID", selectedEvent.requestId],
-        ["Trace ID", selectedEvent.traceId],
-        ["Code", selectedEvent.code],
-        ["Message", selectedEvent.message],
-        ["Truncated", selectedEvent.truncated],
-        ["Dropped count", selectedEvent.droppedCount],
+        [t("logs.detail.processId"), selectedEvent.processId],
+        [t("logs.detail.requestId"), selectedEvent.requestId],
+        [t("logs.detail.traceId"), selectedEvent.traceId],
+        [t("logs.detail.code"), selectedEvent.code],
+        [t("logs.detail.message"), selectedEvent.message],
+        [t("logs.detail.truncated"), selectedEvent.truncated],
+        [t("logs.detail.droppedCount"), selectedEvent.droppedCount],
       ].filter(([, value]) => value !== undefined && value !== null)
     : [];
   return (
@@ -1283,10 +1341,15 @@ function Logs({ apiKey, target }: { apiKey: string; target?: Target }) {
       <Card className="gap-3 overflow-visible rounded-none bg-transparent py-0 ring-0">
       <CardHeader className="px-0">
         <CardTitle className="col-start-1">
-          {target ? `${target.name}@${target.version} logs` : "Runtime logs"}
+          {target
+            ? fill(t("logs.titleWorker"), {
+                name: target.name,
+                version: target.version,
+              })
+            : t("logs.titleRuntime")}
         </CardTitle>
         <CardDescription className="col-start-1">
-          Bounded operational events retained by this EdgeR process.
+          {t("logs.description")}
         </CardDescription>
         <CardAction className="@max-xl/card-header:col-span-full @max-xl/card-header:col-start-1 @max-xl/card-header:row-span-1 @max-xl/card-header:row-start-3 @max-xl/card-header:w-full">
           <div className="flex gap-2">
@@ -1295,7 +1358,7 @@ function Logs({ apiKey, target }: { apiKey: string; target?: Target }) {
                 <SearchIcon />
               </InputGroupAddon>
               <InputGroupInput
-                aria-label="Search logs"
+                aria-label={t("logs.search.aria")}
                 value={query}
                 onChange={(event) => setQuery(event.currentTarget.value)}
               />
@@ -1305,7 +1368,7 @@ function Logs({ apiKey, target }: { apiKey: string; target?: Target }) {
               value={levels}
               onValueChange={(value) => setLevels(value)}
             >
-              <SelectTrigger aria-label="Filter by log levels" className="w-32">
+              <SelectTrigger aria-label={t("logs.filterLevels")} className="w-32">
                 <SelectValue>
                   {levels.length === 0
                     ? levelLabels.all
@@ -1331,10 +1394,12 @@ function Logs({ apiKey, target }: { apiKey: string; target?: Target }) {
         <StaleNotice since={eventsQuery.staleSince} />
         {eventsQuery.data ? (
           <DataGrid
-            emptyText="No events match the current filters."
+            emptyText={t("logs.empty")}
             onRowClick={setSelectedEvent}
             rowLabel={(event) =>
-              `View details for ${event.kind ?? event.source ?? "event"}`
+              fill(t("logs.rowLabel"), {
+                kind: event.kind ?? event.source ?? t("logs.detail.event"),
+              })
             }
             table={table}
           />
@@ -1356,11 +1421,14 @@ function Logs({ apiKey, target }: { apiKey: string; target?: Target }) {
         }}
         open={selectedEvent !== null}
       >
-        <SheetContent className="data-[side=right]:w-full data-[side=right]:sm:max-w-2xl">
+        <SheetContent
+          className="data-[side=right]:w-full data-[side=right]:sm:max-w-2xl"
+          closeLabel={t("dialog.close")}
+        >
           <SheetHeader>
-            <SheetTitle>Event details</SheetTitle>
+            <SheetTitle>{t("logs.details.title")}</SheetTitle>
             <SheetDescription>
-              Complete allowlisted payload retained by this EdgeR process.
+              {t("logs.details.description")}
             </SheetDescription>
           </SheetHeader>
           {selectedEvent && (
@@ -1382,7 +1450,7 @@ function Logs({ apiKey, target }: { apiKey: string; target?: Target }) {
               </dl>
               <div className="grid gap-2">
                 <div className="flex items-center justify-between">
-                  <strong className="text-sm">JSON</strong>
+                  <strong className="text-sm">{t("logs.json")}</strong>
                   <Button
                     onClick={() =>
                       void navigator.clipboard.writeText(
@@ -1393,7 +1461,7 @@ function Logs({ apiKey, target }: { apiKey: string; target?: Target }) {
                     variant="outline"
                   >
                     <CopyIcon />
-                    Copy JSON
+                    {t("logs.copyJson")}
                   </Button>
                 </div>
                 <pre className="overflow-x-auto rounded-md bg-muted p-3 text-xs">
@@ -1425,7 +1493,7 @@ function Files({
   setPath(path: string): void;
   target: Target;
 }) {
-  const { t } = useI18n();
+  const { locale, plural, t } = useI18n();
   const queryClient = useQueryClient();
   const fileInput = React.useRef<HTMLInputElement>(null);
   const [downloadError, setDownloadError] = React.useState<Error | null>(null);
@@ -1541,7 +1609,9 @@ function Files({
     }
   }
   const crumbs = path ? path.split("/") : [];
-  const deleteText = pendingDelete ? deleteDialogText(pendingDelete) : null;
+  const deleteText = pendingDelete
+    ? deleteDialogText(pendingDelete, t, locale)
+    : null;
   return (
     <>
       <PageActions>
@@ -1552,13 +1622,13 @@ function Files({
             variant="outline"
           >
             <DownloadIcon />
-            Download
+            {t("files.download")}
           </Button>
         )}
         {mutable && (
           <Button onClick={() => fileInput.current?.click()} variant="outline">
             <UploadIcon />
-            Upload files
+            {t("files.upload")}
           </Button>
         )}
       </PageActions>
@@ -1613,7 +1683,7 @@ function Files({
           {deletable && selected.size > 0 && (
             <div className="mb-3 flex items-center gap-2">
               <span className="text-sm font-medium">
-                {selected.size} selected
+                {plural(selected.size, "files.selected.one", "files.selected.other")}
               </span>
               <div className="bg-border h-4 w-px" />
               <Button
@@ -1622,14 +1692,14 @@ function Files({
                 variant="destructive"
               >
                 <Trash2Icon />
-                Delete
+                {t("files.delete")}
               </Button>
               <Button
                 onClick={() => setSelected(new Set())}
                 size="sm"
                 variant="ghost"
               >
-                Clear
+                {t("files.clear")}
               </Button>
             </div>
           )}
@@ -1662,7 +1732,7 @@ function Files({
                   {deletable && (
                     <TableHead className="w-10">
                       <input
-                        aria-label="Select all"
+                        aria-label={t("files.selectAll")}
                         className="size-4"
                         checked={
                           selectable.length > 0 &&
@@ -1679,9 +1749,9 @@ function Files({
                       />
                     </TableHead>
                   )}
-                  <TableHead>Name</TableHead>
-                  <TableHead className="text-right">Size</TableHead>
-                  <TableHead className="w-24 text-right">Actions</TableHead>
+                  <TableHead>{t("files.table.name")}</TableHead>
+                  <TableHead className="text-right">{t("files.table.size")}</TableHead>
+                  <TableHead className="w-24 text-right">{t("files.table.actions")}</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -1717,7 +1787,7 @@ function Files({
                         <TableCell>
                           {selectableEntry && (
                             <input
-                              aria-label={`Select ${entry.name}`}
+                              aria-label={fill(t("files.select"), { name: entry.name })}
                               className="size-4"
                               checked={selected.has(entry.name)}
                               onClick={(event) => event.stopPropagation()}
@@ -1742,13 +1812,13 @@ function Files({
                       <TableCell className="text-right text-muted-foreground">
                         {entry.kind === "dir"
                           ? "—"
-                          : formatBytes(entry.size)}
+                          : formatBytes(entry.size, locale)}
                       </TableCell>
                       <TableCell className="text-right">
                         <div className="flex justify-end">
                           {canDownload && (
                             <ActionButton
-                              label={`Download ${entry.name}`}
+                              label={fill(t("files.downloadOne"), { name: entry.name })}
                               disabled={downloading === entryPath}
                               onClick={(event) => {
                                 event.stopPropagation();
@@ -1760,7 +1830,7 @@ function Files({
                           )}
                           {selectableEntry && (
                             <ActionButton
-                              label={`Delete ${entry.name}`}
+                              label={fill(t("files.deleteOne"), { name: entry.name })}
                               variant="destructive"
                               onClick={(event) => {
                                 event.stopPropagation();
@@ -1787,7 +1857,7 @@ function Files({
                       className="h-32 text-center text-muted-foreground"
                       colSpan={3}
                     >
-                      This folder is empty.
+                      {t("files.empty")}
                     </TableCell>
                   </TableRow>
                 )}
@@ -1811,8 +1881,8 @@ function Files({
               },
             )
           }
-          cancelLabel="Cancel"
-          confirmLabel="Delete"
+          cancelLabel={t("files.cancel")}
+          confirmLabel={t("files.delete")}
           description={deleteText?.description ?? ""}
           onClose={() => setPendingDelete(null)}
           onDone={showDeletion}
@@ -1866,7 +1936,7 @@ function DeployDialog({
     zip?: Uint8Array;
   }>({});
   const [dragging, setDragging] = React.useState(false);
-  const { plural, t } = useI18n();
+  const { locale, plural, t } = useI18n();
   const input = React.useRef<HTMLInputElement>(null);
   const generation = React.useRef(0);
   const inspectController = React.useRef<AbortController | null>(null);
@@ -1884,7 +1954,7 @@ function DeployDialog({
     inspectController.current = controller;
     if (file.size > 64 * 1024 * 1024) {
       setStage({
-        error: new Error("The archive exceeds the 64 MiB limit"),
+        error: new Error(t("deploy.error.tooLarge")),
       });
       return;
     }
@@ -1895,7 +1965,7 @@ function DeployDialog({
       zip = new Uint8Array(await file.arrayBuffer());
     } catch {
       if (generation.current !== current) return;
-      setStage({ error: new Error("The package could not be read") });
+      setStage({ error: new Error(t("deploy.error.unreadable")) });
       return;
     }
     if (generation.current !== current) return;
@@ -1958,14 +2028,14 @@ function DeployDialog({
     <Dialog onOpenChange={(next) => !next && close()} open={open}>
       <DialogContent
         className="sm:max-w-lg"
+        closeLabel={t("dialog.close")}
         onDragOver={(event) => event.preventDefault()}
         onDrop={(event) => event.preventDefault()}
       >
         <DialogHeader>
-          <DialogTitle>Deploy an app</DialogTitle>
+          <DialogTitle>{t("deploy.title")}</DialogTitle>
           <DialogDescription>
-            Choose a zip package. EdgeR validates and activates it without a
-            runtime restart.
+            {t("deploy.description")}
           </DialogDescription>
         </DialogHeader>
         <button
@@ -1993,7 +2063,7 @@ function DeployDialog({
             if (!file.name.toLowerCase().endsWith(".zip")) {
               generation.current += 1;
               inspectController.current?.abort();
-              setStage({ error: new Error("Only .zip packages are supported.") });
+              setStage({ error: new Error(t("deploy.error.onlyZip")) });
               return;
             }
             void stageFile(file);
@@ -2004,10 +2074,10 @@ function DeployDialog({
           <span>
             <UploadCloudIcon className="mx-auto mb-2 size-8 text-muted-foreground" />
             <strong className="block text-sm">
-              Drop a zip package or click to choose
+              {t("deploy.drop")}
             </strong>
             <small className="text-muted-foreground">
-              Limit: 64 MiB
+              {t("deploy.limit")}
             </small>
           </span>
           <Input
@@ -2039,14 +2109,14 @@ function DeployDialog({
                 </strong>
               </div>
               <p className="text-sm text-muted-foreground">
-                Entrypoint {stage.inspection.entrypoint ?? "—"} ·{" "}
+                {fill(t("deploy.entrypoint"), { entrypoint: stage.inspection.entrypoint ?? "—" })} ·{" "}
                 {plural(
                   stage.inspection.files,
                   "deploy.files.one",
                   "deploy.files.other",
-                ).replace("{count}", String(stage.inspection.files))}{" "}
+                )}{" "}
                 ·{" "}
-                {formatBytes(stage.inspection.expandedBytes)}
+                {formatBytes(stage.inspection.expandedBytes, locale)}
               </p>
               {stage.inspection.hosts.length > 0 && (
                 <p className="text-sm text-muted-foreground">
@@ -2088,14 +2158,14 @@ function DeployDialog({
             onClick={close}
             variant="outline"
           >
-            Cancel
+            {t("deploy.cancel")}
           </Button>
           <Button
             disabled={!stage.inspection || stage.inspecting || deploy.isPending}
             onClick={() => deploy.mutate()}
           >
             <RocketIcon />
-            {deploy.isPending ? "Deploying…" : "Deploy"}
+            {deploy.isPending ? t("deploy.deploying") : t("deploy.deploy")}
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -2305,7 +2375,15 @@ function Shell({
   const description = route.view === "missing"
     ? ""
     : route.target
-      ? `Version ${route.target.version} · ${route.view}`
+      ? fill(t("shell.targetDescription"), {
+          version: route.target.version,
+          view:
+            route.view === "files"
+              ? t("files.tab")
+              : route.view === "logs"
+                ? t("logs.tab")
+                : t("observability.tab"),
+        })
       : t(active.descriptionKey);
   return (
     <SidebarProvider className="h-screen min-h-0">
@@ -2350,7 +2428,7 @@ function Shell({
         <header className="flex min-h-16 items-center gap-3 border-b px-4">
           {route.target && (
             <ActionButton
-              label="Back to workers"
+              label={t("shell.backToWorkers")}
               onClick={() => navigate({ path: "", view: "workers" })}
             >
               <ArrowLeftIcon />
@@ -2398,7 +2476,7 @@ function Shell({
                 ["workers", "users", "keys", "sessions", "settings"].includes(route.view) ||
                 (!hasTabs && !can(data.principal, "workers:install"))
                   ? "hidden"
-                  : "mb-4 flex min-h-8 items-center gap-3"
+                  : "mb-4 flex min-h-8 flex-wrap items-center gap-3"
               }
             >
               {route.target && hasTabs && (
@@ -2414,14 +2492,14 @@ function Shell({
                 >
                   <TabsList>
                     {canReadFiles && (
-                      <TabsTrigger value="files">Files</TabsTrigger>
+                      <TabsTrigger value="files">{t("files.tab")}</TabsTrigger>
                     )}
                     {canObserve && (
                       <>
                         <TabsTrigger value="observability">
-                          Observability
+                          {t("observability.tab")}
                         </TabsTrigger>
-                        <TabsTrigger value="logs">Logs</TabsTrigger>
+                        <TabsTrigger value="logs">{t("logs.tab")}</TabsTrigger>
                       </>
                     )}
                   </TabsList>
@@ -2435,8 +2513,8 @@ function Shell({
                     }
                   >
                     <TabsList>
-                      <TabsTrigger value="observability">Overview</TabsTrigger>
-                      <TabsTrigger value="logs">Logs</TabsTrigger>
+                      <TabsTrigger value="observability">{t("observability.overviewTab")}</TabsTrigger>
+                      <TabsTrigger value="logs">{t("logs.tab")}</TabsTrigger>
                     </TabsList>
                   </Tabs>
                 )}
@@ -2454,10 +2532,9 @@ function Shell({
               </div>
             </div>
             <ActionError error={rescanError}>
-              {t("refresh.rescanError").replace(
-                "{reason}",
-                () => rescanError?.message ?? "",
-              )}
+              {fill(t("refresh.rescanError"), {
+                reason: rescanError?.message ?? "",
+              })}
             </ActionError>
             {route.view === "missing" && (
               <div className="grid gap-3">

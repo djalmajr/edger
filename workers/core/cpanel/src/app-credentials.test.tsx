@@ -183,7 +183,9 @@ describe("root app: no credential renders another credential's cached data", () 
     // A refresh whose /api/admin/session answers are held: the load
     // continuation must be aborted by the logout, not cancelled by luck.
     holdSessionReads = true;
-    await user.click(screen.getByRole("button", { name: "Refresh" }));
+    // Both the shell header and the Workers toolbar refresh; in
+    // Portuguese both now say "Atualizar".
+    await user.click(screen.getAllByRole("button", { name: "Atualizar" })[1]);
     await waitFor(() =>
       expect(releaseHeldSessions.length).toBeGreaterThanOrEqual(2),
     );
