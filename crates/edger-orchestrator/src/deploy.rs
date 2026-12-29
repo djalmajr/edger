@@ -26,7 +26,7 @@ use crate::manifest_index_stub::{
     ManifestOwner,
 };
 use crate::manifest_loader::{
-    clear_persisted_default_version, load_worker_manifest_with_name_fallback,
+    clear_persisted_default_version, load_worker_manifest, load_worker_manifest_with_name_fallback,
     read_persisted_routing_policies, refuse_outside_links, refuse_package_claims,
     refuse_unsupported, release_on_disk, reload_persisted_default_versions_except,
     reload_routing_policies_for_rescan, scan_worker_manifests, settle_claims,
@@ -2627,6 +2627,54 @@ fn refuse_missing_main_file(
             format!("package is missing the file declared in {field}: {quoted:?}")
         },
     ))
+}
+
+/// (EDG-140) The files of `dir`, the canonical directory of `name@version`, that
+/// start the app: the ones of the configuration in use, which answers until the
+/// next load, and the ones that the manifest now on disk declares. Only the ones
+/// that are there, judged as an install does (`validate_package_manifest`).
+pub(crate) fn main_files(
+    index: &ManifestIndex,
+    name: &str,
+    version: &str,
+    dir: &Path,
+) -> Vec<PathBuf> {
+    let engine = index.js_engine();
+    let in_use = index
+        .worker_refs()
+        .into_iter()
+        .find(|worker| worker.name == name && worker.version == version);
+    let on_disk = load_worker_manifest(dir, engine)
+        .and_then(|manifest| edger_core::create_worker_ref(dir.to_path_buf(), manifest))
+        .ok();
+    let mut found: Vec<PathBuf> = in_use
+        .iter()
+        .chain(&on_disk)
+        .flat_map(|worker| main_files_of(worker, engine))
+        .map(|path| dir.join(path))
+        .filter(|path| path.is_file())
+        .collect();
+    found.dedup();
+    found
+}
+
+fn main_files_of(worker: &WorkerRef, engine: JsEngine) -> Vec<PathBuf> {
+    if engine.uses_wrangler_config(worker) {
+        return engine.main_file(worker).into_iter().collect();
+    }
+    let backend = worker.config.fullstack.as_ref().and_then(|fullstack| {
+        let backend = fullstack.wasm_backend.as_ref()?;
+        Some((backend, fullstack.client_dir.as_deref()?))
+    });
+    if let Some((backend, client_dir)) = backend {
+        let page = Path::new(client_dir).join("index.html");
+        return vec![PathBuf::from(&backend.entrypoint), page];
+    }
+    if host_answers_every_path(worker) {
+        return Vec::new();
+    }
+    let entry = worker.config.entrypoint.as_deref();
+    entry.map(PathBuf::from).into_iter().collect()
 }
 
 /// A fullstack app whose assets cover every path (Lume by default) is a static
