@@ -206,11 +206,25 @@ fn configured_root_unknown_name_exits_naming_the_variable() {
         &[("EDGER_ROOT_PASSWORD_FILE", password_file.to_str().unwrap())],
     ));
 
+    // Refused with the database of the first start, and on a new volume with a
+    // root token, where the store of the keys would open the file first.
+    let before = fs::read(&db).unwrap();
+    refused(&volume, &db, &[]);
+    assert!(fs::read(&db).unwrap() == before, "a refused start wrote");
+    let absent = volume.join("new").join("api-keys.db");
+    refused(&volume, &absent, &[("ROOT_API_KEY", "test-root")]);
+    assert!(!absent.parent().unwrap().exists(), "a refused start wrote");
+}
+
+/// A start with an account that does not exist ends, and says why.
+fn refused(volume: &Path, db: &Path, extra: &[(&str, &str)]) {
     let port = Port::free();
     let log = volume.join("ghost.log");
     let output = fs::File::create(&log).unwrap();
-    let mut command = command(&db, &volume, &[("EDGER_ROOT_USERNAME", "ghost")]);
-    command.env("PORT", port.number().to_string());
+    let mut command = command(db, volume, extra);
+    command
+        .env("EDGER_ROOT_USERNAME", "ghost")
+        .env("PORT", port.number().to_string());
     let mut child = command
         .stdout(output.try_clone().unwrap())
         .stderr(output)
