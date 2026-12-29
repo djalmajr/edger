@@ -57,6 +57,7 @@ import {
 import { useI18n } from "../lib/i18n";
 import { useLiveQuery } from "../lib/live-query";
 import { captureFocus, restoreFocus, type FocusTarget } from "../lib/return-focus";
+import { csv, scopeProblem } from "../lib/scope";
 import {
   ColumnVisibilityMenu,
   columnVisibilityStorageKey,
@@ -70,6 +71,7 @@ import {
 } from "./data-grid";
 import { ActionError, FailedRead, useForgetRefusal } from "./live-state";
 import { PermissionBadges } from "./permission-badges";
+import { ScopeError } from "./scope-error";
 
 // Story 26.04: additional password users over the `/api/admin/users`
 // backend. Root-only on the server; the UI hides what the principal cannot
@@ -97,18 +99,10 @@ const HIDEABLE_USER_COLUMNS = [
 ] as const;
 const DEFAULT_USER_COLUMN_VISIBILITY: VisibilityState = { permissions: false };
 
-const csv = (value: string) =>
-  value
-    .split(",")
-    .map((entry) => entry.trim())
-    .filter(Boolean);
-
-// Grant coverage for a non-root manager (the mirror of the server's
-// validate_key_grant): every entry must be literally in the caller's own
-// list — no glob subsumption — unless the caller holds "*" for that
-// dimension. The server re-checks everything with the real actor.
-function coversEntries(caller: string[], entries: string[]): boolean {
-  return caller.includes("*") || entries.every((entry) => caller.includes(entry));
+// What the caller may grant in a scope dimension, or null for any entry.
+// The server re-checks everything with the real actor.
+function grantable(principal: Principal, dimension?: string[]): string[] | null {
+  return principal.isRoot === true ? null : (dimension ?? []);
 }
 
 // The create-form default for a scope dimension: "*" for root or a caller
@@ -713,16 +707,16 @@ function CreateUserDialog({
   const usernameError = !usernameOk && (username !== "" || attempted);
   const passwordError = !passwordOk && (password !== "" || attempted);
   const permissionsError = attempted && permissions.length === 0;
-  // The values the request would carry (an empty CSV defaults to ["*"]),
-  // checked against the caller's own coverage before the request goes out.
-  const namespacesValue = csv(namespaces).length ? csv(namespaces) : ["*"];
-  const workersValue = csv(workers).length ? csv(workers) : ["*"];
-  const namespacesOk =
-    principal.isRoot === true ||
-    coversEntries(principal.namespaces ?? [], namespacesValue);
-  const workersOk =
-    principal.isRoot === true ||
-    coversEntries(principal.workers ?? [], workersValue);
+  const namespacesProblem = scopeProblem(
+    "namespaces",
+    namespaces,
+    grantable(principal, principal.namespaces),
+  );
+  const workersProblem = scopeProblem(
+    "workers",
+    workers,
+    grantable(principal, principal.workers),
+  );
   const onEnter = (event: React.KeyboardEvent<HTMLInputElement>) => {
     if (event.key === "Enter") {
       event.preventDefault();
@@ -747,23 +741,23 @@ function CreateUserDialog({
         ?.focus();
       return;
     }
-    if (!namespacesOk) {
+    if (namespacesProblem) {
       namespacesRef.current?.focus();
       return;
     }
-    if (!workersOk) {
+    if (workersProblem) {
       workersRef.current?.focus();
       return;
     }
     create.mutate({
-      namespaces: namespacesValue,
+      namespaces: csv(namespaces),
       password,
       permissions,
       // Only root may assign a role; an admin's create body omits it and the
       // server defaults to operator.
       ...(principal.isRoot === true ? { role } : {}),
       username,
-      workers: workersValue,
+      workers: csv(workers),
     });
   };
   return (
@@ -851,8 +845,8 @@ function CreateUserDialog({
             <div className="space-y-1.5">
               <Label htmlFor="user-namespaces">{t("users.namespaces")}</Label>
               <Input
-                aria-describedby={!namespacesOk ? "user-namespaces-error" : undefined}
-                aria-invalid={!namespacesOk || undefined}
+                aria-describedby={namespacesProblem ? "user-namespaces-error" : undefined}
+                aria-invalid={namespacesProblem ? true : undefined}
                 id="user-namespaces"
                 onChange={(event) => setNamespaces(event.target.value)}
                 onKeyDown={onEnter}
@@ -864,8 +858,8 @@ function CreateUserDialog({
             <div className="space-y-1.5">
               <Label htmlFor="user-workers">{t("users.workers")}</Label>
               <Input
-                aria-describedby={!workersOk ? "user-workers-error" : undefined}
-                aria-invalid={!workersOk || undefined}
+                aria-describedby={workersProblem ? "user-workers-error" : undefined}
+                aria-invalid={workersProblem ? true : undefined}
                 id="user-workers"
                 onChange={(event) => setWorkers(event.target.value)}
                 onKeyDown={onEnter}
@@ -875,16 +869,8 @@ function CreateUserDialog({
               />
             </div>
           </div>
-          {!namespacesOk && (
-            <p className="text-sm text-destructive" id="user-namespaces-error" role="alert">
-              {t("users.invalidNamespaces")}
-            </p>
-          )}
-          {!workersOk && (
-            <p className="text-sm text-destructive" id="user-workers-error" role="alert">
-              {t("users.invalidWorkers")}
-            </p>
-          )}
+          <ScopeError id="user-namespaces-error" kind="namespaces" problem={namespacesProblem} />
+          <ScopeError id="user-workers-error" kind="workers" problem={workersProblem} />
           <ActionError error={create.error}>
             {describeError(create.error)}
           </ActionError>
@@ -930,13 +916,13 @@ function EditUserDialog({
   const save = useMutation({
     mutationFn: () =>
       updateUser(apiKey, user.id, {
-        namespaces: csv(namespaces).length ? csv(namespaces) : ["*"],
+        namespaces: csv(namespaces),
         permissions,
         // Only root may send a role on PATCH (even with the same value the
         // server answers 403 to a console admin), so an admin's body omits
         // it entirely.
         ...(principal.isRoot === true ? { role } : {}),
-        workers: csv(workers).length ? csv(workers) : ["*"],
+        workers: csv(workers),
       }),
     onSuccess: () => {
       onClose();
@@ -944,18 +930,18 @@ function EditUserDialog({
     },
   });
   useForgetRefusal(save, [permissions, namespaces, workers, role]);
-  const namespacesOk =
-    principal.isRoot === true ||
-    coversEntries(
-      principal.namespaces ?? [],
-      csv(namespaces).length ? csv(namespaces) : ["*"],
-    );
-  const workersOk =
-    principal.isRoot === true ||
-    coversEntries(
-      principal.workers ?? [],
-      csv(workers).length ? csv(workers) : ["*"],
-    );
+  const namespacesProblem = scopeProblem(
+    "namespaces",
+    namespaces,
+    grantable(principal, principal.namespaces),
+    user.namespaces,
+  );
+  const workersProblem = scopeProblem(
+    "workers",
+    workers,
+    grantable(principal, principal.workers),
+    user.workers,
+  );
   return (
     <Dialog
       onOpenChange={(open) => !open && !save.isPending && onClose()}
@@ -997,6 +983,8 @@ function EditUserDialog({
             <div className="space-y-1.5">
               <Label htmlFor="edit-namespaces">{t("users.namespaces")}</Label>
               <Input
+                aria-describedby={namespacesProblem ? "edit-namespaces-error" : undefined}
+                aria-invalid={namespacesProblem ? true : undefined}
                 id="edit-namespaces"
                 onChange={(event) => setNamespaces(event.target.value)}
                 value={namespaces}
@@ -1005,22 +993,16 @@ function EditUserDialog({
             <div className="space-y-1.5">
               <Label htmlFor="edit-workers">{t("users.workers")}</Label>
               <Input
+                aria-describedby={workersProblem ? "edit-workers-error" : undefined}
+                aria-invalid={workersProblem ? true : undefined}
                 id="edit-workers"
                 onChange={(event) => setWorkers(event.target.value)}
                 value={workers}
               />
             </div>
           </div>
-          {!namespacesOk && (
-            <p className="text-sm text-destructive" role="alert">
-              {t("users.invalidNamespaces")}
-            </p>
-          )}
-          {!workersOk && (
-            <p className="text-sm text-destructive" role="alert">
-              {t("users.invalidWorkers")}
-            </p>
-          )}
+          <ScopeError id="edit-namespaces-error" kind="namespaces" problem={namespacesProblem} />
+          <ScopeError id="edit-workers-error" kind="workers" problem={workersProblem} />
           <ActionError error={save.error}>
             {describeError(save.error)}
           </ActionError>
@@ -1035,7 +1017,10 @@ function EditUserDialog({
           </Button>
           <Button
             disabled={
-              save.isPending || permissions.length === 0 || !namespacesOk || !workersOk
+              save.isPending ||
+              permissions.length === 0 ||
+              namespacesProblem !== null ||
+              workersProblem !== null
             }
             onClick={() => save.mutate()}
           >

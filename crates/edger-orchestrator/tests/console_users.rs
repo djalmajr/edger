@@ -322,6 +322,43 @@ async fn console_admin_manages_covered_operator_lifecycle_and_session_revocation
 }
 
 #[tokio::test]
+async fn a_scope_that_no_app_can_match_is_refused_only_when_it_is_new() {
+    let service = seeded_console();
+    let app = build_pipeline(state_with_console(service.clone()));
+    let wrong = [
+        ("namespaces", json!(["acme"])),
+        ("namespaces", json!([])),
+        ("workers", json!(["shop", "[unclosed{bad"])),
+        ("workers", json!([])),
+    ];
+    for (field, value) in &wrong {
+        let mut request = console_user_request("alice", "operator");
+        request[*field] = value.clone();
+        let (status, error) = user_call(&app, ROOT_KEY, "POST", "/api/admin/users", request).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{field} {value}: {error}");
+        assert_eq!(error["code"], "VALIDATION_ERROR");
+    }
+    let alice =
+        create_console_user(&app, ROOT_KEY, console_user_request("alice", "operator")).await;
+    let uri = format!("/api/admin/users/{}", alice["id"]);
+    for (field, value) in &wrong {
+        let mut patch = json!({"permissions": ["workers:read"]});
+        patch[*field] = value.clone();
+        let (status, error) = user_call(&app, ROOT_KEY, "PATCH", &uri, patch).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{field} {value}: {error}");
+        assert_eq!(error["code"], "VALIDATION_ERROR");
+    }
+    let (_, users) = user_call(&app, ROOT_KEY, "GET", "/api/admin/users", Value::Null).await;
+    let stored = users["users"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["username"] == "alice")
+        .unwrap();
+    assert_eq!(stored, &alice, "a refused edit changed the user");
+}
+
+#[tokio::test]
 async fn console_admin_denies_protected_targets_literal_scope_and_grant_escalation() {
     let app = build_pipeline(state_with_console(seeded_console()));
     let mut request = console_user_request("manager", "admin");

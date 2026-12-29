@@ -18,8 +18,9 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use edger_core::{
-    normalize_host_scope, validate_key_grant, AdminApiKeyCreatedResponse, AdminApiKeyInfo,
-    ApiKeyPrincipal, ApiKeyStore, CoreError, CreateApiKeyRequest, NewApiKey, PERMISSION_CATALOG,
+    normalize_host_scope, validate_key_grant, validate_scope_entries, AdminApiKeyCreatedResponse,
+    AdminApiKeyInfo, ApiKeyPrincipal, ApiKeyStore, CoreError, CreateApiKeyRequest, NewApiKey,
+    ScopeKind, PERMISSION_CATALOG,
 };
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use sha2::{Digest, Sha256};
@@ -690,6 +691,8 @@ impl ApiKeyService {
             .as_deref()
             .map(normalize_host_scope)
             .transpose()?;
+        validate_scope_entries(ScopeKind::Namespace, &request.namespaces, &[])?;
+        validate_scope_entries(ScopeKind::Worker, &request.workers, &[])?;
         validate_key_grant(
             creator,
             &request.permissions,
@@ -934,6 +937,44 @@ mod tests {
         assert!(!principal.is_root);
         assert_eq!(principal.workers, vec!["p-abc*".to_string()]);
         assert!(service.authenticate("egk_nope").is_none());
+    }
+
+    #[test]
+    fn a_scope_that_no_app_can_match_is_refused_only_when_it_is_new() {
+        let service = ApiKeyService::in_memory().unwrap();
+        for (namespaces, workers) in [
+            (vec!["acme"], vec!["*"]),
+            (vec!["*"], vec!["[unclosed{bad"]),
+            (vec!["*"], vec!["shop", ""]),
+            (vec!["*"], vec![]),
+            (vec![], vec!["*"]),
+        ] {
+            let mut req = request("bad", &["workers:read"]);
+            req.namespaces = namespaces.iter().map(|entry| entry.to_string()).collect();
+            req.workers = workers.iter().map(|entry| entry.to_string()).collect();
+            let error = service.create(&root_principal(), req).unwrap_err();
+            assert_eq!(error.code, "VALIDATION_ERROR", "{namespaces:?} {workers:?}");
+        }
+        assert!(service.list().unwrap().is_empty());
+
+        // One stored by a previous version keeps its other changes.
+        let id = service
+            .store
+            .insert_key(NewApiKey {
+                raw_key: "egk_old",
+                name: "old",
+                role: "operator",
+                permissions: &["workers:read".to_string()],
+                namespaces: &["*".to_string()],
+                workers: &["my shop".to_string()],
+                hosts: None,
+                expires_at: None,
+            })
+            .unwrap();
+        let updated = service
+            .update_permissions(&root_principal(), id, vec!["files:read".into()])
+            .unwrap();
+        assert_eq!(updated.workers, vec!["my shop".to_string()]);
     }
 
     #[test]

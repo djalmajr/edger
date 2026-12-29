@@ -879,7 +879,7 @@ function Workers({
         {rows.length === 0 && (
           <Card>
             <CardContent className="py-12 text-center text-muted-foreground">
-              {t("workers.empty")}
+              {t(data.workers.length > 0 ? "workers.empty" : "workers.none")}
             </CardContent>
           </Card>
         )}
