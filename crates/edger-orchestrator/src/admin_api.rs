@@ -5657,7 +5657,7 @@ pub(crate) fn admin_error(status: StatusCode, err: &CoreError, headers: &HeaderM
             code: err.code.clone(),
             // (EDG-64) A known secret in a release or worker error never
             // reaches the answer; status and code are unchanged.
-            message: crate::known_secrets::redact(&err.message).into_owned(),
+            message: crate::known_secrets::redact_message(&err.message),
         }),
     )
         .into_response();
