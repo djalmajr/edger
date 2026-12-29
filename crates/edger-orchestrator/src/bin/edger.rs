@@ -878,6 +878,17 @@ async fn run(instance: Option<InstanceLink>, setting: SpareSetting) -> anyhow::R
         .filter(|value| !value.trim().is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(".edger/api-keys.db"));
+    if custom_root {
+        // Before anything opens the file: the store of the keys shares it, and
+        // would create or migrate it for a start that is then refused.
+        let checked = boot_wait.on(CONSOLE, || {
+            edger_orchestrator::ConsoleAuthService::check_root_username(&db_path, &root_username)
+        });
+        still_in_time(&boot_wait, CONSOLE)?;
+        if let Err(err) = checked {
+            anyhow::bail!("{err}");
+        }
+    }
     if let Some(parent) = db_path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -1540,12 +1551,6 @@ fn wire_console_open_mode(
         // (EDG-58) The chosen root must already exist and be active; the
         // seed is never used for it. The open validates it and fails the
         // boot, naming EDGER_ROOT_USERNAME, before serving.
-        if !db_path.exists() {
-            anyhow::bail!(
-                "EDGER_ROOT_USERNAME: account '{root_username}' does not exist in {}",
-                db_path.display()
-            );
-        }
         let service =
             edger_orchestrator::ConsoleAuthService::open_with_root_username(db_path, root_username)
                 .map_err(|err| {

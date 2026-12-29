@@ -88,6 +88,8 @@ The Auth fields are:
   the initial root password seed is not used for it. Choosing an account
   changes only its `is_root` flag, never its stored role or scopes. The old
   `root` account stays as a common admin account and can never be deleted.
+  Going back to the default gives the root back to it, but does not enable it
+  nor change its password: check both before.
   The root token (`ROOT_API_KEY`) is a separate credential and is
   unaffected.
 

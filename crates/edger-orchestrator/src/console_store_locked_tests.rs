@@ -419,6 +419,7 @@ fn a_read_that_fails_is_never_a_refusal() {
     }
 }
 
+/// With the wait of the start, and not only with the usual one of the library.
 #[test]
 fn the_check_of_the_chosen_root_waits_for_the_other_connection() {
     let (fixture, _) = Fixture::new();
@@ -428,8 +429,13 @@ fn the_check_of_the_chosen_root_waits_for_the_other_connection() {
         std::thread::sleep(Duration::from_millis(400));
         other.execute_batch("COMMIT").unwrap();
     });
-    SqliteConsoleStore::check_root_account(&fixture.path, "op").unwrap();
+    let wait = crate::boot_wait::BootWait::new(Duration::from_secs(20));
+    wait.on("console", || {
+        SqliteConsoleStore::check_root_account(&fixture.path, "op")
+    })
+    .unwrap();
     holder.join().unwrap();
+    assert!(wait.waited() > Duration::ZERO);
 }
 
 /// What a process killed in the middle of a write leaves next to the database.
