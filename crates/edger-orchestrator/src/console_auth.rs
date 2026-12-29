@@ -1689,6 +1689,19 @@ impl ConsoleAuthService {
         Self::open_with_root_username(path, ROOT_USERNAME)
     }
 
+    /// Whether `root_username` can be the root of the store at `path`, without
+    /// creating or changing it. The start asks before it opens any store.
+    pub fn check_root_username(
+        path: impl AsRef<Path>,
+        root_username: &str,
+    ) -> Result<(), CoreError> {
+        validate_root_username(root_username)?;
+        if is_default_root_name(root_username) {
+            return Ok(());
+        }
+        SqliteConsoleStore::check_root_account(path.as_ref(), root_username)
+    }
+
     /// Open with a configured root account name (`EDGER_ROOT_USERNAME`).
     /// A non-default name must already exist and be active; the open fails
     /// before writing display data when it does not.

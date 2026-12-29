@@ -32,8 +32,10 @@ do plano de controle ficam no PVC RWO; o Deployment tem uma réplica e usa
   escrever no banco, dizendo a variável e o motivo — e a semente de senha
   é ignorada para ele (com `warn`). A conta escolhida recebe `isRoot`,
   papel admin e principal root; a antiga `root` continua ativa, com papel
-  admin guardado, sem `isRoot`. Voltar ao default devolve a root à conta
-  `root`. O token root (`ROOT_API_KEY`) não muda.
+  admin guardado, sem `isRoot`, e nunca pode ser apagada. Voltar ao default
+  devolve a root à conta `root`, com o papel e os escopos dela, mas não a
+  reativa nem muda a senha: antes de voltar, confira que ela está ativa e que
+  a senha é conhecida. O token root (`ROOT_API_KEY`) não muda.
 - O papel admin e a senha temporária são estado do banco/da API de admin,
   **não** valor do chart: o chart segue expondo apenas
   `consoleAuth.rootPasswordSecret.name/key` (mecanismo de seed; alterar o
