@@ -3870,7 +3870,7 @@ fn write_worker_files(
     //
     // EDG-39 fase 1: tudo é extraído e validado num staging irmão da versão
     // (mesmo filesystem, para o rename); uma recusa aqui só apaga o staging.
-    let staging = upload_temp_dir(mutation_root)?;
+    let staging = upload_staging_dir(mutation_root)?;
     let entries = extract_zip_entries(
         zip_bytes,
         staging.path(),
@@ -3890,9 +3890,21 @@ fn write_worker_files(
         )?;
     }
     // Fase 2: as entradas vão para a versão na ordem do zip, com rollback.
-    let backup = upload_temp_dir(mutation_root)?;
+    let backup = upload_backup_dir(mutation_root)?;
+    // EDG-195: the plan, before the first effect and before the
+    // reservation, names the steps and the revision this upload is
+    // going to write; the next start undoes it.
+    let plan = build_upload_plan(
+        &base,
+        &existing_dir,
+        &existing,
+        &missing,
+        staging.path(),
+        &entries,
+    )?;
     // EDG-116: the hosts of the new manifest are owned before it is written,
     // and what the disk holds afterwards decides, undone upload included.
+    // Everything that can fail from here goes through `settle_claims`.
     if !manifests.is_empty() {
         state
             .index
@@ -3905,17 +3917,30 @@ fn write_worker_files(
         staging.path(),
         &entries,
         backup,
+        &plan,
     );
-    if !manifests.is_empty() {
-        settle_claims(&state.index, &worker.name, &worker.version, &base);
-    }
-    state
-        .index
-        .settle_workerd_data(&worker.name, &worker.version);
-    applied?;
+    let settle = |state: &OrchestratorState| {
+        if !manifests.is_empty() {
+            settle_claims(&state.index, &worker.name, &worker.version, &base);
+        }
+        state
+            .index
+            .settle_workerd_data(&worker.name, &worker.version);
+    };
+    let backup = match applied {
+        Ok(backup) => backup,
+        Err(error) => {
+            settle(state);
+            return Err(error);
+        }
+    };
     // Arquivos mudaram: a revisão CAS avança, senão um autosave force com a
-    // revisão antiga passaria por cima da edição sem conflito.
-    let revision = crate::deploy::bump_worker_revision(&open_upload_base(&base)?)?;
+    // revisão antiga passaria por cima da edição sem conflito. The plan
+    // goes only after this: a crash before it leaves the old revision and
+    // the next start undoes; after it, the new revision says finished.
+    let completed = complete_staged_upload(backup, &base, &plan);
+    settle(state);
+    let revision = completed?;
     let mut payload = list_worker_files(state, principal, name, version, sub_path)?;
     if let Some(object) = payload.as_object_mut() {
         object.insert("revision".into(), serde_json::Value::String(revision));
@@ -3926,14 +3951,32 @@ fn write_worker_files(
 // EDG-39: staging and backup dirs of a files upload. Siblings of the version
 // dir (the mutation root), so every move is a same-filesystem rename; the
 // prefix keeps the scanner and the state export away from them, and the
-// `TempDir` removes them on success and failure.
-const UPLOAD_TEMP_PREFIX: &str = ".edger-upload-";
+// `TempDir` removes them on success and failure. EDG-195: the prefixes
+// live in `interrupted_uploads` (one place), and say which holds what.
+#[cfg(test)]
+const UPLOAD_TEMP_PREFIX: &str = crate::interrupted_uploads::UPLOAD_PREFIX;
 
-fn upload_temp_dir(mutation_root: &std::path::Path) -> Result<tempfile::TempDir, CoreError> {
+fn upload_temp_dir_with(
+    prefix: &str,
+    mutation_root: &std::path::Path,
+) -> Result<tempfile::TempDir, CoreError> {
     tempfile::Builder::new()
-        .prefix(UPLOAD_TEMP_PREFIX)
+        .prefix(prefix)
         .tempdir_in(mutation_root)
         .map_err(|err| upload_io(format!("failed to create staging dir: {err}")))
+}
+
+#[cfg(test)]
+fn upload_temp_dir(mutation_root: &std::path::Path) -> Result<tempfile::TempDir, CoreError> {
+    upload_temp_dir_with(UPLOAD_TEMP_PREFIX, mutation_root)
+}
+
+fn upload_staging_dir(mutation_root: &std::path::Path) -> Result<tempfile::TempDir, CoreError> {
+    upload_temp_dir_with(crate::interrupted_uploads::UPLOAD_NEW_PREFIX, mutation_root)
+}
+
+fn upload_backup_dir(mutation_root: &std::path::Path) -> Result<tempfile::TempDir, CoreError> {
+    upload_temp_dir_with(crate::interrupted_uploads::UPLOAD_OLD_PREFIX, mutation_root)
 }
 
 fn upload_io(message: String) -> CoreError {
@@ -4104,18 +4147,54 @@ fn backup_hard_link(
 // The copy fallback of the backup reads the target through `openat` with
 // `O_NOFOLLOW` (and refuses anything but a regular file once open), and keeps
 // its mode, so a rollback that renames the copy back restores it.
+#[cfg(test)]
+fn crash_during_copy(first: bool) {
+    if first && UPLOAD_CRASH_DURING_COPY.with(|crash| crash.get()) {
+        std::process::abort();
+    }
+}
+
+#[cfg(not(test))]
+fn crash_during_copy(_first: bool) {}
+
 fn backup_copy(
     dir: &std::os::fd::OwnedFd,
     name: &std::ffi::OsStr,
     backup: &std::path::Path,
     mode: u32,
 ) -> Result<(), DirError> {
-    let mut source = version_dir::open_file(dir, name)?;
-    let mut copy = std::fs::File::create(backup)?;
-    std::io::copy(&mut source, &mut copy)?;
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(backup, std::fs::Permissions::from_mode(mode))?;
-    Ok(())
+    // EDG-195: the copy appears under its planned name only whole: a
+    // crash mid-copy leaves a temporary, never a half backup.
+    let mut temporary = backup.as_os_str().to_os_string();
+    temporary.push(format!(".tmp-{}", uuid::Uuid::new_v4()));
+    let temporary = std::path::PathBuf::from(temporary);
+    let result = (|| -> Result<(), DirError> {
+        let mut source = version_dir::open_file(dir, name)?;
+        let mut copy = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        let mut buffer = [0u8; 64 * 1024];
+        let mut first = true;
+        loop {
+            let read = source.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            copy.write_all(&buffer[..read])?;
+            crash_during_copy(first);
+            first = false;
+        }
+        copy.sync_all()?;
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(mode))?;
+        std::fs::rename(&temporary, backup)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result
 }
 
 // One reversible effect of phase 2, undone in reverse order on failure. Paths
@@ -4210,12 +4289,33 @@ fn upload_before_backup_point() {
 
 fn upload_before_publish_point() {
     #[cfg(test)]
+    if UPLOAD_CRASH_BEFORE_PUBLISH.with(|crash| crash.get()) {
+        std::process::abort();
+    }
+    #[cfg(test)]
     if let Some(hook) = UPLOAD_BEFORE_PUBLISH.with(|hook| hook.borrow_mut().take()) {
         hook();
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    // Abort the process instead of returning, at the same step count:
+    // the child of a crash test dies here, the plan stays on disk.
+    static UPLOAD_CRASH_AFTER: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+    static UPLOAD_CRASH_DURING_COPY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static UPLOAD_CRASH_BEFORE_PUBLISH: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    static UPLOAD_CRASH_DURING_ROLLBACK: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
 fn upload_fault_point(steps: usize) -> Result<(), DirError> {
+    #[cfg(test)]
+    if UPLOAD_CRASH_AFTER.with(|crash| crash.get()) == Some(steps) {
+        std::process::abort();
+    }
     #[cfg(test)]
     if UPLOAD_FAULT_AFTER.with(|fault| fault.get()) == Some(steps) {
         return Err(std::io::Error::other("injected upload fault").into());
@@ -4231,6 +4331,9 @@ fn upload_fault_point(steps: usize) -> Result<(), DirError> {
 // only, and the backup dir is then kept so no old contents are lost.
 // `existing` is the descriptor of the existing part of `?path=` and
 // `existing_rel` its path relative to the version dir (for the log).
+//
+// EDG-195: the plan is on the disk before the first effect, and leaves it only
+// after the last one is undone. What comes back is for `complete_staged_upload`.
 fn apply_staged_upload(
     existing: &std::os::fd::OwnedFd,
     existing_rel: &std::path::Path,
@@ -4238,18 +4341,25 @@ fn apply_staged_upload(
     staging: &std::path::Path,
     entries: &[crate::deploy::ExtractedEntry],
     backup: tempfile::TempDir,
-) -> Result<(), CoreError> {
+    plan: &crate::interrupted_uploads::UploadPlan,
+) -> Result<tempfile::TempDir, CoreError> {
+    let backup_path = backup.path().to_path_buf();
+    if let Err(error) = crate::interrupted_uploads::write_plan(&backup_path, plan) {
+        return Err(upload_io(format!("failed to write upload plan: {error}")));
+    }
     let mut steps = Vec::new();
     let result = apply_staged_steps(
         existing,
         missing,
         staging,
         entries,
-        backup.path(),
+        &backup_path,
         &mut steps,
     );
     if let Err(error) = result {
-        if !rollback_upload_steps(existing, existing_rel, &steps) {
+        if rollback_upload_steps(existing, existing_rel, &steps) {
+            let _ = crate::interrupted_uploads::remove_plan(&backup_path);
+        } else {
             let kept = backup.keep();
             tracing::warn!(
                 backup = %kept.file_name().unwrap_or_default().to_string_lossy(),
@@ -4258,7 +4368,69 @@ fn apply_staged_upload(
         }
         return Err(error);
     }
-    Ok(())
+    Ok(backup)
+}
+
+#[cfg(test)]
+thread_local! {
+    static UPLOAD_CRASH_AFTER_REVISION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static UPLOAD_CRASH_AFTER_PLAN_REMOVAL: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Finishes a staged upload whose steps applied: publishes the
+/// revision the plan named, then removes the plan and the backups.
+/// A bump that fails while the revision on disk is still the one before
+/// undoes the steps with the same code the next start uses, and only
+/// then answers the error; a revision already at the new one means the
+/// upload finished. An undo that does not finish keeps plan and copies.
+fn complete_staged_upload(
+    backup: tempfile::TempDir,
+    base: &std::path::Path,
+    plan: &crate::interrupted_uploads::UploadPlan,
+) -> Result<String, CoreError> {
+    let backup_path = backup.path().to_path_buf();
+    let bump = open_upload_base(base)
+        .and_then(|dir| crate::deploy::bump_worker_revision_to(&dir, &plan.after));
+    #[cfg(test)]
+    if bump.is_ok() && UPLOAD_CRASH_AFTER_REVISION.with(|crash| crash.get()) {
+        std::process::abort();
+    }
+    let revision = match bump {
+        Ok(revision) => revision,
+        Err(error) => {
+            // What cannot be read is neither: then plan and copies stay.
+            let current = open_upload_base(base).ok().and_then(|dir| {
+                let revision = crate::interrupted_uploads::read_revision(&dir).ok()?;
+                Some((dir, revision))
+            });
+            if let Some((dir, revision)) = current {
+                if revision.as_deref() == Some(plan.after.as_str()) {
+                    let _ = crate::interrupted_uploads::remove_plan(&backup_path);
+                    return Ok(plan.after.clone());
+                }
+                if revision == plan.before
+                    && crate::interrupted_uploads::undo_plan(&dir, &backup_path, plan)
+                {
+                    let _ = crate::interrupted_uploads::remove_plan(&backup_path);
+                    return Err(error);
+                }
+            }
+            let kept = backup.keep();
+            tracing::warn!(
+                backup = %kept.file_name().unwrap_or_default().to_string_lossy(),
+                "files upload revision failed; plan and backups kept"
+            );
+            return Err(error);
+        }
+    };
+    let _ = crate::interrupted_uploads::remove_plan(&backup_path);
+    #[cfg(test)]
+    if UPLOAD_CRASH_AFTER_PLAN_REMOVAL.with(|crash| crash.get()) {
+        std::process::abort();
+    }
+    drop(backup);
+    Ok(revision)
 }
 
 fn apply_staged_steps(
@@ -4301,6 +4473,168 @@ fn apply_staged_steps(
         .map_err(|err| err.entry_error(&entry.relative, "failed to write file"))?;
     }
     Ok(())
+}
+
+/// The plan of an upload, read from the disk as it is now: the
+/// revision before, the revision it will write, and the steps. It
+/// runs before the reservation, so a failure here holds no claim.
+fn build_upload_plan(
+    base: &std::path::Path,
+    existing_dir: &std::os::fd::OwnedFd,
+    existing: &std::path::Path,
+    missing: &std::path::Path,
+    staging: &std::path::Path,
+    entries: &[crate::deploy::ExtractedEntry],
+) -> Result<crate::interrupted_uploads::UploadPlan, CoreError> {
+    let folder = base
+        .file_name()
+        .ok_or_else(|| CoreError::new("DEPLOY_INTERNAL", "worker directory has no folder"))?
+        .to_os_string();
+    let before = crate::interrupted_uploads::read_revision(&open_upload_base(base)?)
+        .map_err(|err| upload_io(format!("failed to read revision: {err}")))?;
+    let after = uuid::Uuid::new_v4().to_string();
+    Ok(crate::interrupted_uploads::UploadPlan {
+        folder,
+        before,
+        after,
+        staging: staging.file_name().map(std::ffi::OsString::from),
+        steps: predict_upload_steps(existing_dir, missing, staging, entries)?
+            .into_iter()
+            .map(|step| match step {
+                crate::interrupted_uploads::PlanStep::CreatedDir(path) => {
+                    crate::interrupted_uploads::PlanStep::CreatedDir(existing.join(path))
+                }
+                crate::interrupted_uploads::PlanStep::CreatedFile(path) => {
+                    crate::interrupted_uploads::PlanStep::CreatedFile(existing.join(path))
+                }
+                crate::interrupted_uploads::PlanStep::Replaced { target, backup } => {
+                    crate::interrupted_uploads::PlanStep::Replaced {
+                        target: existing.join(target),
+                        backup,
+                    }
+                }
+            })
+            .collect(),
+    })
+}
+
+// EDG-195: the steps phase 2 will take, read from the disk as it is
+// now, without writing. `apply_staged_steps` walks the same order and
+// records a step only when it happens, so a prediction that matches it
+// names every effect in advance. The first obstacle (a non-directory
+// or a link in the way, a target that is not a regular file) stops the
+// prediction: nothing after it happens.
+fn predict_upload_steps(
+    existing: &std::os::fd::OwnedFd,
+    missing: &std::path::Path,
+    staging: &std::path::Path,
+    entries: &[crate::deploy::ExtractedEntry],
+) -> Result<Vec<crate::interrupted_uploads::PlanStep>, CoreError> {
+    use crate::interrupted_uploads::PlanStep;
+    use std::collections::HashSet;
+    let firsts = staged_file_firsts(staging, entries)
+        .map_err(|err| upload_io(format!("failed to write file: {err}")))?;
+    let mut steps: Vec<PlanStep> = Vec::new();
+    let mut created_dirs: HashSet<std::path::PathBuf> = HashSet::new();
+    enum Ensure {
+        Found(std::os::fd::OwnedFd),
+        Virtual,
+        Obstacle,
+    }
+    fn ensure(
+        existing: &std::os::fd::OwnedFd,
+        path: &std::path::Path,
+        steps: &mut Vec<PlanStep>,
+        created_dirs: &mut HashSet<std::path::PathBuf>,
+    ) -> Ensure {
+        let mut dir = match existing.try_clone() {
+            Ok(dir) => dir,
+            Err(_) => return Ensure::Obstacle,
+        };
+        let mut current = std::path::PathBuf::new();
+        let mut is_virtual = false;
+        for segment in segments(path) {
+            current.push(segment);
+            if is_virtual || created_dirs.contains(&current) {
+                is_virtual = true;
+                if !created_dirs.contains(&current) {
+                    steps.push(PlanStep::CreatedDir(current.clone()));
+                    created_dirs.insert(current.clone());
+                }
+                continue;
+            }
+            match entry_kind(&dir, segment) {
+                Ok(Some(FileType::Directory)) => match open_subdir(&dir, segment, READ_DIR) {
+                    Ok(next) => dir = next,
+                    Err(_) => return Ensure::Obstacle,
+                },
+                Ok(None) => {
+                    is_virtual = true;
+                    steps.push(PlanStep::CreatedDir(current.clone()));
+                    created_dirs.insert(current.clone());
+                }
+                _ => return Ensure::Obstacle,
+            }
+        }
+        if is_virtual {
+            Ensure::Virtual
+        } else {
+            Ensure::Found(dir)
+        }
+    }
+    if matches!(
+        ensure(existing, missing, &mut steps, &mut created_dirs),
+        Ensure::Obstacle
+    ) {
+        return Ok(steps);
+    }
+    for (entry, first) in entries.iter().zip(firsts) {
+        if entry.is_dir {
+            if matches!(
+                ensure(
+                    existing,
+                    &missing.join(&entry.relative),
+                    &mut steps,
+                    &mut created_dirs,
+                ),
+                Ensure::Obstacle
+            ) {
+                return Ok(steps);
+            }
+            continue;
+        }
+        if !first {
+            continue;
+        }
+        let parent = entry.relative.parent().unwrap_or(std::path::Path::new(""));
+        let dir = match ensure(
+            existing,
+            &missing.join(parent),
+            &mut steps,
+            &mut created_dirs,
+        ) {
+            Ensure::Found(dir) => dir,
+            Ensure::Virtual => {
+                steps.push(PlanStep::CreatedFile(missing.join(&entry.relative)));
+                continue;
+            }
+            Ensure::Obstacle => return Ok(steps),
+        };
+        let Some(name) = entry.relative.file_name() else {
+            continue;
+        };
+        match entry_kind(&dir, name) {
+            Ok(Some(FileType::RegularFile)) => {
+                steps.push(PlanStep::Replaced {
+                    target: missing.join(&entry.relative),
+                    backup: steps.len().to_string().into(),
+                });
+            }
+            Ok(None) => steps.push(PlanStep::CreatedFile(missing.join(&entry.relative))),
+            _ => return Ok(steps),
+        }
+    }
+    Ok(steps)
 }
 
 // `true` for each entry that is the first occurrence of its staged file. A
@@ -4486,6 +4820,8 @@ fn rollback_upload_steps(
                 }),
             ),
         };
+        #[cfg(test)]
+        let undone = outcome.is_ok();
         if let Err(err) = outcome {
             clean = false;
             tracing::warn!(
@@ -4493,6 +4829,10 @@ fn rollback_upload_steps(
                 error = %err.into_io().kind(),
                 "files upload rollback step failed"
             );
+        }
+        #[cfg(test)]
+        if undone && UPLOAD_CRASH_DURING_ROLLBACK.with(|crash| crash.get()) {
+            std::process::abort();
         }
     }
     clean
@@ -5845,12 +6185,16 @@ mod cron_jobs_list_tests {
 #[cfg(test)]
 mod upload_rollback_tests {
     use super::{
-        apply_staged_upload, open_upload_base, split_upload_path, upload_temp_dir,
-        UPLOAD_AFTER_BACKUP, UPLOAD_AFTER_DIR_CHECK, UPLOAD_BEFORE_BACKUP,
-        UPLOAD_BEFORE_OBSTACLE_ERROR, UPLOAD_BEFORE_PROBE, UPLOAD_BEFORE_PUBLISH,
-        UPLOAD_FAIL_HARD_LINK, UPLOAD_FAULT_AFTER, UPLOAD_TEMP_PREFIX,
+        apply_staged_upload, complete_staged_upload, open_upload_base, predict_upload_steps,
+        split_upload_path, upload_staging_dir, upload_temp_dir, UPLOAD_AFTER_BACKUP,
+        UPLOAD_AFTER_DIR_CHECK, UPLOAD_BEFORE_BACKUP, UPLOAD_BEFORE_OBSTACLE_ERROR,
+        UPLOAD_BEFORE_PROBE, UPLOAD_BEFORE_PUBLISH, UPLOAD_CRASH_AFTER,
+        UPLOAD_CRASH_AFTER_PLAN_REMOVAL, UPLOAD_CRASH_AFTER_REVISION, UPLOAD_CRASH_BEFORE_PUBLISH,
+        UPLOAD_CRASH_DURING_COPY, UPLOAD_CRASH_DURING_ROLLBACK, UPLOAD_FAIL_HARD_LINK,
+        UPLOAD_FAULT_AFTER, UPLOAD_TEMP_PREFIX,
     };
     use crate::deploy::ExtractedEntry;
+    use crate::interrupted_uploads::{clean_interrupted_uploads, PlanStep, UploadPlan};
     use std::collections::BTreeMap;
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -5887,6 +6231,21 @@ mod upload_rollback_tests {
         open_upload_base(base).unwrap()
     }
 
+    // A plan for the unified `apply_staged_upload`, predicted from the
+    // disk as the test leaves it, with no revision on most fixtures.
+    fn test_plan(base: &Path, staging: &Path, entries: &[ExtractedEntry]) -> UploadPlan {
+        UploadPlan {
+            folder: base.file_name().unwrap().to_os_string(),
+            before: crate::interrupted_uploads::read_revision(&version_dir(base))
+                .ok()
+                .flatten(),
+            after: "test-after".into(),
+            staging: None,
+            steps: predict_upload_steps(&version_dir(base), Path::new(""), staging, entries)
+                .unwrap_or_default(),
+        }
+    }
+
     fn file(relative: &str) -> ExtractedEntry {
         ExtractedEntry {
             relative: PathBuf::from(relative),
@@ -5920,6 +6279,7 @@ mod upload_rollback_tests {
         // Steps: created `new/`, created `new/inner.txt`, replaced
         // `over.txt` -> the fault hits before `z.txt`.
         UPLOAD_FAULT_AFTER.with(|fault| fault.set(Some(3)));
+        let plan = test_plan(&base, staging.path(), &entries);
         let result = apply_staged_upload(
             &version_dir(&base),
             Path::new(""),
@@ -5927,6 +6287,7 @@ mod upload_rollback_tests {
             staging.path(),
             &entries,
             backup,
+            &plan,
         );
         UPLOAD_FAULT_AFTER.with(|fault| fault.set(None));
 
@@ -5981,6 +6342,7 @@ mod upload_rollback_tests {
         let staging = upload_temp_dir(root.path()).unwrap();
         fs::write(staging.path().join("manifest.yaml"), manifest).unwrap();
         let backup = upload_temp_dir(root.path()).unwrap();
+        let plan = test_plan(&base, staging.path(), &[file("manifest.yaml")]);
         let result = apply_staged_upload(
             &version_dir(&base),
             Path::new(""),
@@ -5988,6 +6350,7 @@ mod upload_rollback_tests {
             staging.path(),
             &[file("manifest.yaml")],
             backup,
+            &plan,
         );
         UPLOAD_AFTER_BACKUP.with(|hook| hook.borrow_mut().take());
         result.unwrap();
@@ -6042,6 +6405,7 @@ mod upload_rollback_tests {
             let backup = tempfile::tempdir_in(parent.path()).unwrap();
             let entries = [file("fresh.txt"), file(name)];
             std::thread::spawn(move || {
+                let plan = test_plan(&thread_base, &staging_path, &entries);
                 let result = apply_staged_upload(
                     &version_dir(&thread_base),
                     Path::new(""),
@@ -6049,6 +6413,7 @@ mod upload_rollback_tests {
                     &staging_path,
                     &entries,
                     backup,
+                    &plan,
                 );
                 let _ = sender.send(result);
             });
@@ -6102,6 +6467,7 @@ mod upload_rollback_tests {
             UPLOAD_FAIL_HARD_LINK.with(|fail| fail.set(force_copy));
             let backup = tempfile::tempdir_in(parent.path()).unwrap();
             let backup_path = backup.path().to_path_buf();
+            let plan = test_plan(&base, staging.path(), &[file("a")]);
             let result = apply_staged_upload(
                 &version_dir(&base),
                 Path::new(""),
@@ -6109,6 +6475,7 @@ mod upload_rollback_tests {
                 staging.path(),
                 &[file("a")],
                 backup,
+                &plan,
             );
             UPLOAD_FAIL_HARD_LINK.with(|fail| fail.set(false));
             UPLOAD_AFTER_BACKUP.with(|hook| hook.borrow_mut().take());
@@ -6147,6 +6514,7 @@ mod upload_rollback_tests {
         let backup = tempfile::tempdir_in(parent.path()).unwrap();
 
         UPLOAD_FAIL_HARD_LINK.with(|fail| fail.set(true));
+        let plan = test_plan(&base, staging.path(), &[file("fresh.txt"), file("a")]);
         let result = apply_staged_upload(
             &version_dir(&base),
             Path::new(""),
@@ -6154,6 +6522,7 @@ mod upload_rollback_tests {
             staging.path(),
             &[file("fresh.txt"), file("a")],
             backup,
+            &plan,
         );
         UPLOAD_FAIL_HARD_LINK.with(|fail| fail.set(false));
 
@@ -6196,6 +6565,7 @@ mod upload_rollback_tests {
             // Step 1 is the published `a`; the fault hits before `z`.
             UPLOAD_FAIL_HARD_LINK.with(|fail| fail.set(force_copy));
             UPLOAD_FAULT_AFTER.with(|fault| fault.set(Some(1)));
+            let plan = test_plan(&base, staging.path(), &[file("a"), file("z")]);
             let result = apply_staged_upload(
                 &version_dir(&base),
                 Path::new(""),
@@ -6203,6 +6573,7 @@ mod upload_rollback_tests {
                 staging.path(),
                 &[file("a"), file("z")],
                 backup,
+                &plan,
             );
             UPLOAD_FAULT_AFTER.with(|fault| fault.set(None));
             UPLOAD_FAIL_HARD_LINK.with(|fail| fail.set(false));
@@ -6251,6 +6622,7 @@ mod upload_rollback_tests {
             fs::write(staging.path().join("fresh.txt"), b"fresh").unwrap();
             let backup = tempfile::tempdir_in(parent.path()).unwrap();
             UPLOAD_FAULT_AFTER.with(|cell| cell.set(fault));
+            let plan = test_plan(&base, staging.path(), &[file("fresh.txt")]);
             let result = apply_staged_upload(
                 &existing_dir,
                 &existing,
@@ -6258,6 +6630,7 @@ mod upload_rollback_tests {
                 staging.path(),
                 &[file("fresh.txt")],
                 backup,
+                &plan,
             );
             UPLOAD_FAULT_AFTER.with(|cell| cell.set(None));
             match fault {
@@ -6295,6 +6668,7 @@ mod upload_rollback_tests {
                 *hook.borrow_mut() = Some(Box::new(move || fs::remove_file(obstacle).unwrap()))
             });
             UPLOAD_FAULT_AFTER.with(|cell| cell.set(fault));
+            let plan = test_plan(&base, staging.path(), &[file("x/y.txt")]);
             let result = apply_staged_upload(
                 &version_dir(&base),
                 Path::new(""),
@@ -6302,6 +6676,7 @@ mod upload_rollback_tests {
                 staging.path(),
                 &[file("x/y.txt")],
                 backup,
+                &plan,
             );
             UPLOAD_FAULT_AFTER.with(|cell| cell.set(None));
             UPLOAD_BEFORE_OBSTACLE_ERROR.with(|hook| hook.borrow_mut().take());
@@ -6332,6 +6707,7 @@ mod upload_rollback_tests {
         let entries = [file("new/inner.txt"), file("over.txt")];
         let backup = tempfile::tempdir_in(parent.path()).unwrap();
 
+        let plan = test_plan(&base, staging.path(), &entries);
         apply_staged_upload(
             &version_dir(&base),
             Path::new(""),
@@ -6339,6 +6715,7 @@ mod upload_rollback_tests {
             staging.path(),
             &entries,
             backup,
+            &plan,
         )
         .unwrap();
         assert_eq!(fs::read(base.join("over.txt")).unwrap(), b"after");
@@ -6393,6 +6770,7 @@ mod upload_rollback_tests {
             } else {
                 [file("fresh.txt"), file("sub/x.txt")]
             };
+            let plan = test_plan(&base, staging.path(), &entries);
             let result = apply_staged_upload(
                 &version_dir(&base),
                 Path::new(""),
@@ -6400,6 +6778,7 @@ mod upload_rollback_tests {
                 staging.path(),
                 &entries,
                 backup,
+                &plan,
             );
             let hook_ran = UPLOAD_BEFORE_PUBLISH
                 .with(|hook| hook.borrow_mut().take())
@@ -6539,6 +6918,11 @@ mod upload_rollback_tests {
         let swap = swap_for_outside_link(&fixture.base, &fixture.outside, "a");
         UPLOAD_BEFORE_PROBE.with(|hook| *hook.borrow_mut() = Some(swap));
         let backup = tempfile::tempdir_in(fixture.parent.path()).unwrap();
+        let plan = test_plan(
+            &fixture.base,
+            fixture.staging.path(),
+            &[file("fresh.txt"), file("a")],
+        );
         let result = apply_staged_upload(
             &version_dir(&fixture.base),
             Path::new(""),
@@ -6546,6 +6930,7 @@ mod upload_rollback_tests {
             fixture.staging.path(),
             &[file("fresh.txt"), file("a")],
             backup,
+            &plan,
         );
         let ran = UPLOAD_BEFORE_PROBE
             .with(|hook| hook.borrow_mut().take())
@@ -6573,6 +6958,11 @@ mod upload_rollback_tests {
         UPLOAD_FAIL_HARD_LINK.with(|fail| fail.set(true));
         let backup = tempfile::tempdir_in(fixture.parent.path()).unwrap();
         let backup_path = backup.path().to_path_buf();
+        let plan = test_plan(
+            &fixture.base,
+            fixture.staging.path(),
+            &[file("fresh.txt"), file("a")],
+        );
         let result = apply_staged_upload(
             &version_dir(&fixture.base),
             Path::new(""),
@@ -6580,6 +6970,7 @@ mod upload_rollback_tests {
             fixture.staging.path(),
             &[file("fresh.txt"), file("a")],
             backup,
+            &plan,
         );
         UPLOAD_FAIL_HARD_LINK.with(|fail| fail.set(false));
         let ran = UPLOAD_BEFORE_BACKUP
@@ -6620,6 +7011,11 @@ mod upload_rollback_tests {
         });
         // Step 1 is the published `a`; the fault hits before `z`.
         UPLOAD_FAULT_AFTER.with(|fault| fault.set(Some(1)));
+        let plan = test_plan(
+            &fixture.base,
+            fixture.staging.path(),
+            &[file("a"), file("z")],
+        );
         let result = apply_staged_upload(
             &version_dir(&fixture.base),
             Path::new(""),
@@ -6627,6 +7023,7 @@ mod upload_rollback_tests {
             fixture.staging.path(),
             &[file("a"), file("z")],
             backup,
+            &plan,
         );
         UPLOAD_FAULT_AFTER.with(|fault| fault.set(None));
         UPLOAD_AFTER_BACKUP.with(|hook| hook.borrow_mut().take());
@@ -6701,6 +7098,7 @@ mod upload_rollback_tests {
         });
         // Step 1 is the published `sub/a`; the fault hits before `b`.
         UPLOAD_FAULT_AFTER.with(|fault| fault.set(Some(1)));
+        let plan = test_plan(&base, staging.path(), &[file("sub/a"), file("b")]);
         let result = apply_staged_upload(
             &version_dir(&base),
             Path::new(""),
@@ -6708,6 +7106,7 @@ mod upload_rollback_tests {
             staging.path(),
             &[file("sub/a"), file("b")],
             backup,
+            &plan,
         );
         UPLOAD_FAULT_AFTER.with(|fault| fault.set(None));
         let ran = UPLOAD_BEFORE_PUBLISH
@@ -6731,6 +7130,485 @@ mod upload_rollback_tests {
             text.contains("files upload rollback incomplete; backup dir kept"),
             "{text}"
         );
+    }
+
+    // EDG-195 (D2): the plan is read before the reservation, so a
+    // revision marker that is a link fails the plan and holds no
+    // claim; the version is untouched.
+    #[test]
+    fn build_upload_plan_refuses_a_revision_link_before_any_effect() {
+        let parent = tempfile::tempdir().unwrap();
+        let base = parent.path().join("app");
+        fs::create_dir_all(&base).unwrap();
+        let outside = parent.path().join("outside");
+        fs::write(&outside, "rev-outside").unwrap();
+        std::os::unix::fs::symlink(&outside, base.join(".edger-revision")).unwrap();
+        let staging = tempfile::tempdir_in(parent.path()).unwrap();
+        fs::write(staging.path().join("fresh.txt"), b"fresh").unwrap();
+        let error = super::build_upload_plan(
+            &base,
+            &version_dir(&base),
+            Path::new(""),
+            Path::new(""),
+            staging.path(),
+            &[file("fresh.txt")],
+        )
+        .expect_err("a revision link must fail the plan");
+        assert_eq!(error.code, "DEPLOY_IO");
+        assert!(!base.join("fresh.txt").exists());
+    }
+
+    // EDG-195: the prediction names the steps phase 2 will take, with
+    // the backup name of each replacement.
+    #[test]
+    fn predict_names_created_replaced_and_backup_names() {
+        let parent = tempfile::tempdir().unwrap();
+        let base = parent.path().join("app");
+        fs::create_dir_all(base.join("kept")).unwrap();
+        fs::write(base.join("over.txt"), b"before").unwrap();
+        let staging = tempfile::tempdir_in(parent.path()).unwrap();
+        fs::create_dir_all(staging.path().join("new")).unwrap();
+        fs::write(staging.path().join("new/inner.txt"), b"inner").unwrap();
+        fs::write(staging.path().join("over.txt"), b"after").unwrap();
+        let entries = [file("new/inner.txt"), file("over.txt")];
+        let steps =
+            predict_upload_steps(&version_dir(&base), Path::new(""), staging.path(), &entries)
+                .unwrap();
+        assert_eq!(
+            steps,
+            vec![
+                PlanStep::CreatedDir(PathBuf::from("new")),
+                PlanStep::CreatedFile(PathBuf::from("new/inner.txt")),
+                PlanStep::Replaced {
+                    target: PathBuf::from("over.txt"),
+                    backup: "2".into(),
+                },
+            ]
+        );
+    }
+
+    // EDG-195 (D5): a parent that is a file, or a link, stops the
+    // prediction: nothing after the obstacle is predicted.
+    #[test]
+    fn predict_stops_at_the_first_obstacle() {
+        let parent = tempfile::tempdir().unwrap();
+        let base = parent.path().join("app");
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("taken"), b"a file, not a dir").unwrap();
+        let staging = tempfile::tempdir_in(parent.path()).unwrap();
+        fs::create_dir_all(staging.path().join("taken")).unwrap();
+        fs::write(staging.path().join("taken/inner.txt"), b"inner").unwrap();
+        fs::write(staging.path().join("after.txt"), b"after").unwrap();
+        let steps = predict_upload_steps(
+            &version_dir(&base),
+            Path::new(""),
+            staging.path(),
+            &[file("taken/inner.txt"), file("after.txt")],
+        )
+        .unwrap();
+        assert!(steps.is_empty(), "{steps:?}");
+        let outside = parent.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, base.join("linked")).unwrap();
+        fs::create_dir_all(staging.path().join("linked")).unwrap();
+        fs::write(staging.path().join("linked/inner.txt"), b"inner").unwrap();
+        let steps = predict_upload_steps(
+            &version_dir(&base),
+            Path::new(""),
+            staging.path(),
+            &[file("linked/inner.txt"), file("after.txt")],
+        )
+        .unwrap();
+        assert!(steps.is_empty(), "{steps:?}");
+    }
+
+    // EDG-195: a `?path=` whose folders are missing predicts their
+    // creation, and a deep path and a thousand files predict whole.
+    #[test]
+    fn predict_covers_missing_path_deep_and_thousand_files() {
+        let parent = tempfile::tempdir().unwrap();
+        let base = parent.path().join("app");
+        fs::create_dir_all(&base).unwrap();
+        let staging = tempfile::tempdir_in(parent.path()).unwrap();
+        let mut entries = Vec::new();
+        for index in 0..1000 {
+            let name = format!("file-{index}.txt");
+            fs::write(staging.path().join(&name), b"x").unwrap();
+            entries.push(file(&name));
+        }
+        let steps = predict_upload_steps(
+            &version_dir(&base),
+            Path::new("inner"),
+            staging.path(),
+            &entries,
+        )
+        .unwrap();
+        assert_eq!(steps.len(), 1001);
+        assert_eq!(steps[0], PlanStep::CreatedDir(PathBuf::from("inner")));
+        let deep = parent.path().join("deep-app");
+        fs::create_dir_all(&deep).unwrap();
+        let deep_staging = tempfile::tempdir_in(parent.path()).unwrap();
+        let mut relative = PathBuf::new();
+        for level in 0..20 {
+            relative.push(format!("d{level}"));
+        }
+        relative.push("leaf.txt");
+        fs::create_dir_all(deep_staging.path().join(&relative).parent().unwrap()).unwrap();
+        fs::write(deep_staging.path().join(&relative), b"x").unwrap();
+        let steps = predict_upload_steps(
+            &version_dir(&deep),
+            Path::new(""),
+            deep_staging.path(),
+            &[file(&relative.to_string_lossy())],
+        )
+        .unwrap();
+        assert_eq!(steps.len(), 21);
+    }
+
+    // EDG-195: the child builds the same fixture, goes through the
+    // production `apply_staged_upload` / `complete_staged_upload` and
+    // dies; the parent's next-start cleanup restores the tree.
+    // Spawned by `a_crash_mid_upload_is_undone_by_the_next_start`.
+    #[test]
+    fn crash_child() {
+        let Some(dir) = std::env::var_os("EDGER_UPLOAD_CRASH_DIR") else {
+            return;
+        };
+        let mode = std::env::var("EDGER_UPLOAD_CRASH_MODE").unwrap();
+        let parent = PathBuf::from(dir);
+        let base = parent.join("app");
+        let sub = std::env::var_os("EDGER_UPLOAD_CRASH_SUB").is_some();
+        if sub {
+            fs::create_dir_all(base.join("sub")).unwrap();
+            fs::write(base.join(".edger-revision"), "rev-before\n").unwrap();
+            let staging = upload_staging_dir(&parent).unwrap();
+            fs::write(staging.path().join("fresh.txt"), b"fresh").unwrap();
+            let entries = [file("fresh.txt")];
+            let plan = UploadPlan {
+                folder: "app".into(),
+                before: Some("rev-before".into()),
+                after: "rev-after".into(),
+                staging: staging.path().file_name().map(std::ffi::OsString::from),
+                steps: predict_upload_steps(
+                    &version_dir(&base.join("sub")),
+                    Path::new("inner"),
+                    staging.path(),
+                    &entries,
+                )
+                .unwrap()
+                .into_iter()
+                .map(|step| match step {
+                    PlanStep::CreatedDir(path) => PlanStep::CreatedDir(Path::new("sub").join(path)),
+                    PlanStep::CreatedFile(path) => {
+                        PlanStep::CreatedFile(Path::new("sub").join(path))
+                    }
+                    PlanStep::Replaced { target, backup } => PlanStep::Replaced {
+                        target: Path::new("sub").join(target),
+                        backup,
+                    },
+                })
+                .collect(),
+            };
+            let backup = tempfile::Builder::new()
+                .prefix(".edger-upload-old-")
+                .tempdir_in(&parent)
+                .unwrap();
+            let crash: usize = mode.strip_prefix("step:").unwrap().parse().unwrap();
+            UPLOAD_CRASH_AFTER.with(|point| point.set(Some(crash)));
+            let _ = apply_staged_upload(
+                &version_dir(&base.join("sub")),
+                Path::new("sub"),
+                Path::new("inner"),
+                staging.path(),
+                &entries,
+                backup,
+                &plan,
+            );
+            panic!("the crash point did not fire");
+        }
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("over.txt"), b"before").unwrap();
+        fs::write(base.join("manifest.yaml"), b"old manifest").unwrap();
+        fs::write(base.join("big.txt"), vec![b'x'; 200 * 1024]).unwrap();
+        fs::write(base.join(".edger-revision"), "rev-before\n").unwrap();
+        let staging = upload_staging_dir(&parent).unwrap();
+        fs::create_dir_all(staging.path().join("new")).unwrap();
+        fs::write(staging.path().join("new/inner.txt"), b"inner").unwrap();
+        fs::write(staging.path().join("over.txt"), b"after").unwrap();
+        fs::write(staging.path().join("manifest.yaml"), b"new manifest").unwrap();
+        fs::write(staging.path().join("big.txt"), vec![b'y'; 200 * 1024]).unwrap();
+        fs::write(staging.path().join("z.txt"), b"z").unwrap();
+        let entries = [
+            file("manifest.yaml"),
+            file("new/inner.txt"),
+            file("over.txt"),
+            file("z.txt"),
+        ];
+        let plan = UploadPlan {
+            folder: "app".into(),
+            before: Some("rev-before".into()),
+            after: "rev-after".into(),
+            staging: staging.path().file_name().map(std::ffi::OsString::from),
+            steps: predict_upload_steps(
+                &version_dir(&base),
+                Path::new(""),
+                staging.path(),
+                &entries,
+            )
+            .unwrap(),
+        };
+        let backup = tempfile::Builder::new()
+            .prefix(".edger-upload-old-")
+            .tempdir_in(&parent)
+            .unwrap();
+        if std::env::var_os("EDGER_UPLOAD_CRASH_NO_LINK").is_some() {
+            UPLOAD_FAIL_HARD_LINK.with(|fail| fail.set(true));
+        }
+        match mode.as_str() {
+            mode if mode.starts_with("step:") => {
+                UPLOAD_CRASH_AFTER.with(|point| {
+                    point.set(Some(mode.strip_prefix("step:").unwrap().parse().unwrap()))
+                });
+                let _ = apply_staged_upload(
+                    &version_dir(&base),
+                    Path::new(""),
+                    Path::new(""),
+                    staging.path(),
+                    &entries,
+                    backup,
+                    &plan,
+                );
+            }
+            "copy" => {
+                UPLOAD_FAIL_HARD_LINK.with(|fail| fail.set(true));
+                UPLOAD_CRASH_DURING_COPY.with(|crash| crash.set(true));
+                let copy_entries = [file("big.txt")];
+                let copy_plan = UploadPlan {
+                    folder: "app".into(),
+                    before: Some("rev-before".into()),
+                    after: "rev-after".into(),
+                    staging: staging.path().file_name().map(std::ffi::OsString::from),
+                    steps: predict_upload_steps(
+                        &version_dir(&base),
+                        Path::new(""),
+                        staging.path(),
+                        &copy_entries,
+                    )
+                    .unwrap(),
+                };
+                let _ = apply_staged_upload(
+                    &version_dir(&base),
+                    Path::new(""),
+                    Path::new(""),
+                    staging.path(),
+                    &copy_entries,
+                    backup,
+                    &copy_plan,
+                );
+            }
+            "publish" => {
+                UPLOAD_CRASH_BEFORE_PUBLISH.with(|crash| crash.set(true));
+                let publish_entries = [file("over.txt")];
+                let publish_plan = UploadPlan {
+                    folder: "app".into(),
+                    before: Some("rev-before".into()),
+                    after: "rev-after".into(),
+                    staging: staging.path().file_name().map(std::ffi::OsString::from),
+                    steps: predict_upload_steps(
+                        &version_dir(&base),
+                        Path::new(""),
+                        staging.path(),
+                        &publish_entries,
+                    )
+                    .unwrap(),
+                };
+                let _ = apply_staged_upload(
+                    &version_dir(&base),
+                    Path::new(""),
+                    Path::new(""),
+                    staging.path(),
+                    &publish_entries,
+                    backup,
+                    &publish_plan,
+                );
+            }
+            "rollback" => {
+                UPLOAD_FAULT_AFTER.with(|fault| fault.set(Some(1)));
+                UPLOAD_CRASH_DURING_ROLLBACK.with(|crash| crash.set(true));
+                let _ = apply_staged_upload(
+                    &version_dir(&base),
+                    Path::new(""),
+                    Path::new(""),
+                    staging.path(),
+                    &entries,
+                    backup,
+                    &plan,
+                );
+            }
+            "after-revision" | "after-plan-removal" => {
+                let backup = apply_staged_upload(
+                    &version_dir(&base),
+                    Path::new(""),
+                    Path::new(""),
+                    staging.path(),
+                    &entries,
+                    backup,
+                    &plan,
+                )
+                .unwrap();
+                if mode == "after-revision" {
+                    UPLOAD_CRASH_AFTER_REVISION.with(|crash| crash.set(true));
+                } else {
+                    UPLOAD_CRASH_AFTER_PLAN_REMOVAL.with(|crash| crash.set(true));
+                }
+                let _ = complete_staged_upload(backup, &base, &plan);
+            }
+            _ => panic!("unknown crash mode {mode}"),
+        }
+        panic!("the crash point did not fire");
+    }
+
+    #[test]
+    fn a_crash_mid_upload_is_undone_by_the_next_start() {
+        use std::os::unix::process::ExitStatusExt;
+        fn run_child(
+            parent: &Path,
+            mode: &str,
+            no_link: bool,
+            sub: bool,
+        ) -> std::process::ExitStatus {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .arg("--exact")
+                .arg("admin_api::upload_rollback_tests::crash_child")
+                .arg("--nocapture")
+                .env("EDGER_UPLOAD_CRASH_DIR", parent)
+                .env("EDGER_UPLOAD_CRASH_MODE", mode);
+            if no_link {
+                command.env("EDGER_UPLOAD_CRASH_NO_LINK", "1");
+            }
+            if sub {
+                command.env("EDGER_UPLOAD_CRASH_SUB", "1");
+            }
+            command.status().unwrap()
+        }
+        fn no_leftovers(parent: &Path) {
+            let left: Vec<_> = fs::read_dir(parent)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .filter(|name| name.to_string_lossy().starts_with(".edger-upload-"))
+                .collect();
+            assert!(left.is_empty(), "{left:?}");
+        }
+        fn expect_old(parent: &Path) {
+            let base = parent.join("app");
+            assert_eq!(fs::read(base.join("over.txt")).unwrap(), b"before");
+            assert_eq!(
+                fs::read(base.join("manifest.yaml")).unwrap(),
+                b"old manifest"
+            );
+            assert!(!base.join("new").exists());
+            assert!(!base.join("z.txt").exists());
+            no_leftovers(parent);
+        }
+        fn expect_new(parent: &Path) {
+            let base = parent.join("app");
+            assert_eq!(fs::read(base.join("over.txt")).unwrap(), b"after");
+            assert_eq!(
+                fs::read(base.join("manifest.yaml")).unwrap(),
+                b"new manifest"
+            );
+            assert_eq!(fs::read(base.join("new/inner.txt")).unwrap(), b"inner");
+            assert_eq!(fs::read(base.join("z.txt")).unwrap(), b"z");
+            no_leftovers(parent);
+        }
+        for no_link in [false, true] {
+            for crash in [0usize, 1, 2, 3, 4] {
+                let parent = tempfile::tempdir().unwrap();
+                let mode = format!("step:{crash}");
+                let status = run_child(parent.path(), &mode, no_link, false);
+                assert_eq!(status.signal(), Some(6), "mode {mode}");
+                clean_interrupted_uploads(&[parent.path().to_path_buf()]);
+                expect_old(parent.path());
+            }
+        }
+        for mode in ["copy", "publish", "rollback"] {
+            let parent = tempfile::tempdir().unwrap();
+            let status = run_child(parent.path(), mode, false, false);
+            assert_eq!(status.signal(), Some(6), "mode {mode}");
+            clean_interrupted_uploads(&[parent.path().to_path_buf()]);
+            expect_old(parent.path());
+            if mode == "copy" {
+                assert_eq!(
+                    fs::read(parent.path().join("app/big.txt")).unwrap(),
+                    vec![b'x'; 200 * 1024],
+                    "mode copy: the whole old file, not a half copy"
+                );
+            }
+        }
+        for mode in ["after-revision", "after-plan-removal"] {
+            let parent = tempfile::tempdir().unwrap();
+            let status = run_child(parent.path(), mode, false, false);
+            assert_eq!(status.signal(), Some(6), "mode {mode}");
+            clean_interrupted_uploads(&[parent.path().to_path_buf()]);
+            expect_new(parent.path());
+        }
+        let parent = tempfile::tempdir().unwrap();
+        let status = run_child(parent.path(), "step:1", false, true);
+        assert_eq!(status.signal(), Some(6), "sub step");
+        clean_interrupted_uploads(&[parent.path().to_path_buf()]);
+        assert!(!parent.path().join("app/sub/inner").exists());
+        no_leftovers(parent.path());
+    }
+
+    // EDG-195 (D3): a bump that fails with the revision still at the
+    // one before undoes the steps, then answers the error.
+    /// The files are in and their revision cannot be written: the answer is an
+    /// error, so the old files are back. With a revision that cannot be read,
+    /// nobody knows which files are the right ones, and the plan stays.
+    #[test]
+    fn a_failed_revision_bump_undoes_the_upload() {
+        use crate::version_dir::{testing::at, Point};
+        for unreadable in [false, true] {
+            let parent = tempfile::tempdir().unwrap();
+            let base = parent.path().join("app");
+            fs::create_dir_all(&base).unwrap();
+            fs::write(base.join("over.txt"), b"before").unwrap();
+            fs::write(base.join(".edger-revision"), "rev-before\n").unwrap();
+            let staging = upload_staging_dir(parent.path()).unwrap();
+            fs::write(staging.path().join("over.txt"), b"after").unwrap();
+            fs::write(staging.path().join("new.txt"), b"new").unwrap();
+            let entries = [file("over.txt"), file("new.txt")];
+            let open = version_dir(&base);
+            let root = Path::new("");
+            let plan = super::build_upload_plan(&base, &open, root, root, staging.path(), &entries)
+                .unwrap();
+            assert_eq!(plan.before.as_deref(), Some("rev-before"));
+            let backup = super::upload_backup_dir(parent.path()).unwrap();
+            let old = backup.path().to_path_buf();
+            let backup =
+                apply_staged_upload(&open, root, root, staging.path(), &entries, backup, &plan)
+                    .unwrap();
+            assert_eq!(fs::read(base.join("over.txt")).unwrap(), b"after");
+            let within = base.clone();
+            at(Point::MarkerStaged, move || {
+                for entry in fs::read_dir(&within).unwrap() {
+                    let path = entry.unwrap().path();
+                    if path.extension().is_some_and(|it| it == "tmp") {
+                        fs::remove_file(path).unwrap();
+                    }
+                }
+                if unreadable {
+                    fs::write(within.join(".edger-revision"), [0xff, 0xfe]).unwrap();
+                }
+            });
+            let error = complete_staged_upload(backup, &base, &plan).expect_err("bump must fail");
+            assert!(error.message.contains("revision"), "{error:?}");
+            let over = fs::read(base.join("over.txt")).unwrap();
+            assert_eq!(over, if unreadable { &b"after"[..] } else { b"before" });
+            assert_eq!(base.join("new.txt").exists(), unreadable);
+            assert_eq!(old.join("plan").exists(), unreadable);
+        }
     }
 }
 

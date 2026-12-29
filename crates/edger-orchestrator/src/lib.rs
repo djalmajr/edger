@@ -26,6 +26,9 @@ pub mod instance;
 pub mod interrupted_swaps;
 #[cfg(test)]
 mod interrupted_swaps_tests;
+pub mod interrupted_uploads;
+#[cfg(test)]
+mod interrupted_uploads_tests;
 mod isolated_origin;
 mod js_engine;
 pub mod leadership;

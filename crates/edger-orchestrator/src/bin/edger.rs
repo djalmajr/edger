@@ -641,8 +641,10 @@ async fn run(instance: Option<InstanceLink>, setting: SpareSetting) -> anyhow::R
         roots.push(core_overlay_dir_from_env());
         if role.has_the_lock() {
             edger_orchestrator::interrupted_swaps::clean_interrupted_swaps(&roots);
+            edger_orchestrator::interrupted_uploads::clean_interrupted_uploads(&roots);
         } else {
             edger_orchestrator::interrupted_swaps::report_interrupted_swaps(&roots);
+            edger_orchestrator::interrupted_uploads::report_interrupted_uploads(&roots);
         }
     }
     let boot_wait = BootWait::new(BOOT_STORES_WAIT);
