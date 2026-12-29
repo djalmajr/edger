@@ -11,7 +11,8 @@
     "noUncheckedIndexedAccess": true,
     "skipLibCheck": true,
     "strict": true,
+    "allowJs": true,
     "types": ["node"]
   },
-  "include": ["e2e.config.ts", "lib", "tests"]
+  "include": ["e2e.config.ts", "e2e.explore.config.ts", "explore", "lib", "tests"]
 }

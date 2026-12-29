@@ -15,7 +15,9 @@
     "e2e": "0.26.1"
   },
   "devDependencies": {
+    "@ai-sdk/openai-compatible": "3.0.112",
     "@types/node": "24.19.5",
+    "ai": "7.1.21",
     "istanbul-lib-instrument": "6.0.3",
     "typescript": "5.9.3"
   }

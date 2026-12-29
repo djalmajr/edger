@@ -1,7 +1,7 @@
 # Browser tests
 
 The console and the WebIDE in a real, headless Chromium against the real `edger`
-binary. No AI model is involved. Each test starts its own EdgeR on a free port of 127.0.0.1,
+binary. The tests use no AI model. Each test starts its own EdgeR on a free port of 127.0.0.1,
 with a root key made on the spot and every file in one temporary directory
 that is removed at the end, so the tests run in any order. An interrupted run
 (Ctrl-C, SIGTERM) also ends EdgeR and removes the directory; SIGKILL on the
@@ -54,3 +54,30 @@ fail when the defect is fixed: remove the mark then.
 
 Everything after the mark may fail, an EdgeR that crashed included. So call
 `await edger.stop()` right before it: a crash is then still a failure.
+
+## Explore with an AI model
+
+`explore/run.ts` sends a model through one journey of the console, to look for what
+the tests did not think of. It starts an EdgeR of its own on this machine, with the
+start state and the accounts of `explore/charters.ts`, and removes it at the end. CI never runs it.
+
+```sh
+export E2E_MODEL_ID=<model>
+export E2E_MODEL_BASE_URL=<OpenAI-compatible address> E2E_MODEL_API_KEY=<key>
+# or, for a provider of your OpenCode profile: export E2E_MODEL_PROVIDER=<name>
+npx e2e doctor --config e2e.explore.config.ts --check-model
+node explore/run.ts sign-in-and-out --max-steps 20 --timeout 3600000
+```
+
+The findings are in `.e2e/explore-<journey>/report.json`, with a screenshot of each.
+Each one is a claim of the model until a test shows it: write that test, or say why it is no defect.
+The exit code is 0 with findings too. Read the steps before recording: they have to go through the journey.
+
+To count what the exploration used, and keep the record in Git, from the root of the repository:
+
+```sh
+node tools/coverage/coverage.mjs run --only explore --journey sign-in-and-out -- \
+  node tools/coverage/server.mjs run node tests/browser/measured/run.mjs \
+  explore sign-in-and-out --max-steps 20 --timeout 3600000
+node tools/coverage/coverage.mjs record --journey sign-in-and-out
+```

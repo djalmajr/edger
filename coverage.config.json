@@ -234,6 +234,32 @@
         "operation"
       ],
       "built": false
+    },
+    "explore": {
+      "title": "explorations of the console with an AI model",
+      "manual": "one journey each time, as tests/browser/README.md says",
+      "optional": true,
+      "requires": [
+        "target/coverage-tools/EDGER_DENO_BIN",
+        "tests/browser/node_modules/playwright-core/package.json",
+        "tests/browser/node_modules/@ai-sdk/openai-compatible/package.json",
+        "tests/browser/node_modules/istanbul-lib-instrument/package.json",
+        "workers/core/cpanel/node_modules/.bin/vite"
+      ],
+      "inputs": [
+        {
+          "platform": "console",
+          "files": "browser-*.json"
+        },
+        {
+          "platform": "server",
+          "files": "product.lcov"
+        }
+      ],
+      "surfaces": [
+        "operation"
+      ],
+      "built": false
     }
   },
   "notMeasured": [
