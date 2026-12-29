@@ -125,8 +125,9 @@ estado operacional explícito, não um `404` mentiroso.
 | `GET`
 | `/api/admin/keys`
 | Metadata de todas as keys: id, nome, preview, role, permissions,
-  namespaces, workers, hosts (`null` = sem lista) e os epochs de criação, último uso, expiração e
-  revogação. Nunca devolve segredo nem hash.
+  namespaces, workers, hosts (`null` = sem lista), `rateLimit` (`null` = sem limite) e os epochs de
+  criação, último uso, expiração, revogação e fim do segredo anterior
+  (`previousValidUntil`). Nunca devolve segredo nem hash.
 
 | `POST`
 | `/api/admin/keys`
@@ -152,9 +153,10 @@ estado operacional explícito, não um `404` mentiroso.
 
 | `PATCH`
 | `/api/admin/keys/{id}`
-| Atualiza somente `permissions`; responde `200` com a metadata atualizada.
-  Exige o corpo estrito `{"permissions":[...]}`. Campos desconhecidos,
-  permission inválida ou lista vazia respondem `400` com `VALIDATION_ERROR`;
+| Atualiza `permissions`, `rateLimit` ou os dois; responde `200` com a metadata
+  atualizada. O campo que não vem fica como está, e `"rateLimit": null` tira o
+  limite. Corpo sem nenhum dos dois, campos desconhecidos, permission inválida
+  ou lista vazia respondem `400` com `VALIDATION_ERROR`;
   concessão fora das permissões ou do escopo do editor responde `403` com
   `KEY_GRANT_DENIED`; id inexistente responde `404` com `NOT_FOUND`, e key
   revogada responde `409` com `KEY_REVOKED`.
@@ -169,6 +171,20 @@ No `PATCH`, `name`, `role`, `namespaces`, `workers`, `hosts`, `expiresAt` e o se
 não são alterados. A validação compara as novas permissions com o catálogo e
 com as permissões do editor, considerando também os namespaces, workers e hosts já
 associados à key. Após a gravação, o cache de autenticação é invalidado.
+
+`rateLimit` (`{"perMinute": N, "burst": N}`, de 1 a 60000; sem `burst`, vale
+`perMinute`) limita quanto a key usa o plano de controle: `burst` requisições de
+uma vez e mais `perMinute` por minuto, distribuídas nele. Sem o campo não há
+limite. Conta uma vez cada requisição à Admin API, ao MCP (`/api/mcp`),
+a `/metrics` e a `/metrics/stats`, antes de qualquer efeito; uma chamada de tool é
+uma requisição, e num lote JSON-RPC cada mensagem conta: a que passa do limite não
+roda e recebe um erro `RATE_LIMITED` na própria resposta do lote. Acima do limite a resposta é `429` com `RATE_LIMITED` e
+`Retry-After` em segundos, também no MCP, onde ela é de transporte. Só recebe
+`429` quem tem uma key válida: a inválida, a expirada e a revogada continuam em
+`401`. Uma key com limite não cria, não edita e não troca o segredo de uma key
+sem limite ou com um maior (`403` `KEY_GRANT_DENIED`). A conta fica na memória
+de cada instância e recomeça cheia com ela. A chave root e as sessões do console
+não têm limite.
 
 Corpo do create:
 

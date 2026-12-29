@@ -343,6 +343,8 @@ Métricas v1:
 * `edger_ephemeral_rejected_total`
 * `edger_cron_executions_total`
 * `edger_cron_failures_total`
+* `edger_api_key_rate_limited_total{key_id}`: requisições recusadas pelo limite de
+  uso de cada key que tem um;
 * `edger_log_dropped_lines_total`: linhas de log descartadas porque ninguém lia a
   saída;
 * `edger_leader` e `edger_leader_changed_timestamp_seconds`: se a instância é a

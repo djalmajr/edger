@@ -17,16 +17,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use edger_core::admin::UpdateApiKeyRequest;
 use edger_core::{
-    normalize_host_scope, validate_key_grant, validate_scope_entries, AdminApiKeyCreatedResponse,
-    AdminApiKeyInfo, ApiKeyPrincipal, ApiKeyStore, CoreError, CreateApiKeyRequest, NewApiKey,
-    RotateApiKeyRequest, ScopeKind, MAX_ROTATION_GRACE_SECS, PERMISSION_CATALOG,
+    normalize_host_scope, validate_key_grant, validate_rate_limit_grant, validate_scope_entries,
+    AdminApiKeyCreatedResponse, AdminApiKeyInfo, ApiKeyChange, ApiKeyPrincipal, ApiKeyStore,
+    CoreError, CreateApiKeyRequest, KeyRateLimit, NewApiKey, RotateApiKeyRequest, ScopeKind,
+    MAX_ROTATION_GRACE_SECS, PERMISSION_CATALOG,
 };
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::boot_wait::set_wait;
+use crate::key_rate_limit::KeyRateLimiter;
 use crate::sqlite_store::{StoreConnection, WAIT};
 
 /// Prefixo discriminante (padrão `lwc_` do Studio): é ele que decide se um
@@ -102,7 +105,9 @@ impl SqliteApiKeyStore {
                 revoked_at INTEGER,
                 hosts TEXT,
                 previous_hash TEXT,
-                previous_valid_until INTEGER
+                previous_valid_until INTEGER,
+                rate_per_minute INTEGER,
+                rate_burst INTEGER
             );
             "#,
         )
@@ -112,8 +117,8 @@ impl SqliteApiKeyStore {
         Ok(())
     }
 
-    /// The columns that came after the first table: `hosts` (EDG-103) and the
-    /// secret from before a rotation (EDG-65). They are nullable and without a
+    /// The columns that came after the first table: `hosts` (EDG-103), the
+    /// secret from before a rotation (EDG-65) and the limit (EDG-63). They are nullable and without a
     /// default, so an existing key stays without them and the previous binary,
     /// which names its columns, keeps reading and writing the table. The check
     /// and the change share one write transaction, so two processes opening the
@@ -126,6 +131,8 @@ impl SqliteApiKeyStore {
             ("hosts", "TEXT"),
             ("previous_hash", "TEXT"),
             ("previous_valid_until", "INTEGER"),
+            ("rate_per_minute", "INTEGER"),
+            ("rate_burst", "INTEGER"),
         ] {
             let present: bool = tx
                 .query_row(
@@ -250,10 +257,12 @@ type KeyRow = (
     Option<i64>,
     Option<String>,
     Option<i64>,
+    Option<KeyRateLimit>,
 );
 
 const KEY_COLUMNS: &str = "id, name, key_prefix, role, permissions, namespaces, workers, \
-     expires_at, created_at, last_used_at, revoked_at, hosts, previous_valid_until";
+     expires_at, created_at, last_used_at, revoked_at, hosts, previous_valid_until, \
+     rate_per_minute, rate_burst";
 
 fn map_key_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<KeyRow> {
     Ok((
@@ -270,6 +279,9 @@ fn map_key_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<KeyRow> {
         row.get(10)?,
         row.get(11)?,
         row.get(12)?,
+        row.get::<_, Option<u32>>(13)?
+            .zip(row.get(14)?)
+            .map(|(per_minute, burst)| KeyRateLimit { per_minute, burst }),
     ))
 }
 
@@ -288,6 +300,7 @@ fn info_from_row(row: KeyRow) -> Result<AdminApiKeyInfo, CoreError> {
         revoked_at,
         hosts_json,
         previous_valid_until,
+        rate_limit,
     ) = row;
     Ok(AdminApiKeyInfo {
         id,
@@ -306,6 +319,7 @@ fn info_from_row(row: KeyRow) -> Result<AdminApiKeyInfo, CoreError> {
         expires_at: expires_at.map(|v| v as u64),
         revoked_at: revoked_at.map(|v| v as u64),
         previous_valid_until: previous_valid_until.map(|v| v as u64),
+        rate_limit,
     })
 }
 
@@ -321,7 +335,7 @@ impl ApiKeyStore for SqliteApiKeyStore {
             .map_err(db_err)?;
         let found = stmt
             .query_row(params![hash], |row| {
-                Ok((map_key_row(row)?, row.get::<_, bool>(13)?))
+                Ok((map_key_row(row)?, row.get::<_, bool>(15)?))
             })
             .optional()
             .map_err(db_err)?;
@@ -353,6 +367,7 @@ impl ApiKeyStore for SqliteApiKeyStore {
             hosts: info.hosts,
             is_root: false,
             expires_at: info.expires_at,
+            rate_limit: info.rate_limit,
         }))
     }
 
@@ -383,12 +398,12 @@ impl ApiKeyStore for SqliteApiKeyStore {
         }
     }
 
-    fn update_key_permissions(
-        &self,
-        id: u64,
-        permissions: &[String],
-    ) -> Result<AdminApiKeyInfo, CoreError> {
-        let permissions_json = serde_json::to_string(permissions).map_err(json_err)?;
+    fn update_key(&self, id: u64, change: ApiKeyChange<'_>) -> Result<AdminApiKeyInfo, CoreError> {
+        let permissions_json = change
+            .permissions
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(json_err)?;
         let mut conn = self.conn.write()?;
         let tx = conn.write().map_err(db_err)?;
         let revoked_at: Option<i64> = tx
@@ -406,11 +421,24 @@ impl ApiKeyStore for SqliteApiKeyStore {
                 "revoked api keys cannot be edited",
             ));
         }
-        tx.execute(
-            "UPDATE api_keys SET permissions = ?2 WHERE id = ?1 AND revoked_at IS NULL",
-            params![id, permissions_json],
-        )
-        .map_err(db_err)?;
+        if let Some(permissions_json) = permissions_json {
+            tx.execute(
+                "UPDATE api_keys SET permissions = ?2 WHERE id = ?1",
+                params![id, permissions_json],
+            )
+            .map_err(db_err)?;
+        }
+        if let Some(limit) = change.rate_limit {
+            tx.execute(
+                "UPDATE api_keys SET rate_per_minute = ?2, rate_burst = ?3 WHERE id = ?1",
+                params![
+                    id,
+                    limit.map(|limit| limit.per_minute),
+                    limit.map(|limit| limit.burst)
+                ],
+            )
+            .map_err(db_err)?;
+        }
         let key = {
             let mut stmt = tx
                 .prepare(&format!("SELECT {KEY_COLUMNS} FROM api_keys WHERE id = ?1"))
@@ -476,8 +504,8 @@ impl ApiKeyStore for SqliteApiKeyStore {
             .map_err(json_err)?;
         let conn = self.conn.write()?;
         conn.execute(
-            "INSERT INTO api_keys (name, key_hash, key_prefix, role, permissions, namespaces, workers, expires_at, hosts)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO api_keys (name, key_hash, key_prefix, role, permissions, namespaces, workers, expires_at, hosts, rate_per_minute, rate_burst)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 new_key.name,
                 hash,
@@ -487,7 +515,9 @@ impl ApiKeyStore for SqliteApiKeyStore {
                 namespaces_json,
                 workers_json,
                 new_key.expires_at.map(|v| v as i64),
-                hosts_json
+                hosts_json,
+                new_key.rate_limit.map(|limit| limit.per_minute),
+                new_key.rate_limit.map(|limit| limit.burst)
             ],
         )
         .map_err(db_err)?;
@@ -578,6 +608,7 @@ pub struct ApiKeyService {
     cache: RwLock<HashMap<String, (ApiKeyPrincipal, Instant, u64)>>,
     cache_generation: AtomicU64,
     last_touch: RwLock<HashMap<u64, Instant>>,
+    rate_limiter: KeyRateLimiter,
     #[cfg(test)]
     after_store_lookup: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
@@ -597,9 +628,14 @@ impl ApiKeyService {
             cache: RwLock::new(HashMap::new()),
             cache_generation: AtomicU64::new(0),
             last_touch: RwLock::new(HashMap::new()),
+            rate_limiter: KeyRateLimiter::default(),
             #[cfg(test)]
             after_store_lookup: std::sync::Mutex::new(None),
         }
+    }
+
+    pub(crate) fn rate_limiter(&self) -> &KeyRateLimiter {
+        &self.rate_limiter
     }
 
     /// Principal vivo para a credencial, ou None (inexistente/revogada/
@@ -788,6 +824,7 @@ impl ApiKeyService {
             &request.workers,
             hosts.as_deref(),
         )?;
+        validate_rate_limit_grant(creator, request.rate_limit)?;
         if let Some(expires_at) = request.expires_at {
             if expires_at <= now_epoch()? {
                 return Err(CoreError::new(
@@ -807,6 +844,7 @@ impl ApiKeyService {
             workers: &request.workers,
             hosts: hosts.as_deref(),
             expires_at: request.expires_at,
+            rate_limit: request.rate_limit,
         })?;
         let key = self
             .store
@@ -815,12 +853,18 @@ impl ApiKeyService {
         Ok(AdminApiKeyCreatedResponse { key, raw_key })
     }
 
-    pub fn update_permissions(
+    pub fn update(
         &self,
         editor: &ApiKeyPrincipal,
         id: u64,
-        permissions: Vec<String>,
+        request: &UpdateApiKeyRequest,
     ) -> Result<AdminApiKeyInfo, CoreError> {
+        if request.permissions.is_none() && request.rate_limit.is_none() {
+            return Err(CoreError::new(
+                "VALIDATION_ERROR",
+                "nothing to change: send permissions or rateLimit",
+            ));
+        }
         let existing = self
             .store
             .get_key(id)?
@@ -833,12 +877,22 @@ impl ApiKeyService {
         }
         validate_key_grant(
             editor,
-            &permissions,
+            request
+                .permissions
+                .as_deref()
+                .unwrap_or(&existing.permissions),
             &existing.namespaces,
             &existing.workers,
             existing.hosts.as_deref(),
         )?;
-        let updated = self.store.update_key_permissions(id, &permissions)?;
+        validate_rate_limit_grant(editor, request.rate_limit.unwrap_or(existing.rate_limit))?;
+        let updated = self.store.update_key(
+            id,
+            ApiKeyChange {
+                permissions: request.permissions.as_deref(),
+                rate_limit: request.rate_limit,
+            },
+        )?;
         self.clear_cache();
         Ok(updated)
     }
@@ -870,6 +924,7 @@ impl ApiKeyService {
             &existing.workers,
             existing.hosts.as_deref(),
         )?;
+        validate_rate_limit_grant(editor, existing.rate_limit)?;
         let previous_valid_until = match request.grace_seconds {
             0 => None,
             grace => Some(now_epoch()? + grace),
@@ -888,6 +943,7 @@ impl ApiKeyService {
     pub fn revoke(&self, id: u64) -> Result<bool, CoreError> {
         let found = self.store.revoke_key(id)?;
         self.clear_cache();
+        self.rate_limiter.forget(id);
         Ok(found)
     }
 
@@ -955,6 +1011,13 @@ mod tests {
         (lookup_done_rx, resume_tx)
     }
 
+    fn permissions_only(permissions: Vec<String>) -> UpdateApiKeyRequest {
+        UpdateApiKeyRequest {
+            permissions: Some(permissions),
+            rate_limit: None,
+        }
+    }
+
     fn request(name: &str, permissions: &[&str]) -> CreateApiKeyRequest {
         CreateApiKeyRequest {
             name: name.into(),
@@ -964,6 +1027,7 @@ mod tests {
             hosts: None,
             expires_at: None,
             role: None,
+            rate_limit: None,
         }
     }
 
@@ -993,6 +1057,7 @@ mod tests {
                         workers: &["*".to_string()],
                         hosts: None,
                         expires_at: None,
+                        rate_limit: None,
                     })
                     .unwrap();
             }
@@ -1094,10 +1159,15 @@ mod tests {
                 workers: &["my shop".to_string()],
                 hosts: None,
                 expires_at: None,
+                rate_limit: None,
             })
             .unwrap();
         let updated = service
-            .update_permissions(&root_principal(), id, vec!["files:read".into()])
+            .update(
+                &root_principal(),
+                id,
+                &permissions_only(vec!["files:read".into()]),
+            )
             .unwrap();
         assert_eq!(updated.workers, vec!["my shop".to_string()]);
     }
@@ -1157,7 +1227,11 @@ mod tests {
             .expect("lookup reached the pre-publish pause");
 
         service
-            .update_permissions(&root_principal(), id, vec!["workers:read".into()])
+            .update(
+                &root_principal(),
+                id,
+                &permissions_only(vec!["workers:read".into()]),
+            )
             .unwrap();
         resume.send(()).unwrap();
         let pre_edit_result = lookup.join().unwrap().unwrap().unwrap();
@@ -1571,6 +1645,7 @@ mod tests {
             workers: &["*".to_string()],
             hosts: None,
             expires_at: None,
+            rate_limit: None,
         })
     }
 
@@ -1581,7 +1656,11 @@ mod tests {
         let store = SqliteApiKeyStore::open(&path).unwrap();
         let id = while_another_writes(&path, || insert(&store, "one")).unwrap();
         let permissions = ["workers:read".to_string()];
-        while_another_writes(&path, || store.update_key_permissions(id, &permissions)).unwrap();
+        let change = ApiKeyChange {
+            permissions: Some(&permissions),
+            rate_limit: None,
+        };
+        while_another_writes(&path, || store.update_key(id, change)).unwrap();
         while_another_writes(&path, || store.touch_last_used(id)).unwrap();
         assert!(while_another_writes(&path, || store.revoke_key(id)).unwrap());
     }

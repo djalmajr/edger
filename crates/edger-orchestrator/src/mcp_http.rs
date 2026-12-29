@@ -31,6 +31,7 @@ use tower::ServiceExt;
 
 use crate::admin_api;
 use crate::auth::extract_api_key;
+use crate::key_rate_limit::{limit_batched_message, RATE_LIMITED_MESSAGE};
 use crate::pipeline::{OrchestratorState, ADMIN_CONTROL_AUTH_HEADER, ADMIN_WORKER_VERSION_HEADER};
 use crate::security::validate_admin_mutation_security;
 
@@ -80,7 +81,17 @@ pub async fn handle(
 
     if let Value::Array(messages) = payload {
         let mut replies = Vec::new();
-        for message in &messages {
+        for (position, message) in messages.iter().enumerate() {
+            if position > 0 && !limit_batched_message(&state, &headers, &principal) {
+                if let Some(id) = message.get("id").filter(|id| !id.is_null()) {
+                    replies.push(json_rpc_error(
+                        Some(id.clone()),
+                        -32000,
+                        &format!("RATE_LIMITED: {RATE_LIMITED_MESSAGE}"),
+                    ));
+                }
+                continue;
+            }
             if let Some(reply) = handle_message(&state, &headers, message, &principal).await {
                 replies.push(reply);
             }

@@ -17,6 +17,7 @@ pub mod error;
 pub mod execution;
 pub mod hosts;
 pub mod isolate;
+mod key_rate_limit;
 pub mod log_text;
 pub mod manifest;
 pub mod mcp;
@@ -33,7 +34,7 @@ pub use admin::{
     AdminWorkerHealthCheckInfo, AdminWorkerInfo, AdminWorkersResponse, CreateApiKeyRequest,
     RotateApiKeyRequest, WorkerOrigin, DEFAULT_ROTATION_GRACE_SECS, MAX_ROTATION_GRACE_SECS,
 };
-pub use api_key_store::{ApiKeyStore, NewApiKey};
+pub use api_key_store::{ApiKeyChange, ApiKeyStore, NewApiKey};
 pub use auth::{extract_api_key_from_pairs, HeaderPairs};
 pub use config::{
     effective_max_body_size_bytes, effective_max_body_size_bytes_usize, ignored_manifest_values,
@@ -50,6 +51,7 @@ pub use hosts::{
     principal_can_claim_host,
 };
 pub use isolate::{Isolate, TerminationOutcome, TerminationReport};
+pub use key_rate_limit::{validate_rate_limit_grant, KeyRateLimit, MAX_KEY_RATE};
 pub use log_text::without_server_folders;
 pub use manifest::{
     CronJob, DenoCacheMode, DurationValue, EgressManifest, LogPathMode, WorkerHealthCheck,

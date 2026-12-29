@@ -4,7 +4,7 @@
 //! existe por padrão no chart.
 
 use crate::admin::AdminApiKeyInfo;
-use crate::{ApiKeyPrincipal, CoreError};
+use crate::{ApiKeyPrincipal, CoreError, KeyRateLimit};
 
 /// Parâmetros de inserção — o hash é responsabilidade da implementação; o
 /// trait fala em `raw_key` para o contrato de hash morar num lugar só.
@@ -18,6 +18,14 @@ pub struct NewApiKey<'a> {
     /// `None` is stored as no list, which is not an empty one.
     pub hosts: Option<&'a [String]>,
     pub expires_at: Option<u64>,
+    pub rate_limit: Option<KeyRateLimit>,
+}
+
+/// What an edit changes; `None` leaves it as it is.
+#[derive(Clone, Copy, Default)]
+pub struct ApiKeyChange<'a> {
+    pub permissions: Option<&'a [String]>,
+    pub rate_limit: Option<Option<KeyRateLimit>>,
 }
 
 pub trait ApiKeyStore: Send + Sync {
@@ -26,12 +34,8 @@ pub trait ApiKeyStore: Send + Sync {
     fn lookup_by_key(&self, raw_key: &str) -> Result<Option<ApiKeyPrincipal>, CoreError>;
     fn list_keys(&self) -> Result<Vec<AdminApiKeyInfo>, CoreError>;
     fn get_key(&self, id: u64) -> Result<Option<AdminApiKeyInfo>, CoreError>;
-    /// Troca somente as permissões; retorna KEY_REVOKED para keys terminais.
-    fn update_key_permissions(
-        &self,
-        id: u64,
-        permissions: &[String],
-    ) -> Result<AdminApiKeyInfo, CoreError>;
+    /// Retorna KEY_REVOKED para keys terminais.
+    fn update_key(&self, id: u64, change: ApiKeyChange<'_>) -> Result<AdminApiKeyInfo, CoreError>;
     /// (EDG-65) Replaces the secret. The previous one works until
     /// `previous_valid_until`, and the one before it stops at once. `Err` with
     /// KEY_REVOKED or KEY_EXPIRED for a key that no longer works.
