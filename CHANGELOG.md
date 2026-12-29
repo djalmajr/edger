@@ -5,6 +5,7 @@ All notable changes to EdgeR will be documented here.
 ## [Unreleased]
 
 - The Deno module cache can stay on the app volume instead of starting empty in `/tmp` on every Pod: chart `denoCache.persistent` (off by default) sets `EDGER_DENO_CACHE_ROOT` to `<workerDirs>/.edger/deno-cache`, so a new Pod reuses what the previous one built; the render fails without `userWorkers.persistence.enabled`. When an instance starts to lead, it removes the cache of versions that left the volume. The volume must be on local disk, because the cache uses SQLite in WAL mode (EDG-92).
+- The `sinceMs` and `untilMs` filters of `GET /api/admin/observability/events` and of its stream work; every request with one of them answered 400 (EDG-102).
 
 - A manual health check now requires the `workers:invoke` permission and the caller's worker scope; a key with `role` `admin` no longer passes on role alone, and HTTP MCP `tools/list` lists only the tools the credential's permissions allow (EDG-62).
 
