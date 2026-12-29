@@ -443,11 +443,20 @@ fn the_binary_watches_its_apps_and_reports_the_kill() {
     .unwrap();
     assert!(events.contains("\"worker\":\"leaky\""), "{events}");
     assert!(events.contains("\"version\":\"1.4.2\""), "{events}");
+    // The log is written by a thread of its own, after the answer or before it.
+    let written = |log: &String| {
+        let mut lines = log.split_inclusive('\n');
+        lines.any(|line| line.contains("killed for its memory") && line.ends_with('\n'))
+    };
+    while !written(&log()) {
+        assert!(started.elapsed() < limit, "{}", log());
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let log = log();
     let warning = log
         .lines()
         .find(|line| line.contains("killed for its memory"))
-        .unwrap_or_else(|| panic!("{log}"));
+        .unwrap();
     for part in [
         "WARN", "leaky", "1.4.2", "used_mb", "limit_mb", "256", "cause", "worker",
     ] {
