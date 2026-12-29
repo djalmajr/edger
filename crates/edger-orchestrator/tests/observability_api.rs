@@ -10,7 +10,7 @@ use edger_orchestrator::observability::{
     OperationalStoreConfig,
 };
 use edger_orchestrator::{
-    build_pipeline, ControlAuth, ManifestIndex, OrchestratorState, ServerState,
+    build_pipeline, ApiKeyService, ControlAuth, ManifestIndex, OrchestratorState, ServerState,
 };
 use edger_worker::{IsolateFactory, PoolConfig, WorkerPool};
 use serde_json::Value;
@@ -377,4 +377,93 @@ async fn real_dispatch_is_queryable_by_response_request_id() {
     assert_eq!(events[0]["traceId"], "4bf92f3577b34da6a3ce929d0e0e4736");
     assert_eq!(events[0]["outcome"], "ok");
     assert_eq!(events[0]["status"], 200);
+}
+
+/// EDG-43: only the console goes to the volume, redacted, and only who has the
+/// app in the scope of the credential reads it.
+#[tokio::test]
+async fn saved_output_has_only_the_console_and_follows_the_scope_of_the_key() {
+    use edger_orchestrator::saved_output::{SavedOutput, SavedOutputSettings};
+
+    let mut state = state();
+    state.auth = ControlAuth::with_static_key(ROOT_KEY)
+        .with_key_service(Arc::new(ApiKeyService::in_memory().unwrap()));
+    let events = state.server.operational_events();
+    let app = build_pipeline(state);
+    let uri = |rest: &str| format!("/api/admin/observability/output?{rest}");
+
+    let (status, json, text) = send(app.clone(), &uri("worker=shop"), Some(ROOT_KEY)).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(json["enabled"], false);
+
+    let volume = tempfile::tempdir().unwrap();
+    let settings = SavedOutputSettings {
+        max_bytes_per_app: 1024 * 1024,
+        keep: std::time::Duration::from_secs(3 * 86_400),
+    };
+    events.keep_output(SavedOutput::start(volume.path(), settings).unwrap());
+    let console = |worker: &str, message: &str| OperationalEventInput {
+        source: OperationalEventSource::Console,
+        kind: "console".into(),
+        namespace: None,
+        message: Some(message.into()),
+        ..input(worker, "1.0.0", "r")
+    };
+    events.record(console("shop", "order 7 failed"));
+    events.record(console("shop", "password=hunter2"));
+    events.record(console("@acme/shop", "of another app"));
+    events.record(input("shop", "1.0.0", "a-dispatch"));
+
+    let (status, json, text) = send(app.clone(), &uri("worker=shop"), Some(ROOT_KEY)).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(json["keepDays"], 3);
+    let messages: Vec<_> = json["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|line| line["message"].as_str().unwrap())
+        .collect();
+    assert_eq!(messages, ["[redacted]", "order 7 failed"]);
+
+    let key = |workers: &'static str, permission: &'static str| {
+        let app = app.clone();
+        async move {
+            let body = serde_json::json!({
+                "name": "reader", "namespaces": ["*"],
+                "permissions": [permission], "workers": [workers],
+            });
+            let request = Request::builder()
+                .method("POST")
+                .uri("/api/admin/keys")
+                .header("authorization", format!("Bearer {ROOT_KEY}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let answer = app.oneshot(request).await.unwrap();
+            assert_eq!(answer.status(), StatusCode::CREATED);
+            let bytes = axum::body::to_bytes(answer.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let answer: Value = serde_json::from_slice(&bytes).unwrap();
+            answer["rawKey"].as_str().unwrap().to_string()
+        }
+    };
+    let shop = key("shop", "observability:read").await;
+    let other = key("other", "observability:read").await;
+    let unable = key("shop", "workers:read").await;
+    for (credential, expected) in [
+        (Some(shop.as_str()), StatusCode::OK),
+        (Some(other.as_str()), StatusCode::FORBIDDEN),
+        (Some(unable.as_str()), StatusCode::FORBIDDEN),
+        (None, StatusCode::UNAUTHORIZED),
+    ] {
+        let (status, _, text) = send(app.clone(), &uri("worker=shop"), credential).await;
+        assert_eq!(status, expected, "{text}");
+        assert_eq!(text.contains("order 7"), expected == StatusCode::OK);
+    }
+    let foreign = uri("worker=%40acme%2Fshop");
+    let (status, _, _) = send(app.clone(), &foreign, Some(&shop)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = send(app, &uri("worker=shop&before=x"), Some(ROOT_KEY)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 }

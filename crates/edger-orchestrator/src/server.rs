@@ -433,6 +433,9 @@ async fn metrics(State(state): State<ServerState>) -> impl IntoResponse {
     body.push_str(&leadership_metrics_prometheus(&state.leadership()));
     body.push_str(&state.spare_metrics_prometheus());
     body.push_str(&crate::metrics::log_metrics_prometheus());
+    body.push_str(&crate::metrics::saved_output_metrics_prometheus(
+        &state.operational_events(),
+    ));
     body.push_str(&cron_metrics_prometheus(&state.cron_metrics()));
     body.push_str(&http_metrics_prometheus(&state.http_metrics()));
     body.push_str(&crate::metrics::compression_metrics_prometheus(

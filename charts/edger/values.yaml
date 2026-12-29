@@ -175,6 +175,18 @@ spare:
 # A `base:` path that only a disabled version declares stops answering. false keeps every version enabled.
 autoDisableOldVersions: true
 
+# Keep what the apps write on their console on the volume of the user workers
+# (EDGER_CONSOLE_LOGS_PERSIST), so that a restart does not lose it. Each app has
+# its own quota, and a line leaves after `days` or when the quota is full. It
+# needs `userWorkers.persistence.enabled` to survive a new Pod. The size of the
+# volume is yours: up to `maxMbPerApp` for each app.
+consoleLogs:
+  persistent: false
+  # 1 to 200.
+  maxMbPerApp: 20
+  # 1 to 90.
+  days: 7
+
 # Hosts no app may declare in `hosts:` (EDGER_RESERVED_HOSTS). Reserve the
 # console host here, so that no app can claim it. Exact host names; a
 # subdomain is another host. An invalid entry (URL, wildcard, non-punycode
