@@ -1,0 +1,14 @@
+[extend]
+useDefault = true
+
+# The records of tools/coverage name each source file with its Git hash, and a
+# file such as `api_keys.rs` makes that hash look like a key. Only that line, only there.
+# In the rule, because gitleaks 8.24 ignores `condition` in the allowlist of the whole file.
+[[rules]]
+id = "generic-api-key"
+[[rules.allowlists]]
+description = "Git hashes of the source files in the coverage records"
+condition = "AND"
+paths = ['''(^|/)coverage-records/journeys/[a-z0-9-]+\.json$''']
+regexTarget = "line"
+regexes = ['''^\s*"app:[^"\s]+": "[0-9a-f]{40}",?\s*$''']
