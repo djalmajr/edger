@@ -656,9 +656,10 @@ async fn a_manifest_put_in_effect_by_a_files_delete_registers_its_hosts() {
         let dir = write_app(root, "loja", "1.0.0", "");
         let second = manifest("loja", "1.0.0", NEW_HOST);
         fs::write(dir.join("manifest.yml"), second).unwrap();
+        fs::write(dir.join("nota.txt"), "x").unwrap();
     });
-    let body = fixture.remove_files("loja", "1.0.0", &["index.ts"]).await;
-    assert_eq!(body["deleted"], json!(["index.ts"]), "{body}");
+    let body = fixture.remove_files("loja", "1.0.0", &["nota.txt"]).await;
+    assert_eq!(body["deleted"], json!(["nota.txt"]), "{body}");
     fixture.assert_free("not in effect", NEW_HOST).await;
     let body = fixture
         .remove_files("loja", "1.0.0", &["manifest.yaml"])

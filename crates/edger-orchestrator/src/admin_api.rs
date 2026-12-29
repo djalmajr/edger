@@ -37,13 +37,13 @@ use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 
 use crate::deploy::{
     commit_install, confirm_install, delete_worker_and, extract_zip_entries,
-    install_worker_from_zip, refuse_change_before_release, rollback_install,
+    install_worker_from_zip, main_files, refuse_change_before_release, rollback_install,
     run_worker_release_with_events, with_bounded_message, Below, MAX_DEPLOY_PACKAGE_BYTES,
 };
 use crate::manifest_index_stub::{is_core_app, require_core_root, ManifestOwner};
 use crate::manifest_loader::{
     clear_persisted_routing_policy, holds_identity, is_root_manifest_name, manifest_after_removal,
-    manifest_yaml_options, persist_routing_policy, refuse_upload_claims, removal_error,
+    manifest_yaml_options, persist_routing_policy, refuse_upload_claims, removal_error, removes,
     settle_claims,
 };
 use crate::manifest_loader::{
@@ -4939,6 +4939,14 @@ fn delete_within(
         .map_err(|err| CoreError::new("DEPLOY_INTERNAL", format!("cannot remove path: {err}")))
 }
 
+fn main_file_required(base: &std::path::Path, file: &std::path::Path) -> CoreError {
+    let shown = file.strip_prefix(base).unwrap_or(file).display();
+    CoreError::new(
+        "MAIN_FILE_REQUIRED",
+        format!("{shown} starts the app, so it stays: upload another one in its place, or delete the version"),
+    )
+}
+
 fn delete_worker_file_paths(
     state: &OrchestratorState,
     principal: &ApiKeyPrincipal,
@@ -5012,9 +5020,16 @@ fn delete_worker_file_paths(
                     .is_some_and(|target| holds_identity(&base, target))
         })
         .collect();
-    for (path, refused) in requested.paths.iter().zip(refused) {
-        let removal = match &claims_error {
-            Some(error) if refused => Err(error.clone()),
+    // (EDG-140) Without the file that starts it, the app answers only errors.
+    let main_files = main_files(&state.index, &worker.name, &worker.version, &base);
+    let main_file_in = |target: &Option<std::path::PathBuf>| {
+        let target = target.as_ref()?;
+        main_files.iter().find(|file| removes(target, file))
+    };
+    for ((path, refused), target) in requested.paths.iter().zip(refused).zip(&targets) {
+        let removal = match (&claims_error, main_file_in(target)) {
+            (Some(error), _) if refused => Err(error.clone()),
+            (_, Some(file)) => Err(main_file_required(&base, file)),
             _ => delete_within(&root, &base, path.trim_matches('/')),
         };
         match removal {

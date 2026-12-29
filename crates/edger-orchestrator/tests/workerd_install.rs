@@ -759,3 +759,17 @@ async fn an_upload_that_only_changes_the_declared_place_is_followed() {
     assert_eq!(now.wrangler_config, None);
     assert!(!now.workerd_data.stores && now.workerd_secrets.is_empty());
 }
+
+/// (EDG-140) The main file is the one of the wrangler configuration.
+#[tokio::test]
+async fn the_main_file_of_the_wrangler_configuration_is_not_deleted() {
+    let mut files = package("", Some(wrangler()));
+    files.push(("index.ts", String::new()));
+    let lab = Lab::new(JsEngine::Workerd, |apps| write(apps, "demo@1.0.0", &files));
+    let uri = "/api/admin/workers/demo/files/delete?version=1.0.0";
+    let body = json!({ "paths": ["dist", "index.ts"] }).to_string();
+    let (status, body) = lab.post(uri, "test-root", body.into_bytes()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["deleted"], json!(["index.ts"]), "{body}");
+    assert_eq!(body["errors"][0]["code"], "MAIN_FILE_REQUIRED", "{body}");
+}

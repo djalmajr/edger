@@ -20,6 +20,8 @@ All notable changes to EdgeR will be documented here.
 
 - When EdgeR dies in the middle of a `force` install, of its rollback or of a deletion, the next start finishes it: a version whose replacement or deletion was not done goes back to its place, one that was does not come back, and nothing of them stays on the disk. An install or a deletion that cannot settle this on the disk is undone and answers an error (EDG-187).
 
+- The file that starts an app can no longer be deleted from its files (console, API): the path stays, with the code `MAIN_FILE_REQUIRED`, and so does a folder with that file inside. To change it, upload another one in its place (EDG-140).
+
 - When EdgeR dies in the middle of a files upload, the next start leaves the version whole, old or new: the upload writes a plan before the first file changes, and the start undoes it when the revision has not advanced, or removes only the leftovers when it has. When it cannot tell which one is right, it changes nothing, keeps the copies and logs a `warn` (EDG-195).
 
 - A visit to a WASM app that takes more than 5 seconds gets its answer when the version is recycled, updated or disabled meanwhile. The answer was ready, and the visitor got a 500 (EDG-189).

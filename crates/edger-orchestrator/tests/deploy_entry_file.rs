@@ -1581,3 +1581,104 @@ async fn every_template_of_the_webide_is_accepted() {
     assert_eq!(accepted, supported);
     assert!(accepted >= 5, "only {accepted} templates were found");
 }
+
+// --- EDG-140: the file is not deleted either --------------------------------
+
+/// The paths deleted, and the code of each one that stays.
+async fn delete_files(lab: &Lab, paths: &[&str]) -> (Value, BTreeMap<String, Value>) {
+    let uri = "/api/admin/workers/demo/files/delete?version=1.0.0";
+    let body = json!({ "paths": paths }).to_string().into_bytes();
+    let (status, body) = lab.admin("POST", uri, body).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let errors = body["errors"].as_array().unwrap().iter();
+    let kept = errors
+        .map(|it| (it["path"].as_str().unwrap().into(), it["code"].clone()))
+        .collect();
+    (body["deleted"].clone(), kept)
+}
+
+const KEPT: &str = "MAIN_FILE_REQUIRED";
+
+#[tokio::test]
+async fn the_file_that_starts_the_app_is_not_deleted() {
+    let lab = Lab::new();
+    let files = [
+        ("src/server.ts", js("up").as_str().to_owned()),
+        ("src/old.ts", String::new()),
+        ("notes.txt", "x".into()),
+    ];
+    let files = files.each_ref().map(|(name, text)| (*name, text.as_str()));
+    let zip = package("1.0.0", "entrypoint: ./src/server.ts\n", &files);
+    let (status, body) = lab.admin("POST", INSTALL, zip).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    // In any spelling, and with a folder above it; the others go.
+    let paths = ["src/server.ts", "/src/./server.ts", "src", "notes.txt"];
+    let (deleted, kept) = delete_files(&lab, &paths).await;
+    assert_eq!(deleted, json!(["notes.txt"]));
+    for path in &paths[..3] {
+        assert_eq!(kept[*path], KEPT, "{path}");
+    }
+    let (deleted, _) = delete_files(&lab, &["src/old.ts"]).await;
+    assert_eq!(deleted, json!(["src/old.ts"]));
+    let (status, text) = lab.get("/demo/").await;
+    assert_eq!(
+        (status, text.contains("up")),
+        (StatusCode::OK, true),
+        "{text}"
+    );
+}
+
+/// A manifest sent alone names another file: the one in use answers until the
+/// next load, and the new one after it.
+#[tokio::test]
+async fn both_the_file_in_use_and_the_next_one_stay() {
+    let code = js("up");
+    let next = "name: demo\nversion: 1.0.0\nkind: fetch\nentrypoint: next.ts\n";
+    let write = |apps: &Path| {
+        let dir = apps.join("demo@1.0.0");
+        fs::create_dir(&dir).unwrap();
+        let manifest = next.replace("next.ts", "index.ts");
+        fs::write(dir.join("manifest.yaml"), manifest).unwrap();
+        for name in ["index.ts", "next.ts", "other.ts"] {
+            fs::write(dir.join(name), &code).unwrap();
+        }
+    };
+    let lab = Lab::with_apps(write);
+    let (deleted, kept) = delete_files(&lab, &["index.ts"]).await;
+    assert_eq!((deleted, &kept["index.ts"]), (json!([]), &json!(KEPT)));
+    fs::write(lab.apps.join("demo@1.0.0/manifest.yaml"), next).unwrap();
+    let (deleted, kept) = delete_files(&lab, &["index.ts", "next.ts", "other.ts"]).await;
+    assert_eq!(deleted, json!(["other.ts"]));
+    assert_eq!(kept.len(), 2, "{kept:?}");
+}
+
+/// The link and the file it ends in are both needed.
+#[tokio::test]
+async fn a_main_file_that_is_a_link_stays_with_what_it_points_at() {
+    let lab = Lab::with_apps(|apps| {
+        let dir = apps.join("demo@1.0.0");
+        fs::create_dir_all(dir.join("build")).unwrap();
+        fs::write(dir.join("manifest.yaml"), "name: demo\nversion: 1.0.0\n").unwrap();
+        fs::write(dir.join("build/real.ts"), js("up")).unwrap();
+        std::os::unix::fs::symlink("build/real.ts", dir.join("index.ts")).unwrap();
+    });
+    let paths = ["index.ts", "build", "build/real.ts"];
+    let (deleted, kept) = delete_files(&lab, &paths).await;
+    assert_eq!(deleted, json!([]));
+    assert!(kept.values().all(|code| code == KEPT), "{kept:?}");
+}
+
+/// A version that already lost it can still be cleaned.
+#[tokio::test]
+async fn a_version_without_its_main_file_can_be_cleaned() {
+    let lab = Lab::with_apps(|apps| {
+        let dir = apps.join("demo@1.0.0");
+        fs::create_dir_all(dir.join("src")).unwrap();
+        let manifest = "name: demo\nversion: 1.0.0\nkind: fetch\nentrypoint: src/gone.ts\n";
+        fs::write(dir.join("manifest.yaml"), manifest).unwrap();
+        fs::write(dir.join("src/rest.ts"), "").unwrap();
+    });
+    let (deleted, _) = delete_files(&lab, &["src"]).await;
+    assert_eq!(deleted, json!(["src"]));
+}

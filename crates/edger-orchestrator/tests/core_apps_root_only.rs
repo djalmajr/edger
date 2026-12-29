@@ -207,6 +207,7 @@ fn write_app(root: &Path, dir: &str, name: &str, version: &str, extra: &str) {
 
 fn write_files(dir: &Path, files: &[(&str, &str)]) {
     fs::create_dir_all(dir).unwrap();
+    fs::write(dir.join("old.txt"), "x").unwrap();
     fs::write(dir.join("index.ts"), "export default () => new Response();").unwrap();
     for (name, contents) in files {
         fs::write(dir.join(name), contents).unwrap();
@@ -1442,8 +1443,8 @@ async fn a_delete_that_changes_the_identity_is_refused_and_keeps_the_file() {
 #[tokio::test]
 async fn a_delete_that_keeps_the_identity_is_accepted() {
     for (app, paths) in [
-        ("site", vec!["index.ts"]),
-        ("drift", vec!["index.ts", "docs"]),
+        ("site", vec!["old.txt"]),
+        ("drift", vec!["old.txt", "docs"]),
         ("drift", vec!["docs/manifest.yaml"]),
         // Not in use while the manifest declares both.
         ("drift", vec!["package.json"]),
@@ -1759,7 +1760,7 @@ async fn delete_checks_the_manifest_that_takes_effect() {
         callers.reverse();
         for (index, token) in callers.iter().enumerate() {
             let root = index == 2;
-            for paths in [vec!["manifest.yaml"], vec!["index.ts", "./manifest.yaml"]] {
+            for paths in [vec!["manifest.yaml"], vec!["old.txt", "./manifest.yaml"]] {
                 if root && root_may || paths.len() == 2 && index != 0 {
                     continue;
                 }
@@ -2148,7 +2149,7 @@ async fn a_manifest_that_does_not_parse_does_not_open_the_way() {
         let (status, body) = upload(&fixture.app, token, "lone/files", &files).await;
         assert_eq!(status, StatusCode::OK, "{body}");
     }
-    let paths = ["manifest.yml", "index.ts"];
+    let paths = ["manifest.yml", "old.txt"];
     let (deleted, errors) = delete_files(&fixture.app, token, "pair", &paths).await;
     assert_eq!(deleted, paths, "{errors:?}");
 }
@@ -2165,7 +2166,7 @@ async fn ordinary_files_change_beside_an_invalid_package_json() {
         let (status, body) = upload(&fixture.app, &token, "site/files", &files).await;
         assert_eq!(status, StatusCode::OK, "{files:?}: {body}");
     }
-    let paths = ["index.ts", "new.txt", "docs", "package.json"];
+    let paths = ["old.txt", "new.txt", "docs", "package.json"];
     let (deleted, errors) = delete_files(&fixture.app, &token, "site", &paths).await;
     assert_eq!(deleted, paths, "{errors:?}");
 }
