@@ -4517,6 +4517,14 @@ fn complete_staged_upload(
     Ok(revision)
 }
 
+/// The name of the copy of a replaced file, in the plan and on the disk: its
+/// number among the replaced files alone. (EDG-196) The number of the step is
+/// not the same on both sides, because a volume that ignores case creates one
+/// directory for `Foo` and `foo`, and the prediction has two.
+fn upload_copy_name(replaced: usize) -> std::ffi::OsString {
+    replaced.to_string().into()
+}
+
 fn apply_staged_steps(
     existing: &std::os::fd::OwnedFd,
     missing: &std::path::Path,
@@ -4529,6 +4537,7 @@ fn apply_staged_steps(
         .map_err(DirError::path_error)?;
     let firsts = staged_file_firsts(staging, entries)
         .map_err(|err| upload_io(format!("failed to write file: {err}")))?;
+    let mut replaced = 0;
     for (entry, first) in entries.iter().zip(firsts) {
         if entry.is_dir {
             ensure_upload_dirs(&dest, missing, &entry.relative, steps)
@@ -4551,10 +4560,13 @@ fn apply_staged_steps(
             name,
             &source,
             missing.join(&entry.relative),
-            backup_dir,
+            &backup_dir.join(upload_copy_name(replaced)),
             steps,
         )
         .map_err(|err| err.entry_error(&entry.relative, "failed to write file"))?;
+        if let Some(UploadStep::Replaced { .. }) = steps.last() {
+            replaced += 1;
+        }
     }
     Ok(())
 }
@@ -4619,6 +4631,7 @@ fn predict_upload_steps(
     let firsts = staged_file_firsts(staging, entries)
         .map_err(|err| upload_io(format!("failed to write file: {err}")))?;
     let mut steps: Vec<PlanStep> = Vec::new();
+    let mut replaced = 0;
     let mut created_dirs: HashSet<std::path::PathBuf> = HashSet::new();
     enum Ensure {
         Found(std::os::fd::OwnedFd),
@@ -4711,8 +4724,9 @@ fn predict_upload_steps(
             Ok(Some(FileType::RegularFile)) => {
                 steps.push(PlanStep::Replaced {
                     target: missing.join(&entry.relative),
-                    backup: steps.len().to_string().into(),
+                    backup: upload_copy_name(replaced),
                 });
+                replaced += 1;
             }
             Ok(None) => steps.push(PlanStep::CreatedFile(missing.join(&entry.relative))),
             _ => return Ok(steps),
@@ -4792,11 +4806,10 @@ fn apply_upload_file(
     name: &std::ffi::OsStr,
     source: &std::path::Path,
     at: std::path::PathBuf,
-    backup_dir: &std::path::Path,
+    backup_path: &std::path::Path,
     steps: &mut Vec<UploadStep>,
 ) -> Result<(), DirError> {
     upload_fault_point(steps.len())?;
-    let backup_path = backup_dir.join(steps.len().to_string());
     let stat = match rustix::fs::statat(dir, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
         Err(rustix::io::Errno::NOENT) => {
             upload_before_publish_point();
@@ -4834,11 +4847,11 @@ fn apply_upload_file(
     // EDG-39 review R2: a copy has another inode, so it can only stand in
     // for a file without other links to keep.
     upload_before_backup_point();
-    if let Err(err) = backup_hard_link(dir, name, &backup_path) {
+    if let Err(err) = backup_hard_link(dir, name, backup_path) {
         if std::os::unix::fs::MetadataExt::nlink(&metadata) > 1 {
             return Err(err.into());
         }
-        backup_copy(dir, name, &backup_path, mode)?;
+        backup_copy(dir, name, backup_path, mode)?;
     }
     upload_after_backup_point();
     // fs::write kept the mode of the file it overwrote.
@@ -4855,7 +4868,7 @@ fn apply_upload_file(
     // dir).
     steps.push(UploadStep::Replaced {
         target: at,
-        backup: backup_path,
+        backup: backup_path.to_path_buf(),
     });
     Ok(())
 }
@@ -7310,7 +7323,7 @@ mod upload_rollback_tests {
                 PlanStep::CreatedFile(PathBuf::from("new/inner.txt")),
                 PlanStep::Replaced {
                     target: PathBuf::from("over.txt"),
-                    backup: "2".into(),
+                    backup: "0".into(),
                 },
             ]
         );
@@ -7688,6 +7701,47 @@ mod upload_rollback_tests {
         clean_interrupted_uploads(&[parent.path().to_path_buf()]);
         assert!(!parent.path().join("app/sub/inner").exists());
         no_leftovers(parent.path());
+    }
+
+    // EDG-196: the names differ only in case, so on a volume that ignores it
+    // the upload creates one directory where the plan has two. The process dies
+    // before the revision, and the next start gives the whole old version back.
+    // To run it on such a volume: `TMPDIR` in a directory with `chattr +F`, on
+    // a tmpfs mounted with `casefold`.
+    #[test]
+    fn folders_that_differ_in_case_do_not_lose_the_copies() {
+        let parent = tempfile::tempdir().unwrap();
+        let base = parent.path().join("app");
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join(".edger-revision"), "rev-before\n").unwrap();
+        let staging = upload_staging_dir(parent.path()).unwrap();
+        for name in ["y.txt", "z.txt"] {
+            fs::write(base.join(name), format!("old {name}")).unwrap();
+            fs::write(staging.path().join(name), "new").unwrap();
+        }
+        for name in ["Foo/a.txt", "foo/b.txt"] {
+            let path = staging.path().join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "new").unwrap();
+        }
+        let entries = ["Foo/a.txt", "foo/b.txt", "y.txt", "z.txt"].map(file);
+        let (open, root) = (version_dir(&base), Path::new(""));
+        let plan =
+            super::build_upload_plan(&base, &open, root, root, staging.path(), &entries).unwrap();
+        let backup = super::upload_backup_dir(parent.path()).unwrap();
+        let backup =
+            apply_staged_upload(&open, root, root, staging.path(), &entries, backup, &plan)
+                .unwrap();
+        assert_eq!(fs::read(base.join("z.txt")).unwrap(), b"new");
+        let _ = (backup.keep(), staging.keep());
+
+        clean_interrupted_uploads(&[parent.path().to_path_buf()]);
+        for name in ["y.txt", "z.txt"] {
+            let now = fs::read_to_string(base.join(name)).unwrap();
+            assert_eq!(now, format!("old {name}"));
+        }
+        assert!(!base.join("Foo").exists() && !base.join("foo").exists());
+        assert_eq!(fs::read_dir(parent.path()).unwrap().count(), 1);
     }
 
     // EDG-195 (D3): a bump that fails with the revision still at the
