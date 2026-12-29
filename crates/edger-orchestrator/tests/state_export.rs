@@ -102,6 +102,7 @@ impl ExportHarness {
                     hosts: None,
                     expires_at: None,
                     role: None,
+                    rate_limit: None,
                 },
             )
             .expect("key create");

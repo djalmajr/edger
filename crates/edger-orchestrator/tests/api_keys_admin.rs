@@ -461,6 +461,239 @@ async fn a_rotation_answers_the_new_secret_once_and_keeps_the_previous_one() {
     );
 }
 
+/// Two routes, one call of a tool and a refusal use the same bucket.
+#[tokio::test]
+async fn a_key_over_its_limit_gets_429_everywhere_and_the_others_do_not() {
+    let state = keyed_state();
+    let events = state.server.operational_events();
+    let app = build_pipeline(state);
+    let limited = |name: &str, burst: u32| {
+        json!({
+            "name": name,
+            "permissions": ["keys:manage", "observability:read", "workers:read"],
+            "rateLimit": {"perMinute": 1, "burst": burst}
+        })
+    };
+    let (status, created, text) = create_key(app.clone(), ROOT_KEY, limited("ci", 3)).await;
+    assert_eq!(status, StatusCode::CREATED, "{text}");
+    assert_eq!(
+        created["key"]["rateLimit"],
+        json!({"perMinute": 1, "burst": 3})
+    );
+    let id = created["key"]["id"].as_u64().unwrap();
+    let key = created["rawKey"].as_str().unwrap();
+    let (_, other, _) = create_key(app.clone(), ROOT_KEY, limited("other", 3)).await;
+    let other = other["rawKey"].as_str().unwrap();
+
+    let get = |uri: &'static str, key: String| {
+        let app = app.clone();
+        async move { send(app, "GET", uri, Some(&key), Body::empty()).await }
+    };
+    let tool = || {
+        let call = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "edger.list_deployed_workers", "arguments": {}}
+        });
+        Request::post("/api/mcp")
+            .header("authorization", format!("Bearer {key}"))
+            .body(Body::from(call.to_string()))
+            .unwrap()
+    };
+    assert_eq!(
+        get("/api/admin/workers", key.into()).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(get("/metrics", key.into()).await.0, StatusCode::OK);
+    assert_eq!(
+        app.clone().oneshot(tool()).await.unwrap().status(),
+        StatusCode::OK
+    );
+
+    let refused = app.clone().oneshot(tool()).await.unwrap();
+    assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+    let wait: u64 = refused.headers()["retry-after"]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((1..=60).contains(&wait), "{wait}");
+    for uri in ["/api/admin/workers", "/metrics", "/api/admin/session"] {
+        let (status, body, _) = get(uri, key.into()).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{uri}");
+        assert_eq!(body["code"], "RATE_LIMITED", "{uri}");
+    }
+    // Nothing runs after the refusal.
+    let (status, ..) = create_key(app.clone(), key, limited("more", 1)).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+
+    assert_eq!(
+        get("/api/admin/workers", other.into()).await.0,
+        StatusCode::OK
+    );
+    let (_, _, metrics) = get("/metrics", ROOT_KEY.into()).await;
+    let series = format!("edger_api_key_rate_limited_total{{key_id=\"{id}\"}} 5\n");
+    assert!(metrics.contains(&series), "{metrics}");
+    let recorded = format!("{:?}", events.query(Default::default()).events);
+    assert_eq!(
+        recorded.matches("key.rate_limited").count(),
+        1,
+        "{recorded}"
+    );
+    assert!(!recorded.contains("egk_"));
+
+    // A wrong key is not told anything about a limit, and neither is this one
+    // when it stops working.
+    let wrong = get("/api/admin/workers", format!("{key}0")).await;
+    assert_eq!(wrong.0, StatusCode::UNAUTHORIZED);
+    let revoke = format!("/api/admin/keys/{id}/revoke");
+    send(app.clone(), "POST", &revoke, Some(ROOT_KEY), Body::empty()).await;
+    let revoked = get("/api/admin/workers", key.into()).await;
+    assert_eq!(revoked.0, StatusCode::UNAUTHORIZED);
+}
+
+/// The messages of a batch are charged one by one, and none runs unpaid.
+#[tokio::test]
+async fn a_batch_of_mcp_is_no_way_around_the_limit() {
+    let app = build_pipeline(keyed_state());
+    let body = json!({
+        "name": "batch", "permissions": ["keys:manage"],
+        "rateLimit": {"perMinute": 1, "burst": 3}
+    });
+    let (_, created, _) = create_key(app.clone(), ROOT_KEY, body).await;
+    let key = created["rawKey"].as_str().unwrap();
+    let create = |id: Value| {
+        let limit = json!({"perMinute": 1, "burst": 1});
+        let arguments = json!({
+            "name": format!("made-{id}"), "permissions": ["keys:manage"], "rateLimit": limit
+        });
+        json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": "edger.create_api_key", "arguments": arguments}
+        })
+    };
+    // The one without an id asks for no answer, and is charged all the same.
+    let batch = json!([
+        create(json!(1)),
+        create(json!(null)),
+        create(json!(2)),
+        create(json!(3)),
+        create(json!(null)),
+        {"jsonrpc": "2.0", "id": 4, "method": "ping"}
+    ]);
+    let request = Request::post("/api/mcp")
+        .header("authorization", format!("Bearer {key}"))
+        .body(Body::from(batch.to_string()))
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let replies: Vec<Value> = serde_json::from_slice(&bytes).unwrap();
+    let ids: Vec<_> = replies.iter().map(|reply| reply["id"].clone()).collect();
+    assert_eq!(ids, [json!(1), json!(2), json!(3), json!(4)]);
+    for reply in &replies[..2] {
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+    }
+    for reply in &replies[2..] {
+        let message = reply["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.starts_with("RATE_LIMITED"), "{reply}");
+    }
+    let (_, listed, _) = send(app, "GET", "/api/admin/keys", Some(ROOT_KEY), Body::empty()).await;
+    // The key of the test and the three that were paid.
+    assert_eq!(listed["keys"].as_array().unwrap().len(), 4, "{listed}");
+}
+
+/// The credential of the control plane counts also in the header that
+/// `invoke` has for it.
+#[tokio::test]
+async fn the_control_header_of_invoke_uses_the_limit_of_its_key() {
+    let app = build_pipeline(keyed_state());
+    let (_, created, _) = create_key(
+        app.clone(),
+        ROOT_KEY,
+        json!({
+            "name": "caller",
+            "permissions": ["workers:invoke"],
+            "rateLimit": {"perMinute": 1, "burst": 1}
+        }),
+    )
+    .await;
+    let key = created["rawKey"].as_str().unwrap();
+    let mut answers = Vec::new();
+    for _ in 0..2 {
+        let request = Request::get("/api/admin/workers/hello/invoke")
+            .header("x-edger-control-authorization", format!("Bearer {key}"))
+            .header("authorization", "Bearer of-the-app")
+            .body(Body::empty())
+            .unwrap();
+        answers.push(app.clone().oneshot(request).await.unwrap().status());
+    }
+    assert_ne!(answers[0], StatusCode::TOO_MANY_REQUESTS);
+    assert_ne!(answers[0], StatusCode::UNAUTHORIZED);
+    assert_eq!(answers[1], StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn the_limit_of_a_key_is_edited_and_never_left_by_the_key_itself() {
+    let app = build_pipeline(keyed_state());
+    let (_, created, _) = create_key(
+        app.clone(),
+        ROOT_KEY,
+        json!({
+            "name": "manager",
+            "permissions": ["keys:manage"],
+            "rateLimit": {"perMinute": 600}
+        }),
+    )
+    .await;
+    let id = created["key"]["id"].as_u64().unwrap();
+    let key = created["rawKey"].as_str().unwrap();
+    for body in [
+        json!({"rateLimit": null}),
+        json!({"rateLimit": {"perMinute": 601}}),
+    ] {
+        let (status, answer, _) = patch_key(app.clone(), key, id, &body.to_string()).await;
+        assert_eq!(
+            (status, &answer["code"]),
+            (StatusCode::FORBIDDEN, &json!("KEY_GRANT_DENIED")),
+            "{body}"
+        );
+    }
+    let unlimited = json!({"name": "free", "permissions": ["keys:manage"]});
+    let (status, free, _) = create_key(app.clone(), key, unlimited.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{free}");
+    // Nor by the secret of a key that has no limit.
+    let (_, free, _) = create_key(app.clone(), ROOT_KEY, unlimited).await;
+    let rotate = format!("/api/admin/keys/{}/rotate", free["key"]["id"]);
+    let (status, ..) = send(app.clone(), "POST", &rotate, Some(key), Body::empty()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let limit = |body: &'static str| {
+        let app = app.clone();
+        async move {
+            let (status, answer, _) = patch_key(app, ROOT_KEY, id, body).await;
+            (status, answer["rateLimit"].clone())
+        }
+    };
+    assert_eq!(
+        limit(r#"{"rateLimit":{"perMinute":60,"burst":5}}"#).await,
+        (StatusCode::OK, json!({"perMinute": 60, "burst": 5}))
+    );
+    // Another change leaves it as it is.
+    assert_eq!(
+        limit(r#"{"permissions":["workers:read"]}"#).await,
+        (StatusCode::OK, json!({"perMinute": 60, "burst": 5}))
+    );
+    assert_eq!(
+        limit(r#"{"rateLimit":null}"#).await,
+        (StatusCode::OK, Value::Null)
+    );
+    for body in ["{}", r#"{"rateLimit":{"perMinute":0}}"#] {
+        assert_eq!(limit(body).await.0, StatusCode::BAD_REQUEST, "{body}");
+    }
+}
+
 #[tokio::test]
 async fn anti_escalation_blocks_grants_beyond_creator() {
     let state = keyed_state();

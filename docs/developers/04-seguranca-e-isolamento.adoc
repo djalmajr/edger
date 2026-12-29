@@ -131,6 +131,14 @@ Os endpoints de gestão são `GET /api/admin/keys`, `POST /api/admin/keys`,
 `keys:manage`, e as cinco mutações ainda passam pela checagem de same-origin quando a request vem de
 browser.
 
+==== Limite de uso por key
+
+Uma key pode ter `rateLimit`, e o excesso de uma nunca gasta o de outra. A
+primeira recusa de cada minuto vira o evento operacional `key.rate_limited`
+(`warn`), só com o id numérico da key, e todas entram em
+`edger_api_key_rate_limited_total{key_id="<id>"}`. As visitas aos apps não entram
+nessa conta: o limite delas é o `rateLimitRps` do manifest.
+
 ==== Escopo por namespace e por worker
 
 Uma key carrega dois escopos ortogonais. `namespaces` é a fronteira
@@ -232,9 +240,9 @@ Em `workers` não há subsunção de glob: um criador com `["p-abc*"]` concede
 glob contém outro é a esperteza que vira bug de segurança, e recusar custa
 apenas uma entrada a mais na lista.
 
-`PATCH /api/admin/keys/{id}` aceita somente `{"permissions":[...]}`; campos
-adicionais são recusados. Uma key revogada responde `409` com `KEY_REVOKED`.
-O PATCH altera apenas permissions e invalida o cache de autenticação após
+`PATCH /api/admin/keys/{id}` aceita somente `permissions` e `rateLimit`; outros
+campos são recusados. Uma key revogada responde `409` com `KEY_REVOKED`.
+O PATCH invalida o cache de autenticação após
 gravar. A troca do segredo (`rotate`) aplica a mesma regra da criação, porque
 quem troca recebe uma credencial com tudo o que a key pode; no banco fica só o
 hash do segredo anterior, com o prazo dele. Listar, revogar e apagar não filtram por escopo: qualquer portador de

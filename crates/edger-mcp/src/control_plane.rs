@@ -321,6 +321,7 @@ pub struct CreateApiKeyArgs {
     pub workers: Vec<String>,
     pub hosts: Option<Vec<String>>,
     pub expires_at: Option<u64>,
+    pub rate_limit: Option<edger_core::KeyRateLimit>,
 }
 
 fn star_scope() -> Vec<String> {
@@ -349,6 +350,7 @@ pub fn create_api_key(ctx: &McpContext, args: CreateApiKeyArgs) -> Result<Value>
         "workers": args.workers,
         "hosts": args.hosts,
         "expiresAt": args.expires_at,
+        "rateLimit": args.rate_limit,
     });
     admin.json(
         admin

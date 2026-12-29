@@ -108,6 +108,7 @@ fn create_key(
                 workers: workers.iter().map(|value| value.to_string()).collect(),
                 hosts: None,
                 expires_at: None,
+                rate_limit: None,
                 role: role.map(str::to_string),
             },
         )

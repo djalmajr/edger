@@ -12,7 +12,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, delete, get, patch, post, put};
 use axum::{Json, Router};
-use edger_core::admin::{RotateApiKeyRequest, UpdateApiKeyPermissionsRequest};
+use edger_core::admin::{RotateApiKeyRequest, UpdateApiKeyRequest};
 use edger_core::{
     principal_can_access_worker, principal_has_permission, require_same_origin, root_principal,
     validate_app_secret_name, AdminApiKeysResponse, AdminCatalogItem, AdminCatalogResponse,
@@ -169,7 +169,7 @@ pub fn router(state: OrchestratorState) -> Router<OrchestratorState> {
         .route("/api/admin/keys/{id}/rotate", post(rotate_api_key))
         .route(
             "/api/admin/keys/{id}",
-            patch(update_api_key_permissions).delete(delete_api_key),
+            patch(update_api_key).delete(delete_api_key),
         )
         .route(
             "/api/admin/login",
@@ -563,7 +563,7 @@ async fn rotate_api_key(
     }
 }
 
-async fn update_api_key_permissions(
+async fn update_api_key(
     State(state): State<OrchestratorState>,
     headers: HeaderMap,
     Path(id): Path<u64>,
@@ -574,10 +574,10 @@ async fn update_api_key_permissions(
         require_permission(&principal, "keys:manage")?;
         validate_admin_mutation_security("PATCH", &headers, &principal)?;
         let service = key_service(&state)?;
-        let request: UpdateApiKeyPermissionsRequest = serde_json::from_slice(&body)
+        let request: UpdateApiKeyRequest = serde_json::from_slice(&body)
             .map_err(|err| CoreError::new("VALIDATION_ERROR", format!("invalid body: {err}")))?;
         service
-            .writing(move |keys| keys.update_permissions(&principal, id, request.permissions))
+            .writing(move |keys| keys.update(&principal, id, &request))
             .await
     }
     .await;

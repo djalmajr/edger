@@ -417,6 +417,10 @@ async fn keys_create_sends_name_and_permissions() {
             "ops",
             "--permissions",
             "workers:read,keys:manage",
+            "--rate-per-minute",
+            "60",
+            "--rate-burst",
+            "5",
         ],
         &[],
     )
@@ -429,7 +433,7 @@ async fn keys_create_sends_name_and_permissions() {
     );
     assert_eq!(
         request.body,
-        br#"{"name":"ops","permissions":["workers:read","keys:manage"]}"#
+        br#"{"name":"ops","permissions":["workers:read","keys:manage"],"rateLimit":{"burst":5,"perMinute":60}}"#
     );
 }
 

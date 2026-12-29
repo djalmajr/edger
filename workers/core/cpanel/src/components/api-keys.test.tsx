@@ -441,7 +441,7 @@ describe("ApiKeys permission editing", () => {
       within(table).getByRole("columnheader", { name: "Name" }),
     ).toBeTruthy();
     expect(
-      screen.getByRole("button", { name: "Edit permissions for studio-key" }),
+      screen.getByRole("button", { name: "Edit studio-key" }),
     ).toBeTruthy();
     expect(table.style.minWidth).toBe("1104px");
     expect(
@@ -500,10 +500,10 @@ describe("ApiKeys permission editing", () => {
     const user = userEvent.setup();
     await screen.findByText("studio-key");
     expect(
-      screen.queryByRole("button", { name: "Edit permissions for revoked-key" }),
+      screen.queryByRole("button", { name: "Edit revoked-key" }),
     ).toBeNull();
     await user.click(
-      screen.getByRole("button", { name: "Edit permissions for studio-key" }),
+      screen.getByRole("button", { name: "Edit studio-key" }),
     );
 
     const dialog = screen.getByRole("dialog");
@@ -516,7 +516,7 @@ describe("ApiKeys permission editing", () => {
 
     await user.click(filesRead);
     await user.click(fields.getByRole("checkbox", { name: "workers:invoke" }));
-    await user.click(fields.getByRole("button", { name: "Save permissions" }));
+    await user.click(fields.getByRole("button", { name: "Save" }));
 
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     const patchCall = fetchMock.mock.calls.find(([, init]) => init?.method === "PATCH");
@@ -552,12 +552,12 @@ describe("ApiKeys permission editing", () => {
     const user = userEvent.setup();
     await screen.findByText("studio-key");
     await user.click(
-      screen.getByRole("button", { name: "Edit permissions for studio-key" }),
+      screen.getByRole("button", { name: "Edit studio-key" }),
     );
-    await user.click(screen.getByRole("button", { name: "Save permissions" }));
+    await user.click(screen.getByRole("button", { name: "Save" }));
 
     expect(await screen.findByRole("alert").then((element) => element.textContent)).toContain(
-      "Unable to update key permissions.",
+      "Unable to update the key.",
     );
     expect(screen.getByRole("dialog")).toBeTruthy();
     expect(screen.queryByText(/egk_SECRET_SHOULD_NOT_APPEAR/)).toBeNull();
@@ -587,6 +587,67 @@ describe("ApiKeys permission editing", () => {
     expect(screen.getByLabelText<HTMLInputElement>("Name").value).toBe("deployer");
     await user.type(screen.getByLabelText("Name"), "2");
     expect(screen.queryByRole("alert")).toBeNull();
+  });
+});
+
+describe("ApiKeys rate limit", () => {
+  afterEach(() => {
+    cleanup();
+    fetchMock.mockReset();
+    globalThis.fetch = originalFetch;
+    localStorage.clear();
+    sessionStorage.clear();
+  });
+
+  it("creates a key with a limit, and does not send one that has no meaning", async () => {
+    fetchMock.mockImplementation(async (_input: RequestInfo | URL, init?: RequestInit) =>
+      init?.method === "POST"
+        ? jsonResponse({ key: makeKey(), rawKey: "egk_new_secret" }, 201)
+        : jsonResponse({ keys: [makeKey()] }),
+    );
+    globalThis.fetch = fetchMock;
+    await renderKeys();
+    const user = userEvent.setup();
+    await screen.findByText("studio-key");
+    await user.click(screen.getByRole("button", { name: "New key" }));
+    await user.type(screen.getByLabelText("Name"), "ci");
+    const create = screen.getByRole<HTMLButtonElement>("button", { name: "Create" });
+    await user.type(screen.getByLabelText("Requests at once"), "5");
+    expect(screen.getByText(/Use numbers from 1 to 60000/)).toBeTruthy();
+    expect(create.disabled).toBe(true);
+    await user.type(screen.getByLabelText("Requests per minute"), "60");
+    expect(create.disabled).toBe(false);
+    await user.click(create);
+    await screen.findByText("egk_new_secret");
+    const call = fetchMock.mock.calls.find(([, init]) => init?.method === "POST");
+    expect(JSON.parse(String(call?.[1]?.body)).rateLimit).toEqual({ burst: 5, perMinute: 60 });
+  });
+
+  it("shows the limit of a key, and takes it away in the edit form", async () => {
+    let key = makeKey({ rateLimit: { burst: 5, perMinute: 60 } });
+    fetchMock.mockImplementation(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method !== "PATCH") return jsonResponse({ keys: [key] });
+      key = makeKey({ rateLimit: null });
+      return jsonResponse(key);
+    });
+    globalThis.fetch = fetchMock;
+    localStorage.setItem("edger.cpanel.columns.keys", JSON.stringify({ rateLimit: true }));
+    await renderKeys();
+    const user = userEvent.setup();
+    expect(await screen.findByText("60/min, 5 at once")).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Edit studio-key" }));
+    for (const [label, value] of [["Requests per minute", "60"], ["Requests at once", "5"]] as const) {
+      const field = screen.getByLabelText<HTMLInputElement>(label);
+      expect(field.value).toBe(value);
+      await user.clear(field);
+    }
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    expect(await screen.findByText("No limit")).toBeTruthy();
+    const call = fetchMock.mock.calls.find(([, init]) => init?.method === "PATCH");
+    expect(JSON.parse(String(call?.[1]?.body))).toEqual({
+      permissions: makeKey().permissions,
+      rateLimit: null,
+    });
   });
 });
 

@@ -118,7 +118,12 @@ export type ApiKey = {
   revokedAt?: number | null;
   /** Until when the secret from before the last rotation works. */
   previousValidUntil?: number | null;
+  /** `null`/absent: this key has no limit. */
+  rateLimit?: KeyRateLimit | null;
 };
+
+/** `burst` requests at once, and `perMinute` more each minute. */
+export type KeyRateLimit = { burst: number; perMinute: number };
 
 export type CreateKeyRequest = {
   name: string;
@@ -128,10 +133,13 @@ export type CreateKeyRequest = {
   /** Left out when the form is blank: an empty list means "no new host". */
   hosts?: string[];
   expiresAt?: number;
+  rateLimit?: KeyRateLimit;
 };
 
-export type UpdateKeyPermissionsRequest = {
+export type UpdateKeyRequest = {
   permissions: string[];
+  /** Left out when it did not change; `null` takes the limit away. */
+  rateLimit?: KeyRateLimit | null;
 };
 
 export type CreatedKey = { key: ApiKey; rawKey: string };
