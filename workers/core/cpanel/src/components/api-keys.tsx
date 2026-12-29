@@ -48,6 +48,7 @@ import { ConfirmDialog } from "./confirm-dialog";
 import { EditKeyDialog } from "./edit-key-dialog";
 import { ActionError, FailedRead, MissingPermission, useForgetRefusal } from "./live-state";
 import { PermissionBadges } from "./permission-badges";
+import { ScopeError } from "./scope-error";
 import {
   apiJson,
   canManageKeys,
@@ -61,6 +62,7 @@ import {
 import { useI18n } from "../lib/i18n";
 import { useLiveQuery } from "../lib/live-query";
 import { captureFocus, restoreFocus, type FocusTarget } from "../lib/return-focus";
+import { csv, scopeProblem } from "../lib/scope";
 
 // A gestão segue o padrão tenancit/Studio: escopos por checkbox, o segredo
 // aparece UMA vez na criação, revogação é terminal e o delete só existe para
@@ -589,11 +591,9 @@ function CreateKeyDialog({
   const creatorPermissions = principal.isRoot
     ? null
     : (principal.permissions ?? []);
-  const csv = (value: string) =>
-    value
-      .split(",")
-      .map((entry) => entry.trim())
-      .filter(Boolean);
+  // What the creator may not grant is refused by the server.
+  const namespacesProblem = scopeProblem("namespaces", namespaces, null);
+  const workersProblem = scopeProblem("workers", workers, null);
 
   return (
     <Dialog
@@ -661,6 +661,8 @@ function CreateKeyDialog({
                 {t("keys.create.namespaces")}
               </Label>
               <Input
+                aria-describedby={namespacesProblem ? "key-namespaces-error" : undefined}
+                aria-invalid={namespacesProblem ? true : undefined}
                 id="key-namespaces"
                 onChange={(event) => setNamespaces(event.target.value)}
                 placeholder="*"
@@ -670,6 +672,8 @@ function CreateKeyDialog({
             <div className="space-y-1.5">
               <Label htmlFor="key-workers">{t("keys.create.workers")}</Label>
               <Input
+                aria-describedby={workersProblem ? "key-workers-error" : undefined}
+                aria-invalid={workersProblem ? true : undefined}
                 id="key-workers"
                 onChange={(event) => setWorkers(event.target.value)}
                 placeholder={t("keys.create.workersPlaceholder")}
@@ -677,6 +681,8 @@ function CreateKeyDialog({
               />
             </div>
           </div>
+          <ScopeError id="key-namespaces-error" kind="namespaces" problem={namespacesProblem} />
+          <ScopeError id="key-workers-error" kind="workers" problem={workersProblem} />
           <div className="space-y-1.5">
             <Label htmlFor="key-hosts">{t("keys.create.hosts")}</Label>
             <Input
@@ -720,14 +726,18 @@ function CreateKeyDialog({
           </Button>
           <Button
             disabled={
-              create.isPending || !name.trim() || permissions.length === 0
+              create.isPending ||
+              !name.trim() ||
+              permissions.length === 0 ||
+              namespacesProblem !== null ||
+              workersProblem !== null
             }
             onClick={() =>
               create.mutate({
                 name: name.trim(),
                 permissions,
-                namespaces: csv(namespaces).length ? csv(namespaces) : ["*"],
-                workers: csv(workers).length ? csv(workers) : ["*"],
+                namespaces: csv(namespaces),
+                workers: csv(workers),
                 ...(csv(hosts).length > 0 && { hosts: csv(hosts) }),
                 ...(expiryDays > 0 && {
                   expiresAt:

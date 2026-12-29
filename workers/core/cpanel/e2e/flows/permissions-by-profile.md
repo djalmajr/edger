@@ -22,9 +22,11 @@ files:
   - workers/core/cpanel/src/components/login.tsx
   - workers/core/cpanel/src/components/overview.tsx
   - workers/core/cpanel/src/components/password-change.tsx
+  - workers/core/cpanel/src/components/scope-error.tsx
   - workers/core/cpanel/src/lib/api.ts
   - workers/core/cpanel/src/lib/live-query.ts
   - workers/core/cpanel/src/lib/overview.ts
+  - workers/core/cpanel/src/lib/scope.ts
 surfaces:
   - "operation:GET /api/admin/workers"
   - "operation:GET /api/admin/workers/error-summary"
@@ -36,6 +38,8 @@ surfaces:
   - "operation:POST /api/admin/logout"
   - "operation:POST /api/admin/me/password"
   - "operation:GET /api/admin/keys"
+  - "operation:POST /api/admin/keys"
+  - "operation:PATCH /api/admin/users/{id}"
   - "operation:DELETE /api/admin/keys/{id}"
   - "operation:GET /api/admin/settings"
 ---
@@ -61,6 +65,8 @@ Dar a cada pessoa ou automação só o acesso necessário, sem depender do que a
 13. **em API Keys, clique em Delete numa chave e confirme enquanto a API falha** → a confirmação continua aberta e diz, com o foco na mensagem, se a chave continua valendo, se parou de valer ou se não dá para saber, com o motivo. Enquanto o pedido corre, a confirmação não fecha. Depois, Delete exclui a chave. As outras exclusões, Disable user e Revoke respondem do mesmo jeito.
 14. **em Users, escolha Rows per page só com o teclado: Enter, seta para baixo e Enter** → a lista abre na opção escolhida, a seta anda e Enter troca o valor; Escape fecha sem trocar.
 15. **entre com uma chave que só tem `observability:read`** → o console abre; Overview diz só `This account does not have the workers:read permission. An administrator can grant it.`, Workers não está no menu, Observability funciona, e a lista de apps não é pedida à API.
+16. **com a chave root, abra New user e New key e apague Namespaces ou Workers; depois escreva `shop@1.0.0` em Workers** → a tela diz ao lado do formulário o que falta ou o que está errado, e não envia nada; para dar acesso a tudo é preciso escrever `*`. Em Edit user é igual, e Save fica desligado.
+17. **entre com uma chave restrita a um namespace sem apps e abra Workers** → a lista diz que a conta não vê nenhum app, e não fala em filtros.
 
 ## Expected result
 

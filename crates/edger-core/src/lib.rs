@@ -21,6 +21,7 @@ pub mod log_text;
 pub mod manifest;
 pub mod mcp;
 pub mod principal;
+pub mod scopes;
 pub mod secrets;
 pub mod security;
 pub mod wire;
@@ -57,6 +58,7 @@ pub use manifest::{
 pub use principal::{
     principal_can_access_namespace, principal_can_access_worker, root_principal, ApiKeyPrincipal,
 };
+pub use scopes::{validate_scope_entries, ScopeKind};
 pub use secrets::{is_valid_secret_name, validate_app_secret_name, AppSecretResolver};
 pub use security::{
     is_mutating_method, is_sensitive_env_key, principal_can_access_optional_namespace,

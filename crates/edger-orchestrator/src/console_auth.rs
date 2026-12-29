@@ -54,7 +54,7 @@ use edger_core::security::{
     console_actor_can_manage, console_actor_is_manager, validate_console_grant,
     validate_console_role,
 };
-use edger_core::{ApiKeyPrincipal, CoreError};
+use edger_core::{validate_scope_entries, ApiKeyPrincipal, CoreError, ScopeKind};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -408,7 +408,9 @@ pub fn validate_user_grant(
     workers: &[String],
 ) -> Result<(), CoreError> {
     validate_username(username)?;
-    validate_user_scopes(actor, permissions, namespaces, workers)
+    validate_user_scopes(actor, permissions, namespaces, workers)?;
+    validate_scope_entries(ScopeKind::Namespace, namespaces, &[])?;
+    validate_scope_entries(ScopeKind::Worker, workers, &[])
 }
 
 fn validate_user_scopes(
@@ -1224,6 +1226,8 @@ impl SqliteConsoleStore {
         // criação: um PATCH que deixaria permissões vazias ou inválidas
         // falha com rollback integral.
         validate_user_scopes(&actor, &permissions, &namespaces, &workers)?;
+        validate_scope_entries(ScopeKind::Namespace, &namespaces, &old_namespaces)?;
+        validate_scope_entries(ScopeKind::Worker, &workers, &old_workers)?;
         let role = patch.role.as_deref().unwrap_or(&old.role);
         let revoke = !active
             || (old.role == "admin" && role == "operator")
@@ -2607,6 +2611,37 @@ mod tests {
             )
             .unwrap();
         assert!(service.authenticate_session(&target_token).is_none());
+    }
+
+    #[test]
+    fn a_stored_scope_that_no_app_can_match_does_not_block_the_other_changes() {
+        let service = seeded();
+        let id = operator_user_id(&service);
+        service
+            .store
+            .conn
+            .write()
+            .unwrap()
+            .execute(
+                "UPDATE console_users SET workers = '[\"my shop\"]' WHERE id = ?1",
+                [id],
+            )
+            .unwrap();
+        let edit = |workers: &[&str]| {
+            service.update_user(
+                &root_actor(),
+                id,
+                &ConsoleUserPatch {
+                    permissions: Some(vec!["files:read".into()]),
+                    workers: Some(workers.iter().map(|entry| entry.to_string()).collect()),
+                    ..Default::default()
+                },
+            )
+        };
+        assert_eq!(edit(&["my shop"]).unwrap().workers, ["my shop"]);
+        let error = edit(&["my shop", "her shop"]).unwrap_err();
+        assert_eq!(error.code, "VALIDATION_ERROR");
+        assert!(error.message.contains("her shop"), "{}", error.message);
     }
 
     #[test]
