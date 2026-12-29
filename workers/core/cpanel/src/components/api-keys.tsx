@@ -48,6 +48,7 @@ import { ConfirmDialog } from "./confirm-dialog";
 import { EditKeyDialog } from "./edit-key-dialog";
 import { ActionError, FailedRead, MissingPermission, useForgetRefusal } from "./live-state";
 import { PermissionBadges } from "./permission-badges";
+import { RateLimitFields } from "./rate-limit-fields";
 import { RotateKeyDialog } from "./rotate-key-dialog";
 import { ScopeError } from "./scope-error";
 import {
@@ -63,6 +64,7 @@ import {
 import { useI18n } from "../lib/i18n";
 import { useLiveQuery } from "../lib/live-query";
 import { captureFocus, restoreFocus, type FocusTarget } from "../lib/return-focus";
+import { NO_RATE_LIMIT, readRateLimit } from "../lib/rate-limit";
 import { csv, scopeProblem } from "../lib/scope";
 
 // A gestão segue o padrão tenancit/Studio: escopos por checkbox, o segredo
@@ -106,10 +108,14 @@ const HIDEABLE_KEY_COLUMNS = [
   "workers",
   "hosts",
   "status",
+  "rateLimit",
   "lastUsedAt",
   "expiresAt",
 ] as const;
-const DEFAULT_KEY_COLUMN_VISIBILITY: VisibilityState = { permissions: false };
+const DEFAULT_KEY_COLUMN_VISIBILITY: VisibilityState = {
+  permissions: false,
+  rateLimit: false,
+};
 
 export function ApiKeys({
   apiKey,
@@ -316,6 +322,27 @@ export function ApiKeys({
         size: 96,
       },
       {
+        accessorFn: (key) => key.rateLimit?.perMinute ?? Infinity,
+        id: "rateLimit",
+        header: ({ column }) => (
+          <DataGridColumnHeader column={column} label={t("keys.rate.column")} />
+        ),
+        cell: ({ row }) => {
+          const limit = row.original.rateLimit;
+          const value = limit
+            ? t("keys.rate.value")
+                .replace("{perMinute}", String(limit.perMinute))
+                .replace("{burst}", String(limit.burst))
+            : t("keys.rate.none");
+          return (
+            <span className="block truncate text-xs text-muted-foreground" title={value}>
+              {value}
+            </span>
+          );
+        },
+        size: 150,
+      },
+      {
         accessorKey: "lastUsedAt",
         header: ({ column }) => (
           <DataGridColumnHeader column={column} label={t("keys.lastUsed")} />
@@ -361,7 +388,7 @@ export function ApiKeys({
                   <TooltipTrigger
                     render={
                       <Button
-                        aria-label={t("keys.editPermissions").replace(
+                        aria-label={t("keys.editKey").replace(
                           "{name}",
                           key.name,
                         )}
@@ -605,6 +632,8 @@ function CreateKeyDialog({
   const [workers, setWorkers] = React.useState("*");
   const [hosts, setHosts] = React.useState("");
   const [expiryDays, setExpiryDays] = React.useState(0);
+  const [rate, setRate] = React.useState(NO_RATE_LIMIT);
+  const rateLimit = readRateLimit(rate);
 
   const create = useMutation({
     mutationFn: (request: CreateKeyRequest) =>
@@ -620,11 +649,12 @@ function CreateKeyDialog({
       setWorkers("*");
       setHosts("");
       setExpiryDays(0);
+      setRate(NO_RATE_LIMIT);
       onCreated(created);
     },
   });
 
-  useForgetRefusal(create, [name, permissions, namespaces, workers, hosts, expiryDays]);
+  useForgetRefusal(create, [name, permissions, namespaces, workers, hosts, expiryDays, rate]);
   const { reset: forgetError } = create;
   React.useEffect(() => {
     if (!open) {
@@ -636,6 +666,7 @@ function CreateKeyDialog({
       setWorkers("*");
       setHosts("");
       setExpiryDays(0);
+      setRate(NO_RATE_LIMIT);
       forgetError();
     }
   }, [forgetError, open]);
@@ -764,6 +795,7 @@ function CreateKeyDialog({
               ))}
             </div>
           </div>
+          <RateLimitFields disabled={create.isPending} onChange={setRate} value={rate} />
           <ActionError error={create.error}>
             {t("keys.create.error")}
           </ActionError>
@@ -782,7 +814,8 @@ function CreateKeyDialog({
               !name.trim() ||
               permissions.length === 0 ||
               namespacesProblem !== null ||
-              workersProblem !== null
+              workersProblem !== null ||
+              rateLimit === undefined
             }
             onClick={() =>
               create.mutate({
@@ -790,6 +823,7 @@ function CreateKeyDialog({
                 permissions,
                 namespaces: csv(namespaces),
                 workers: csv(workers),
+                ...(rateLimit ? { rateLimit } : {}),
                 ...(csv(hosts).length > 0 && { hosts: csv(hosts) }),
                 ...(expiryDays > 0 && {
                   expiresAt:

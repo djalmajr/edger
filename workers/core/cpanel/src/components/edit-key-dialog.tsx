@@ -14,10 +14,12 @@ import {
   PERMISSION_CATALOG,
   type ApiKey,
   type Principal,
-  type UpdateKeyPermissionsRequest,
+  type UpdateKeyRequest,
 } from "../lib/api";
 import { ActionError, useForgetRefusal } from "./live-state";
 import { useI18n } from "../lib/i18n";
+import { rateLimitText, readRateLimit, sameRateLimit } from "../lib/rate-limit";
+import { RateLimitFields } from "./rate-limit-fields";
 import * as React from "react";
 
 export function EditKeyDialog({
@@ -37,9 +39,13 @@ export function EditKeyDialog({
   const [permissions, setPermissions] = React.useState<string[]>([
     ...keyInfo.permissions,
   ]);
+  const [rate, setRate] = React.useState(() => rateLimitText(keyInfo.rateLimit));
+  const rateLimit = readRateLimit(rate);
   const save = useMutation({
     mutationFn: () => {
-      const request: UpdateKeyPermissionsRequest = { permissions };
+      const request: UpdateKeyRequest = sameRateLimit(rateLimit, keyInfo.rateLimit)
+        ? { permissions }
+        : { permissions, rateLimit };
       return apiJson<ApiKey>(apiKey, `/api/admin/keys/${keyInfo.id}`, {
         body: JSON.stringify(request),
         headers: { "content-type": "application/json" },
@@ -52,7 +58,7 @@ export function EditKeyDialog({
     },
   });
 
-  useForgetRefusal(save, [permissions]);
+  useForgetRefusal(save, [permissions, rate]);
 
   React.useEffect(() => {
     setPermissions([...keyInfo.permissions]);
@@ -99,6 +105,7 @@ export function EditKeyDialog({
             })}
           </div>
         </fieldset>
+        <RateLimitFields disabled={save.isPending} onChange={setRate} value={rate} />
         <ActionError error={save.error}>{t("keys.edit.error")}</ActionError>
         <DialogFooter>
           <Button
@@ -109,7 +116,9 @@ export function EditKeyDialog({
             {t("keys.cancel")}
           </Button>
           <Button
-            disabled={save.isPending || permissions.length === 0}
+            disabled={
+              save.isPending || permissions.length === 0 || rateLimit === undefined
+            }
             onClick={() => save.mutate()}
           >
             {save.isPending ? t("keys.edit.saving") : t("keys.edit.save")}

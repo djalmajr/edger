@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::KeyRateLimit;
+
 /// API key principal resolved from auth headers.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -27,6 +29,9 @@ pub struct ApiKeyPrincipal {
     pub hosts: Option<Vec<String>>,
     pub is_root: bool,
     pub expires_at: Option<u64>,
+    /// (EDG-63) Only of an API key; a session or a root key has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit: Option<KeyRateLimit>,
 }
 
 fn star_vec() -> Vec<String> {
@@ -76,6 +81,7 @@ pub fn root_principal() -> ApiKeyPrincipal {
         hosts: None,
         is_root: true,
         expires_at: None,
+        rate_limit: None,
     }
 }
 
@@ -95,6 +101,7 @@ mod tests {
             hosts: None,
             is_root: false,
             expires_at: None,
+            rate_limit: None,
         }
     }
 

@@ -1,8 +1,8 @@
 //! Admin API vocabulary. Pure response/request shapes only.
 
 use crate::manifest::WorkerVisibility;
-use crate::{ApiKeyPrincipal, ExecutionKind};
-use serde::{Deserialize, Serialize};
+use crate::{ApiKeyPrincipal, ExecutionKind, KeyRateLimit};
+use serde::{Deserialize, Deserializer, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -121,6 +121,9 @@ pub struct AdminApiKeyInfo {
     /// works. Present after that moment too: it says when it ended.
     #[serde(default)]
     pub previous_valid_until: Option<u64>,
+    /// (EDG-63) `null` is a key without a limit.
+    #[serde(default)]
+    pub rate_limit: Option<KeyRateLimit>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -147,13 +150,25 @@ pub struct CreateApiKeyRequest {
     /// `operator` por default. A autorização vem das permissions; `role` é
     /// guardado e mostrado, mas não autoriza nenhuma rota de chave.
     pub role: Option<String>,
+    /// (EDG-63) Ausente ou `null`: sem limite de uso.
+    #[serde(default)]
+    pub rate_limit: Option<KeyRateLimit>,
 }
 
-/// Update only the permission set of an existing key.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+/// What an existing key can change. A field that is left out stays as it is.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct UpdateApiKeyPermissionsRequest {
-    pub permissions: Vec<String>,
+pub struct UpdateApiKeyRequest {
+    pub permissions: Option<Vec<String>>,
+    /// `null` takes the limit away, which is not the same as no field.
+    #[serde(default, deserialize_with = "present")]
+    pub rate_limit: Option<Option<KeyRateLimit>>,
+}
+
+fn present<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<KeyRateLimit>>, D::Error> {
+    Option::deserialize(deserializer).map(Some)
 }
 
 /// (EDG-65) How long the previous secret of a rotated key works when the

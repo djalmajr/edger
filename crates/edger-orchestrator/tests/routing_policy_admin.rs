@@ -210,6 +210,7 @@ fn build_app_with_worker_scoped_key(root: &std::path::Path) -> (axum::Router, St
                 hosts: None,
                 expires_at: None,
                 role: None,
+                rate_limit: None,
             },
         )
         .expect("scoped key");

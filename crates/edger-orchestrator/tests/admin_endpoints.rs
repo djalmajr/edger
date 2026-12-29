@@ -463,6 +463,7 @@ async fn worker_recycle_requires_workers_toggle_permission() {
                 hosts: None,
                 expires_at: None,
                 role: None,
+                rate_limit: None,
             },
         )
         .unwrap();

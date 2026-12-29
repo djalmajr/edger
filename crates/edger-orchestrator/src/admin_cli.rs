@@ -423,7 +423,7 @@ pub const COMMANDS: &[Spec] = &[
     Spec {
         group: "keys",
         name: "create",
-        usage: "keys create <name> --permissions <a,b> [--namespaces <a,b>] [--workers <a,b>] [--hosts <a,b>] [--role <role>] [--expires-at <epoch>] [--json]",
+        usage: "keys create <name> --permissions <a,b> [--namespaces <a,b>] [--workers <a,b>] [--hosts <a,b>] [--role <role>] [--expires-at <epoch>] [--rate-per-minute <n>] [--rate-burst <n>] [--json]",
         method: "POST",
         path: "/api/admin/keys",
         args: &[
@@ -468,6 +468,18 @@ pub const COMMANDS: &[Spec] = &[
                 takes_value: true,
                 required: false,
                 bindings: &[Binding::BodyField("expiresAt", FieldKind::U64)],
+            },
+            Arg {
+                name: "--rate-per-minute",
+                takes_value: true,
+                required: false,
+                bindings: &[Binding::BodyField("rateLimit.perMinute", FieldKind::U64)],
+            },
+            Arg {
+                name: "--rate-burst",
+                takes_value: true,
+                required: false,
+                bindings: &[Binding::BodyField("rateLimit.burst", FieldKind::U64)],
             },
         ],
         destructive: false,
@@ -1055,7 +1067,15 @@ async fn build_body(
                             (FieldKind::Bool, Raw::Flag(flag)) => json!(flag),
                             _ => unreachable!(),
                         };
-                        fields.insert(key.to_string(), value);
+                        // `outer.inner` is a field of an object.
+                        match key.split_once('.') {
+                            Some((outer, inner)) => {
+                                fields.entry(outer).or_insert_with(|| json!({}))[inner] = value;
+                            }
+                            None => {
+                                fields.insert(key.to_string(), value);
+                            }
+                        }
                     }
                 }
             }

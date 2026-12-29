@@ -15,7 +15,7 @@
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use crate::MAX_ROTATION_GRACE_SECS;
+use crate::{MAX_KEY_RATE, MAX_ROTATION_GRACE_SECS};
 
 pub const EDGER_SCHEMA_VERSION: &str = "edger.ai.v1";
 pub const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
@@ -622,6 +622,19 @@ fn create_api_key_schema() -> Value {
                 "type": "array",
                 "items": {"type": "string"},
                 "description": "Hosts this key may give to an app that does not own them yet: exact host, \"*.example.com\" (any subdomain, not example.com itself) or \"*\". Omitted = only a key with workers [\"*\"] may claim new hosts; [] = no new host. A creator with a list must pass one covered by its own."
+            }),
+        ),
+        (
+            "rateLimit",
+            json!({
+                "type": ["object", "null"],
+                "additionalProperties": false,
+                "required": ["perMinute"],
+                "properties": {
+                    "perMinute": { "type": "integer", "minimum": 1, "maximum": MAX_KEY_RATE },
+                    "burst": { "type": "integer", "minimum": 1, "maximum": MAX_KEY_RATE }
+                },
+                "description": "Requests that this key may make to the control plane: burst at once (default: perMinute) and perMinute more each minute. Omitted = no limit. A creator with a limit must pass one that fits in its own."
             }),
         ),
         (
