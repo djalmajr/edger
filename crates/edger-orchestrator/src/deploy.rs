@@ -26,10 +26,11 @@ use crate::manifest_index_stub::{
     ManifestOwner,
 };
 use crate::manifest_loader::{
-    clear_persisted_default_version, load_after_removal, load_worker_manifest_with_name_fallback,
-    read_persisted_routing_policies, refuse_outside_links, refuse_package_claims,
-    refuse_unsupported, release_on_disk, reload_persisted_default_versions_except,
-    reload_routing_policies_for_rescan, scan_worker_manifests, settle_claims,
+    clear_persisted_default_version, infer_entrypoint, load_after_removal,
+    load_worker_manifest_with_name_fallback, read_persisted_routing_policies, refuse_outside_links,
+    refuse_package_claims, refuse_unsupported, release_on_disk,
+    reload_persisted_default_versions_except, reload_routing_policies_for_rescan,
+    scan_worker_manifests, settle_claims,
 };
 use crate::observability::{
     OperationalEventInput, OperationalEventLevel, OperationalEventSource, OperationalStore,
@@ -2672,10 +2673,25 @@ fn main_files_of(worker: &WorkerRef, engine: JsEngine) -> Vec<PathBuf> {
         return vec![PathBuf::from(&backend.entrypoint), page];
     }
     if host_answers_every_path(worker) {
-        return Vec::new();
+        // No process opens a file: the site starts with its page.
+        let fullstack = worker.config.fullstack.as_ref();
+        let client_dir = fullstack.and_then(|fullstack| fullstack.client_dir.as_deref());
+        let page = client_dir.map(|dir| Path::new(dir).join("index.html"));
+        return page.into_iter().collect();
     }
-    let entry = worker.config.entrypoint.as_deref();
-    entry.map(PathBuf::from).into_iter().collect()
+    if let Some(entry) = &worker.config.entrypoint {
+        return vec![PathBuf::from(entry)];
+    }
+    // With none, the next load infers one, and a JS process already looks for
+    // its own each time it starts (`resolve_entrypoint`), never `index.html`.
+    let of_process = ["index.ts", "index.js", "index.mjs"]
+        .into_iter()
+        .find(|name| worker.dir.join(name).is_file());
+    let inferred = infer_entrypoint(&worker.dir).map(PathBuf::from);
+    inferred
+        .into_iter()
+        .chain(of_process.map(PathBuf::from))
+        .collect()
 }
 
 /// A fullstack app whose assets cover every path (Lume by default) is a static
