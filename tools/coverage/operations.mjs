@@ -37,7 +37,7 @@ export const AREAS = [
   [/^\/(?:session|login|login-options|logout|me\/password|settings)$/, server("apps_origin.rs", "tenant_identity.rs")],
   [/^\/(?:keys(?:\/\{id\}(?:\/revoke)?)?|users(?:\/\{id\}(?:\/reset-password)?)?|sessions(?:\/\{id\})?)$/, []],
   [/^\/(?:catalog|workers|routing-policy)$/, VERSIONS],
-  [/^\/workers\/(?:install|rescan|\{name\}\/(?:enable|disable|promote|recycle))$/, [...VERSIONS, ...PROCESSES, ...SECRETS]],
+  [/^\/workers\/(?:install|inspect|rescan|\{name\}\/(?:enable|disable|promote|recycle))$/, [...VERSIONS, ...PROCESSES, ...SECRETS]],
   // It takes the data and the errors of the app with it.
   [/^\/workers\/\{name\}$/, [...VERSIONS, ...PROCESSES, ...WORKERD_DATA, ...server("worker_errors.rs")]],
   [/^\/workers\/(?:error-summary|\{name\}\/errors)$/, [...VERSIONS, ...server("worker_errors.rs")]],

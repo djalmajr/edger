@@ -476,9 +476,10 @@ fn a_route_declared_in_an_unknown_way_is_an_error() {
 /// Write routes that do not change one app named in the path: the ones that
 /// take the name elsewhere have their own test here, the others change no app
 /// or only call it. A new route has to be added here or carry `{name}`.
-const ROUTES_WITHOUT_AN_APP_CHANGE: [&str; 17] = [
+const ROUTES_WITHOUT_AN_APP_CHANGE: [&str; 18] = [
     // Own tests: `package_install_*` and `routing_policy_*`.
     "/api/admin/workers/install",
+    "/api/admin/workers/inspect",
     "/api/admin/routing-policy",
     // Re-reads what is already on disk.
     "/api/admin/workers/rescan",

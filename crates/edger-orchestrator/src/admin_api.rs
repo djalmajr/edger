@@ -36,9 +36,10 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 
 use crate::deploy::{
-    commit_install, confirm_install, delete_worker_and, extract_zip_entries,
+    commit_install, confirm_install, delete_worker_and, extract_zip_entries, inspect_package,
     install_worker_from_zip, main_files, refuse_change_before_release, rollback_install,
-    run_worker_release_with_events, with_bounded_message, Below, MAX_DEPLOY_PACKAGE_BYTES,
+    run_worker_release_with_events, with_bounded_message, Below, InspectionWarning,
+    MAX_DEPLOY_PACKAGE_BYTES,
 };
 use crate::manifest_index_stub::{is_core_app, require_core_root, ManifestOwner};
 use crate::manifest_loader::{
@@ -86,6 +87,10 @@ pub fn router(state: OrchestratorState) -> Router<OrchestratorState> {
         .route(
             "/api/admin/workers/install",
             post(install_worker).layer(DefaultBodyLimit::max(MAX_DEPLOY_PACKAGE_BYTES)),
+        )
+        .route(
+            "/api/admin/workers/inspect",
+            post(inspect_worker).layer(DefaultBodyLimit::max(MAX_DEPLOY_PACKAGE_BYTES)),
         )
         .route("/api/admin/workers/rescan", post(rescan_workers_route))
         .route(
@@ -1275,6 +1280,12 @@ struct InstallWorkerQuery {
     staged: bool,
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct InspectWorkerQuery {
+    #[serde(default)]
+    staged: bool,
+}
+
 /// (EDG-12) Queue the background `minProcesses` prewarm for a version that
 /// install/promote/enable just left active. The API response never waits for
 /// the prewarm; its outcome lands in the operational events in the same
@@ -1475,6 +1486,74 @@ fn version_retired_event_input(
         method: None,
         path: None,
         content_type: None,
+    }
+}
+
+async fn inspect_worker(
+    State(state): State<OrchestratorState>,
+    headers: HeaderMap,
+    Query(query): Query<InspectWorkerQuery>,
+    body: Bytes,
+) -> Response {
+    let result = async {
+        let principal = authenticate(&state, &headers).await?;
+        require_permission(&principal, "workers:install")?;
+        validate_admin_mutation_security("POST", &headers, &principal)?;
+        let package_name_hint = headers
+            .get("x-edger-package-name")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let has_secrets_read = principal_has_permission(&principal, "secrets:read");
+        let index = state.index.clone();
+        let staged = query.staged;
+        let principal = principal.clone();
+        let mut inspected = tokio::task::spawn_blocking(move || {
+            inspect_package(
+                &index,
+                &principal,
+                &body,
+                package_name_hint.as_deref(),
+                staged,
+            )
+        })
+        .await
+        .map_err(|err| {
+            CoreError::new(
+                "DEPLOY_INTERNAL",
+                format!("the package inspection did not complete: {err}"),
+            )
+        })??;
+        if has_secrets_read {
+            if let Some(vault) = state.server.app_secrets() {
+                let name = inspected.name.clone();
+                if let Ok(secrets) = vault.in_turn(move |vault| vault.list(&name)).await {
+                    let present: std::collections::HashSet<&str> =
+                        secrets.iter().map(|secret| secret.name.as_str()).collect();
+                    let missing: Vec<&str> = inspected
+                        .declared_secrets
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|secret| !present.contains(secret))
+                        .collect::<Vec<_>>();
+                    if !missing.is_empty() {
+                        inspected.warnings.push(InspectionWarning {
+                            code: "MISSING_SECRETS".into(),
+                            message: format!("secrets not in the vault: {}", missing.join(", ")),
+                            names: Some(missing.into_iter().map(str::to_owned).collect()),
+                        });
+                    }
+                }
+            }
+        }
+        Ok(inspected)
+    }
+    .await;
+    match result {
+        Ok(inspected) => (StatusCode::OK, Json(inspected)).into_response(),
+        Err(err) => {
+            let err = with_bounded_message(err);
+            admin_error(map_error_status(&err), &err, &headers)
+        }
     }
 }
 
@@ -3872,7 +3951,7 @@ fn write_worker_files(
     // EDG-39 fase 1: tudo é extraído e validado num staging irmão da versão
     // (mesmo filesystem, para o rename); uma recusa aqui só apaga o staging.
     let staging = upload_staging_dir(mutation_root)?;
-    let entries = extract_zip_entries(
+    let (entries, _) = extract_zip_entries(
         zip_bytes,
         staging.path(),
         at_version_root,

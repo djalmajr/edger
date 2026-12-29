@@ -69,6 +69,7 @@ const DECIDES = {
   "GET /workers/error-summary": ["worker_errors", "manifest_index_stub"],
   "DELETE /workers/{name}": ["deploy", "worker_errors", "workerd_data", "workerd_backup"],
   "POST /workers/install": ["deploy", "manifest_loader", "js_engine", "observability"],
+  "POST /workers/inspect": ["deploy", "manifest_loader", "js_engine", "observability"],
   "POST /workers/{name}/enable": ["manifest_loader", "workerd_data", "observability"],
   "POST /workers/{name}/health-check": ["observability", "bin/edger", "bin/edger/managed_database_boot"],
   "ANY /workers/{name}/invoke": ["pipeline", "wire", "service_worker", "rate_limit"],

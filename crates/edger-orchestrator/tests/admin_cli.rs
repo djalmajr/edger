@@ -139,9 +139,20 @@ fn admin_drives_the_local_instance_end_to_end() {
     let server = start_server(root);
     let port = &server.1;
 
-    // Install two versions and list them.
+    // Check a package: the answer describes it, and nothing is installed.
     let first = root.join("v1.zip");
     std::fs::write(&first, app_zip("1.0.0")).unwrap();
+    let inspected = admin(port, &["workers", "inspect", first.to_str().unwrap()], None);
+    assert_ok(&inspected, "inspect");
+    assert!(
+        text(&inspected).contains("name: cli-app\n"),
+        "{}",
+        text(&inspected)
+    );
+    let listed = admin(port, &["workers", "list"], None);
+    assert!(!text(&listed).contains("cli-app"), "{}", text(&listed));
+
+    // Install two versions and list them.
     assert_ok(
         &admin(port, &["workers", "install", first.to_str().unwrap()], None),
         "install 1.0.0",
