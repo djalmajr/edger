@@ -34,7 +34,8 @@ use crate::deno_bundle::{
     bundle_cache_stats, default_deno_executable, entry_needs_bundle, BundleEntry, DenoCliBundler,
 };
 use crate::deno_sandbox_policy::{
-    deno_network_permission_args_with_uds, prepare_deno_dir, read_allowlist, select_deno_dir,
+    deno_network_permission_args_with_uds, network_is_open_by_default, prepare_deno_dir,
+    read_allowlist, select_deno_dir, warn_open_network_once,
 };
 use crate::egress::{
     check_managed_origin, warn_egress_unavailable_once, EgressBinding, EgressListenerContext,
@@ -3271,11 +3272,18 @@ impl DenoProcessIsolate {
         Ok(())
     }
 
+    /// Without the capture of the console, the warnings still name the app.
+    pub fn for_app(context: ConsoleLogContext) -> Self {
+        Self {
+            console_context: Some(context),
+            ..Self::default()
+        }
+    }
+
     pub fn with_console(sender: ConsoleLogSender, context: ConsoleLogContext) -> Self {
         Self {
             console_sender: Some(sender),
-            console_context: Some(context),
-            ..Self::default()
+            ..Self::for_app(context)
         }
     }
 
@@ -3437,6 +3445,12 @@ impl DenoProcessIsolate {
                 self.memory.clone(),
             )
             .await?;
+            let env_allow_net = std::env::var("EDGER_DENO_ALLOW_NET").ok();
+            if network_is_open_by_default(config.allow_net.as_deref(), env_allow_net.as_deref()) {
+                if let Some(app) = &self.console_context {
+                    warn_open_network_once(&app.worker, &app.version);
+                }
+            }
             self.process = Some(process);
         }
         Ok(())
