@@ -2173,8 +2173,7 @@ fn json_error(status: StatusCode, code: &str, message: &str) -> Response<Body> {
 fn error_response(status: StatusCode, err: &CoreError) -> Response<Body> {
     // (EDG-64) A known secret in a worker error never reaches the
     // answer, including a stderr tail cut at the beginning of one.
-    let redacted = crate::known_secrets::redact(&err.message);
-    let message = crate::known_secrets::redact_truncated_tail(&redacted);
+    let message = crate::known_secrets::redact_message(&err.message);
     let mut response = json_error(status, &err.code, &message);
     set_retry_after(&mut response, err);
     response

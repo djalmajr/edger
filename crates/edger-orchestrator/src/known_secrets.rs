@@ -193,7 +193,10 @@ impl KnownSecrets {
             });
             let first = entry.generation;
             entries.values.push_back(entry);
-            while entries.values.len() > MAX_KNOWN_SECRETS || entries.total_bytes > MAX_KNOWN_BYTES
+            // The one that arrives always stays, whatever its size.
+            while entries.values.len() > 1
+                && (entries.values.len() > MAX_KNOWN_SECRETS
+                    || entries.total_bytes > MAX_KNOWN_BYTES)
             {
                 let Some(old) = entries.values.pop_front() else {
                     break;
@@ -290,60 +293,27 @@ impl KnownSecrets {
         };
         // Every match, including overlapping ones: overlapping matches are
         // merged, so a value inside another one leaves no piece behind.
-        let mut ranges: Vec<std::ops::Range<usize>> = automaton
+        let ranges = automaton
             .find_overlapping_iter(input)
             .map(|matched| matched.start()..matched.end())
             .collect();
-        if ranges.is_empty() {
-            return Cow::Borrowed(input);
-        }
-        ranges.sort_by(|a, b| a.start.cmp(&b.start).then(b.end.cmp(&a.end)));
-        let mut out = Vec::with_capacity(input.len());
-        let mut cursor = 0;
-        for range in ranges {
-            if range.start < cursor {
-                // Overlapping the segment just replaced: only its end
-                // moves, never the start of the next copy.
-                cursor = cursor.max(range.end);
-                continue;
-            }
-            out.extend_from_slice(&input[cursor..range.start]);
-            out.extend_from_slice(REPLACEMENT);
-            cursor = range.end;
-        }
-        out.extend_from_slice(&input[cursor..]);
-        Cow::Owned(out)
+        replaced(input, ranges)
     }
 
-    /// Plain value-by-value search, for when the automaton could not be
-    /// built. Patterns are tried longest first at each position.
+    /// The same, form by form, for when the automaton could not be built.
     fn redact_fallback<'a>(&self, input: &'a [u8]) -> Cow<'a, [u8]> {
-        let known = self.forms();
-        let mut forms: Vec<&[u8]> = known
-            .iter()
-            .flat_map(|forms| forms.iter().map(Vec::as_slice))
-            .collect();
-        if forms.is_empty() {
-            return Cow::Borrowed(input);
-        }
-        forms.sort_by_key(|pattern| std::cmp::Reverse(pattern.len()));
-        let mut out = Vec::with_capacity(input.len());
-        let mut cursor = 0;
-        while cursor < input.len() {
-            let rest = &input[cursor..];
-            let matched = forms.iter().find(|pattern| rest.starts_with(pattern));
-            match matched {
-                Some(pattern) => {
-                    out.extend_from_slice(REPLACEMENT);
-                    cursor += pattern.len();
-                }
-                None => {
-                    out.push(input[cursor]);
-                    cursor += 1;
-                }
+        let mut ranges = Vec::new();
+        for forms in self.forms() {
+            for form in forms.iter() {
+                let found = input.windows(form.len()).enumerate();
+                ranges.extend(
+                    found
+                        .filter(|(_, window)| window == form)
+                        .map(|(start, _)| start..start + form.len()),
+                );
             }
         }
-        Cow::Owned(out)
+        replaced(input, ranges)
     }
 
     /// A truncated line (the console cut it at 4 KiB) may end with the
@@ -351,10 +321,8 @@ impl KnownSecrets {
     /// prefix of at least [`MIN_SECRET_LEN`] bytes. A trailing `…`, the
     /// mark of the cut, is kept.
     pub fn redact_truncated_tail<'a>(&self, input: &'a str) -> Cow<'a, str> {
-        let (core, suffix) = match input.strip_suffix('…') {
-            Some(core) => (core, "…"),
-            None => (input, ""),
-        };
+        let core = input.trim_end_matches('…');
+        let suffix = &input[core.len()..];
         if core.len() < MIN_SECRET_LEN {
             return Cow::Borrowed(input);
         }
@@ -371,6 +339,29 @@ impl KnownSecrets {
         out.push_str(suffix);
         Cow::Owned(out)
     }
+}
+
+/// `input` with each run of overlapping ranges replaced once.
+fn replaced(input: &[u8], mut ranges: Vec<std::ops::Range<usize>>) -> Cow<'_, [u8]> {
+    if ranges.is_empty() {
+        return Cow::Borrowed(input);
+    }
+    ranges.sort_by(|a, b| a.start.cmp(&b.start).then(b.end.cmp(&a.end)));
+    let mut out = Vec::with_capacity(input.len());
+    let mut cursor = 0;
+    for range in ranges {
+        if range.start < cursor {
+            // Overlapping the segment just replaced: only its end
+            // moves, never the start of the next copy.
+            cursor = cursor.max(range.end);
+            continue;
+        }
+        out.extend_from_slice(&input[cursor..range.start]);
+        out.extend_from_slice(REPLACEMENT);
+        cursor = range.end;
+    }
+    out.extend_from_slice(&input[cursor..]);
+    Cow::Owned(out)
 }
 
 fn sorted(known: &[Arc<Vec<Vec<u8>>>]) -> Vec<Form> {
@@ -509,6 +500,12 @@ pub fn redact_bytes(input: &[u8]) -> Cow<'_, [u8]> {
         Some(known) => known.redact_bytes(input),
         None => Cow::Borrowed(input),
     }
+}
+
+/// [`redact`], and the end of a message whose text was cut before it got here,
+/// as the last lines of a process are.
+pub fn redact_message(input: &str) -> String {
+    redact_truncated_tail(&redact(input)).into_owned()
 }
 
 /// [`KnownSecrets::redact_truncated_tail`] on the process instance.

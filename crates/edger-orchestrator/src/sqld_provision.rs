@@ -985,6 +985,9 @@ impl SqldProvisionService {
                         )
                         .map_err(SqldProvisionError::from)?;
                     let jwt = Zeroizing::new(signed.expose_jwt().to_owned());
+                    // (EDG-64) It can reach the app without a read of the vault,
+                    // which is where the other values become known.
+                    crate::known_secrets::register_known_secret(&jwt);
                     let swapped = vault
                         .compare_and_set(
                             &owner.worker,
