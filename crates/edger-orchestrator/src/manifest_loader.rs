@@ -2074,7 +2074,7 @@ pub(crate) fn holds_identity(files: &Path, target: &Path) -> bool {
 }
 
 /// `target` is `path`, a directory above it, or what the link `path` points at.
-fn removes(target: &Path, path: &Path) -> bool {
+pub(crate) fn removes(target: &Path, path: &Path) -> bool {
     path.starts_with(target)
         || fs::canonicalize(path).is_ok_and(|resolved| resolved.starts_with(target))
 }

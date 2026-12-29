@@ -909,6 +909,11 @@ fn is_date(value: &str) -> bool {
 }
 
 impl WorkerdApp {
+    /// The file of `main`, absolute, links followed.
+    pub fn main_file(&self) -> &Path {
+        &self.main
+    }
+
     /// The file that workerd reads. `secrets` are the names whose value is in
     /// the environment of the process: with one missing, workerd does not
     /// start. No value of a secret is ever here.
