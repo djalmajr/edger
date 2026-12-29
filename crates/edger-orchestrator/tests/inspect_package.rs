@@ -584,6 +584,12 @@ async fn every_pre_write_refusal_matches_install() {
             (a_status, code_message(&a_body)),
             "{label}: inspect {i_status} {i_body} vs install {a_status} {a_body}"
         );
+        if *label == "invalid zip" {
+            assert_eq!(
+                i_body["message"], "the file is not a zip, or part of it is missing",
+                "{i_body}"
+            );
+        }
     }
     // Payload limit: both routes share the body limit.
     let big = vec![b'x'; 64 * 1024 * 1024 + 1];
