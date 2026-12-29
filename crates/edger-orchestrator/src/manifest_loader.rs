@@ -1716,9 +1716,33 @@ pub(crate) fn load_worker_manifest_with_name_fallback(
     name_fallback: Option<&str>,
     engine: JsEngine,
 ) -> Result<WorkerManifest, CoreError> {
+    load_without(worker_dir, name_fallback, engine, |_| false)
+}
+
+/// (EDG-140) What the load would read in `files`, the canonical directory of a
+/// version, once `targets` are removed.
+pub(crate) fn load_after_removal(
+    files: &Path,
+    targets: &[PathBuf],
+    engine: JsEngine,
+) -> Result<WorkerManifest, CoreError> {
+    load_without(files, None, engine, |path| {
+        targets.iter().any(|target| removes(target, path))
+    })
+}
+
+/// The load of a directory, as if the manifests and the `package.json` that
+/// `removed` answers for were not there.
+fn load_without(
+    worker_dir: &Path,
+    name_fallback: Option<&str>,
+    engine: JsEngine,
+    removed: impl Fn(&Path) -> bool,
+) -> Result<WorkerManifest, CoreError> {
+    let has_package = !removed(&worker_dir.join("package.json"));
     for manifest_name in MANIFEST_CANDIDATES {
         let path = worker_dir.join(manifest_name);
-        if path.is_file() {
+        if path.is_file() && !removed(&path) {
             let text = fs::read_to_string(&path).map_err(|e| {
                 CoreError::new(
                     "MANIFEST_IO",
@@ -1730,13 +1754,18 @@ pub(crate) fn load_worker_manifest_with_name_fallback(
                     |e| CoreError::parse(format!("failed to parse {}: {e}", path.display())),
                 )?;
             let declares_what_runs = declared.kind.is_some() || declared.entrypoint.is_some();
-            let mut manifest = complete_manifest(worker_dir, declared, name_fallback)?;
+            let package = if has_package {
+                read_package_json(worker_dir)?
+            } else {
+                None
+            };
+            let mut manifest = complete_manifest(worker_dir, declared, package, name_fallback);
             engine.settle_kind(worker_dir, declares_what_runs, &mut manifest);
             return Ok(manifest);
         }
     }
 
-    let mut manifest = if worker_dir.join("package.json").is_file() {
+    let mut manifest = if has_package && worker_dir.join("package.json").is_file() {
         load_package_json_manifest(worker_dir, name_fallback)?
     } else {
         default_manifest(worker_dir, name_fallback.map(str::to_owned), None)
@@ -1748,9 +1777,9 @@ pub(crate) fn load_worker_manifest_with_name_fallback(
 fn complete_manifest(
     worker_dir: &Path,
     mut manifest: WorkerManifest,
+    package: Option<PackageJson>,
     name_fallback: Option<&str>,
-) -> Result<WorkerManifest, CoreError> {
-    let package = read_package_json(worker_dir)?;
+) -> WorkerManifest {
     complete_identity(worker_dir, &mut manifest, package.as_ref(), name_fallback);
     // (EDG-140) A JS fullstack app that declares only `ssrEntrypoint` starts with
     // it: nothing is inferred, so `config.entrypoint` is that file for the
@@ -1762,7 +1791,7 @@ fn complete_manifest(
             .and_then(|package| package.module.or(package.main))
             .or_else(|| infer_entrypoint(worker_dir));
     }
-    Ok(manifest)
+    manifest
 }
 
 /// The name and the version a manifest leaves out come from `package.json`;

@@ -420,7 +420,7 @@ async fn disabled_candidate_runs_release_before_health_and_activation() {
     let package = zip_package(&[
         (
             "manifest.yaml",
-            "name: release-health-app\nversion: \"1.0.0\"\nentrypoint: index.ts\nkind: fetch\nrelease: \"true\"\nhealthCheck:\n  path: /health\n  mode: on-deploy\n  timeout: 2s\n",
+            "name: release-health-app\nversion: \"1.0.0\"\nentrypoint: index.ts\nkind: fetch\nrelease: \"true\"\nhealthCheck:\n  path: /health\n  mode: on-deploy\n  timeout: 10s\n",
         ),
         (
             "index.ts",

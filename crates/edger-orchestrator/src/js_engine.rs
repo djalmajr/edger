@@ -130,7 +130,7 @@ impl JsEngine {
     /// (EDG-140) The file that starts the version, absolute, when it can run.
     pub(crate) fn main_file(self, worker: &WorkerRef) -> Option<PathBuf> {
         let app = self.read_app(worker).ok()??;
-        Some(app.main_file().to_path_buf())
+        Some(app.main_place().to_path_buf())
     }
 
     fn read_app(

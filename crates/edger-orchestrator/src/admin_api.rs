@@ -5021,7 +5021,8 @@ fn delete_worker_file_paths(
         })
         .collect();
     // (EDG-140) Without the file that starts it, the app answers only errors.
-    let main_files = main_files(&state.index, &worker.name, &worker.version, &base);
+    let (name_in_use, version_in_use) = (&worker.name, &worker.version);
+    let main_files = main_files(&state.index, name_in_use, version_in_use, &base, &removed);
     let main_file_in = |target: &Option<std::path::PathBuf>| {
         let target = target.as_ref()?;
         main_files.iter().find(|file| removes(target, file))

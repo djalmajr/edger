@@ -773,3 +773,19 @@ async fn the_main_file_of_the_wrangler_configuration_is_not_deleted() {
     assert_eq!(body["deleted"], json!(["index.ts"]), "{body}");
     assert_eq!(body["errors"][0]["code"], "MAIN_FILE_REQUIRED", "{body}");
 }
+
+/// The place that `main` declares and the file where its links end.
+#[tokio::test]
+async fn a_main_file_of_workerd_behind_a_link_stays_with_the_link() {
+    let mut config = wrangler();
+    config["main"] = json!("link/worker.js");
+    let lab = Lab::new(JsEngine::Workerd, |apps| {
+        write(apps, "demo@1.0.0", &package("", Some(config)));
+        std::os::unix::fs::symlink("dist", apps.join("demo@1.0.0/link")).unwrap();
+    });
+    let uri = "/api/admin/workers/demo/files/delete?version=1.0.0";
+    let body = json!({ "paths": ["link", "dist", "dist/worker.js"] }).to_string();
+    let (status, body) = lab.post(uri, "test-root", body.into_bytes()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["deleted"], json!([]), "{body}");
+}

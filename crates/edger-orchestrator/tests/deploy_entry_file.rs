@@ -1653,6 +1653,32 @@ async fn both_the_file_in_use_and_the_next_one_stay() {
     assert_eq!(kept.len(), 2, "{kept:?}");
 }
 
+/// A call that removes the manifest in use leaves another one, or what the load
+/// infers: that main file stays too, whatever the order of the paths.
+#[tokio::test]
+async fn the_main_file_of_the_manifest_that_takes_effect_stays() {
+    let of = |entry: &str| format!("name: demo\nversion: 1.0.0\nkind: fetch\n{entry}");
+    let package = r#"{"name":"demo","version":"1.0.0","main":"next.ts"}"#.to_owned();
+    for (other, text) in [
+        ("manifest.yml", of("entrypoint: next.ts\n")),
+        ("package.json", package),
+    ] {
+        for paths in [["manifest.yaml", "next.ts"], ["next.ts", "manifest.yaml"]] {
+            let lab = Lab::with_apps(|apps| {
+                let dir = apps.join("demo@1.0.0");
+                fs::create_dir(&dir).unwrap();
+                fs::write(dir.join("manifest.yaml"), of("entrypoint: index.ts\n")).unwrap();
+                fs::write(dir.join(other), &text).unwrap();
+                fs::write(dir.join("index.ts"), js("up")).unwrap();
+                fs::write(dir.join("next.ts"), js("next")).unwrap();
+            });
+            let (deleted, kept) = delete_files(&lab, &paths).await;
+            assert_eq!(deleted, json!(["manifest.yaml"]), "{other}: {kept:?}");
+            assert_eq!(kept["next.ts"], KEPT, "{other}");
+        }
+    }
+}
+
 /// The link and the file it ends in are both needed.
 #[tokio::test]
 async fn a_main_file_that_is_a_link_stays_with_what_it_points_at() {
