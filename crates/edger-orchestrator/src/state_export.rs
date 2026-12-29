@@ -947,6 +947,57 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
     }
 
+    /// EDG-92: the persistent Deno cache lives at `<root>/.edger/deno-cache`,
+    /// inside the `.edger/` the walk already skips at the top of a user
+    /// root — no rule change needed, and this proves it. The app itself
+    /// still exports.
+    #[test]
+    fn persistent_deno_cache_under_edger_is_not_exported() {
+        let _lock = TEST_BUILD_LOCK.blocking_lock();
+        let root = tempfile::tempdir().unwrap();
+        let worker = root.path().join("cache-app");
+        std::fs::create_dir_all(&worker).unwrap();
+        std::fs::write(
+            worker.join("manifest.yaml"),
+            "name: cache-app\nversion: \"1.0.0\"\nentrypoint: index.ts\nkind: fetch\n",
+        )
+        .unwrap();
+        std::fs::write(
+            worker.join("index.ts"),
+            "export default () => new Response('ok');",
+        )
+        .unwrap();
+        let cache = root
+            .path()
+            .join(".edger/deno-cache/cache-app-0123456789abcdef");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(cache.join("gen"), "deno cache contents").unwrap();
+
+        let temp = tempfile::tempdir().unwrap();
+        let export = build_zip(
+            &[root.path().to_path_buf()],
+            None,
+            None,
+            None,
+            Some(temp.path()),
+        )
+        .unwrap();
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(&export.path).unwrap()).unwrap();
+        let names: Vec<String> = (0..archive.len())
+            .map(|i| archive.by_index(i).unwrap().name().unwrap().to_string())
+            .collect();
+        assert!(
+            names
+                .iter()
+                .any(|name| name.ends_with("cache-app/manifest.yaml")),
+            "the app must export: {names:?}"
+        );
+        assert!(
+            !names.iter().any(|name| name.contains(".edger")),
+            "no .edger content (cache included) may export: {names:?}"
+        );
+    }
+
     /// Contador de ZIPs de export num diretório (o prefixo do builder é
     /// `edger-state-`).
     fn zip_count(dir: &Path) -> usize {

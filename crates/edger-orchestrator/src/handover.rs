@@ -703,10 +703,18 @@ impl Successor {
             .filter(|(_, origin)| *origin != edger_core::WorkerOrigin::CoreBundled)
             .map(|(root, _)| root)
             .collect();
+        let all_roots = self.state.index.all_roots();
         let _ = tokio::task::spawn_blocking(move || {
             if has_the_lock {
                 crate::interrupted_swaps::clean_interrupted_swaps(&roots);
                 crate::interrupted_uploads::clean_interrupted_uploads(&roots);
+                // After them, which can put a version back (EDG-92).
+                let is_of_apps = |origin| origin == edger_core::WorkerOrigin::User;
+                let first_root = all_roots.iter().find(|(_, origin)| is_of_apps(*origin));
+                if let Some((first_root, _)) = first_root {
+                    let roots: Vec<_> = all_roots.iter().map(|(root, _)| root.clone()).collect();
+                    crate::deno_cache_cleanup::clean_stale_deno_cache(first_root, &roots);
+                }
             } else {
                 crate::interrupted_swaps::report_interrupted_swaps(&roots);
                 crate::interrupted_uploads::report_interrupted_uploads(&roots);

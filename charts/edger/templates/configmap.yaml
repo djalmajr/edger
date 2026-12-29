@@ -13,6 +13,15 @@ data:
   # SQLite das api-keys no PVC de user workers (RWO + Recreate = single
   # writer garantido). Backup = snapshot do PVC.
   EDGER_API_KEYS_DB: {{ .Values.apiKeys.dbPath | default (printf "%s/.edger/api-keys.db" .Values.runtime.workerDirs) | quote }}
+  {{- if .Values.denoCache.persistent }}
+  {{- if not .Values.userWorkers.persistence.enabled }}
+  {{- fail "denoCache.persistent requires userWorkers.persistence.enabled: the cache must survive on the app volume" }}
+  {{- end }}
+  # Cache do Deno no volume dos apps (EDG-92): sobrevive à recriação do Pod
+  # em vez de recomeçar em /tmp. O workerd não usa esse cache. Com várias
+  # raízes separadas por ":", vale a primeira.
+  EDGER_DENO_CACHE_ROOT: {{ printf "%s/.edger/deno-cache" (split ":" .Values.runtime.workerDirs)._0 | quote }}
+  {{- end }}
   {{- if .Values.appSecrets.enabled }}
   # Cofre de segredos de app (EDG-38): o banco segue o padrão da api-keys
   # (PVC RWO de user workers, diretório .edger invisível ao scan). A chave

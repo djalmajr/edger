@@ -135,6 +135,15 @@ userWorkers:
       - ReadWriteOnce
     size: 5Gi
 
+denoCache:
+  # Keep the Deno module cache on the app volume instead of the ephemeral
+  # /tmp: a new Pod reuses what the previous one built (EDGER_DENO_CACHE_ROOT
+  # = <workerDirs>/.edger/deno-cache). Off by default: the render is then
+  # identical to before. Requires userWorkers.persistence.enabled. The
+  # workerd engine does not use this cache. No size limit; the measured
+  # cache is 4 to 37 MB per version in the examples.
+  persistent: false
+
 cron:
   enabled: true
 

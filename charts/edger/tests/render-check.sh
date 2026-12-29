@@ -28,6 +28,14 @@ require 'EDGER_AUTO_DISABLE_OLD_VERSIONS: "on"' "$tmp/default.yaml"
 require 'EDGER_JS_RUNTIME: "process"' "$tmp/default.yaml"
 render --set runtime.jsRuntime=workerd >"$tmp/workerd.yaml"
 require 'EDGER_JS_RUNTIME: "workerd"' "$tmp/workerd.yaml"
+if grep -F 'EDGER_DENO_CACHE_ROOT' "$tmp/default.yaml"; then
+  echo 'FAIL: EDGER_DENO_CACHE_ROOT present without denoCache.persistent' >&2
+  exit 1
+fi
+render --set denoCache.persistent=true >"$tmp/deno-cache.yaml"
+require 'EDGER_DENO_CACHE_ROOT: "/app/workers/.edger/deno-cache"' "$tmp/deno-cache.yaml"
+render --set denoCache.persistent=true --set-string runtime.workerDirs='/first:/second' >"$tmp/deno-cache-two-roots.yaml"
+require 'EDGER_DENO_CACHE_ROOT: "/first/.edger/deno-cache"' "$tmp/deno-cache-two-roots.yaml"
 render --set-string runtime.jsRuntime= >"$tmp/engine-empty.yaml"
 require 'EDGER_JS_RUNTIME: "process"' "$tmp/engine-empty.yaml"
 render --set runtime.jsRuntime=BRIDGE >"$tmp/engine-case.yaml"
@@ -154,6 +162,7 @@ done
 bash "$(dirname -- "$0")/managed-modes-check.sh" "$tmp/rolling-managed.yaml"
 rolling --set podSecurityContext.fsGroupChangePolicy=Always >"$tmp/rolling-policy.yaml"
 require 'fsGroupChangePolicy: Always' "$tmp/rolling-policy.yaml"
+refuse 'denoCache.persistent requires userWorkers.persistence.enabled' --set denoCache.persistent=true --set userWorkers.persistence.enabled=false
 refuse 'updateStrategy deve ser Recreate ou RollingUpdate; recebido: "foo"' --set updateStrategy=foo
 refuse 'recebido: "rollingupdate"' --set updateStrategy=rollingupdate
 rolling --set podSecurityContext=null >"$tmp/rolling-no-context.yaml"
