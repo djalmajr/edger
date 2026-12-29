@@ -17,6 +17,9 @@ mod conditional;
 pub mod console_auth;
 pub mod cron;
 mod cron_expression;
+pub mod deno_cache_cleanup;
+#[cfg(test)]
+mod deno_cache_cleanup_tests;
 pub mod deploy;
 pub mod egress_database;
 pub mod egress_guard;

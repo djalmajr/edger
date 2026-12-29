@@ -191,7 +191,15 @@ pub(crate) fn prepare_deno_dir(
             }
         }
     }
-    std::fs::create_dir_all(dir).map_err(|err| {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    // (EDG-92) The cache of a worker can be on the volume of the apps. What is
+    // already there stays as it is, and a shared cache can have other users.
+    #[cfg(unix)]
+    if mode == DenoCacheMode::PerWorker {
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    }
+    builder.create(dir).map_err(|err| {
         IsolationError::new(
             "UDS_DENO_DIR",
             format!("create DENO_DIR {}: {err}", dir.display()),
@@ -231,7 +239,12 @@ fn normalize_hosts(hosts: &[String]) -> Vec<String> {
         .collect()
 }
 
-pub(crate) fn worker_cache_key(worker_dir: &Path) -> String {
+/// The name of the per-worker Deno cache directory below the cache root.
+/// The spawn computes it from the canonical worker directory
+/// (`select_deno_dir`), and the boot cleanup in `edger-orchestrator` uses
+/// the same function on the same canonical paths, so a version and the
+/// cleanup always agree on the name. Public for that cleanup (EDG-92).
+pub fn worker_cache_key(worker_dir: &Path) -> String {
     let worker_name = worker_dir
         .file_name()
         .and_then(|name| name.to_str())
@@ -739,6 +752,86 @@ mod tests {
 
             assert!(std::fs::symlink_metadata(&dir).unwrap().is_dir());
             assert!(!host_root.exists());
+        }
+
+        // EDG-92: a cache root and the per-version directory inside it are
+        // born 0700, so a volume shared by other users does not expose the
+        // cache of a version. An existing directory keeps its mode.
+        #[cfg(unix)]
+        #[test]
+        fn new_per_worker_cache_dirs_are_born_0700() {
+            use std::os::unix::fs::PermissionsExt;
+            let worker = tempfile::tempdir().unwrap();
+            let root = worker.path().join("deno-cache");
+            let selection = select_deno_dir(
+                worker.path(),
+                DenoCacheMode::PerWorker,
+                None,
+                None,
+                Some(&root),
+                None,
+            );
+            let dir = selection.env_dir.clone().unwrap();
+            prepare_deno_dir(&selection, DenoCacheMode::PerWorker).unwrap();
+            assert_eq!(
+                std::fs::metadata(&root).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(
+                std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            // An existing directory is reused untouched.
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            prepare_deno_dir(&selection, DenoCacheMode::PerWorker).unwrap();
+            assert_eq!(
+                std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+                0o755
+            );
+            // A missing `.edger` parent is created 0700 too.
+            let nested = select_deno_dir(
+                worker.path(),
+                DenoCacheMode::PerWorker,
+                None,
+                None,
+                Some(&worker.path().join(".edger/deno-cache")),
+                None,
+            );
+            assert!(!worker.path().join(".edger").exists());
+            prepare_deno_dir(&nested, DenoCacheMode::PerWorker).unwrap();
+            for path in [
+                worker.path().join(".edger"),
+                worker.path().join(".edger/deno-cache"),
+                nested.env_dir.clone().unwrap(),
+            ] {
+                assert_eq!(
+                    std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                    0o700,
+                    "{path:?}"
+                );
+            }
+        }
+
+        /// A shared cache is of the operator: other users may read it.
+        #[cfg(unix)]
+        #[test]
+        fn a_new_shared_cache_has_the_usual_mode() {
+            use std::os::unix::fs::PermissionsExt;
+            let place = tempfile::tempdir().unwrap();
+            let (shared, usual) = (place.path().join("shared"), place.path().join("usual"));
+            std::fs::create_dir_all(&usual).unwrap();
+            let selection = select_deno_dir(
+                place.path(),
+                DenoCacheMode::Shared,
+                shared.to_str(),
+                None,
+                None,
+                None,
+            );
+            prepare_deno_dir(&selection, DenoCacheMode::Shared).unwrap();
+            let mode = |dir: &Path| std::fs::metadata(dir).unwrap().permissions().mode();
+            assert_eq!(mode(&shared), mode(&usual));
+            assert_ne!(mode(&shared) & 0o777, 0o700);
         }
 
         // R63: the symlink sits where the child resolves the relative root

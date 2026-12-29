@@ -186,6 +186,25 @@ Declare `ttl` nos guests Go.
 - O API Gateway externo fica na frente do Service/Ingress quando necessário; o
   chart não embute gateway stateful nem armazenamento.
 
+## Cache do Deno persistente (EDG-92)
+
+Com `denoCache.persistent: true`, o chart define `EDGER_DENO_CACHE_ROOT`
+como `<workerDirs>/.edger/deno-cache`, no volume dos apps: um Pod novo
+reaproveita o cache do Deno que o anterior deixou, em vez de baixar
+todas as dependências `npm:` de novo. Desligado por padrão; exige
+`userWorkers.persistence.enabled`. O motor `workerd` não usa esse
+cache. A pasta `deno-cache` nasce 0700, e a pasta de cada versão
+continua sendo a única que o app dela lê. No início, a instância que
+tem o lock do líder remove, uma vez, as pastas de versões que já não
+estão no disco (a lista vem das pastas em disco, não do índice); um
+cache escolhido pelo operador fora do volume não é limpo. Sem limite
+de tamanho: a medida dos exemplos é de 4 a 37 MB por versão.
+
+O volume precisa ser de disco local: o cache do Deno usa SQLite em modo
+WAL, que um volume de rede pode não aceitar. Nesse caso, ou mantenha
+`denoCache.persistent: false`, ou mova os apps para um volume de disco
+local.
+
 ## Escala: L1 por worker e L2 por HPA
 
 O chart expõe apenas escala L2 de réplicas do EdgeR. `charts/edger/values.yaml`

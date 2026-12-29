@@ -4,6 +4,8 @@ All notable changes to EdgeR will be documented here.
 
 ## [Unreleased]
 
+- The Deno module cache can stay on the app volume instead of starting empty in `/tmp` on every Pod: chart `denoCache.persistent` (off by default) sets `EDGER_DENO_CACHE_ROOT` to `<workerDirs>/.edger/deno-cache`, so a new Pod reuses what the previous one built; the render fails without `userWorkers.persistence.enabled`. When an instance starts to lead, it removes the cache of versions that left the volume. The volume must be on local disk, because the cache uses SQLite in WAL mode (EDG-92).
+
 - A manual health check now requires the `workers:invoke` permission and the caller's worker scope; a key with `role` `admin` no longer passes on role alone, and HTTP MCP `tools/list` lists only the tools the credential's permissions allow (EDG-62).
 
 - The console root account is configurable with `EDGER_ROOT_USERNAME` (default `root`; chart `consoleAuth.rootUsername`). A chosen account must already exist and be active, or the boot fails before writing; the password seed is never used for it. Choosing an account changes only its `is_root` flag. The account `root` keeps existing as a common admin account that can never be deleted (EDG-58).

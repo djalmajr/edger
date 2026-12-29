@@ -48,6 +48,14 @@ questions:
     show_if: "userWorkers.persistence.enabled=true&&userWorkers.persistence.existingClaim="
     group: Runtime
 
+  - variable: denoCache.persistent
+    label: Persistent Deno Cache
+    description: Keep the Deno module cache on the app volume (EDGER_DENO_CACHE_ROOT) instead of ephemeral /tmp, so a new Pod reuses it. Requires Persist Workers. The workerd engine does not use this cache.
+    type: boolean
+    default: false
+    show_if: "userWorkers.persistence.enabled=true"
+    group: Runtime
+
   - variable: autoDisableOldVersions
     label: Disable Old Versions Automatically
     description: When the default version of an app changes, keep only the new default and the previous one enabled. Older versions are disabled, never deleted, and release their processes.

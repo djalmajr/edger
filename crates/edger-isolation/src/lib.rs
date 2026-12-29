@@ -57,7 +57,7 @@ pub mod wasm;
 
 pub use backend::{create_isolate, IsolationBackend};
 #[cfg(feature = "multiproc")]
-pub use deno_sandbox_policy::deno_cache_protection_roots;
+pub use deno_sandbox_policy::{deno_cache_protection_roots, worker_cache_key};
 pub use error::{
     is_bundle_pause, IsolationBackendError, CONTAINER_MEMORY_CODE, MEMORY_LIMIT_CODE,
     OUTSIDE_SYMLINK_CODE,
