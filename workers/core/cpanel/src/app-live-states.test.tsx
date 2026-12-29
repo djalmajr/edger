@@ -924,6 +924,38 @@ describe("screens that read the API every 5 s", () => {
     },
   );
 
+  it("missing permission: without workers:read the console opens, and says what is missing", async () => {
+    allow("observability:read", "keys:manage");
+    api[WORKERS] = api[SUMMARY] = json({ code: "FORBIDDEN", message: "permission required" }, 403);
+    api[KEYS] = json({ keys: [] });
+    const asked = vi.mocked(globalThis.fetch);
+    asked.mockClear();
+    await signIn();
+    await pass(6000);
+    expect(sessionStorage.getItem(SESSION_KEY)).toBe("root-key");
+    expect(text()).toContain(missing("workers:read"));
+    expect(alerts()).toEqual([]);
+    expect(screen.queryByRole("button", { name: "Workers" })).toBeNull();
+    expect(
+      asked.mock.calls.filter(([input]) => new URL(String(input)).pathname.startsWith(WORKERS)),
+    ).toEqual([]);
+    await SCREENS.Observability();
+    await pass(500);
+    expect(text()).toContain("P95 latency");
+    expect(text()).not.toContain(NOWHERE);
+  });
+
+  it("missing permission: without workers:read the files of a version still open", async () => {
+    allow("files:read", "files:write", "files:delete");
+    api[WORKERS] = api[SUMMARY] = json({ code: "FORBIDDEN", message: "permission required" }, 403);
+    api[FILES] = json({ entries: [{ kind: "file", name: "index.ts", size: 3 }] });
+    await signIn();
+    await open("/cpanel/workers/shop/1.0.0/files");
+    await pass(500);
+    expect(text()).toContain("index.ts");
+    expect(alerts()).toEqual([]);
+  });
+
   it.each([
     [["files:read", "observability:read"], ["Files", "Observability", "Logs"]],
     [["files:read"], ["Files"]],

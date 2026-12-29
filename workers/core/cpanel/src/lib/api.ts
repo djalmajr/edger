@@ -468,26 +468,33 @@ export async function loadAll(
     failure ? failure.since : previous?.updatedAt;
   const metricsAt = lastRead(last?.metricsFailure);
   const workerErrorsAt = lastRead(last?.workerErrorsFailure);
+  // Without the permission the server refuses the list, and that refusal would
+  // pass for one of the credential, which is good for the other screens.
+  const canReadWorkers = can(identity.principal, "workers:read");
   const [workers, workerErrors, metrics] = await Promise.all([
-    apiJson<{ workers: Worker[] }>(
-      apiKey,
-      "/api/admin/workers",
-      signal ? { signal } : {},
-    ).then((data) => {
-      // An empty list is a fact about the runtime, so it has to come from it.
-      if (!Array.isArray(data?.workers)) throw new UnreadableAnswerError();
-      return data.workers;
-    }),
-    readPart(
-      apiJson<{ summary: RuntimeData["workerErrors"] }>(
-        apiKey,
-        "/api/admin/workers/error-summary",
-        signal ? { signal } : {},
-      ).then((data) => data.summary ?? {}),
-      last && workerErrorsAt !== undefined
-        ? { at: workerErrorsAt, value: last.workerErrors }
-        : undefined,
-    ),
+    canReadWorkers
+      ? apiJson<{ workers: Worker[] }>(
+          apiKey,
+          "/api/admin/workers",
+          signal ? { signal } : {},
+        ).then((data) => {
+          // An empty list is a fact about the runtime, so it has to come from it.
+          if (!Array.isArray(data?.workers)) throw new UnreadableAnswerError();
+          return data.workers;
+        })
+      : [],
+    canReadWorkers
+      ? readPart(
+          apiJson<{ summary: RuntimeData["workerErrors"] }>(
+            apiKey,
+            "/api/admin/workers/error-summary",
+            signal ? { signal } : {},
+          ).then((data) => data.summary ?? {}),
+          last && workerErrorsAt !== undefined
+            ? { at: workerErrorsAt, value: last.workerErrors }
+            : undefined,
+        )
+      : { failure: undefined, value: undefined },
     // Without the permission the server refuses it, so it is not asked.
     can(identity.principal, "observability:read")
       ? readPart(

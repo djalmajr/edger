@@ -60,6 +60,7 @@ Dar a cada pessoa ou automação só o acesso necessário, sem depender do que a
 12. **entre com a chave root, abra API Keys, Users e Settings, e clique em Refresh enquanto a API falha** → cada tela mantém os dados, com o aviso `Outdated data. Last update: <data e hora>.` e o botão Try again; quando a API volta, Try again tira o aviso. Sem dados na tela, aparece o erro com o mesmo botão. A sessão continua.
 13. **em API Keys, clique em Delete numa chave e confirme enquanto a API falha** → a confirmação continua aberta e diz, com o foco na mensagem, se a chave continua valendo, se parou de valer ou se não dá para saber, com o motivo. Enquanto o pedido corre, a confirmação não fecha. Depois, Delete exclui a chave. As outras exclusões, Disable user e Revoke respondem do mesmo jeito.
 14. **em Users, escolha Rows per page só com o teclado: Enter, seta para baixo e Enter** → a lista abre na opção escolhida, a seta anda e Enter troca o valor; Escape fecha sem trocar.
+15. **entre com uma chave que só tem `observability:read`** → o console abre; Overview diz só `This account does not have the workers:read permission. An administrator can grant it.`, Workers não está no menu, Observability funciona, e a lista de apps não é pedida à API.
 
 ## Expected result
 
