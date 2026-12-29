@@ -9,6 +9,7 @@ import {
   DialogTitle,
 } from "@edger/ui/components/ui/dialog";
 
+import { useI18n } from "../lib/i18n";
 import { ActionError } from "./live-state";
 
 /**
@@ -37,6 +38,7 @@ export function ConfirmDialog<T>({
   pendingLabel?: string;
   title: string;
 }) {
+  const { t } = useI18n();
   const run = useMutation({
     mutationFn: action,
     onSuccess: (result) => {
@@ -46,7 +48,7 @@ export function ConfirmDialog<T>({
   });
   return (
     <Dialog onOpenChange={(open) => !open && !run.isPending && onClose()} open>
-      <DialogContent>
+      <DialogContent closeLabel={t("dialog.close")}>
         <DialogHeader>
           <DialogTitle>{title}</DialogTitle>
           <DialogDescription>{description}</DialogDescription>

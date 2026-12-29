@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  fill,
   messages,
   normalizeLocale,
   type TranslationKey,
@@ -211,6 +212,17 @@ describe("cPanel i18n", () => {
     expect(translate("es-ES", "routing.effective")).toBe("Política configurada");
   });
 
+  it("fills placeholders in one pass, literally", () => {
+    expect(fill('Delete "{path}"?', { path: "a$&{count}.txt" })).toBe(
+      'Delete "a$&{count}.txt"?',
+    );
+    expect(fill("{name}@{version}", { name: "app", version: "1.0.0" })).toBe(
+      "app@1.0.0",
+    );
+    expect(fill("{name} {missing}", { name: "app" })).toBe("app {missing}");
+    expect(fill("{count} files", { count: 3 })).toBe("3 files");
+  });
+
   it("picks the singular form only for the one category in each locale", () => {
     expect(translatePlural("en-US", 1, "deploy.files.one", "deploy.files.other")).toBe("1 file");
     expect(translatePlural("en-US", 2, "deploy.files.one", "deploy.files.other")).toBe("2 files");
@@ -219,5 +231,16 @@ describe("cPanel i18n", () => {
     expect(translatePlural("es-ES", 1, "workers.badge.disabled.one", "workers.badge.disabled.other")).toBe("1 versión deshabilitada");
     expect(translatePlural("en-US", 1, "workers.badge.errors.one", "workers.badge.errors.other")).toBe("1 recorded error");
     expect(translatePlural("en-US", 0, "workers.badge.errors.one", "workers.badge.errors.other")).toBe("0 recorded errors");
+  });
+});
+
+describe("numbers inside a plural", () => {
+  it("follow the locale", () => {
+    const versions = (locale: "en-US" | "es-ES" | "pt-BR", count: number) =>
+      translatePlural(locale, count, "workers.versions.one", "workers.versions.other");
+    expect(versions("pt-BR", 12345)).toBe("12.345 versões");
+    expect(versions("es-ES", 12345)).toBe("12.345 versiones");
+    expect(versions("en-US", 12345)).toBe("12,345 versions");
+    expect(versions("pt-BR", 1)).toBe("1 versão");
   });
 });
