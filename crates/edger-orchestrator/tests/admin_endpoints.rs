@@ -69,7 +69,7 @@ fn state_with_index(auth: ControlAuth, index: ManifestIndex) -> OrchestratorStat
 }
 
 #[tokio::test]
-async fn manual_health_check_is_explicit_root_only_and_observable() {
+async fn manual_health_check_is_explicit_and_observable() {
     let state = root_state();
     let app = build_pipeline(state.clone());
     let uri = "/api/admin/workers/hello/health-check?version=1.0.0";

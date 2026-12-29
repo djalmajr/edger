@@ -54,7 +54,8 @@ fn labeled<'a>(line: &'a [u8], label: Option<&str>) -> std::borrow::Cow<'a, [u8]
 
 /// Leave one line for the standard error, without waiting for its reader.
 pub fn stderr_line(text: &str) {
-    let line = format!("{text}\n");
+    // (EDG-64) Last barrier for lines that do not go through `tracing`.
+    let line = format!("{}\n", crate::known_secrets::redact(text));
     match STDERR.start("edger-stderr", || unbuffered(io::stderr())) {
         Ok(()) => STDERR.push(line.as_bytes()),
         Err(_) => {
@@ -99,7 +100,11 @@ pub struct LogWriter(&'static LogQueue);
 impl Write for LogWriter {
     fn write(&mut self, line: &[u8]) -> io::Result<usize> {
         let label = LABEL.get().map(String::as_str);
-        self.0.push(&labeled(line, label));
+        // (EDG-64) Last barrier: every finished line passes here, whatever
+        // layer produced it, before it reaches the queue.
+        let labeled = labeled(line, label);
+        let redacted = crate::known_secrets::redact_bytes(&labeled);
+        self.0.push(&redacted);
         Ok(line.len())
     }
 
@@ -689,6 +694,22 @@ mod tests {
         assert_eq!(lines[0], "kept");
         assert_eq!(noticed(&lines[1]), Some(1));
         assert_eq!((lines.len(), dropped(queue)), (2, 1));
+    }
+
+    #[test]
+    fn a_known_secret_is_redacted_before_the_queue() {
+        use std::io::Write as _;
+        let canary = "log-canary-2d91-xx";
+        crate::known_secrets::register_known_secret(canary);
+        let pipe = Pipe::default();
+        let queue = queue_to(&pipe);
+        let mut writer = LogWriter(queue);
+        writer
+            .write_all(format!("line {canary} tail\n").as_bytes())
+            .unwrap();
+        all_written(queue);
+        let lines = pipe.lines();
+        assert_eq!(lines, ["line [redacted] tail"], "{lines:?}");
     }
 
     #[test]

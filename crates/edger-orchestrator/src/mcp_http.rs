@@ -148,18 +148,25 @@ async fn handle_tool_call(
         arguments: Value,
     }
     let Some(params) = params else {
-        return tool_error_result("tools/call params are required", Some(400));
+        return redacted_tool_error("tools/call params are required", Some(400));
     };
     let call: ToolCall = match serde_json::from_value(params) {
         Ok(call) => call,
         Err(err) => {
-            return tool_error_result(&format!("invalid tools/call params: {err}"), Some(400))
+            return redacted_tool_error(&format!("invalid tools/call params: {err}"), Some(400))
         }
     };
     match dispatch_tool(state, headers, principal, &call.name, call.arguments).await {
         Ok(result) => result,
-        Err(err) => tool_error_result(&err.message, err.status.map(|status| status.as_u16())),
+        Err(err) => redacted_tool_error(&err.message, err.status.map(|status| status.as_u16())),
     }
+}
+
+/// (EDG-64) `tool_error_result` lives in the pure core crate, so the
+/// known-secret redaction happens here, at the call sites. Status and
+/// code are unchanged.
+fn redacted_tool_error(message: &str, status: Option<u16>) -> Value {
+    tool_error_result(&crate::known_secrets::redact(message), status)
 }
 
 struct ToolError {
@@ -721,4 +728,22 @@ fn encode_query(value: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::redacted_tool_error;
+
+    #[test]
+    fn a_tool_error_redacts_a_known_secret_keeping_status() {
+        let canary = "mcp-canary-3a92-rr";
+        crate::known_secrets::register_known_secret(canary);
+        let result = redacted_tool_error(&format!("boom {canary} marker"), Some(403));
+        assert_eq!(result["isError"], true);
+        assert_eq!(result["_meta"]["status"], 403);
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(!text.contains(canary), "{text}");
+        assert!(text.contains("[redacted]"), "{text}");
+        assert!(text.contains("boom") && text.contains("marker"), "{text}");
+    }
 }

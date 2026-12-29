@@ -1,5 +1,7 @@
 //! Tracing subscriber setup for the edger binary.
 
+#[cfg(feature = "otel")]
+use std::fmt;
 use tracing_subscriber::EnvFilter;
 
 use crate::log_writer::{self, stderr_line};
@@ -147,6 +149,216 @@ fn init_local_subscriber(config: &TracingInitConfig) -> anyhow::Result<()> {
         .map_err(|err| anyhow::anyhow!("failed to initialize tracing subscriber: {err}"))
 }
 
+/// (EDG-64) Last barrier on the OTLP export: a span's name, its
+/// attributes and its events' attributes are redacted before the inner
+/// batch processor sees them. `SpanProcessor::on_end` receives the
+/// `SpanData` by value, so the SDK lets this change it.
+#[cfg(feature = "otel")]
+struct RedactingSpanProcessor {
+    inner: Box<dyn opentelemetry_sdk::trace::SpanProcessor>,
+}
+
+#[cfg(feature = "otel")]
+impl RedactingSpanProcessor {
+    fn new(inner: impl opentelemetry_sdk::trace::SpanProcessor + 'static) -> Self {
+        Self {
+            inner: Box::new(inner),
+        }
+    }
+}
+
+#[cfg(feature = "otel")]
+impl fmt::Debug for RedactingSpanProcessor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RedactingSpanProcessor")
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "otel")]
+impl opentelemetry_sdk::trace::SpanProcessor for RedactingSpanProcessor {
+    fn on_start(&self, span: &mut opentelemetry_sdk::trace::Span, cx: &opentelemetry::Context) {
+        self.inner.on_start(span, cx);
+    }
+
+    fn on_end(&self, mut span: opentelemetry_sdk::trace::SpanData) {
+        span.name = crate::known_secrets::redact(&span.name).into_owned().into();
+        for pair in span.attributes.iter_mut() {
+            redact_key_value(&mut pair.value);
+        }
+        for event in span.events.events.iter_mut() {
+            event.name = crate::known_secrets::redact(&event.name)
+                .into_owned()
+                .into();
+            for pair in event.attributes.iter_mut() {
+                redact_key_value(&mut pair.value);
+            }
+        }
+        self.inner.on_end(span);
+    }
+
+    fn force_flush(&self) -> opentelemetry_sdk::error::OTelSdkResult {
+        self.inner.force_flush()
+    }
+
+    fn shutdown_with_timeout(
+        &self,
+        timeout: std::time::Duration,
+    ) -> opentelemetry_sdk::error::OTelSdkResult {
+        self.inner.shutdown_with_timeout(timeout)
+    }
+}
+
+#[cfg(feature = "otel")]
+fn redact_key_value(value: &mut opentelemetry::Value) {
+    use opentelemetry::{Value, Value::String as StringValueKind};
+    match value {
+        StringValueKind(text) => {
+            *text = crate::known_secrets::redact(text.as_str())
+                .into_owned()
+                .into();
+        }
+        Value::Array(opentelemetry::Array::String(values)) => {
+            for text in values.iter_mut() {
+                *text = crate::known_secrets::redact(text.as_str())
+                    .into_owned()
+                    .into();
+            }
+        }
+        _ => {}
+    }
+}
+
+/// (EDG-64) Last barrier on the OTLP log export, for the body and the
+/// attributes of a record. The SDK has no way to change an attribute, so a
+/// record with a known secret in one is written again on a blank one.
+#[cfg(feature = "otel")]
+struct RedactingLogProcessor {
+    inner: Box<dyn opentelemetry_sdk::logs::LogProcessor>,
+    blank: opentelemetry_sdk::logs::SdkLogRecord,
+}
+
+#[cfg(feature = "otel")]
+impl RedactingLogProcessor {
+    fn new(inner: impl opentelemetry_sdk::logs::LogProcessor + 'static) -> Self {
+        use opentelemetry::logs::{Logger as _, LoggerProvider as _};
+        let provider = opentelemetry_sdk::logs::SdkLoggerProvider::builder().build();
+        Self {
+            inner: Box::new(inner),
+            blank: provider.logger("blank").create_log_record(),
+        }
+    }
+
+    /// `data` with other attributes, on a blank record.
+    fn with_attributes(
+        &self,
+        data: &opentelemetry_sdk::logs::SdkLogRecord,
+        attributes: Vec<(opentelemetry::Key, opentelemetry::logs::AnyValue)>,
+    ) -> opentelemetry_sdk::logs::SdkLogRecord {
+        use opentelemetry::logs::LogRecord as _;
+        let mut record = self.blank.clone();
+        if let Some(name) = data.event_name() {
+            record.set_event_name(name);
+        }
+        if let Some(target) = data.target() {
+            record.set_target(target.clone());
+        }
+        if let Some(at) = data.timestamp() {
+            record.set_timestamp(at);
+        }
+        if let Some(at) = data.observed_timestamp() {
+            record.set_observed_timestamp(at);
+        }
+        if let Some(text) = data.severity_text() {
+            record.set_severity_text(text);
+        }
+        if let Some(number) = data.severity_number() {
+            record.set_severity_number(number);
+        }
+        if let Some(body) = data.body() {
+            record.set_body(body.clone());
+        }
+        if let Some(trace) = data.trace_context() {
+            record.set_trace_context(trace.trace_id, trace.span_id, trace.trace_flags);
+        }
+        record.add_attributes(attributes);
+        record
+    }
+}
+
+#[cfg(feature = "otel")]
+impl fmt::Debug for RedactingLogProcessor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RedactingLogProcessor")
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "otel")]
+impl opentelemetry_sdk::logs::LogProcessor for RedactingLogProcessor {
+    fn emit(
+        &self,
+        data: &mut opentelemetry_sdk::logs::SdkLogRecord,
+        instrumentation: &opentelemetry::InstrumentationScope,
+    ) {
+        use opentelemetry::logs::LogRecord as _;
+        if let Some(body) = data.body().cloned() {
+            data.set_body(redact_any_value(body));
+        }
+        let attributes: Vec<_> = data
+            .attributes_iter()
+            .map(|(key, value)| (key.clone(), redact_any_value(value.clone())))
+            .collect();
+        if !data
+            .attributes_iter()
+            .map(|(_, value)| value)
+            .eq(attributes.iter().map(|(_, value)| value))
+        {
+            *data = self.with_attributes(data, attributes);
+        }
+        self.inner.emit(data, instrumentation);
+    }
+
+    fn force_flush(&self) -> opentelemetry_sdk::error::OTelSdkResult {
+        self.inner.force_flush()
+    }
+
+    fn shutdown_with_timeout(
+        &self,
+        timeout: std::time::Duration,
+    ) -> opentelemetry_sdk::error::OTelSdkResult {
+        self.inner.shutdown_with_timeout(timeout)
+    }
+}
+
+#[cfg(feature = "otel")]
+fn redact_any_value(value: opentelemetry::logs::AnyValue) -> opentelemetry::logs::AnyValue {
+    use opentelemetry::logs::AnyValue;
+    match value {
+        AnyValue::String(text) => AnyValue::String(
+            crate::known_secrets::redact(text.as_str())
+                .into_owned()
+                .into(),
+        ),
+        AnyValue::Bytes(bytes) => AnyValue::Bytes(Box::new(
+            crate::known_secrets::redact_bytes(&bytes).into_owned(),
+        )),
+        AnyValue::ListAny(items) => AnyValue::ListAny(Box::new(
+            items
+                .iter()
+                .map(|item| redact_any_value(item.clone()))
+                .collect(),
+        )),
+        AnyValue::Map(entries) => AnyValue::Map(Box::new(
+            entries
+                .into_iter()
+                .map(|(key, item)| (key, redact_any_value(item)))
+                .collect(),
+        )),
+        other => other,
+    }
+}
+
 #[cfg(feature = "otel")]
 fn init_otel_subscriber(
     config: &TracingInitConfig,
@@ -202,6 +414,7 @@ fn init_otel_subscriber(
                 .build(),
         )
         .build();
+    let batch = RedactingSpanProcessor::new(batch);
     let resource = opentelemetry_sdk::Resource::builder()
         .with_service_name("edger")
         .with_attribute(KeyValue::new("service.version", env!("CARGO_PKG_VERSION")))
@@ -236,6 +449,7 @@ fn init_otel_subscriber(
             opentelemetry_sdk::runtime::Tokio,
         )
         .build();
+    let log_batch = RedactingLogProcessor::new(log_batch);
     let logger_provider = opentelemetry_sdk::logs::SdkLoggerProvider::builder()
         .with_log_processor(log_batch)
         .with_resource(resource)
@@ -487,6 +701,33 @@ mod tests {
                 content_type: None,
             },
         );
+        // EDG-64: a value known to the redactor is replaced at record
+        // time, before the event reaches the OTLP bridge.
+        crate::known_secrets::register_known_secret("otel-canary-8c52-tt");
+        crate::observability::OperationalStore::default().record(
+            crate::observability::OperationalEventInput {
+                source: crate::observability::OperationalEventSource::Console,
+                kind: "console".into(),
+                level: crate::observability::OperationalEventLevel::Info,
+                namespace: Some("default".into()),
+                worker: Some("otel-fixture".into()),
+                version: Some("1.0.0".into()),
+                process_id: Some("process-1".into()),
+                request_id: Some("otel-request".into()),
+                trace_id: None,
+                outcome: None,
+                status: None,
+                duration_ms: None,
+                timeout_ms: None,
+                code: None,
+                message: Some("plain otel-canary-8c52-tt tail".into()),
+                truncated: Some(false),
+                dropped_count: None,
+                method: None,
+                path: None,
+                content_type: None,
+            },
+        );
         provider.force_flush().expect("flush OTLP trace");
         logger_provider.force_flush().expect("flush OTLP logs");
 
@@ -517,6 +758,9 @@ mod tests {
             .windows(b"secret-value".len())
             .any(|part| part == b"secret-value"));
         assert!(!payload
+            .windows(b"otel-canary-8c52-tt".len())
+            .any(|part| part == b"otel-canary-8c52-tt"));
+        assert!(!payload
             .windows(b"/Users/private".len())
             .any(|part| part == b"/Users/private"));
         provider.shutdown().expect("shutdown provider");
@@ -524,6 +768,144 @@ mod tests {
             .shutdown()
             .expect("shutdown logger provider");
         server.join().expect("receiver thread");
+    }
+
+    #[cfg(feature = "otel")]
+    #[test]
+    fn the_span_processor_redacts_names_attributes_and_events() {
+        use opentelemetry::trace::{TraceContextExt as _, Tracer as _, TracerProvider as _};
+        use opentelemetry_sdk::trace::{
+            InMemorySpanExporterBuilder, SdkTracerProvider, SimpleSpanProcessor,
+        };
+        let canary = "span-canary-5e10-zz";
+        crate::known_secrets::register_known_secret(canary);
+        let exporter = InMemorySpanExporterBuilder::new().build();
+        let provider = SdkTracerProvider::builder()
+            .with_span_processor(RedactingSpanProcessor::new(SimpleSpanProcessor::new(
+                exporter.clone(),
+            )))
+            .build();
+        let tracer = provider.tracer("redaction-test");
+        let span_name: std::borrow::Cow<'static, str> =
+            std::borrow::Cow::Owned(format!("span {canary}"));
+        tracer.in_span(span_name, |cx| {
+            let span = cx.span();
+            span.set_attribute(opentelemetry::KeyValue::new(
+                "canary_field",
+                canary.to_string(),
+            ));
+            span.add_event(
+                format!("event {canary}"),
+                vec![opentelemetry::KeyValue::new(
+                    "event_canary",
+                    canary.to_string(),
+                )],
+            );
+        });
+        provider.force_flush().expect("flush spans");
+        let spans = exporter.get_finished_spans().expect("exported spans");
+        assert_eq!(spans.len(), 1);
+        let span = &spans[0];
+        assert_eq!(span.name.as_ref(), "span [redacted]", "{}", span.name);
+        for pair in &span.attributes {
+            if let opentelemetry::Value::String(text) = &pair.value {
+                assert_eq!(text.as_str(), "[redacted]", "attribute {}", pair.key);
+            }
+        }
+        assert_eq!(span.events.events.len(), 1);
+        assert_eq!(
+            span.events.events[0].name.as_ref(),
+            "event [redacted]",
+            "{}",
+            span.events.events[0].name
+        );
+        for pair in &span.events.events[0].attributes {
+            if let opentelemetry::Value::String(text) = &pair.value {
+                assert_eq!(text.as_str(), "[redacted]", "event attribute {}", pair.key);
+            }
+        }
+        provider.shutdown().expect("shutdown provider");
+    }
+
+    /// Only the attribute with the value changes: the rest of the record, in
+    /// whatever field the SDK keeps it, is the same.
+    #[cfg(feature = "otel")]
+    #[test]
+    fn the_log_processor_redacts_an_attribute_and_keeps_the_record() {
+        use opentelemetry::logs::{
+            AnyValue, LogRecord as _, Logger as _, LoggerProvider as _, Severity,
+        };
+        use opentelemetry::{SpanId, TraceFlags, TraceId};
+        use opentelemetry_sdk::logs::{
+            InMemoryLogExporterBuilder, SdkLoggerProvider, SimpleLogProcessor,
+        };
+        let canary = "logattr-canary-6d13-kk";
+        crate::known_secrets::register_known_secret(canary);
+        let exporter = InMemoryLogExporterBuilder::new().build();
+        let provider = SdkLoggerProvider::builder()
+            .with_log_processor(RedactingLogProcessor::new(SimpleLogProcessor::new(
+                exporter.clone(),
+            )))
+            .build();
+        let logger = provider.logger("redaction-test");
+        let record = |text: String| {
+            let mut record = logger.create_log_record();
+            record.set_event_name("an event");
+            record.set_target("a::target");
+            record.set_timestamp(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1));
+            record.set_observed_timestamp(std::time::UNIX_EPOCH);
+            record.set_severity_text("WARN");
+            record.set_severity_number(Severity::Warn);
+            record.set_body("a body".into());
+            record.set_trace_context(TraceId::from(7), SpanId::from(9), Some(TraceFlags::SAMPLED));
+            // More than the SDK keeps in place.
+            for index in 0..6 {
+                record.add_attribute(format!("n{index}"), index);
+            }
+            record.add_attribute("error", text.clone());
+            record.add_attribute("bytes", AnyValue::Bytes(Box::new(text.into_bytes())));
+            record
+        };
+        logger.emit(record(format!("leak {canary} tail")));
+        logger.emit(record("nothing to hide".into()));
+        provider.force_flush().expect("flush logs");
+        let logs = exporter.get_emitted_logs().expect("exported logs");
+        assert_eq!(logs.len(), 2);
+        assert_eq!(logs[0].record, record("leak [redacted] tail".into()));
+        assert_eq!(logs[1].record, record("nothing to hide".into()));
+        provider.shutdown().expect("shutdown logger provider");
+    }
+
+    #[cfg(feature = "otel")]
+    #[test]
+    fn the_log_processor_redacts_the_body() {
+        use opentelemetry::logs::{LogRecord as _, Logger as _, LoggerProvider as _};
+        use opentelemetry_sdk::logs::{
+            InMemoryLogExporterBuilder, SdkLoggerProvider, SimpleLogProcessor,
+        };
+        let canary = "logproc-canary-2b77-qq";
+        crate::known_secrets::register_known_secret(canary);
+        let exporter = InMemoryLogExporterBuilder::new().build();
+        let provider = SdkLoggerProvider::builder()
+            .with_log_processor(RedactingLogProcessor::new(SimpleLogProcessor::new(
+                exporter.clone(),
+            )))
+            .build();
+        let logger = provider.logger("redaction-test");
+        let mut record = logger.create_log_record();
+        record.set_body(opentelemetry::logs::AnyValue::String(
+            format!("leak {canary} tail").into(),
+        ));
+        logger.emit(record);
+        provider.force_flush().expect("flush logs");
+        let logs = exporter.get_emitted_logs().expect("exported logs");
+        assert_eq!(logs.len(), 1);
+        let body = match logs[0].record.body() {
+            Some(opentelemetry::logs::AnyValue::String(text)) => text.as_str(),
+            other => panic!("expected a string body, got {other:?}"),
+        };
+        assert_eq!(body, "leak [redacted] tail", "{body}");
+        provider.shutdown().expect("shutdown logger provider");
     }
 
     #[cfg(feature = "otel")]

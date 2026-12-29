@@ -5655,7 +5655,9 @@ pub(crate) fn admin_error(status: StatusCode, err: &CoreError, headers: &HeaderM
         status,
         Json(AdminErrorResponse {
             code: err.code.clone(),
-            message: err.message.clone(),
+            // (EDG-64) A known secret in a release or worker error never
+            // reaches the answer; status and code are unchanged.
+            message: crate::known_secrets::redact(&err.message).into_owned(),
         }),
     )
         .into_response();
@@ -5879,6 +5881,33 @@ mod upload_release_gate_tests {
                 "manifest {manifest:?} must not count as a release declaration"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn admin_error_redacts_a_known_secret_keeping_status_and_code() {
+        let canary = "admin-canary-7c41-ee";
+        crate::known_secrets::register_known_secret(canary);
+        let err = edger_core::CoreError::new(
+            "RELEASE_FAILED",
+            format!("release command exited with 1: echo {canary} done"),
+        );
+        let response = super::admin_error(
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            &err,
+            &axum::http::HeaderMap::new(),
+        );
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        assert!(!text.contains(canary), "{text}");
+        assert!(text.contains("[redacted]"), "{text}");
+        assert!(text.contains("RELEASE_FAILED"), "{text}");
+        assert!(text.contains("echo") && text.contains("done"), "{text}");
     }
 
     #[test]

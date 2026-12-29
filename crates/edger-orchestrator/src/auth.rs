@@ -322,6 +322,11 @@ impl ControlAuth {
             }
         };
 
+        // (EDG-64) A re-read root key is known before it is stored, so
+        // text written with it is redacted from then on.
+        if let Some(key) = &key {
+            crate::known_secrets::register_known_secret(key);
+        }
         *self
             .file_state
             .write()
@@ -483,6 +488,50 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .is_root
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reloaded_file_root_key_is_known_to_the_redactor() {
+        let mut file = NamedTempFile::new().unwrap();
+        file.write_all(b"root-file-key-one\n").unwrap();
+        file.flush().unwrap();
+        let auth = ControlAuth::new(ControlAuthConfig {
+            oidc: None,
+            root_key_source: RootKeySource::File(file.path().to_path_buf()),
+        });
+        let mut headers = HeaderMap::new();
+        headers.insert("x-api-key", HeaderValue::from_static("root-file-key-one"));
+        assert!(
+            auth.authenticate_headers(&headers)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_root
+        );
+        assert_eq!(
+            crate::known_secrets::redact("leak root-file-key-one tail"),
+            "leak [redacted] tail"
+        );
+
+        std::thread::sleep(Duration::from_millis(1100));
+        std::fs::write(file.path(), "root-file-key-two\n").unwrap();
+        headers.insert("x-api-key", HeaderValue::from_static("root-file-key-two"));
+        assert!(
+            auth.authenticate_headers(&headers)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_root
+        );
+        // Both the old and the new key are redacted.
+        assert_eq!(
+            crate::known_secrets::redact("leak root-file-key-one tail"),
+            "leak [redacted] tail"
+        );
+        assert_eq!(
+            crate::known_secrets::redact("leak root-file-key-two tail"),
+            "leak [redacted] tail"
         );
     }
 

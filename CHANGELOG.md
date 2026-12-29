@@ -8,6 +8,8 @@ All notable changes to EdgeR will be documented here.
 
 - The console root account is configurable with `EDGER_ROOT_USERNAME` (default `root`; chart `consoleAuth.rootUsername`). A chosen account must already exist and be active, or the boot fails before writing; the password seed is never used for it. Choosing an account changes only its `is_root` flag. The account `root` keeps existing as a common admin account that can never be deleted (EDG-58).
 
+- A secret value EdgeR handed to an app no longer reaches its own surfaces: the process log, operational events (API, live tail and export), recent worker errors, the error answer and OTLP export replace every occurrence with `[redacted]`, before any length cut. Values under 8 bytes are not searched, multi-line values are searched line by line, and the JSON-escaped form is searched too. At most 4096 values and 4 MiB of searched forms are kept; a cut line also loses a trailing beginning of a known value, and the identity fields of an operational event (`kind`, `worker`, `version`, `namespace`, `process_id`, `outcome`) keep their values in the event store while the finished log line and the OTLP export still redact them (EDG-64).
+
 - The Logs of the console, and the log of the server, show where an app failed: a line with a path of the server was hidden as a whole, which is every line of the stack of an error; now only the folders of the path are hidden. A line that announces a secret stays hidden (EDG-193).
 
 - The Overview of the console speaks of the same versions in the table and in the health numbers: the enabled ones that exist. A deleted version no longer appears, and an enabled one without visits counts as unobserved (EDG-190).

@@ -519,7 +519,12 @@ impl AppSecretVaultInner {
         match self.store.read(worker, name) {
             Ok(Some((nonce, ciphertext))) => {
                 match decrypt(key, worker, name, &nonce, &ciphertext) {
-                    Ok(value) => Some(value),
+                    Ok(value) => {
+                        // (EDG-64) Known before delivery: every caller of
+                        // this point hands the value to an app next.
+                        crate::known_secrets::register_known_secret(&value);
+                        Some(value)
+                    }
                     Err(err) => {
                         tracing::error!(
                             worker = %worker,

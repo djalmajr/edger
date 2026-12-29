@@ -43,6 +43,12 @@ O evento `dispatch` e a linha `edger.dispatch` do log também levam o caminho da
 
 Um script de service worker recusado (`SERVICE_WORKER_SCOPE`, EDG-136) grava o evento `worker.service_worker_scope` (`warn`), com app, versão, código, método e o caminho pela mesma regra do `logPath`. É no máximo um por app e versão por minuto em cada instância; as recusas seguintes continuam respondendo 403, sem evento.
 
+### Segredos conhecidos (EDG-64)
+
+Um valor que o EdgeR entregou a um app é registrado, antes da entrega, num conjunto em memória do processo (`KnownSecrets`, `crates/edger-orchestrator/src/known_secrets.rs`): os valores do cofre, decifrados no único ponto que os decifra, a chave root e a forma em base64 da chave mestra do cofre. Valores com menos de 8 bytes não são procurados; valores de várias linhas também são procurados linha a linha, a partir de 16 bytes por linha, e na forma escapada para JSON quando ela difere. Até 4.096 valores e 4 MiB somando as formas procuradas ficam conhecidos até o fim do processo, para um processo antigo não vazar um valor já trocado; ao passar de qualquer limite sai o mais antigo que não foi entregue de novo. Um valor já conhecido só muda de lugar na ordem, sem remontar o conjunto, a não ser que o primeiro registro dele ainda não tenha terminado; um valor novo monta o conjunto em `register`, fora da trava da leitura, e `register` só volta com o conjunto novo valendo. Se montar falhar, a troca continua valor a valor, com um aviso único.
+
+A troca por `[redacted]` acontece antes de guardar e antes de cortar no tamanho máximo: em `OperationalStore::record` (logo no console, no tail ao vivo e na API de eventos), nos últimos erros do worker, na mensagem de erro que vai para a resposta e na linha pronta em `log_writer.rs` (última barreira, com ou sem `otel`). Em `record`, os campos de identidade do próprio EdgeR — `kind`, `worker`, `version`, `namespace`, `process_id` e `outcome` — mantêm a regra anterior e não são trocados, porque o filtro por app e o escopo da chave leem esses campos; `message`, `path`, `method`, `content_type`, `request_id`, `trace_id` e `code` continuam trocados. A última barreira da linha do log troca esses campos também. A exportação OTLP troca o nome, os atributos e os eventos de span, e o corpo e os atributos do log, na mesma barreira. Uma linha marcada como cortada perde ainda o fim dela quando esse fim é o começo de um valor conhecido, com 8 bytes ou mais. O corpo que o app responde ao visitante não é tocado. Base64, codificação URL e um valor partido em duas linhas ficam de fora: a busca é por texto, linha a linha.
+
 ### Limites
 
 - Store, captura de console, SSE e exporter usam filas bounded.
@@ -98,7 +104,7 @@ Um script de service worker recusado (`SERVICE_WORKER_SCOPE`, EDG-136) grava o e
 - Routing (`Default`, `Enabled`, `Disabled`), processo (`Cold`, `Idle`, `Active`, `Terminating`) e confiabilidade recente (`Unobserved`, `Healthy`, `Degraded`, `Failing`) são dimensões distintas.
 - Health passivo usa apenas outcomes de tráfego real numa janela de cinco minutos. O header sintético `x-edger-health-check` exclui probes dos contadores e das amostras passivas.
 - Manifestos podem declarar `healthCheck.path`, `method` (`GET`/`HEAD`), `mode` (`manual`/`on-deploy`) e `timeout` entre 100 ms e 10 s.
-- O endpoint root-only manual emite evento `health_check` sanitizado e não altera routing. O modo on-deploy mantém o candidato fora do roteamento até sucesso; falha remove índice e pacote do disco para não reaparecer após restart/rescan.
+- O endpoint manual exige `workers:invoke` e o app no escopo da chave, emite evento `health_check` sanitizado e não altera routing. O modo on-deploy mantém o candidato fora do roteamento até sucesso; falha remove índice e pacote do disco para não reaparecer após restart/rescan.
 - Não existe scheduler de probe: worker sem `healthCheck` nunca recebe request artificial e checks explícitos não funcionam como keep-alive.
 
 ### OTEL

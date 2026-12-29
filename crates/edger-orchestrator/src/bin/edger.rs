@@ -586,6 +586,11 @@ async fn run(instance: Option<InstanceLink>, setting: SpareSetting) -> anyhow::R
         tracing::info!(version = %version, "JS apps run on workerd (experimental)");
     }
     let auth = ControlAuth::from_env()?;
+    // (EDG-64) The root key is text in memory; never let it surface in a
+    // log, an event or an error answer.
+    if let Some(root_key) = auth.root_key_for_internal_clients() {
+        edger_orchestrator::known_secrets::register_known_secret(&root_key);
+    }
     let reserved_hosts = reserved_hosts_from_env()?;
     let managed_settings =
         edger_orchestrator::sqld_managed_config::sqld_managed_settings_from_env()?;
@@ -694,6 +699,14 @@ async fn run(instance: Option<InstanceLink>, setting: SpareSetting) -> anyhow::R
                         None
                     }
                     Ok(key) => {
+                        // (EDG-64) The vault master in its textual (base64)
+                        // form, when the key file used one.
+                        edger_orchestrator::known_secrets::register_known_secret(
+                            &base64::Engine::encode(
+                                &base64::engine::general_purpose::STANDARD,
+                                key.as_ref(),
+                            ),
+                        );
                         if configured {
                             let path = if key_path.is_absolute() {
                                 key_path.clone()
