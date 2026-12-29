@@ -281,6 +281,31 @@ async fn events_api_is_root_only_filterable_and_allowlisted() {
 }
 
 #[tokio::test]
+async fn events_api_filters_by_time() {
+    let state = state();
+    state
+        .server
+        .operational_events()
+        .record(input("alpha", "1.0.0", "timed-request"));
+    let app = build_pipeline(state);
+    let count = |filter: &'static str| {
+        let app = app.clone();
+        async move {
+            let uri = format!("/api/admin/observability/events?worker=alpha{filter}");
+            let (status, json, text) = send(app, &uri, Some(ROOT_KEY)).await;
+            assert_eq!(status, StatusCode::OK, "{filter}: {text}");
+            json["events"].as_array().expect("events array").len()
+        }
+    };
+
+    // 4102444800000 is 2100-01-01.
+    assert_eq!(count("&sinceMs=1").await, 1);
+    assert_eq!(count("&sinceMs=4102444800000").await, 0);
+    assert_eq!(count("&untilMs=4102444800000").await, 1);
+    assert_eq!(count("&untilMs=1").await, 0);
+}
+
+#[tokio::test]
 async fn series_api_is_root_only_and_returns_reset_aware_buckets() {
     let state = state();
     state
