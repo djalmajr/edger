@@ -41,7 +41,8 @@ wat = { workspace = true, optional = true }
 libc = "0.2"
 # The data folder of an app on workerd (EDG-153): the version that the
 # orchestrator already locks.
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["event", "fs", "process"] }
+uuid.workspace = true
 
 [dev-dependencies]
 rustix = { version = "1", features = ["fs", "process"] }
@@ -63,6 +64,9 @@ path = "examples/embedding-spike-deno.rs"
 
 [features]
 default = []
+# Test-only stop points of `version_dir` (EDG-150), for the orchestrator's
+# tests: off by default, enabled only in its dev-dependencies.
+test-hooks = []
 # Skeleton backends — no V8/wasmtime engine link in default CI build.
 deno = []
 wasm = ["dep:wasmtime", "dep:wasmtime-wasi", "dep:wat"]
