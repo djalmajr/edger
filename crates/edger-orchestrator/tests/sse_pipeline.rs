@@ -1731,7 +1731,7 @@ export default (req) => {{
                 (
                     "manifest.yaml",
                     format!(
-                        "name: bridgehub\nversion: \"1.0.0\"\nentrypoint: index.ts\nkind: fetch\n{}",
+                        "name: bridgehub\nversion: \"1.0.0\"\nentrypoint: index.ts\nkind: fetch\nallowNet: [127.0.0.1]\n{}",
                         if with_sse { SSE_BLOCK } else { "" }
                     ),
                 ),

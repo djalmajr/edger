@@ -840,8 +840,8 @@ mod tests {
     }
 
     /// (EDG-38) `egress.enabled: true` without a declared `allowNet` is
-    /// rejected: without the allowlist the worker's network stays open and
-    /// the guard loses its meaning. A declared `allowNet` (even empty) is
+    /// rejected: without the allowlist the operator may open the worker's network
+    /// and the guard loses its meaning. A declared `allowNet` (even empty) is
     /// accepted.
     #[test]
     fn egress_requires_allownet_to_be_declared() {

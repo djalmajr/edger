@@ -29,15 +29,14 @@
 
 | Deno CLI bridge
 | Backend JS/TS funcional v1. Executa `deno run --no-check --no-prompt` por
-  request com sandbox explícito (`--allow-read=<worker_dir>`, net configurável
-  via `EDGER_DENO_ALLOW_NET`, write/run/ffi/sys negados), dentro do diretório
+  request com sandbox explícito (`--allow-read=<worker_dir>`, net pela
+  mesma regra do processo persistente, write/run/ffi/sys negados), dentro do diretório
   do worker, usando `deno.json` / `deno.jsonc` local quando presente.
 
 | Processo Deno persistente
 | Backend JS/TS padrão. Mantém um processo Deno por worker, importa o módulo
   uma vez e despacha por socket Unix. A rede usa `manifest.allowNet` ou
-  `EDGER_DENO_ALLOW_NET`; sem allowlist explícita, segue aberta por
-  compatibilidade. O cache Deno usa `denoCacheMode: per-worker` por padrão para
+  `EDGER_DENO_ALLOW_NET`; sem allowlist explícita, é negada. O cache Deno usa `denoCacheMode: per-worker` por padrão para
   evitar compartilhamento de `DENO_DIR` entre workers, com `shared` disponível
   como trade-off operacional.
 
