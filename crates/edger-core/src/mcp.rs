@@ -595,7 +595,7 @@ fn create_api_key_schema() -> Value {
             json!({
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "Tenant namespaces this key may touch; defaults to [\"*\"] when the creator can grant it."
+                "description": "Tenant namespaces this key may touch: \"@scope\" or \"*\"; defaults to [\"*\"] when the creator can grant it."
             }),
         ),
         (
@@ -603,7 +603,7 @@ fn create_api_key_schema() -> Value {
             json!({
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "Worker names this key may touch: exact name or suffix glob like \"p-abc*\"; defaults to [\"*\"] when the creator can grant it."
+                "description": "Worker names this key may touch: exact name (\"shop\", \"@scope/shop\") or suffix glob like \"p-abc*\"; an entry that no app name can match is refused; defaults to [\"*\"] when the creator can grant it."
             }),
         ),
         (

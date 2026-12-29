@@ -204,6 +204,12 @@ Resposta do create, com a metadata da key abreviada:
 }
 ----
 
+Cada entrada de `namespaces` é `"*"` ou `@escopo`; cada entrada de `workers` é
+`"*"`, um nome de app (`shop`, `@escopo/shop`) ou o começo de um nome seguido de
+`*`. Uma entrada que não casa com nenhum nome possível, ou uma lista vazia,
+responde `400` com `VALIDATION_ERROR`. A regra vale também para os usuários do
+console, e não olha o que já estava gravado.
+
 Quem cria só concede o que tem. As permissions pedidas precisam pertencer ao
 catálogo e ao conjunto do criador, e cada namespace ou worker concedido exige
 `"*"` no criador ou pertinência literal na lista dele — não há subsunção de

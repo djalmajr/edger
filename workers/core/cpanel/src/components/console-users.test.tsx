@@ -676,6 +676,67 @@ describe("ConsoleUsers", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
+  it("refuses an empty scope in a new user instead of giving access to everything", async () => {
+    globalThis.fetch = fetchMock;
+    stubJson(fetchMock, listBody);
+    renderUsers();
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: "New user" }));
+    const dialog = await screen.findByRole("dialog");
+    await user.type(within(dialog).getByLabelText("Username"), "analyst-02");
+    await user.type(within(dialog).getByLabelText("Password"), "str0ng!passw0rd");
+    const field = within(dialog).getByLabelText("Namespaces (CSV)");
+    await user.clear(field);
+    await user.click(within(dialog).getByRole("button", { name: "New user" }));
+    expect(document.activeElement).toBe(field);
+    expect(field.getAttribute("aria-invalid")).toBe("true");
+    expect(
+      document.getElementById(field.getAttribute("aria-describedby") ?? "")?.textContent,
+    ).toBe("Enter at least one namespace. To give access to all of them, write *.");
+    expect(fetchMock.mock.calls.some(([, init]) => init?.method === "POST")).toBe(false);
+  });
+
+  it("refuses in an edit an empty scope and an entry that matches no app", async () => {
+    globalThis.fetch = fetchMock;
+    stubJson(fetchMock, listBody);
+    renderUsers();
+    const user = userEvent.setup();
+    await screen.findByText("analyst-01");
+    await user.click(screen.getByRole("button", { name: "Edit" }));
+    const dialog = await screen.findByRole("dialog");
+    const save = within(dialog).getByRole<HTMLButtonElement>("button", { name: "Save" });
+    const field = within(dialog).getByLabelText("Workers (CSV, suffix glob)");
+    await user.clear(field);
+    expect(within(dialog).getByRole("alert").textContent).toBe(
+      "Enter at least one worker. To give access to all of them, write *.",
+    );
+    expect(save.disabled).toBe(true);
+    await user.type(field, "shop@1.0.0");
+    expect(within(dialog).getByRole("alert").textContent).toBe(
+      "shop@1.0.0 matches no app name. Use the name, its start followed by *, or only * for all.",
+    );
+    expect(save.disabled).toBe(true);
+    await user.clear(field);
+    await user.type(field, "shop");
+    expect(within(dialog).queryByRole("alert")).toBeNull();
+    expect(save.disabled).toBe(false);
+  });
+
+  it("saves the other changes of a user stored with an entry that matches no app", async () => {
+    globalThis.fetch = fetchMock;
+    stubJson(fetchMock, { users: [makeUser({ workers: ["my shop"] })] });
+    renderUsers();
+    const user = userEvent.setup();
+    await screen.findByText("analyst-01");
+    await user.click(screen.getByRole("button", { name: "Edit" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).queryByRole("alert")).toBeNull();
+    await user.click(within(dialog).getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(fetchMock.mock.calls.some(([, init]) => init?.method === "PATCH")).toBe(true),
+    );
+  });
+
   it("paginates more than 15 users and changes the page size", async () => {
     globalThis.fetch = fetchMock;
     const manyUsers = Array.from({ length: 20 }, (_, index) =>

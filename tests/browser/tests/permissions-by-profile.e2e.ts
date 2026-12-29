@@ -297,6 +297,85 @@ test("permissions-by-profile: without workers:read the console opens, and says w
   });
 });
 
+test("permissions-by-profile: an empty or wrong scope is refused, and is never access to everything", async ({
+  app,
+  edger,
+  screen,
+}) => {
+  const list = async (what: "keys" | "users") =>
+    (await edger.call(`/api/admin/${what}`, { key: edger.rootKey })).body[what] as Array<Record<string, unknown>>;
+  await signIn(app, screen, edger, edger.rootKey);
+
+  await test.step("16. A new key needs its namespaces and workers", async () => {
+    await section(screen, "API Keys").tap();
+    await screen.getByRole("button", "New key").tap();
+    const dialog = screen.getByRole("dialog");
+    const create = dialog.getByRole("button", "Create");
+    await dialog.getByLabel("Name").fill("deployer");
+    await expect(create).toBeEnabled();
+    await dialog.getByLabel("Workers (CSV, suffix glob)").fill("");
+    await expect(dialog.getByRole("alert")).toHaveText(
+      "Enter at least one worker. To give access to all of them, write *.",
+    );
+    await expect(create).toBeDisabled();
+    await dialog.getByLabel("Workers (CSV, suffix glob)").fill("shop@1.0.0");
+    await expect(dialog.getByRole("alert")).toHaveText(
+      "shop@1.0.0 matches no app name. Use the name, its start followed by *, or only * for all.",
+    );
+    await expect(create).toBeDisabled();
+    await dialog.getByRole("button", "Cancel").tap();
+    expect(await list("keys")).toEqual([]);
+  });
+
+  await test.step("16. A user keeps the scope that it had when the field is cleared", async () => {
+    const { status } = await edger.call("/api/admin/users", {
+      body: {
+        namespaces: ["*"],
+        password: newSecret(),
+        permissions: ["workers:read"],
+        username: "operator-01",
+        workers: ["shop"],
+      },
+      key: edger.rootKey,
+      method: "POST",
+    });
+    expect(status).toBe(201);
+    await section(screen, "Users").tap();
+    await screen.getByRole("button", "Edit").tap();
+    const dialog = screen.getByRole("dialog");
+    await dialog.getByLabel("Workers (CSV, suffix glob)").fill("");
+    await expect(dialog.getByRole("alert")).toHaveText(
+      "Enter at least one worker. To give access to all of them, write *.",
+    );
+    await expect(dialog.getByRole("button", "Save")).toBeDisabled();
+    await dialog.getByRole("button", "Cancel").tap();
+    expect((await list("users")).find((user) => user.username === "operator-01")?.workers).toEqual(["shop"]);
+  });
+});
+
+test("permissions-by-profile: an account that sees no app is told so, and not to look at the filters", async ({
+  app,
+  edger,
+  screen,
+}) => {
+  await install(edger, "shop", "1.0.0");
+  const { body, status } = await edger.call("/api/admin/keys", {
+    body: { name: "acme", namespaces: ["@acme"], permissions: ["workers:read"], workers: ["*"] },
+    key: edger.rootKey,
+    method: "POST",
+  });
+  expect(status).toBe(201);
+
+  await test.step("17. Workers says that the account sees no app", async () => {
+    await signIn(app, screen, edger, body.rawKey);
+    await section(screen, "Workers").tap();
+    await expect(
+      screen.getByText("This account sees no app: there is none in its namespaces and workers."),
+    ).toBeVisible();
+    await expect(screen.getByText("No workers match the current filters.")).toHaveCount(0);
+  });
+});
+
 test("permissions-by-profile: API Keys, Users and Settings keep their data when a new read fails", async ({
   app,
   browser,

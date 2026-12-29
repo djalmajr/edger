@@ -590,6 +590,56 @@ describe("ApiKeys permission editing", () => {
   });
 });
 
+describe("ApiKeys scopes", () => {
+  afterEach(() => {
+    cleanup();
+    fetchMock.mockReset();
+    globalThis.fetch = originalFetch;
+    localStorage.clear();
+    sessionStorage.clear();
+  });
+
+  it("does not create a key with an empty scope or with one that matches no app", async () => {
+    fetchMock.mockImplementation(async () => jsonResponse({ keys: [makeKey()] }));
+    globalThis.fetch = fetchMock;
+    await renderKeys();
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: "New key" }));
+    await user.type(screen.getByLabelText("Name"), "deployer");
+    const create = screen.getByRole<HTMLButtonElement>("button", { name: "Create" });
+    expect(create.disabled).toBe(false);
+    for (const [label, wrong, required, invalid] of [
+      [
+        "Namespaces (CSV)",
+        "acme",
+        "Enter at least one namespace. To give access to all of them, write *.",
+        "acme is not a namespace. Use @scope, or * for all.",
+      ],
+      [
+        "Workers (CSV, suffix glob)",
+        "@acme",
+        "Enter at least one worker. To give access to all of them, write *.",
+        "@acme matches no app name. Use the name, its start followed by *, or only * for all.",
+      ],
+    ]) {
+      const field = screen.getByLabelText(label);
+      const described = () =>
+        document.getElementById(field.getAttribute("aria-describedby") ?? "")?.textContent;
+      await user.clear(field);
+      expect(described()).toBe(required);
+      expect(create.disabled).toBe(true);
+      await user.type(field, wrong);
+      expect(described()).toBe(invalid);
+      expect(create.disabled).toBe(true);
+      await user.clear(field);
+      await user.type(field, "*");
+      expect(described()).toBeUndefined();
+      expect(create.disabled).toBe(false);
+    }
+    expect(fetchMock.mock.calls.some(([, init]) => init?.method === "POST")).toBe(false);
+  });
+});
+
 describe("ApiKeys hosts", () => {
   afterEach(() => {
     cleanup();
