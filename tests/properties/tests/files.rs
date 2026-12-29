@@ -371,7 +371,17 @@ fn the_main_file_is_the_one_that_its_path_names() {
             cx.collect("accepted");
             let plain = end.strip_prefix(&version).unwrap().to_str().unwrap();
             let same = check(&version, None, &wrangler(plain)).unwrap();
-            prop_assert!(read.as_ref() == Ok(&same), "{read:?}");
+            prop_assert!(read.is_ok(), "{read:?}");
+            let read = read.unwrap();
+            // Only the place is as it was written, links included.
+            let place = read.main_place();
+            prop_assert!(place.starts_with(&version), "{read:?}");
+            prop_assert!(place.canonicalize().is_ok_and(|to| to == end), "{read:?}");
+            let without_place = |app: &WorkerdApp| {
+                let place = format!("main_place: {:?}", app.main_place());
+                format!("{app:?}").replacen(&place, "", 1)
+            };
+            prop_assert!(without_place(&read) == without_place(&same), "{read:?}");
         },
     )
     .example((vec![to("", "l", "../outside")], "", "l/w.js".into()))
