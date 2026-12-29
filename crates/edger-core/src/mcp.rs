@@ -15,6 +15,8 @@
 use serde::Serialize;
 use serde_json::{json, Value};
 
+use crate::MAX_ROTATION_GRACE_SECS;
+
 pub const EDGER_SCHEMA_VERSION: &str = "edger.ai.v1";
 pub const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
 
@@ -187,6 +189,14 @@ fn api_key_tool_descriptors() -> Vec<ToolDescriptor> {
             description: "Create a scoped API key. The raw key is returned ONCE. A non-root \
                 caller can only grant a subset of its own permissions/namespaces/workers/hosts.",
             input_schema: create_api_key_schema(),
+            permission: Some("keys:manage"),
+        },
+        ToolDescriptor {
+            name: "edger.rotate_api_key",
+            description: "Rotate an API key, which keeps its id and scopes. The new raw key is \
+                returned ONCE; the previous one works for graceSeconds \
+                (default 86400, at most 604800, 0 ends it at once).",
+            input_schema: rotate_api_key_schema(),
             permission: Some("keys:manage"),
         },
         ToolDescriptor {
@@ -625,6 +635,28 @@ fn create_api_key_schema() -> Value {
     ])
 }
 
+fn rotate_api_key_schema() -> Value {
+    object_schema(vec![
+        (
+            "id",
+            json!({
+                "type": "integer",
+                "minimum": 1,
+                "x-required": true
+            }),
+        ),
+        (
+            "graceSeconds",
+            json!({
+                "type": "integer",
+                "minimum": 0,
+                "maximum": MAX_ROTATION_GRACE_SECS,
+                "description": "How long the previous raw key still works. Default 86400 (one day); 0 ends it at once."
+            }),
+        ),
+    ])
+}
+
 fn revoke_api_key_schema() -> Value {
     object_schema(vec![(
         "id",
@@ -772,6 +804,7 @@ mod tests {
             "edger.write_worker_file",
             "edger.list_api_keys",
             "edger.create_api_key",
+            "edger.rotate_api_key",
             "edger.revoke_api_key",
         ] {
             assert!(names.contains(&name), "{name} missing from stdio set");

@@ -126,9 +126,9 @@ sempre pôde; `files:delete` nunca entra, porque era capacidade inexistente.
 A migração é idempotente: com `user_version >= 1` a abertura é no-op.
 
 Os endpoints de gestão são `GET /api/admin/keys`, `POST /api/admin/keys`,
-`POST /api/admin/keys/{id}/revoke`, `PATCH /api/admin/keys/{id}` e
-`DELETE /api/admin/keys/{id}`. Todos exigem `keys:manage`, e as quatro
-mutações ainda passam pela checagem de same-origin quando a request vem de
+`POST /api/admin/keys/{id}/rotate`, `POST /api/admin/keys/{id}/revoke`,
+`PATCH /api/admin/keys/{id}` e `DELETE /api/admin/keys/{id}`. Todos exigem
+`keys:manage`, e as cinco mutações ainda passam pela checagem de same-origin quando a request vem de
 browser.
 
 ==== Escopo por namespace e por worker
@@ -235,7 +235,9 @@ apenas uma entrada a mais na lista.
 `PATCH /api/admin/keys/{id}` aceita somente `{"permissions":[...]}`; campos
 adicionais são recusados. Uma key revogada responde `409` com `KEY_REVOKED`.
 O PATCH altera apenas permissions e invalida o cache de autenticação após
-gravar. Listar, revogar e apagar não filtram por escopo: qualquer portador de
+gravar. A troca do segredo (`rotate`) aplica a mesma regra da criação, porque
+quem troca recebe uma credencial com tudo o que a key pode; no banco fica só o
+hash do segredo anterior, com o prazo dele. Listar, revogar e apagar não filtram por escopo: qualquer portador de
 `keys:manage` enxerga e derruba as keys da instância inteira, inclusive as de
 outro tenant.
 

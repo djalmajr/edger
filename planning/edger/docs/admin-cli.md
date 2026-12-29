@@ -45,6 +45,7 @@ kubectl -n edger exec deploy/edger -- edger admin state export > estado.zip
 | `secrets delete <app> <name> --yes` | `DELETE /api/admin/workers/{app}/secrets/{name}` |
 | `keys list` | `GET /api/admin/keys` |
 | `keys create <name> --permissions <a,b> [...]` | `POST /api/admin/keys` |
+| `keys rotate <id> [--grace-seconds <s>] --yes` | `POST /api/admin/keys/{id}/rotate` |
 | `keys revoke <id> --yes` | `POST /api/admin/keys/{id}/revoke` |
 | `keys delete <id> --yes` | `DELETE /api/admin/keys/{id}` |
 | `database show <app>` | `GET /api/admin/workers/{app}/database` |
@@ -74,8 +75,8 @@ nunca muda a rota.
   redirecionar. Um download cortado termina com erro e, com `--output`,
   sem o arquivo.
 - O que apaga (`workers delete`, `secrets delete`, `keys delete`,
-  `keys revoke`, `data delete`) exige `--yes`; sem ela, erro de uso que
-  diz o que seria apagado, sem pedido nenhum. `workers delete` pede ainda a
+  `keys revoke`, `data delete`) e o que troca um segredo (`keys rotate`)
+  exigem `--yes`; sem ela, erro de uso que diz o que seria atingido, sem pedido nenhum. `workers delete` pede ainda a
   versão ou `--all-versions`.
 - `workers install --force` pede a revisão que vai ser trocada
   (`--expected-revision`), como a API.

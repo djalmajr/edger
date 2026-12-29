@@ -445,7 +445,7 @@ fn prepare_commit_summarizes_local_git_changes_without_committing() {
 fn control_plane_tools_emit_admin_http_contracts() {
     let root = workspace();
     fs::write(root.path().join("package.zip"), b"zip-path").unwrap();
-    let (base_url, requests, server) = mock_admin(12);
+    let (base_url, requests, server) = mock_admin(13);
     let ctx = McpContext::with_control_plane(root.path(), base_url, "control-key").unwrap();
     let invalid_delete = tool_call(&ctx, "edger.delete_worker", json!({"name": "demo"}));
     assert_eq!(invalid_delete["result"]["isError"], true);
@@ -534,9 +534,10 @@ fn control_plane_tools_emit_admin_http_contracts() {
         "edger.create_api_key",
         json!({"name": "ci", "permissions": ["workers:read"], "workers": ["demo"], "hosts": ["*.demo.test"]}),
     );
+    call_success("edger.rotate_api_key", json!({"id": 7, "graceSeconds": 60}));
     call_success("edger.revoke_api_key", json!({"id": 7}));
 
-    let requests = (0..12)
+    let requests = (0..13)
         .map(|_| requests.recv_timeout(Duration::from_secs(2)).unwrap())
         .collect::<Vec<_>>();
     server.join().unwrap();
@@ -572,5 +573,7 @@ fn control_plane_tools_emit_admin_http_contracts() {
     assert!(requests[10].starts_with("POST /api/admin/keys "));
     assert!(requests[10].contains("\"permissions\":[\"workers:read\"]"));
     assert!(requests[10].contains("\"hosts\":[\"*.demo.test\"]"));
-    assert!(requests[11].starts_with("POST /api/admin/keys/7/revoke "));
+    assert!(requests[11].starts_with("POST /api/admin/keys/7/rotate "));
+    assert!(requests[11].ends_with("{\"graceSeconds\":60}"));
+    assert!(requests[12].starts_with("POST /api/admin/keys/7/revoke "));
 }

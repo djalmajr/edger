@@ -5,9 +5,9 @@ use anyhow::{anyhow, Result};
 use control_plane::{
     create_api_key, delete_worker as delete_deployed_worker, disable_worker, enable_worker,
     install_worker, invoke_worker, list_api_keys, list_deployed_workers, list_observability_events,
-    promote_worker, revoke_api_key, CreateApiKeyArgs, DeleteWorkerArgs, InstallWorkerArgs,
-    InvokeWorkerArgs, ListDeployedWorkersArgs, ObservabilityEventsArgs, PromoteWorkerArgs,
-    RevokeApiKeyArgs, WorkerActionArgs,
+    promote_worker, revoke_api_key, rotate_api_key, CreateApiKeyArgs, DeleteWorkerArgs,
+    InstallWorkerArgs, InvokeWorkerArgs, ListDeployedWorkersArgs, ObservabilityEventsArgs,
+    PromoteWorkerArgs, RevokeApiKeyArgs, RotateApiKeyArgs, WorkerActionArgs,
 };
 use discovery::{
     inspect_worker, list_workers, prepare_commit, validate_local, write_worker_file,
@@ -111,6 +111,8 @@ fn handle_tool_call(ctx: &McpContext, params: Option<Value>) -> Result<Value> {
         "edger.list_api_keys" => list_api_keys(ctx),
         "edger.create_api_key" => parse_args::<CreateApiKeyArgs>(call.arguments)
             .and_then(|args| create_api_key(ctx, args)),
+        "edger.rotate_api_key" => parse_args::<RotateApiKeyArgs>(call.arguments)
+            .and_then(|args| rotate_api_key(ctx, args)),
         "edger.revoke_api_key" => parse_args::<RevokeApiKeyArgs>(call.arguments)
             .and_then(|args| revoke_api_key(ctx, args)),
         other => return Err(anyhow!("unknown tool: {other}")),

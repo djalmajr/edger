@@ -63,6 +63,7 @@ const DECIDES = {
   "GET /keys": ["api_keys"],
   "POST /keys": ["api_keys", "security"],
   "POST /keys/{id}/revoke": ["api_keys"],
+  "POST /keys/{id}/rotate": ["api_keys", "security"],
   "PATCH /keys/{id}": ["api_keys"],
   "DELETE /keys/{id}": ["api_keys"],
   "GET /workers/{name}/errors": ["worker_errors", "manifest_index_stub"],
