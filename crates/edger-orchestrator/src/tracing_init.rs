@@ -183,6 +183,12 @@ impl opentelemetry_sdk::trace::SpanProcessor for RedactingSpanProcessor {
 
     fn on_end(&self, mut span: opentelemetry_sdk::trace::SpanData) {
         span.name = crate::known_secrets::redact(&span.name).into_owned().into();
+        // The field `error` of an event becomes the status of its span.
+        if let opentelemetry::trace::Status::Error { description } = &mut span.status {
+            *description = crate::known_secrets::redact(description)
+                .into_owned()
+                .into();
+        }
         for pair in span.attributes.iter_mut() {
             redact_key_value(&mut pair.value);
         }
@@ -772,7 +778,7 @@ mod tests {
 
     #[cfg(feature = "otel")]
     #[test]
-    fn the_span_processor_redacts_names_attributes_and_events() {
+    fn the_span_processor_redacts_names_status_attributes_and_events() {
         use opentelemetry::trace::{TraceContextExt as _, Tracer as _, TracerProvider as _};
         use opentelemetry_sdk::trace::{
             InMemorySpanExporterBuilder, SdkTracerProvider, SimpleSpanProcessor,
@@ -790,6 +796,9 @@ mod tests {
             std::borrow::Cow::Owned(format!("span {canary}"));
         tracer.in_span(span_name, |cx| {
             let span = cx.span();
+            span.set_status(opentelemetry::trace::Status::error(format!(
+                "failed {canary}"
+            )));
             span.set_attribute(opentelemetry::KeyValue::new(
                 "canary_field",
                 canary.to_string(),
@@ -807,6 +816,10 @@ mod tests {
         assert_eq!(spans.len(), 1);
         let span = &spans[0];
         assert_eq!(span.name.as_ref(), "span [redacted]", "{}", span.name);
+        assert_eq!(
+            span.status,
+            opentelemetry::trace::Status::error("failed [redacted]")
+        );
         for pair in &span.attributes {
             if let opentelemetry::Value::String(text) = &pair.value {
                 assert_eq!(text.as_str(), "[redacted]", "attribute {}", pair.key);

@@ -56,8 +56,24 @@ struct Entries {
     warned_over_limit: bool,
 }
 
+/// One searched form, in the forms of its value.
+#[derive(Clone)]
+struct Form {
+    of: Arc<Vec<Vec<u8>>>,
+    at: usize,
+}
+
+impl Form {
+    fn bytes(&self) -> &[u8] {
+        &self.of[self.at]
+    }
+}
+
 struct AutomatonState {
     automaton: Option<AhoCorasick>,
+    /// Every form in byte order, so that the ones that start with a text are
+    /// together: a cut tail is looked up, not compared with each form.
+    sorted: Vec<Form>,
     generation: u64,
     /// Whether any automaton was installed yet.
     installed: bool,
@@ -94,6 +110,7 @@ impl KnownSecrets {
             }),
             automaton: RwLock::new(AutomatonState {
                 automaton: None,
+                sorted: Vec::new(),
                 generation: 0,
                 installed: false,
                 build_failed: false,
@@ -202,7 +219,9 @@ impl KnownSecrets {
     /// lock the readers use, and install it only when no newer value
     /// was registered meanwhile.
     fn install(&self, generation: u64) {
-        match build(&self.forms()) {
+        let known = self.forms();
+        let sorted = sorted(&known);
+        match build(&known) {
             Ok(built) => {
                 let mut state = self.write_automaton();
                 if state.installed && state.generation > generation {
@@ -212,6 +231,7 @@ impl KnownSecrets {
                 }
                 // This build is at least as new as what is installed.
                 state.automaton = Some(built);
+                state.sorted = sorted;
                 state.build_failed = false;
                 state.installed = true;
                 state.generation = generation;
@@ -222,6 +242,7 @@ impl KnownSecrets {
                     return;
                 }
                 state.automaton = None;
+                state.sorted = sorted;
                 state.build_failed = true;
                 state.installed = true;
                 state.generation = generation;
@@ -337,31 +358,37 @@ impl KnownSecrets {
         if core.len() < MIN_SECRET_LEN {
             return Cow::Borrowed(input);
         }
-        let mut longest = 0;
-        for forms in self.forms() {
-            for pattern in forms.iter() {
-                let limit = pattern.len().saturating_sub(1).min(core.len());
-                let mut k = limit;
-                while k >= MIN_SECRET_LEN {
-                    if core.is_char_boundary(core.len() - k)
-                        && core.as_bytes().ends_with(&pattern[..k])
-                    {
-                        longest = longest.max(k);
-                        break;
-                    }
-                    k -= 1;
-                }
-            }
-        }
-        if longest == 0 {
+        let state = self.read_automaton();
+        let cut = (0..=core.len() - MIN_SECRET_LEN).find(|&start| {
+            core.is_char_boundary(start) && starts_a_form(&state.sorted, &core.as_bytes()[start..])
+        });
+        let Some(cut) = cut else {
             return Cow::Borrowed(input);
-        }
+        };
         let mut out = String::with_capacity(input.len() + REPLACEMENT.len());
-        out.push_str(&core[..core.len() - longest]);
+        out.push_str(&core[..cut]);
         out.push_str("[redacted]");
         out.push_str(suffix);
         Cow::Owned(out)
     }
+}
+
+fn sorted(known: &[Arc<Vec<Vec<u8>>>]) -> Vec<Form> {
+    let mut sorted: Vec<Form> = known
+        .iter()
+        .flat_map(|of| (0..of.len()).map(move |at| Form { of: of.clone(), at }))
+        .collect();
+    sorted.sort_unstable_by(|a, b| a.bytes().cmp(b.bytes()));
+    sorted
+}
+
+/// Whether a form starts with `text` and goes on after it. In byte order the
+/// first form above `text` is one of them, when there is any.
+fn starts_a_form(sorted: &[Form], text: &[u8]) -> bool {
+    let above = sorted.partition_point(|form| form.bytes() <= text);
+    sorted
+        .get(above)
+        .is_some_and(|form| form.bytes().starts_with(text))
 }
 
 fn build(known: &[Arc<Vec<Vec<u8>>>]) -> Result<AhoCorasick, ()> {
