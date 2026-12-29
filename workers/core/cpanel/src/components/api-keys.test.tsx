@@ -331,7 +331,7 @@ describe("ApiKeys permission editing", () => {
     expect(within(table).getByText("key-15")).toBeTruthy();
     expect(within(table).queryByText("key-00")).toBeNull();
     expect(table.style.tableLayout).toBe("fixed");
-    expect(table.style.minWidth).toBe("1324px");
+    expect(table.style.minWidth).toBe("1360px");
     const permissionCell = table.querySelector("tbody tr td:nth-child(3)")!;
     expect((permissionCell as HTMLElement).style.width).toBe("256px");
     const permissionList = permissionCell.querySelector<HTMLElement>(
@@ -443,7 +443,7 @@ describe("ApiKeys permission editing", () => {
     expect(
       screen.getByRole("button", { name: "Edit permissions for studio-key" }),
     ).toBeTruthy();
-    expect(table.style.minWidth).toBe("1068px");
+    expect(table.style.minWidth).toBe("1104px");
     expect(
       screen.getByRole("button", { name: "Show and hide columns" }),
     ).toBeTruthy();
@@ -461,7 +461,7 @@ describe("ApiKeys permission editing", () => {
       expect(
         within(table).getByRole("columnheader", { name: "Permissions" }),
       ).toBeTruthy();
-      expect(table.style.minWidth).toBe("1324px");
+      expect(table.style.minWidth).toBe("1360px");
       expect(
         JSON.parse(localStorage.getItem("edger.cpanel.columns.keys")!),
       ).toEqual({ permissions: true });
@@ -587,6 +587,80 @@ describe("ApiKeys permission editing", () => {
     expect(screen.getByLabelText<HTMLInputElement>("Name").value).toBe("deployer");
     await user.type(screen.getByLabelText("Name"), "2");
     expect(screen.queryByRole("alert")).toBeNull();
+  });
+});
+
+describe("ApiKeys rotation", () => {
+  afterEach(() => {
+    cleanup();
+    fetchMock.mockReset();
+    globalThis.fetch = originalFetch;
+    localStorage.clear();
+    sessionStorage.clear();
+  });
+
+  it("rotates an active key with the chosen time, shows the new secret, and says until when the previous one works", async () => {
+    let active = makeKey();
+    const revoked = makeKey({ id: 42, name: "revoked-key", revokedAt: 1_710_000_000 });
+    fetchMock.mockImplementation(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === "POST") {
+        active = {
+          ...active,
+          previousValidUntil: Math.floor(Date.now() / 1000) + 604_800,
+        };
+        return jsonResponse({ key: active, rawKey: "egk_new_secret" });
+      }
+      return jsonResponse({ keys: [active, revoked] });
+    });
+    globalThis.fetch = fetchMock;
+
+    await renderKeys();
+    const user = userEvent.setup();
+    await screen.findByText("studio-key");
+    expect(
+      screen.queryByRole("button", { name: "Rotate the secret of revoked-key" }),
+    ).toBeNull();
+    expect(screen.queryByText(/Previous secret until/)).toBeNull();
+    await user.click(
+      screen.getByRole("button", { name: "Rotate the secret of studio-key" }),
+    );
+    const day = screen.getByRole("button", { name: "1 day" });
+    expect(day.getAttribute("aria-pressed")).toBe("true");
+    await user.click(screen.getByRole("button", { name: "7 days" }));
+    await user.click(screen.getByRole("button", { name: "Rotate secret" }));
+
+    expect(await screen.findByText("egk_new_secret")).toBeTruthy();
+    const [url, init] = fetchMock.mock.calls.find(([, call]) => call?.method === "POST")!;
+    expect(url).toBe("http://localhost/api/admin/keys/41/rotate");
+    expect(JSON.parse(String(init?.body))).toEqual({ graceSeconds: 604_800 });
+    await user.click(screen.getByRole("button", { name: "Done" }));
+    expect(screen.queryByText("egk_new_secret")).toBeNull();
+    expect(await screen.findByText(/Previous secret until/)).toBeTruthy();
+  });
+
+  it("warns before ending the current secret at once, and says that a failure is not a confirmation", async () => {
+    fetchMock.mockImplementation(async (_input: RequestInfo | URL, init?: RequestInit) =>
+      init?.method === "POST"
+        ? jsonResponse({ code: "KEY_GRANT_DENIED", message: "beyond your grants" }, 403)
+        : jsonResponse({ keys: [makeKey()] }),
+    );
+    globalThis.fetch = fetchMock;
+
+    await renderKeys();
+    const user = userEvent.setup();
+    await screen.findByText("studio-key");
+    await user.click(
+      screen.getByRole("button", { name: "Rotate the secret of studio-key" }),
+    );
+    expect(screen.queryByText(/loses access at once/)).toBeNull();
+    await user.click(screen.getByRole("button", { name: "No time: it ends now" }));
+    expect(screen.getByText(/loses access at once/)).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Rotate secret" }));
+
+    expect((await screen.findByRole("alert")).textContent).toContain("beyond your grants");
+    const call = fetchMock.mock.calls.find(([, init]) => init?.method === "POST");
+    expect(JSON.parse(String(call?.[1]?.body))).toEqual({ graceSeconds: 0 });
+    expect(screen.getByRole("dialog")).toBeTruthy();
   });
 });
 

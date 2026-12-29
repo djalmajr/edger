@@ -246,6 +246,23 @@ fn admin_drives_the_local_instance_end_to_end() {
     let listed = admin(port, &["keys", "list"], None);
     assert_ok(&listed, "keys list");
     assert!(text(&listed).contains("ops"), "{}", text(&listed));
+    let rotated = admin(
+        port,
+        &[
+            "keys",
+            "rotate",
+            &id.to_string(),
+            "--grace-seconds",
+            "60",
+            "--yes",
+            "--json",
+        ],
+        None,
+    );
+    assert_ok(&rotated, "keys rotate");
+    let rotated: serde_json::Value = serde_json::from_slice(&rotated.stdout).unwrap();
+    assert_eq!(rotated["key"]["id"], id);
+    assert_ne!(rotated["rawKey"], created_json["rawKey"]);
     assert_ok(
         &admin(port, &["keys", "revoke", &id.to_string(), "--yes"], None),
         "keys revoke",

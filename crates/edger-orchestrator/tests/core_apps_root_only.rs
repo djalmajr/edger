@@ -476,7 +476,7 @@ fn a_route_declared_in_an_unknown_way_is_an_error() {
 /// Write routes that do not change one app named in the path: the ones that
 /// take the name elsewhere have their own test here, the others change no app
 /// or only call it. A new route has to be added here or carry `{name}`.
-const ROUTES_WITHOUT_AN_APP_CHANGE: [&str; 18] = [
+const ROUTES_WITHOUT_AN_APP_CHANGE: [&str; 19] = [
     // Own tests: `package_install_*` and `routing_policy_*`.
     "/api/admin/workers/install",
     "/api/admin/workers/inspect",
@@ -491,6 +491,7 @@ const ROUTES_WITHOUT_AN_APP_CHANGE: [&str; 18] = [
     "/api/admin/keys",
     "/api/admin/keys/{id}",
     "/api/admin/keys/{id}/revoke",
+    "/api/admin/keys/{id}/rotate",
     "/api/admin/login",
     "/api/admin/logout",
     "/api/admin/me/password",
@@ -764,7 +765,7 @@ async fn routing_policy_of_a_core_app_is_refused_to_everyone_but_root() {
 // --- B1: MCP ----------------------------------------------------------------
 
 /// MCP tools that change no app.
-const TOOLS_WITHOUT_AN_APP_CHANGE: [&str; 7] = [
+const TOOLS_WITHOUT_AN_APP_CHANGE: [&str; 8] = [
     "edger.list_capabilities",
     "edger.list_deployed_workers",
     "edger.invoke_worker",
@@ -772,6 +773,7 @@ const TOOLS_WITHOUT_AN_APP_CHANGE: [&str; 7] = [
     "edger.list_api_keys",
     "edger.create_api_key",
     "edger.revoke_api_key",
+    "edger.rotate_api_key",
 ];
 
 #[tokio::test]

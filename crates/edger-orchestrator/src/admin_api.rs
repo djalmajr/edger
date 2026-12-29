@@ -12,7 +12,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, delete, get, patch, post, put};
 use axum::{Json, Router};
-use edger_core::admin::UpdateApiKeyPermissionsRequest;
+use edger_core::admin::{RotateApiKeyRequest, UpdateApiKeyPermissionsRequest};
 use edger_core::{
     principal_can_access_worker, principal_has_permission, require_same_origin, root_principal,
     validate_app_secret_name, AdminApiKeysResponse, AdminCatalogItem, AdminCatalogResponse,
@@ -166,6 +166,7 @@ pub fn router(state: OrchestratorState) -> Router<OrchestratorState> {
         .route("/api/admin/state/export", get(state_export_route))
         .route("/api/admin/keys", get(list_api_keys).post(create_api_key))
         .route("/api/admin/keys/{id}/revoke", post(revoke_api_key))
+        .route("/api/admin/keys/{id}/rotate", post(rotate_api_key))
         .route(
             "/api/admin/keys/{id}",
             patch(update_api_key_permissions).delete(delete_api_key),
@@ -529,6 +530,35 @@ async fn revoke_api_key(
     .await;
     match result {
         Ok(result) => Json(result).into_response(),
+        Err(err) => admin_error(map_error_status(&err), &err, &headers),
+    }
+}
+
+/// (EDG-65) A new secret for the key. The answer is the only place that has it.
+async fn rotate_api_key(
+    State(state): State<OrchestratorState>,
+    headers: HeaderMap,
+    Path(id): Path<u64>,
+    body: Bytes,
+) -> Response {
+    let result = async {
+        let principal = authenticate(&state, &headers).await?;
+        require_permission(&principal, "keys:manage")?;
+        validate_admin_mutation_security("POST", &headers, &principal)?;
+        let service = key_service(&state)?;
+        let request: RotateApiKeyRequest = if body.is_empty() {
+            RotateApiKeyRequest::default()
+        } else {
+            serde_json::from_slice(&body)
+                .map_err(|err| CoreError::new("VALIDATION_ERROR", format!("invalid body: {err}")))?
+        };
+        service
+            .writing(move |keys| keys.rotate(&principal, id, &request))
+            .await
+    }
+    .await;
+    match result {
+        Ok(rotated) => ([(CACHE_CONTROL, "no-store")], Json(rotated)).into_response(),
         Err(err) => admin_error(map_error_status(&err), &err, &headers),
     }
 }
@@ -5753,6 +5783,7 @@ pub(crate) fn map_error_status(err: &CoreError) -> StatusCode {
         | "DEPLOY_HEALTH_CHECK_FAILED"
         | "HEALTH_CHECK_NOT_CONFIGURED"
         | "KEY_REVOKED"
+        | "KEY_EXPIRED"
         | "KEY_NOT_REVOKED"
         | "SQLD_CONFLICT"
         | "SECRETS_LIMIT" => StatusCode::CONFLICT,

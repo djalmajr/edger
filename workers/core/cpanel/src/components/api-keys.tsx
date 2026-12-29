@@ -48,6 +48,7 @@ import { ConfirmDialog } from "./confirm-dialog";
 import { EditKeyDialog } from "./edit-key-dialog";
 import { ActionError, FailedRead, MissingPermission, useForgetRefusal } from "./live-state";
 import { PermissionBadges } from "./permission-badges";
+import { RotateKeyDialog } from "./rotate-key-dialog";
 import { ScopeError } from "./scope-error";
 import {
   apiJson,
@@ -142,6 +143,7 @@ export function ApiKeys({
   const [revealed, setRevealed] = React.useState<CreatedKey | null>(null);
   const [confirmDelete, setConfirmDelete] = React.useState<ApiKey | null>(null);
   const [editingKey, setEditingKey] = React.useState<ApiKey | null>(null);
+  const [rotatingKey, setRotatingKey] = React.useState<ApiKey | null>(null);
   const returnFocusRef = React.useRef<FocusTarget | null>(null);
   const openEdit = (key: ApiKey, trigger: HTMLElement) => {
     returnFocusRef.current = captureFocus(trigger);
@@ -284,14 +286,31 @@ export function ApiKeys({
         ),
         cell: ({ row }) => {
           const status = keyStatus(row.original);
+          const until = row.original.previousValidUntil;
+          const previous =
+            status === "active" && until && until * 1000 > Date.now()
+              ? t("keys.rotate.previous").replace("{date}", () =>
+                  formatEpoch(until, locale),
+                )
+              : null;
           return (
-            <Badge variant={status === "active" ? "default" : "outline"}>
-              {status === "active"
-                ? t("keys.active")
-                : status === "revoked"
-                  ? t("keys.revoked")
-                  : t("keys.expired")}
-            </Badge>
+            <div className="space-y-0.5">
+              <Badge variant={status === "active" ? "default" : "outline"}>
+                {status === "active"
+                  ? t("keys.active")
+                  : status === "revoked"
+                    ? t("keys.revoked")
+                    : t("keys.expired")}
+              </Badge>
+              {previous && (
+                <span
+                  className="block truncate text-xs text-muted-foreground"
+                  title={previous}
+                >
+                  {previous}
+                </span>
+              )}
+            </div>
           );
         },
         size: 96,
@@ -357,6 +376,26 @@ export function ApiKeys({
                   <TooltipContent>{t("keys.edit.title")}</TooltipContent>
                 </Tooltip>
               )}
+              {status === "active" && (
+                <Tooltip>
+                  <TooltipTrigger
+                    render={
+                      <Button
+                        aria-label={t("keys.rotate.accessible").replace(
+                          "{name}",
+                          () => key.name,
+                        )}
+                        onClick={() => setRotatingKey(key)}
+                        size="icon"
+                        variant="ghost"
+                      />
+                    }
+                  >
+                    <RefreshCwIcon />
+                  </TooltipTrigger>
+                  <TooltipContent>{t("keys.rotate.title")}</TooltipContent>
+                </Tooltip>
+              )}
               <Tooltip>
                 <TooltipTrigger
                   render={
@@ -378,7 +417,7 @@ export function ApiKeys({
             </div>
           );
         },
-        size: 104,
+        size: 140,
       },
     ],
     [locale, t],
@@ -500,6 +539,19 @@ export function ApiKeys({
       />
 
       <RevealDialog created={revealed} onClose={() => setRevealed(null)} />
+
+      {rotatingKey && (
+        <RotateKeyDialog
+          apiKey={apiKey}
+          keyInfo={rotatingKey}
+          onClose={() => setRotatingKey(null)}
+          onRotated={(rotated) => {
+            setRotatingKey(null);
+            setRevealed(rotated);
+            void invalidate();
+          }}
+        />
+      )}
 
       {editingKey && (
         <EditKeyDialog

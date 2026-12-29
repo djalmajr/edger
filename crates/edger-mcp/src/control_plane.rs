@@ -358,6 +358,29 @@ pub fn create_api_key(ctx: &McpContext, args: CreateApiKeyArgs) -> Result<Value>
     )
 }
 
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RotateApiKeyArgs {
+    pub id: u64,
+    pub grace_seconds: Option<u64>,
+}
+
+pub fn rotate_api_key(ctx: &McpContext, args: RotateApiKeyArgs) -> Result<Value> {
+    let admin = AdminClient::new(ctx)?;
+    let id = args.id.to_string();
+    let url = admin.endpoint(["api", "admin", "keys", id.as_str(), "rotate"])?;
+    let body = args.grace_seconds.map_or_else(
+        || json!({}),
+        |grace_seconds| json!({ "graceSeconds": grace_seconds }),
+    );
+    admin.json(
+        admin
+            .request(Method::POST, url)
+            .header(CONTENT_TYPE, "application/json")
+            .body(body.to_string()),
+    )
+}
+
 pub fn revoke_api_key(ctx: &McpContext, args: RevokeApiKeyArgs) -> Result<Value> {
     let admin = AdminClient::new(ctx)?;
     let id = args.id.to_string();

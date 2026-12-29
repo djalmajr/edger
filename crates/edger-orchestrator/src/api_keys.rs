@@ -20,7 +20,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use edger_core::{
     normalize_host_scope, validate_key_grant, validate_scope_entries, AdminApiKeyCreatedResponse,
     AdminApiKeyInfo, ApiKeyPrincipal, ApiKeyStore, CoreError, CreateApiKeyRequest, NewApiKey,
-    ScopeKind, PERMISSION_CATALOG,
+    RotateApiKeyRequest, ScopeKind, MAX_ROTATION_GRACE_SECS, PERMISSION_CATALOG,
 };
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use sha2::{Digest, Sha256};
@@ -100,35 +100,44 @@ impl SqliteApiKeyStore {
                 created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),
                 last_used_at INTEGER,
                 revoked_at INTEGER,
-                hosts TEXT
+                hosts TEXT,
+                previous_hash TEXT,
+                previous_valid_until INTEGER
             );
             "#,
         )
         .map_err(db_err)?;
-        Self::add_hosts_column(conn)?;
+        Self::add_later_columns(conn)?;
         Self::migrate_permissions(conn)?;
         Ok(())
     }
 
-    /// (EDG-103) `hosts` is added to a table from before it: nullable and
-    /// without a default, so an existing key stays without a list and the
-    /// previous binary, which names its columns, keeps reading and writing the
-    /// table. The check and the change share one write transaction, so two
-    /// processes opening the same file do not add it twice.
-    fn add_hosts_column(conn: &mut Connection) -> Result<(), CoreError> {
+    /// The columns that came after the first table: `hosts` (EDG-103) and the
+    /// secret from before a rotation (EDG-65). They are nullable and without a
+    /// default, so an existing key stays without them and the previous binary,
+    /// which names its columns, keeps reading and writing the table. The check
+    /// and the change share one write transaction, so two processes opening the
+    /// same file do not add a column twice.
+    fn add_later_columns(conn: &mut Connection) -> Result<(), CoreError> {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_err)?;
-        let present: bool = tx
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM pragma_table_info('api_keys') WHERE name = 'hosts')",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(db_err)?;
-        if !present {
-            tx.execute_batch("ALTER TABLE api_keys ADD COLUMN hosts TEXT")
+        for (name, kind) in [
+            ("hosts", "TEXT"),
+            ("previous_hash", "TEXT"),
+            ("previous_valid_until", "INTEGER"),
+        ] {
+            let present: bool = tx
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM pragma_table_info('api_keys') WHERE name = ?1)",
+                    [name],
+                    |row| row.get(0),
+                )
                 .map_err(db_err)?;
+            if !present {
+                tx.execute_batch(&format!("ALTER TABLE api_keys ADD COLUMN {name} {kind}"))
+                    .map_err(db_err)?;
+            }
         }
         tx.commit().map_err(db_err)
     }
@@ -240,10 +249,11 @@ type KeyRow = (
     Option<i64>,
     Option<i64>,
     Option<String>,
+    Option<i64>,
 );
 
 const KEY_COLUMNS: &str = "id, name, key_prefix, role, permissions, namespaces, workers, \
-     expires_at, created_at, last_used_at, revoked_at, hosts";
+     expires_at, created_at, last_used_at, revoked_at, hosts, previous_valid_until";
 
 fn map_key_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<KeyRow> {
     Ok((
@@ -259,6 +269,7 @@ fn map_key_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<KeyRow> {
         row.get(9)?,
         row.get(10)?,
         row.get(11)?,
+        row.get(12)?,
     ))
 }
 
@@ -276,6 +287,7 @@ fn info_from_row(row: KeyRow) -> Result<AdminApiKeyInfo, CoreError> {
         last_used_at,
         revoked_at,
         hosts_json,
+        previous_valid_until,
     ) = row;
     Ok(AdminApiKeyInfo {
         id,
@@ -293,6 +305,7 @@ fn info_from_row(row: KeyRow) -> Result<AdminApiKeyInfo, CoreError> {
         last_used_at: last_used_at.map(|v| v as u64),
         expires_at: expires_at.map(|v| v as u64),
         revoked_at: revoked_at.map(|v| v as u64),
+        previous_valid_until: previous_valid_until.map(|v| v as u64),
     })
 }
 
@@ -302,14 +315,28 @@ impl ApiKeyStore for SqliteApiKeyStore {
         let conn = self.conn.read()?;
         let mut stmt = conn
             .prepare(&format!(
-                "SELECT {KEY_COLUMNS} FROM api_keys WHERE key_hash = ?1 AND revoked_at IS NULL"
+                "SELECT {KEY_COLUMNS}, key_hash = ?1 FROM api_keys
+                 WHERE (key_hash = ?1 OR previous_hash = ?1) AND revoked_at IS NULL"
             ))
             .map_err(db_err)?;
-        let mut rows = stmt.query_map(params![hash], map_key_row).map_err(db_err)?;
-        let Some(row) = rows.next() else {
+        let found = stmt
+            .query_row(params![hash], |row| {
+                Ok((map_key_row(row)?, row.get::<_, bool>(13)?))
+            })
+            .optional()
+            .map_err(db_err)?;
+        let Some((row, current)) = found else {
             return Ok(None);
         };
-        let info = info_from_row(row.map_err(db_err)?)?;
+        let mut info = info_from_row(row)?;
+        if !current {
+            // (EDG-65) The deadline of the previous secret is the one of the
+            // principal, so the cache ends it too.
+            let Some(until) = info.previous_valid_until else {
+                return Ok(None);
+            };
+            info.expires_at = Some(info.expires_at.map_or(until, |own| own.min(until)));
+        }
         if let Some(exp) = info.expires_at {
             if exp < now_epoch()? {
                 return Ok(None);
@@ -393,6 +420,47 @@ impl ApiKeyStore for SqliteApiKeyStore {
         };
         tx.commit().map_err(db_err)?;
         Ok(key)
+    }
+
+    fn rotate_key(
+        &self,
+        id: u64,
+        raw_key: &str,
+        previous_valid_until: Option<u64>,
+    ) -> Result<AdminApiKeyInfo, CoreError> {
+        let mut conn = self.conn.write()?;
+        let tx = conn.write().map_err(db_err)?;
+        let key = tx
+            .query_row(
+                &format!("SELECT {KEY_COLUMNS} FROM api_keys WHERE id = ?1"),
+                params![id],
+                map_key_row,
+            )
+            .optional()
+            .map_err(db_err)?
+            .ok_or_else(|| CoreError::new("NOT_FOUND", format!("api key {id} not found")))?;
+        let key = info_from_row(key)?;
+        refuse_ended_key(&key)?;
+        // Without a grace nothing of the previous secret stays.
+        tx.execute(
+            "UPDATE api_keys SET key_prefix = ?3, previous_valid_until = ?4,
+                previous_hash = CASE WHEN ?4 IS NULL THEN NULL ELSE key_hash END,
+                key_hash = ?2
+             WHERE id = ?1",
+            params![
+                id,
+                Self::hash_key(raw_key),
+                Self::key_prefix(raw_key),
+                previous_valid_until.map(|until| until as i64)
+            ],
+        )
+        .map_err(db_err)?;
+        tx.commit().map_err(db_err)?;
+        Ok(AdminApiKeyInfo {
+            key_prefix: Self::key_prefix(raw_key),
+            previous_valid_until,
+            ..key
+        })
     }
 
     fn insert_key(&self, new_key: NewApiKey<'_>) -> Result<u64, CoreError> {
@@ -481,6 +549,26 @@ impl ApiKeyStore for SqliteApiKeyStore {
         .map_err(db_err)?;
         Ok(())
     }
+}
+
+/// A key that no longer works has no secret to replace.
+fn refuse_ended_key(key: &AdminApiKeyInfo) -> Result<(), CoreError> {
+    if key.revoked_at.is_some() {
+        return Err(CoreError::new(
+            "KEY_REVOKED",
+            "revoked api keys cannot be rotated",
+        ));
+    }
+    if key
+        .expires_at
+        .is_some_and(|at| at < now_epoch().unwrap_or(0))
+    {
+        return Err(CoreError::new(
+            "KEY_EXPIRED",
+            "the api key has expired: create another one",
+        ));
+    }
+    Ok(())
 }
 
 /// O serviço que o resto do orchestrator enxerga: autenticação com cache e o
@@ -753,6 +841,43 @@ impl ApiKeyService {
         let updated = self.store.update_key_permissions(id, &permissions)?;
         self.clear_cache();
         Ok(updated)
+    }
+
+    /// (EDG-65) A new secret for the key, shown only here. Who rotates gets a
+    /// credential with all that the key may do, so it has to be able to create
+    /// one like it.
+    pub fn rotate(
+        &self,
+        editor: &ApiKeyPrincipal,
+        id: u64,
+        request: &RotateApiKeyRequest,
+    ) -> Result<AdminApiKeyCreatedResponse, CoreError> {
+        if request.grace_seconds > MAX_ROTATION_GRACE_SECS {
+            return Err(CoreError::new(
+                "VALIDATION_ERROR",
+                format!("graceSeconds must be at most {MAX_ROTATION_GRACE_SECS}"),
+            ));
+        }
+        let existing = self
+            .store
+            .get_key(id)?
+            .ok_or_else(|| CoreError::new("NOT_FOUND", format!("api key {id} not found")))?;
+        refuse_ended_key(&existing)?;
+        validate_key_grant(
+            editor,
+            &existing.permissions,
+            &existing.namespaces,
+            &existing.workers,
+            existing.hosts.as_deref(),
+        )?;
+        let previous_valid_until = match request.grace_seconds {
+            0 => None,
+            grace => Some(now_epoch()? + grace),
+        };
+        let raw_key = generate_api_key();
+        let key = self.store.rotate_key(id, &raw_key, previous_valid_until)?;
+        self.clear_cache();
+        Ok(AdminApiKeyCreatedResponse { key, raw_key })
     }
 
     pub fn list(&self) -> Result<Vec<AdminApiKeyInfo>, CoreError> {
@@ -1061,6 +1186,153 @@ mod tests {
         resume.send(()).unwrap();
         assert!(lookup.join().unwrap().unwrap().is_some());
         assert!(service.try_authenticate(&raw_key).unwrap().is_none());
+    }
+
+    fn rotate(
+        service: &ApiKeyService,
+        id: u64,
+        grace_seconds: u64,
+    ) -> Result<AdminApiKeyCreatedResponse, CoreError> {
+        service.rotate(
+            &root_principal(),
+            id,
+            &RotateApiKeyRequest { grace_seconds },
+        )
+    }
+
+    /// Moves the end of the previous secret into the past, as time would.
+    fn end_grace(service: &ApiKeyService) {
+        service
+            .store
+            .conn
+            .write()
+            .unwrap()
+            .execute("UPDATE api_keys SET previous_valid_until = 1", [])
+            .unwrap();
+        service.clear_cache();
+    }
+
+    #[test]
+    fn a_rotated_key_works_with_both_secrets_until_the_grace_ends() {
+        let service = ApiKeyService::in_memory().unwrap();
+        let first = service
+            .create(&root_principal(), request("ci", &["workers:read"]))
+            .unwrap();
+        // In the cache from before the rotation, where it had no end.
+        assert_eq!(
+            service.authenticate(&first.raw_key).unwrap().expires_at,
+            None
+        );
+
+        let second = rotate(&service, first.key.id, 3600).unwrap();
+        assert_ne!(second.raw_key, first.raw_key);
+        assert!(second.raw_key.starts_with(&second.key.key_prefix));
+        let until = second.key.previous_valid_until.unwrap();
+        assert!(until.abs_diff(now_epoch().unwrap() + 3600) <= 5);
+        assert_eq!(service.list().unwrap(), vec![second.key.clone()]);
+
+        let old = service.authenticate(&first.raw_key).unwrap();
+        let new = service.authenticate(&second.raw_key).unwrap();
+        assert_eq!((old.id, new.id), (first.key.id, first.key.id));
+        assert_eq!(old.permissions, new.permissions);
+        // The end goes with the principal, so the cache applies it too.
+        assert_eq!((old.expires_at, new.expires_at), (Some(until), None));
+
+        end_grace(&service);
+        assert!(service.authenticate(&first.raw_key).is_none());
+        assert!(service.authenticate(&second.raw_key).is_some());
+    }
+
+    #[test]
+    fn only_the_last_two_secrets_of_a_key_ever_work() {
+        let service = ApiKeyService::in_memory().unwrap();
+        let first = service
+            .create(&root_principal(), request("ci", &["workers:read"]))
+            .unwrap();
+        let id = first.key.id;
+        let second = rotate(&service, id, 3600).unwrap();
+        let third = rotate(&service, id, 3600).unwrap();
+        assert!(service.authenticate(&first.raw_key).is_none());
+        assert!(service.authenticate(&second.raw_key).is_some());
+        assert!(service.authenticate(&third.raw_key).is_some());
+
+        // Without a grace the other two stop at once.
+        let fourth = rotate(&service, id, 0).unwrap();
+        assert_eq!(fourth.key.previous_valid_until, None);
+        assert!(service.authenticate(&second.raw_key).is_none());
+        assert!(service.authenticate(&third.raw_key).is_none());
+        assert!(service.authenticate(&fourth.raw_key).is_some());
+
+        // A revocation ends the previous one as well, in its grace.
+        let fifth = rotate(&service, id, 3600).unwrap();
+        assert!(service.revoke(id).unwrap());
+        assert!(service.authenticate(&fourth.raw_key).is_none());
+        assert!(service.authenticate(&fifth.raw_key).is_none());
+    }
+
+    #[test]
+    fn a_rotation_never_makes_a_key_live_longer() {
+        let service = ApiKeyService::in_memory().unwrap();
+        let mut req = request("curta", &["workers:read"]);
+        let end = now_epoch().unwrap() + 1000;
+        req.expires_at = Some(end);
+        let first = service.create(&root_principal(), req).unwrap();
+        let id = first.key.id;
+        let second = rotate(&service, id, MAX_ROTATION_GRACE_SECS).unwrap();
+        for raw_key in [&first.raw_key, &second.raw_key] {
+            let principal = service.authenticate(raw_key).unwrap();
+            assert_eq!(principal.expires_at, Some(end));
+        }
+
+        assert_eq!(
+            rotate(&service, id, MAX_ROTATION_GRACE_SECS + 1)
+                .unwrap_err()
+                .code,
+            "VALIDATION_ERROR"
+        );
+        assert_eq!(rotate(&service, 999, 0).unwrap_err().code, "NOT_FOUND");
+        service
+            .store
+            .conn
+            .write()
+            .unwrap()
+            .execute("UPDATE api_keys SET expires_at = 1", [])
+            .unwrap();
+        assert_eq!(rotate(&service, id, 0).unwrap_err().code, "KEY_EXPIRED");
+        assert!(service.revoke(id).unwrap());
+        assert_eq!(rotate(&service, id, 0).unwrap_err().code, "KEY_REVOKED");
+    }
+
+    /// Who rotates holds the new secret, so it needs all that the key may do.
+    #[test]
+    fn only_who_could_create_the_key_rotates_it() {
+        let service = ApiKeyService::in_memory().unwrap();
+        let strong = service
+            .create(
+                &root_principal(),
+                request("strong", &["workers:read", "workers:install"]),
+            )
+            .unwrap();
+        let manager = service
+            .create(
+                &root_principal(),
+                request("manager", &["keys:manage", "workers:read"]),
+            )
+            .unwrap();
+        let manager_principal = service.authenticate(&manager.raw_key).unwrap();
+        let request = RotateApiKeyRequest::default();
+        assert_eq!(
+            service
+                .rotate(&manager_principal, strong.key.id, &request)
+                .unwrap_err()
+                .code,
+            "KEY_GRANT_DENIED"
+        );
+        assert!(service.authenticate(&strong.raw_key).is_some());
+        // Its own key it does.
+        assert!(service
+            .rotate(&manager_principal, manager.key.id, &request)
+            .is_ok());
     }
 
     #[test]

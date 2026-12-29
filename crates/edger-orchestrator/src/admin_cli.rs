@@ -478,6 +478,28 @@ pub const COMMANDS: &[Spec] = &[
     },
     Spec {
         group: "keys",
+        name: "rotate",
+        usage: "keys rotate <id> [--grace-seconds <seconds>] --yes [--json]",
+        method: "POST",
+        path: "/api/admin/keys/{id}/rotate",
+        args: &[
+            ID,
+            Arg {
+                name: "--grace-seconds",
+                takes_value: true,
+                required: false,
+                bindings: &[Binding::BodyField("graceSeconds", FieldKind::U64)],
+            },
+            YES,
+        ],
+        destructive: true,
+        body: BodyKind::Json,
+        output: OutputKind::Fields,
+        columns: &[],
+        list_key: None,
+    },
+    Spec {
+        group: "keys",
         name: "revoke",
         usage: "keys revoke <id> --yes [--json]",
         method: "POST",
@@ -1314,7 +1336,8 @@ fn describe_destructive(spec: &Spec, parsed: &Parsed) -> String {
             }
         }
         ("secrets", "delete") => format!("the secret {} of the worker {}", value(1), value(0)),
-        ("keys", "delete") | ("keys", "revoke") => format!("the API key {}", value(0)),
+        ("keys", "delete" | "revoke") => format!("the API key {}", value(0)),
+        ("keys", "rotate") => format!("the secret of the API key {}", value(0)),
         ("data", "delete") => format!("the workerd data of the worker {}", value(0)),
         _ => spec.usage.to_string(),
     }

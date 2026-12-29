@@ -842,7 +842,7 @@ fn probe_arguments(name: &str) -> Value {
         "edger.list_observability_events" => json!({}),
         "edger.list_api_keys" => json!({}),
         "edger.create_api_key" => json!({"name": "probe", "permissions": ["keys:manage"]}),
-        "edger.revoke_api_key" => json!({"id": 999_999}),
+        "edger.revoke_api_key" | "edger.rotate_api_key" => json!({"id": 999_999}),
         other => panic!("no probe for {other}"),
     }
 }

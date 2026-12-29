@@ -23,7 +23,7 @@ use edger_core::mcp::{
     HTTP_INSTRUCTIONS,
 };
 use edger_core::AdminErrorResponse;
-use edger_core::{principal_has_permission, ApiKeyPrincipal};
+use edger_core::{principal_has_permission, ApiKeyPrincipal, RotateApiKeyRequest};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -242,6 +242,24 @@ async fn dispatch_tool(
                 "/api/admin/keys",
                 Vec::new(),
                 Some(Body::from(body.to_string())),
+            )
+            .await
+        }
+        "edger.rotate_api_key" => {
+            #[derive(Deserialize)]
+            struct RotateArgs {
+                id: u64,
+                #[serde(flatten)]
+                request: RotateApiKeyRequest,
+            }
+            let args: RotateArgs = args_from(arguments)?;
+            admin_json(
+                state,
+                headers,
+                "POST",
+                &format!("/api/admin/keys/{}/rotate", args.id),
+                Vec::new(),
+                Some(Body::from(json!(args.request).to_string())),
             )
             .await
         }

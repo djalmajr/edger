@@ -138,6 +138,18 @@ estado operacional explícito, não um `404` mentiroso.
   contrapartida de reativação. Repetir não reescreve o timestamp original;
   id inexistente responde `404`.
 
+| `POST`
+| `/api/admin/keys/{id}/rotate`
+| Troca o segredo e mantém id, nome, permissions, escopos e expiração. Corpo
+  opcional `{"graceSeconds":N}`: por quanto tempo o segredo anterior ainda vale
+  (padrão `86400`, um dia; no máximo `604800`; `0` o encerra na hora). Responde
+  `200` com `{key, rawKey}`, a única vez em que o segredo novo aparece, e
+  `key.previousValidUntil` diz até quando o anterior vale. Só os dois últimos
+  segredos funcionam: outra troca no meio do prazo encerra o mais antigo.
+  Quem troca precisa poder conceder tudo o que a key tem (`403`
+  `KEY_GRANT_DENIED`); key revogada responde `409` `KEY_REVOKED` e expirada,
+  `409` `KEY_EXPIRED`.
+
 | `PATCH`
 | `/api/admin/keys/{id}`
 | Atualiza somente `permissions`; responde `200` com a metadata atualizada.
@@ -438,6 +450,9 @@ worker, contrato de deploy e auditoria acontecem uma vez só, no admin.
 
 | `edger.create_api_key`
 | `POST /api/admin/keys`
+
+| `edger.rotate_api_key`
+| `POST /api/admin/keys/{id}/rotate`
 
 | `edger.revoke_api_key`
 | `POST /api/admin/keys/{id}/revoke`
