@@ -7,6 +7,8 @@
 pub mod backend;
 #[cfg(any(feature = "deno", feature = "multiproc"))]
 pub mod cgroup;
+#[cfg(any(test, feature = "deno", feature = "multiproc"))]
+mod deno_network;
 #[cfg(any(test, feature = "multiproc"))]
 mod deno_sandbox_policy;
 #[cfg(feature = "multiproc")]

@@ -90,8 +90,8 @@ Depois do MVP, a foundation funcional exige:
 - Wasm v1: `workers/examples/wasm-hello/index.wat` executa via wasmtime pelo pipeline Rust.
 - JS/TS v1: `DenoIsolate` executa `Deno.serve` e default fetch via Deno CLI bridge pelo pipeline Rust.
 - Sandbox Deno (2026-07-03): o processo persistente usa `allowNet` do manifest
-  antes de `EDGER_DENO_ALLOW_NET` e preserva rede aberta quando nada é
-  configurado, por compatibilidade; `allowNet: []` nega egress. O `DENO_DIR`
+  antes de `EDGER_DENO_ALLOW_NET` e preservava rede aberta quando nada era
+  configurado, por compatibilidade (desde a 0.4.0 nega, EDG-68); `allowNet: []` nega egress. O `DENO_DIR`
   padrão agora é dedicado por worker (`denoCacheMode: per-worker`, raiz em
   `EDGER_DENO_CACHE_ROOT` ou temp), com `denoCacheMode: shared` como opção
   explícita de cold-start menor/cache compartilhado. A bridge v1 continua

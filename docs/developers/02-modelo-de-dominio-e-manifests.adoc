@@ -74,11 +74,10 @@ entrypoints convencionais na ordem `index.html`, `index.ts`, `index.js`,
   hardening da Fase 7.
 
 | `allowNet`
-| Allowlist opcional de egress para workers Deno persistentes. Quando presente,
+| Allowlist de egress para workers no Deno (processo persistente e bridge). Quando presente,
   gera `--allow-net=host1,host2`; lista vazia nega rede. Quando ausente, o
-  runtime usa `EDGER_DENO_ALLOW_NET` e, se ela também estiver ausente, preserva
-  rede aberta por compatibilidade, com um aviso no log por versão. Declare sempre:
-  uma versão futura vai fechar a rede de quem não declara.
+  runtime usa `EDGER_DENO_ALLOW_NET` e, se ela também estiver ausente ou vazia,
+  nega rede e diz isso no log, uma vez por versão.
 
 | `denoCacheMode`
 | Modo do `DENO_DIR` para workers Deno persistentes: `per-worker` por default
@@ -126,8 +125,8 @@ pacote não conta. O envio de arquivos tem o mesmo limite (EDG-41).
 | `0`.
 
 | `allow_net`
-| `None`; o backend Deno persistente consulta `EDGER_DENO_ALLOW_NET` e mantém
-  rede aberta se nenhuma allowlist for configurada.
+| `None`; o backend Deno persistente consulta `EDGER_DENO_ALLOW_NET` e nega
+  rede se nenhuma allowlist for configurada.
 
 | `deno_cache_mode`
 | `PerWorker`.

@@ -122,9 +122,9 @@ pub(crate) struct ManagedDatabaseBinding {
 
 impl ManagedDatabaseBinding {
     /// Plan the spawn of a managed process: the manifest must deny general
-    /// network (`allow_net == Some([])`; `None` would open `--allow-net`
-    /// and a declared host list is a second path to the database), whatever
-    /// `config.egress` says. The context carries general-egress authority
+    /// network (`allow_net == Some([])`; `None` leaves the answer to the
+    /// operator, and a declared host list is a second path to the database),
+    /// whatever `config.egress` says. The context carries general-egress authority
     /// only when the manifest declared it (`settings == config.egress`);
     /// the limits are the declared ones, else the default profile. The
     /// database origin/grant stays host-only and separate.
