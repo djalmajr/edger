@@ -5,7 +5,6 @@
 //! folders are only renamed there, and a thread deletes them later.
 
 use std::collections::HashSet;
-use std::ffi::OsString;
 use std::io::ErrorKind;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
@@ -56,7 +55,7 @@ pub(crate) fn open_own_cache(cache_root: &Path, first_root: &Path) -> Option<Own
 /// How many folders were renamed: the ones named by a key that no folder of
 /// `roots` has now.
 pub(crate) fn set_aside(cache: &OwnedFd, roots: &[PathBuf]) -> usize {
-    let listed = keys_on_disk(roots).and_then(|keys| Ok((keys, names(cache)?)));
+    let listed = keys_on_disk(roots).and_then(|keys| Ok((keys, version_dir::names(cache)?)));
     let (keys, names) = match listed {
         Ok(listed) => listed,
         Err(error) => {
@@ -90,7 +89,7 @@ pub(crate) fn set_aside(cache: &OwnedFd, roots: &[PathBuf]) -> usize {
 
 /// How many folders were deleted, the ones that another start left included.
 pub(crate) fn delete_set_aside(cache: &OwnedFd) -> usize {
-    let names = names(cache).unwrap_or_else(|error| {
+    let names = version_dir::names(cache).unwrap_or_else(|error| {
         tracing::warn!(?error, "deno cache: cannot be listed; the old folders stay");
         Vec::new()
     });
@@ -132,12 +131,6 @@ fn keys_on_disk(roots: &[PathBuf]) -> std::io::Result<HashSet<String>> {
         keys.insert(worker_cache_key(&root));
     }
     Ok(keys)
-}
-
-/// Listed by a descriptor of its own: one that was read once is at its end.
-fn names(cache: &OwnedFd) -> std::io::Result<Vec<OsString>> {
-    let listing = version_dir::open_subdir(cache, ".".as_ref(), version_dir::READ_DIR);
-    version_dir::names(&listing.map_err(version_dir::DirError::into_io)?)
 }
 
 fn is_folder(cache: &OwnedFd, name: &str) -> bool {

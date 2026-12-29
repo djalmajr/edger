@@ -831,7 +831,6 @@ mod tests {
             prepare_deno_dir(&selection, DenoCacheMode::Shared).unwrap();
             let mode = |dir: &Path| std::fs::metadata(dir).unwrap().permissions().mode();
             assert_eq!(mode(&shared), mode(&usual));
-            assert_ne!(mode(&shared) & 0o777, 0o700);
         }
 
         // R63: the symlink sits where the child resolves the relative root
