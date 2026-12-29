@@ -147,6 +147,12 @@ import { ThemeProvider } from "@edger/ui/lib/theme";
 
 import "./app.css";
 import {
+  DeployResult,
+  type InstalledWorker,
+  RetiredVersions,
+} from "./components/deploy-result";
+import { ReasonedButton } from "./components/reasoned-button";
+import {
   DataGrid,
   DataGridColumnHeader,
   DEFAULT_PAGE_SIZE,
@@ -311,14 +317,6 @@ function formatCount(locale: string | undefined, count: number) {
   return new Intl.NumberFormat(locale).format(count);
 }
 
-function isSameLocalDay(a: Date, b: Date) {
-  return (
-    a.getFullYear() === b.getFullYear() &&
-    a.getMonth() === b.getMonth() &&
-    a.getDate() === b.getDate()
-  );
-}
-
 function bytesBody(bytes: Uint8Array): ArrayBuffer {
   return bytes.buffer.slice(
     bytes.byteOffset,
@@ -329,8 +327,24 @@ function bytesBody(bytes: Uint8Array): ArrayBuffer {
 function ActionButton({
   label,
   children,
+  reason,
   ...props
-}: React.ComponentProps<typeof Button> & { label: string }) {
+}: React.ComponentProps<typeof Button> & {
+  label: string;
+  /** Why the action is not available. With it, the button is off. */
+  reason?: string;
+}) {
+  if (reason)
+    return (
+      <ReasonedButton
+        aria-label={label}
+        reason={reason}
+        size="icon-sm"
+        variant="ghost"
+      >
+        {children}
+      </ReasonedButton>
+    );
   return (
     <Tooltip>
       <TooltipTrigger
@@ -389,6 +403,13 @@ function WorkersBadgeTooltip({
   );
 }
 
+type PromotedWorker = {
+  name: string;
+  retired?: string[];
+  retireError?: string;
+  version: string;
+};
+
 function Workers({
   apiKey,
   data,
@@ -398,7 +419,7 @@ function Workers({
 }: {
   apiKey: string;
   data: RuntimeData;
-  onOpen(worker: Worker, view: "files" | "logs" | "observability"): void;
+  onOpen(worker: Target, view: "files" | "logs" | "observability"): void;
   onRefresh(): Promise<void>;
   staleSince?: number;
 }) {
@@ -409,6 +430,7 @@ function Workers({
   const [page, setPage] = React.useState(0);
   const [pageSize, setPageSize] = React.useState(DEFAULT_PAGE_SIZE);
   const [actionError, setActionError] = React.useState<Error | null>(null);
+  const [promoted, setPromoted] = React.useState<PromotedWorker | null>(null);
   const [deleteTarget, setDeleteTarget] = React.useState<Worker | null>(null);
   const [disableTarget, setDisableTarget] = React.useState<Worker | null>(null);
   const queryClient = useQueryClient();
@@ -455,6 +477,10 @@ function Workers({
   const kinds = [
     ...new Set(groups.map((group) => kindLabel(group.versions[0].kind))),
   ].sort();
+  function clearNotices() {
+    setActionError(null);
+    setPromoted(null);
+  }
   async function showChange() {
     await onRefresh();
     await queryClient.invalidateQueries({ queryKey: ["cpanel"] });
@@ -466,19 +492,22 @@ function Workers({
         `/api/admin/workers/${encodeURIComponent(worker.name)}/${enable ? "enable" : "disable"}?version=${encodeURIComponent(worker.version)}`,
         { method: "POST" },
       ),
-    onMutate: () => setActionError(null),
+    onMutate: clearNotices,
     onSuccess: showChange,
     onError: setActionError,
   });
   const promoteMutation = useMutation({
     mutationFn: (worker: Worker) =>
-      apiJson(
+      apiJson<PromotedWorker>(
         apiKey,
         `/api/admin/workers/${encodeURIComponent(worker.name)}/promote?version=${encodeURIComponent(worker.version)}`,
         { method: "POST" },
       ),
-    onMutate: () => setActionError(null),
-    onSuccess: showChange,
+    onMutate: clearNotices,
+    onSuccess: async (answer) => {
+      setPromoted(answer);
+      await showChange();
+    },
     onError: setActionError,
   });
   const deleteVersions = deleteTarget
@@ -563,6 +592,20 @@ function Workers({
       <ActionError className="rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-red-700 dark:text-destructive" error={actionError}>
         {actionError?.message}
       </ActionError>
+      {promoted && (
+        <div className="rounded-lg border p-3 text-sm" role="status">
+          <p>
+            {fill(t("workers.promoted"), {
+              name: promoted.name,
+              version: promoted.version,
+            })}
+          </p>
+          <RetiredVersions
+            retired={promoted.retired}
+            retireError={promoted.retireError}
+          />
+        </div>
+      )}
       <StaleNotice
         since={oldest(
           staleSince,
@@ -682,9 +725,12 @@ function Workers({
                           showSetDefault ||
                           showToggle ||
                           showDelete;
-                        const canOpenUrl =
-                          worker.status !== "disabled" &&
-                          worker.name !== "cpanel";
+                        const noUrl =
+                          worker.name === "cpanel"
+                            ? t("workers.action.openUrl.console")
+                            : worker.status === "disabled"
+                              ? t("workers.action.openUrl.disabled")
+                              : undefined;
                         return (
                           <TableRow key={`${worker.name}@${worker.version}`}>
                             <TableCell>
@@ -738,8 +784,8 @@ function Workers({
                                   </ActionButton>
                                 )}
                                 <ActionButton
-                                  disabled={!canOpenUrl}
                                   label={t("workers.action.openUrl")}
+                                  reason={noUrl}
                                   onClick={() =>
                                     window.open(
                                       workerUrl(worker, latest, data.appsUrl),
@@ -918,9 +964,22 @@ function Workers({
       </div>
       <DeployDialog
         apiKey={apiKey}
-        onDeployed={onRefresh}
+        appsUrl={data.appsUrl}
+        onDeployed={async () => {
+          // The new version may be the default one now.
+          clearNotices();
+          await onRefresh();
+        }}
+        onOpen={onOpen}
+        onShow={(name) => {
+          setQuery(name);
+          setKind("all");
+          setPage(0);
+          setExpanded((current) => new Set(current).add(name));
+        }}
         open={deployOpen}
         onOpenChange={setDeployOpen}
+        principal={principal}
       />
       {deleteTarget && (
         <ConfirmDialog
@@ -937,7 +996,7 @@ function Workers({
           key={`${deleteTarget.name}@${deleteTarget.version}`}
           onClose={() => setDeleteTarget(null)}
           onDone={() => {
-            setActionError(null);
+            clearNotices();
             void showChange();
           }}
           title={t("workers.delete.title")}
@@ -961,7 +1020,7 @@ function Workers({
           key={`${disableTarget.name}@${disableTarget.version}`}
           onClose={() => setDisableTarget(null)}
           onDone={() => {
-            setActionError(null);
+            clearNotices();
             void showChange();
           }}
           title={t("workers.disable.title")}
@@ -1167,12 +1226,21 @@ function Observability({
   );
 }
 
-function Logs({ apiKey, target }: { apiKey: string; target?: Target }) {
+function Logs({
+  apiKey,
+  openedEvent,
+  target,
+}: {
+  apiKey: string;
+  /** An event chosen in another screen, whose details open with this one. */
+  openedEvent?: OperationalEvent;
+  target?: Target;
+}) {
   const { locale, t } = useI18n();
   const [levels, setLevels] = React.useState<string[]>([]);
   const [query, setQuery] = React.useState("");
   const [selectedEvent, setSelectedEvent] =
-    React.useState<OperationalEvent | null>(null);
+    React.useState<OperationalEvent | null>(openedEvent ?? null);
   const [sorting, setSorting] = React.useState<SortingState>([
     { desc: true, id: "atMs" },
   ]);
@@ -1182,12 +1250,7 @@ function Logs({ apiKey, target }: { apiKey: string; target?: Target }) {
     info: t("logs.level.info"),
     warn: t("logs.level.warn"),
   };
-  const formatLogTime = (atMs: number) => {
-    const date = new Date(atMs);
-    return isSameLocalDay(date, new Date())
-      ? date.toLocaleTimeString(locale)
-      : date.toLocaleString(locale);
-  };
+  const formatLogTime = (atMs: number) => new Date(atMs).toLocaleString(locale);
   const eventsQuery = useLiveQuery({
     queryKey: ["cpanel", "events", apiKey, target],
     queryFn: () => {
@@ -1321,6 +1384,8 @@ function Logs({ apiKey, target }: { apiKey: string; target?: Target }) {
         [t("logs.detail.worker"), selectedEvent.worker],
         [t("logs.detail.version"), selectedEvent.version],
         [t("logs.detail.event"), selectedEvent.kind],
+        [t("logs.detail.method"), selectedEvent.method],
+        [t("logs.detail.path"), selectedEvent.path],
         [t("logs.detail.outcome"), selectedEvent.outcome],
         [t("logs.detail.status"), selectedEvent.status],
         [
@@ -1478,6 +1543,9 @@ function Logs({ apiKey, target }: { apiKey: string; target?: Target }) {
   );
 }
 
+/** The files, at the root of a version, that say what the app is. */
+const MANIFEST_FILES = new Set(["manifest.yaml", "manifest.yml", "package.json"]);
+
 function Files({
   apiKey,
   deletable,
@@ -1614,6 +1682,17 @@ function Files({
   const deleteText = pendingDelete
     ? deleteDialogText(pendingDelete, t, locale)
     : null;
+  const deleteDescription = [
+    deleteText?.description,
+    fill(t("files.delete.version"), {
+      name: target.name,
+      version: target.version,
+    }),
+    pendingDelete?.some((item) => MANIFEST_FILES.has(item.path)) &&
+      t("files.delete.manifest"),
+  ]
+    .filter(Boolean)
+    .join(" ");
   return (
     <>
       <PageActions>
@@ -1885,7 +1964,7 @@ function Files({
           }
           cancelLabel={t("files.cancel")}
           confirmLabel={t("files.delete")}
-          description={deleteText?.description ?? ""}
+          description={deleteDescription}
           onClose={() => setPendingDelete(null)}
           onDone={showDeletion}
           title={deleteText?.title ?? ""}
@@ -1921,15 +2000,25 @@ const INSPECT_WARNING_KEYS: Record<string, string> = {
 
 function DeployDialog({
   apiKey,
+  appsUrl,
   onDeployed,
+  onOpen,
   onOpenChange,
+  onShow,
   open,
+  principal,
 }: {
   apiKey: string;
+  appsUrl?: string | null;
   onDeployed(): Promise<void>;
+  onOpen(worker: Target, view: "files" | "logs"): void;
   onOpenChange(open: boolean): void;
+  /** Shows the app in the list. */
+  onShow(name: string): void;
   open: boolean;
+  principal: Principal;
 }) {
+  const [installed, setInstalled] = React.useState<InstalledWorker>();
   const [stage, setStage] = React.useState<{
     error?: Error;
     file?: File;
@@ -2000,7 +2089,7 @@ function DeployDialog({
   }
   const deploy = useMutation({
     mutationFn: () =>
-      apiJson<{ name: string; url: string; version: string }>(
+      apiJson<InstalledWorker>(
         apiKey,
         "/api/admin/workers/install",
         {
@@ -2012,10 +2101,11 @@ function DeployDialog({
           method: "POST",
         },
       ),
-    onSuccess: async () => {
-      await onDeployed();
+    onSuccess: (answer) => {
+      // The answer does not wait for the list, which is read again behind it.
+      setInstalled(answer);
       setStage({});
-      onOpenChange(false);
+      void onDeployed();
     },
     onMutate: () => setStage((current) => ({ ...current, error: undefined })),
     onError: (error) => setStage((current) => ({ ...current, error })),
@@ -2025,7 +2115,48 @@ function DeployDialog({
     inspectController.current?.abort();
     generation.current += 1;
     setStage({});
+    setInstalled(undefined);
     onOpenChange(false);
+  }
+  if (installed) {
+    const leaveFor = (go: () => void) => () => {
+      close();
+      go();
+    };
+    return (
+      <Dialog onOpenChange={(next) => !next && close()} open={open}>
+        <DialogContent className="sm:max-w-lg" closeLabel={t("dialog.close")}>
+          <DialogHeader>
+            <DialogTitle>{t("deploy.result.title")}</DialogTitle>
+            <DialogDescription>
+              {t("deploy.result.description")}
+            </DialogDescription>
+          </DialogHeader>
+          <DeployResult appsUrl={appsUrl} installed={installed} />
+          <DialogFooter className="flex-wrap">
+            {can(principal, "observability:read") && (
+              <Button
+                onClick={leaveFor(() => onOpen(installed, "logs"))}
+                variant="outline"
+              >
+                {t("workers.menu.viewLogs")}
+              </Button>
+            )}
+            {can(principal, "files:read") && (
+              <Button
+                onClick={leaveFor(() => onOpen(installed, "files"))}
+                variant="outline"
+              >
+                {t("workers.action.browseFiles")}
+              </Button>
+            )}
+            <Button onClick={leaveFor(() => onShow(installed.name))}>
+              {t("deploy.result.show")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    );
   }
   return (
     <Dialog onOpenChange={(next) => !next && close()} open={open}>
@@ -2302,6 +2433,7 @@ function Shell({
   const queryClient = useQueryClient();
   const [pageActionsElement, setPageActionsElement] =
     React.useState<HTMLDivElement | null>(null);
+  const [openedEvent, setOpenedEvent] = React.useState<OperationalEvent>();
   const [route, setRoute] = React.useState(() =>
     readRoute(location.pathname, cpanelBase),
   );
@@ -2334,11 +2466,15 @@ function Shell({
     },
   ].filter((group) => group.entries.length > 0);
   React.useEffect(() => {
-    const pop = () => setRoute(readRoute(location.pathname, cpanelBase));
+    const pop = () => {
+      setOpenedEvent(undefined);
+      setRoute(readRoute(location.pathname, cpanelBase));
+    };
     addEventListener("popstate", pop);
     return () => removeEventListener("popstate", pop);
   }, []);
-  function navigate(next: RouteState) {
+  function navigate(next: RouteState, event?: OperationalEvent) {
+    setOpenedEvent(event);
     history.pushState(null, "", routePath(next, cpanelBase));
     setRoute(next);
   }
@@ -2534,7 +2670,10 @@ function Shell({
                 className="ml-auto flex flex-wrap items-center justify-end gap-2"
                 data-slot="page-actions"
               >
-                {can(data.principal, "workers:install") && (
+                {/* Without a screen there is nothing to read again. */}
+                {can(data.principal, "workers:install") &&
+                  !missingPermission &&
+                  route.view !== "missing" && (
                   <Button onClick={() => void refresh()} variant="outline">
                     <RefreshCwIcon />
                     {t("overview.refresh")}
@@ -2564,7 +2703,7 @@ function Shell({
               <Overview
                 apiKey={apiKey}
                 data={data}
-                onLogs={() => navigate({ path: "", view: "logs" })}
+                onLogs={(event) => navigate({ path: "", view: "logs" }, event)}
                 onWorker={(name, version) =>
                   navigate({
                     path: "",
@@ -2623,7 +2762,11 @@ function Shell({
               />
             )}
             {route.view === "logs" && !missingPermission && (
-              <Logs apiKey={apiKey} target={route.target} />
+              <Logs
+                apiKey={apiKey}
+                openedEvent={openedEvent}
+                target={route.target}
+              />
             )}
             {route.view === "files" && !missingPermission && route.target &&
               // Without the list nothing says whether the app exists: the server does.

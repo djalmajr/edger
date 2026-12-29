@@ -26,8 +26,8 @@ Escolher qual versão responde no endereço sem versão, e poder voltar atrás.
 ## Steps (each step is a UI ACTION + the expected result)
 
 1. No entry point, **abra Workers e expanda o app** → a versão 1.0.0 aparece como Default e responde no endereço sem versão.
-2. **clique em Deploy app e publique a versão 1.1.0** → ela vira a Default, 1.0.0 passa a Enabled e o endereço sem versão responde 1.1.0.
-3. **abra Worker actions da 1.0.0 e clique em Set as default** → 1.0.0 volta a ser a Default e o endereço sem versão responde 1.0.0.
+2. **clique em Deploy app, publique a versão 1.1.0 e clique em Show in the list** → ela vira a Default, 1.0.0 passa a Enabled e o endereço sem versão responde 1.1.0.
+3. **abra Worker actions da 1.0.0 e clique em Set as default** → o aviso diz que shop@1.0.0 é a padrão agora, 1.0.0 volta a ser a Default e o endereço sem versão responde 1.0.0.
 4. **abra Worker actions da 1.1.0 e clique em Set as default** → 1.1.0 é a Default de novo e o endereço sem versão responde 1.1.0.
 5. **abra Overview** → "Workers at a glance" e "Health distribution" falam das mesmas versões habilitadas do app, e nenhuma versão desabilitada ou apagada aparece nas duas.
 

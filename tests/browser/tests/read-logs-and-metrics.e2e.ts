@@ -38,6 +38,7 @@ test("read-logs-and-metrics: the visits to an app appear in Logs and Observabili
     await failures.tap();
     const details = screen.getByRole("dialog", "Event details");
     await expect(details.getByText("500")).toBeVisible();
+    await expect(details.getByText("/fail", { exact: true })).toBeVisible();
     await expect(details.getByText(/"path": "\/fail"/)).toBeVisible();
     await details.getByRole("button", "Close").tap();
     await expect(details).toHaveCount(0);

@@ -666,4 +666,170 @@ describe("the deploy dialog checks the package first", () => {
     expect(text()).toContain("slow@1.0.0");
     expect(screen.getByRole("button", { name: "Deploy" }).hasAttribute("disabled")).toBe(false);
   });
+
+  const INSTALL = "POST /api/admin/workers/install";
+  const installed = (extra: Record<string, unknown> = {}) =>
+    json({
+      activation: "active", defaultVersion: "1.0.0", health: "not_configured", kind: "fetch",
+      name: "shop", origin: "user", prewarm: "not_configured", release: "not_configured",
+      retired: [], revision: "1", source: "/x", staged: false, url: "/shop", version: "1.0.0",
+      visibility: "public", ...extra,
+    });
+  const deployShop = async (answer: Answer) => {
+    await openDeploy();
+    api[INSPECT] = accepted("shop");
+    await choose("shop.zip");
+    api[INSTALL] = answer;
+    await click(inDialog("Deploy"));
+  };
+  const answerOf = (label: string) =>
+    within(dialog()!).getByText(label).nextElementSibling?.textContent;
+
+  it("shows what the server did, and never a step that did not run as done", async () => {
+    await deployShop(installed());
+    expect(within(dialog()!).getByRole("heading", { name: "App deployed" })).toBeTruthy();
+    expect(answerOf("Release command")).toBe("Not configured");
+    expect(answerOf("Health check")).toBe("Not configured");
+    expect(answerOf("Processes started before a visit")).toBe("Not configured");
+    expect(answerOf("Activation")).toBe("Active");
+    expect(dialog()!.querySelectorAll("dd svg")).toHaveLength(1);
+    expect(answerOf("Address")).toMatch(/\/shop$/);
+    expect(dialog()!.textContent).not.toContain("still");
+    await click(inDialog("Show in the list"));
+    expect(dialog()).toBeNull();
+    expect((screen.getByLabelText("Search workers") as HTMLInputElement).value).toBe("shop");
+    expect(screen.getByRole("table")).toBeTruthy();
+  });
+
+  it("says which version still answers, and which ones it disabled", async () => {
+    await deployShop(installed({
+      activation: "inactive", defaultVersion: "2.0.0", health: "passed", prewarm: "scheduled",
+      release: "completed", retired: ["0.8.0", "0.9.0"],
+    }));
+    expect(answerOf("Release command")).toBe("Completed");
+    expect(answerOf("Health check")).toBe("Passed");
+    expect(answerOf("Activation")).toBe("Inactive");
+    expect(answerOf("Default version")).toBe("2.0.0");
+    expect(answerOf("Address")).toMatch(/\/shop@1\.0\.0$/);
+    expect(text()).toContain("The default version is still 2.0.0.");
+    expect(text()).toContain("Older versions disabled: 0.8.0, 0.9.0.");
+    await click(inDialog("View logs"));
+    expect(dialog()).toBeNull();
+    expect(location.pathname).toBe("/cpanel/workers/shop/1.0.0/logs");
+  });
+
+  it("shows an answer that it does not know as it came, and a retention that failed", async () => {
+    await deployShop(installed({ health: "skipped", retireError: "DEPLOY_IN_PROGRESS", staged: true }));
+    expect(answerOf("Health check")).toBe("skipped");
+    expect(text()).toContain("The older versions were not disabled (DEPLOY_IN_PROGRESS).");
+    expect(text()).toContain("This version is staged");
+  });
+
+  it("keeps the checked package when the server refuses it, and can try again", async () => {
+    await deployShop(json({ code: "COLLISION", message: "the version is already installed" }, 409));
+    expect(alerts()).toEqual(["the version is already installed"]);
+    expect(dialog()!.textContent).toContain("shop@1.0.0");
+    api[INSTALL] = installed();
+    await click(inDialog("Deploy"));
+    expect(text()).toContain("App deployed");
+  });
+
+  it("forgets what the last change of default said after a deploy", async () => {
+    await open("/cpanel/workers");
+    api["POST /api/admin/workers/shop/promote"] = json({ defaultVersion: "1.0.0", name: "shop", retired: [], version: "1.0.0" });
+    await versionAction("1.0.0", "Set as default")();
+    expect(text()).toContain("shop@1.0.0 is the default version now.");
+    await deployShop(installed({ defaultVersion: "2.0.0" }));
+    await click(inDialog("Show in the list"));
+    expect(text()).not.toContain("is the default version now");
+  });
+});
+
+describe("what the screens say before and after a choice", () => {
+  const PROMOTE = "POST /api/admin/workers/shop/promote";
+
+  it("names the versions that the new default disabled, until the next action", async () => {
+    await open("/cpanel/workers");
+    api[PROMOTE] = json({ defaultVersion: "1.0.0", name: "shop", retired: ["0.9.0"], version: "1.0.0" });
+    await versionAction("1.0.0", "Set as default")();
+    expect(text()).toContain("shop@1.0.0 is the default version now.");
+    expect(text()).toContain("Older versions disabled: 0.9.0.");
+    api[PROMOTE] = broken;
+    await versionAction("1.0.0", "Set as default")();
+    expect(text()).not.toContain("is the default version now");
+    expect(alerts()).toEqual(["store unavailable"]);
+  });
+
+  it("shows no limit of processes while no app is in memory", async () => {
+    const processes = async (workers: object[]) => {
+      api["GET /metrics/stats"] = json({ pool: {}, workers });
+      await open("/cpanel/workers");
+      await open("/cpanel/");
+      await pass(5000);
+      return screen.getByText("Max processes").parentElement!.textContent;
+    };
+    const app = { idle: 1, maxProcesses: 4, name: "shop", totalProcesses: 1, version: "1.0.0" };
+    expect(await processes([app])).toBe("Max processes4");
+    expect(await processes([])).toBe("Max processesNo data");
+  });
+
+  it("says why a disabled version has no address to open", async () => {
+    await open("/cpanel/workers");
+    await click(button(/^shop/));
+    const link = (version: string) =>
+      within(screen.getAllByRole("row").find((row) => row.textContent?.includes(version))!)
+        .getByRole("button", { name: "Open URL" });
+    expect(link("1.1.0").getAttribute("aria-disabled")).not.toBe("true");
+    const off = link("1.2.0");
+    expect(off.getAttribute("aria-disabled")).toBe("true");
+    expect(document.getElementById(off.getAttribute("aria-describedby")!)?.textContent).toBe(
+      "A disabled version does not answer.",
+    );
+    const opened = vi.spyOn(window, "open").mockReturnValue(null);
+    await click(off);
+    expect(opened).not.toHaveBeenCalled();
+    opened.mockRestore();
+  });
+
+  it("says the version, and that a file is the manifest, before the deletion", async () => {
+    api["GET /api/admin/workers/shop/files"] = json({
+      entries: [{ kind: "file", name: "a.txt", size: 1 }, { kind: "file", name: "manifest.yaml", size: 1 }],
+    });
+    await open("/cpanel/workers/shop/1.0.0/files");
+    await inRow("a.txt", "Delete a.txt")();
+    expect(dialog()!.textContent).toContain("The change is in version 1.0.0 of shop.");
+    expect(dialog()!.textContent).not.toContain("manifest");
+    await click(inDialog("Cancel"));
+    await inRow("manifest.yaml", "Delete manifest.yaml")();
+    expect(dialog()!.textContent).toContain("The selection has the manifest");
+  });
+
+  it("opens the event that was clicked in Overview, with its method and path", async () => {
+    const event = (id: number, path: string) => ({
+      atMs: 1_798_286_400_000, id, kind: "dispatch", level: "info", method: "POST", path,
+      version: "1.0.0", worker: "shop",
+    });
+    api["GET /api/admin/observability/events"] = json({ events: [event(1, "/first"), event(2, "/second")] });
+    await open("/cpanel/");
+    await pass(5000);
+    await click(screen.getAllByRole("button", { name: /^dispatch/ })[1]);
+    expect(location.pathname).toBe("/cpanel/observability/logs");
+    const detail = (label: string) =>
+      within(dialog()!).getByText(label).nextElementSibling?.textContent;
+    expect(detail("Method")).toBe("POST");
+    expect(detail("Path")).toBe("/second");
+    // The details are of that click: the screen opened again has none.
+    await open("/cpanel/observability");
+    await open("/cpanel/observability/logs");
+    expect(dialog()).toBeNull();
+    // The date is in the list also for an event of today.
+    expect(screen.getAllByRole("row")[1].textContent).toMatch(/12\/26\/2026/);
+  });
+
+  it("offers no Refresh where there is nothing to read again", async () => {
+    await open("/cpanel/");
+    expect(screen.queryByRole("button", { name: "Refresh" })).not.toBeNull();
+    await open("/cpanel/nowhere");
+    expect(screen.queryByRole("button", { name: "Refresh" })).toBeNull();
+  });
 });

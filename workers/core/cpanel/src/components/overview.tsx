@@ -52,7 +52,7 @@ export function Overview({
 }: {
   apiKey: string;
   data: RuntimeData;
-  onLogs(): void;
+  onLogs(event?: OperationalEvent): void;
   onWorker(name: string, version: string): void;
   onWorkers(): void;
   /** When `data` was read, set only while it is not up to date. */
@@ -303,7 +303,11 @@ export function Overview({
                 [t("overview.active"), summary.processes.active],
                 [t("overview.idle"), summary.processes.idle],
                 [t("overview.queued"), summary.processes.queued],
-                [t("overview.maxProcesses"), summary.processes.max],
+                [
+                  t("overview.maxProcesses"),
+                  // The sum of the apps in memory: with none, it is no limit.
+                  summary.processes.max || t("overview.noData"),
+                ],
                 [
                   t("overview.cacheHitRate"),
                   summary.cacheHitRate == null
@@ -457,7 +461,7 @@ export function Overview({
                 {t("overview.eventsDescription")}
               </CardDescription>
               <CardAction>
-                <Button onClick={onLogs} size="sm" variant="outline">
+                <Button onClick={() => onLogs()} size="sm" variant="outline">
                   {t("overview.viewLogs")}
                 </Button>
               </CardAction>
@@ -467,7 +471,7 @@ export function Overview({
                 <button
                   className="flex items-start gap-3 rounded-md px-2 py-2 text-left hover:bg-muted/50"
                   key={String(event.id ?? `${event.atMs}-${index}`)}
-                  onClick={onLogs}
+                  onClick={() => onLogs(event)}
                   type="button"
                 >
                   <ListIcon className="mt-0.5 size-4 shrink-0 text-muted-foreground" />

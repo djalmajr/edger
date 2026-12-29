@@ -1,7 +1,7 @@
 import { expect } from "e2e";
 
 import { appPackage } from "../lib/apps.ts";
-import { appHeader, openApp, section, signIn, versionRow } from "../lib/console.ts";
+import { appHeader, section, signIn, versionRow } from "../lib/console.ts";
 import { journey } from "../lib/journey.ts";
 import { zip } from "../lib/zip.ts";
 
@@ -14,6 +14,7 @@ test("publish-an-app: a valid package answers at its address and a refused one c
   screen,
 }) => {
   const dialog = screen.getByRole("dialog", "Deploy an app");
+  const result = screen.getByRole("dialog", "App deployed");
   const choose = dialog.getByRole("button", /Drop a zip package/);
   const deploy = dialog.getByRole("button", "Deploy");
   const names = async () => {
@@ -57,7 +58,7 @@ test("publish-an-app: a valid package answers at its address and a refused one c
     expect((await edger.call("/broken")).status).toBe(404);
   });
 
-  await test.step("4. A valid package shows its name and version, and Deploy closes the dialog", async () => {
+  await test.step("4. A valid package shows its name and version, and Deploy shows what the server did", async () => {
     await choose.setInputFiles({
       buffer: appPackage("hello", "1.0.0"),
       mimeType: "application/zip",
@@ -65,13 +66,19 @@ test("publish-an-app: a valid package answers at its address and a refused one c
     });
     await expect(dialog.getByText("hello@1.0.0")).toBeVisible();
     await deploy.tap();
-    await expect(dialog).toHaveCount(0);
+    await expect(result).toContainText("hello@1.0.0");
+    await expect(result).toContainText(/Release command\s*Not configured/);
+    await expect(result).toContainText(/Health check\s*Not configured/);
+    await expect(result).toContainText(/Activation\s*Active/);
+    await expect(result).toContainText(/Default version\s*1\.0\.0/);
+    await expect(result).toContainText(`${edger.url}/hello`);
   });
 
-  await test.step("5. The list shows the new app and not the refused one", async () => {
+  await test.step("5. Show in the list opens the new app, and not the refused one", async () => {
+    await result.getByRole("button", "Show in the list").tap();
+    await expect(result).toHaveCount(0);
     await expect(appHeader(screen, "hello")).toContainText("1 version");
     await expect(appHeader(screen, "broken")).toHaveCount(0);
-    await openApp(screen, "hello");
     await expect(versionRow(screen, "1.0.0")).toContainText("Default");
   });
 

@@ -28,8 +28,8 @@ Publicar um pacote, vê-lo na lista e abrir o app; saber o motivo quando o pacot
 1. No entry point, **abra Workers e clique em Deploy app** → o diálogo Deploy an app abre com o botão Deploy desabilitado.
 2. **escolha o zip sem entrypoint** → a conferência mostra o nome do arquivo e o motivo do servidor, e Deploy continua desabilitado; o mesmo arquivo, corrigido, pode ser escolhido de novo.
 3. **escolha o zip com o campo inválido** → a conferência mostra o motivo da recusa, Deploy continua desabilitado e nenhum app é criado.
-4. **escolha o zip válido** → a conferência mostra nome e versão do pacote e Deploy fica ativo; **clique em Deploy** → o diálogo fecha quando termina.
-5. **expanda o app novo na lista** → a versão publicada aparece como Default, e o pacote recusado não está na lista.
+4. **escolha o zip válido** → a conferência mostra nome e versão do pacote e Deploy fica ativo; **clique em Deploy** → o diálogo mostra o que o servidor fez: Release command e Health check como Not configured, Activation como Active, a versão padrão e o endereço.
+5. **clique em Show in the list** → o diálogo fecha e a lista mostra só o app novo, já expandido: a versão publicada aparece como Default, e o pacote recusado não está na lista.
 6. **clique em Open URL na linha da versão** → o app abre em outra aba com a resposta esperada.
 
 ## Expected result

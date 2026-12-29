@@ -34,7 +34,9 @@ test("switch-the-default-version: the address without a version follows each cha
       name: "shop.zip",
     });
     await dialog.getByRole("button", "Deploy").tap();
-    await expect(dialog).toHaveCount(0);
+    const result = screen.getByRole("dialog", "App deployed");
+    await result.getByRole("button", "Show in the list").tap();
+    await expect(result).toHaveCount(0);
     await expect(appHeader(screen, "shop")).toContainText("2 versions");
     await expect(versionRow(screen, "1.1.0")).toContainText("Default");
     await expect(versionRow(screen, "1.0.0")).toContainText("Enabled");
@@ -43,6 +45,7 @@ test("switch-the-default-version: the address without a version follows each cha
 
   await test.step("3. Set as default moves the address to the first version", async () => {
     await chooseAction(screen, "1.0.0", "Set as default");
+    await expect(screen.getByText("shop@1.0.0 is the default version now.")).toBeVisible();
     await expect(versionRow(screen, "1.0.0")).toContainText("Default");
     await expect(versionRow(screen, "1.1.0")).toContainText("Enabled");
     expect(await defaultInApi()).toBe("1.0.0");
