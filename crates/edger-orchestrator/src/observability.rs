@@ -227,6 +227,8 @@ pub struct OperationalSeries {
     pub bucket_ms: u64,
     pub store_started_at_ms: u128,
     pub partial_window: bool,
+    /// Of every visit of the window. It cannot be made from the ones of the points.
+    pub duration_p95_ms: Option<u64>,
     pub points: Vec<OperationalSeriesPoint>,
 }
 
@@ -483,6 +485,7 @@ impl OperationalStore {
                 bucket_ms,
                 store_started_at_ms: end_ms,
                 partial_window: true,
+                duration_p95_ms: None,
                 points: Vec::new(),
             };
         };
@@ -513,32 +516,37 @@ impl OperationalStore {
                 entry.2.push(duration_ms);
             }
         }
+        let duration_p95_ms = p95(buckets
+            .values()
+            .flat_map(|(_, _, durations)| durations.iter().copied())
+            .collect());
         let points = buckets
             .into_iter()
-            .map(|(start_ms, (request_count, error_count, mut durations))| {
-                durations.sort_unstable();
-                let duration_p95_ms = if durations.is_empty() {
-                    None
-                } else {
-                    let index = (durations.len() * 95).div_ceil(100).saturating_sub(1);
-                    Some(durations[index])
-                };
-                OperationalSeriesPoint {
+            .map(
+                |(start_ms, (request_count, error_count, durations))| OperationalSeriesPoint {
                     start_ms,
                     request_count,
                     error_count,
-                    duration_p95_ms,
-                }
-            })
+                    duration_p95_ms: p95(durations),
+                },
+            )
             .collect();
         OperationalSeries {
             window_ms,
             bucket_ms,
             store_started_at_ms: inner.started_at_ms,
             partial_window: inner.started_at_ms > start_ms || inner.evicted > 0,
+            duration_p95_ms,
             points,
         }
     }
+}
+
+/// The value that 95 of each 100 durations do not pass.
+fn p95(mut durations: Vec<u64>) -> Option<u64> {
+    durations.sort_unstable();
+    let index = (durations.len() * 95).div_ceil(100).checked_sub(1)?;
+    durations.get(index).copied()
 }
 
 fn emit_operational_event(event: &OperationalEvent) {
@@ -690,7 +698,56 @@ fn now_ms() -> u128 {
 
 #[cfg(test)]
 mod tests {
-    use super::{sanitize_message, MAX_MESSAGE_LEN};
+    use super::{
+        sanitize_message, OperationalEventInput, OperationalEventLevel, OperationalEventSource,
+        OperationalStore, MAX_MESSAGE_LEN,
+    };
+
+    /// EDG-199: the last point with a visit is not the window.
+    #[test]
+    fn the_p95_of_a_series_is_the_one_of_the_whole_window() {
+        let store = OperationalStore::default();
+        let series = || store.series(Default::default(), 60_000, 15_000);
+        assert_eq!(series().duration_p95_ms, None);
+        // The 20 visits take from 1 to 20 ms, so the 19th is the p95. The slow half is
+        // 30 s older, in another point than the fast one.
+        for duration in (1..=20).rev() {
+            store.record(OperationalEventInput {
+                source: OperationalEventSource::Runtime,
+                kind: "dispatch".into(),
+                level: OperationalEventLevel::Info,
+                namespace: None,
+                worker: Some("alpha".into()),
+                version: Some("1.0.0".into()),
+                process_id: None,
+                request_id: None,
+                trace_id: None,
+                outcome: Some("ok".into()),
+                status: Some(200),
+                duration_ms: Some(duration),
+                timeout_ms: None,
+                method: None,
+                path: None,
+                content_type: None,
+                code: None,
+                message: None,
+                truncated: None,
+                dropped_count: None,
+            });
+            if duration > 10 {
+                store.inner.lock().unwrap().events.back_mut().unwrap().at_ms -= 30_000;
+            }
+        }
+        let series = series();
+        assert_eq!(series.duration_p95_ms, Some(19));
+        let points: Vec<_> = series
+            .points
+            .iter()
+            .filter_map(|point| point.duration_p95_ms)
+            .collect();
+        assert_eq!(points.first(), Some(&20));
+        assert!(points.last().is_some_and(|last| *last <= 10), "{points:?}");
+    }
 
     #[test]
     fn a_message_that_announces_a_secret_does_not_appear_at_all() {

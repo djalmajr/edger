@@ -65,9 +65,9 @@ export function Overview({
     queryKey: ["cpanel", "overview", "series"],
     queryFn: () =>
       apiJson<{
+        durationP95Ms: number | null;
         partialWindow?: boolean;
         points: Array<{
-          durationP95Ms: number | null;
           errorCount: number;
           requestCount: number;
         }>;
@@ -88,7 +88,7 @@ export function Overview({
     enabled: canObserve,
     refetchInterval: 5000,
   });
-  const summary = buildOverviewSummary(data, seriesQuery.data?.points ?? []);
+  const summary = buildOverviewSummary(data, seriesQuery.data);
   const pool = data.metricsStats?.pool ?? {};
   // A number is a fact about the runtime: without its source there is none.
   const measured = (value: number | string) =>
@@ -419,7 +419,7 @@ export function Overview({
                               : "-"}
                           </TableCell>
                           <TableCell className="text-right">
-                            {data.metricsStats
+                            {worker.requestTotal
                               ? `${worker.requestDurationMsP95 ?? 0} ms`
                               : "-"}
                           </TableCell>
