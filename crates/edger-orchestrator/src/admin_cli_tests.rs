@@ -347,6 +347,7 @@ async fn destructive_without_yes_sends_no_request() {
         &["workers", "delete", "app", "--all-versions"][..],
         &["secrets", "delete", "app", "TOKEN"][..],
         &["keys", "revoke", "7"][..],
+        &["keys", "rotate", "7"][..],
         &["keys", "delete", "7"][..],
         &["data", "delete", "app"][..],
     ] {

@@ -32,6 +32,15 @@ pub trait ApiKeyStore: Send + Sync {
         id: u64,
         permissions: &[String],
     ) -> Result<AdminApiKeyInfo, CoreError>;
+    /// (EDG-65) Replaces the secret. The previous one works until
+    /// `previous_valid_until`, and the one before it stops at once. `Err` with
+    /// KEY_REVOKED or KEY_EXPIRED for a key that no longer works.
+    fn rotate_key(
+        &self,
+        id: u64,
+        raw_key: &str,
+        previous_valid_until: Option<u64>,
+    ) -> Result<AdminApiKeyInfo, CoreError>;
     fn insert_key(&self, new_key: NewApiKey<'_>) -> Result<u64, CoreError>;
     /// Revogação TERMINAL (sem reativação). `false` = id inexistente.
     fn revoke_key(&self, id: u64) -> Result<bool, CoreError>;

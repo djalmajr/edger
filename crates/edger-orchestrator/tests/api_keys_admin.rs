@@ -386,6 +386,82 @@ async fn key_lifecycle_create_use_revoke_delete() {
 }
 
 #[tokio::test]
+async fn a_rotation_answers_the_new_secret_once_and_keeps_the_previous_one() {
+    let state = keyed_state();
+    let app = build_pipeline(state);
+    let (_, created, _) = create_key(
+        app.clone(),
+        ROOT_KEY,
+        json!({"name": "ci", "permissions": ["workers:read"]}),
+    )
+    .await;
+    let id = created["key"]["id"].as_u64().unwrap();
+    let first = created["rawKey"].as_str().unwrap().to_owned();
+    let uri = format!("/api/admin/keys/{id}/rotate");
+    let session = |key: String| {
+        let app = app.clone();
+        async move { send(app, "GET", "/api/admin/session", Some(&key), Body::empty()).await }
+    };
+
+    // Without a body: one day.
+    let (status, rotated, text) =
+        send(app.clone(), "POST", &uri, Some(ROOT_KEY), Body::empty()).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let second = rotated["rawKey"].as_str().unwrap().to_owned();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let until = rotated["key"]["previousValidUntil"].as_u64().unwrap();
+    assert!(until.abs_diff(now + 86_400) <= 5, "{until}");
+    for key in [&first, &second] {
+        assert_eq!(session(key.clone()).await.0, StatusCode::OK);
+    }
+    let (_, _, listed) = send(
+        app.clone(),
+        "GET",
+        "/api/admin/keys",
+        Some(ROOT_KEY),
+        Body::empty(),
+    )
+    .await;
+    assert!(!listed.contains(&first) && !listed.contains(&second));
+
+    let (status, _, _) = send(
+        app.clone(),
+        "POST",
+        &uri,
+        Some(ROOT_KEY),
+        Body::from(r#"{"graceSeconds":0}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    for key in [&first, &second] {
+        assert_eq!(session(key.clone()).await.0, StatusCode::UNAUTHORIZED);
+    }
+
+    for (key, body, expected) in [
+        (
+            ROOT_KEY,
+            r#"{"graceSeconds":604801}"#,
+            StatusCode::BAD_REQUEST,
+        ),
+        (ROOT_KEY, r#"{"grace":1}"#, StatusCode::BAD_REQUEST),
+        (second.as_str(), "", StatusCode::UNAUTHORIZED),
+    ] {
+        let (status, _, text) = send(app.clone(), "POST", &uri, Some(key), Body::from(body)).await;
+        assert_eq!(status, expected, "{body}: {text}");
+    }
+    let revoke = format!("/api/admin/keys/{id}/revoke");
+    send(app.clone(), "POST", &revoke, Some(ROOT_KEY), Body::empty()).await;
+    let (status, body, _) = send(app, "POST", &uri, Some(ROOT_KEY), Body::empty()).await;
+    assert_eq!(
+        (status, &body["code"]),
+        (StatusCode::CONFLICT, &json!("KEY_REVOKED"))
+    );
+}
+
+#[tokio::test]
 async fn anti_escalation_blocks_grants_beyond_creator() {
     let state = keyed_state();
     let app = build_pipeline(state);

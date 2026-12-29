@@ -35,7 +35,7 @@ const VISIT = server("compression.rs", "conditional.rs", "isolated_origin.rs", "
 // and it is an error until then. So is a route in two lines.
 export const AREAS = [
   [/^\/(?:session|login|login-options|logout|me\/password|settings)$/, server("apps_origin.rs", "tenant_identity.rs")],
-  [/^\/(?:keys(?:\/\{id\}(?:\/revoke)?)?|users(?:\/\{id\}(?:\/reset-password)?)?|sessions(?:\/\{id\})?)$/, []],
+  [/^\/(?:keys(?:\/\{id\}(?:\/(?:revoke|rotate))?)?|users(?:\/\{id\}(?:\/reset-password)?)?|sessions(?:\/\{id\})?)$/, []],
   [/^\/(?:catalog|workers|routing-policy)$/, VERSIONS],
   [/^\/workers\/(?:install|inspect|rescan|\{name\}\/(?:enable|disable|promote|recycle))$/, [...VERSIONS, ...PROCESSES, ...SECRETS]],
   // It takes the data and the errors of the app with it.

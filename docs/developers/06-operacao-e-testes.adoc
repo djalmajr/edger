@@ -196,7 +196,8 @@ env, as tools de control plane (`edger.install_worker`,
 `edger.list_deployed_workers`, `edger.enable_worker`, `edger.disable_worker`,
 `edger.delete_worker`, `edger.promote_worker`, `edger.invoke_worker`,
 `edger.list_observability_events`) e as de gestão de keys
-(`edger.list_api_keys`, `edger.create_api_key`, `edger.revoke_api_key`). Elas
+(`edger.list_api_keys`, `edger.create_api_key`, `edger.rotate_api_key`,
+`edger.revoke_api_key`). Elas
 falam HTTP com um servidor edger real e é por elas que o deploy remoto sai. Sem
 `EDGER_URL` e `EDGER_ROOT_KEY` elas continuam listadas e falham na chamada,
 dizendo que o control plane não está configurado.
@@ -503,6 +504,11 @@ gestão de keys.
 | `/api/admin/keys`
 | Mutação protegida. Cria uma key escopada e devolve `201` com a raw key uma
   única vez.
+
+| `POST`
+| `/api/admin/keys/{id}/rotate`
+| Mutação protegida. Troca o segredo; o anterior vale por `graceSeconds`
+  (padrão um dia). Devolve o segredo novo uma única vez.
 
 | `POST`
 | `/api/admin/keys/{id}/revoke`

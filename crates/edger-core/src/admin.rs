@@ -117,6 +117,10 @@ pub struct AdminApiKeyInfo {
     pub last_used_at: Option<u64>,
     pub expires_at: Option<u64>,
     pub revoked_at: Option<u64>,
+    /// (EDG-65) Until when the secret from before the last rotation still
+    /// works. Present after that moment too: it says when it ended.
+    #[serde(default)]
+    pub previous_valid_until: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -152,11 +156,38 @@ pub struct UpdateApiKeyPermissionsRequest {
     pub permissions: Vec<String>,
 }
 
+/// (EDG-65) How long the previous secret of a rotated key works when the
+/// request does not say: one day.
+pub const DEFAULT_ROTATION_GRACE_SECS: u64 = 86_400;
+/// The longest grace: seven days.
+pub const MAX_ROTATION_GRACE_SECS: u64 = 7 * 86_400;
+
+/// Body of the rotation of a key. An empty body is the default grace.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RotateApiKeyRequest {
+    /// `0` ends the previous secret at once.
+    #[serde(default = "default_rotation_grace")]
+    pub grace_seconds: u64,
+}
+
+impl Default for RotateApiKeyRequest {
+    fn default() -> Self {
+        Self {
+            grace_seconds: DEFAULT_ROTATION_GRACE_SECS,
+        }
+    }
+}
+
+fn default_rotation_grace() -> u64 {
+    DEFAULT_ROTATION_GRACE_SECS
+}
+
 fn star_scope() -> Vec<String> {
     vec!["*".into()]
 }
 
-/// Resposta do create: a ÚNICA vez que `raw_key` existe fora do hash.
+/// Resposta do create e da troca do segredo: a ÚNICA vez que `raw_key` existe fora do hash.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct AdminApiKeyCreatedResponse {

@@ -41,6 +41,7 @@ surfaces:
   - "operation:POST /api/admin/keys"
   - "operation:PATCH /api/admin/users/{id}"
   - "operation:DELETE /api/admin/keys/{id}"
+  - "operation:POST /api/admin/keys/{id}/rotate"
   - "operation:GET /api/admin/settings"
 ---
 
@@ -67,6 +68,7 @@ Dar a cada pessoa ou automação só o acesso necessário, sem depender do que a
 15. **entre com uma chave que só tem `observability:read`** → o console abre; Overview diz só `This account does not have the workers:read permission. An administrator can grant it.`, Workers não está no menu, Observability funciona, e a lista de apps não é pedida à API.
 16. **com a chave root, abra New user e New key e apague Namespaces ou Workers; depois escreva `shop@1.0.0` em Workers** → a tela diz ao lado do formulário o que falta ou o que está errado, e não envia nada; para dar acesso a tudo é preciso escrever `*`. Em Edit user é igual, e Save fica desligado.
 17. **entre com uma chave restrita a um namespace sem apps e abra Workers** → a lista diz que a conta não vê nenhum app, e não fala em filtros.
+18. **com a chave root, em API Keys, clique em Rotate the secret de uma chave, escolha 7 days e confirme** → o segredo novo aparece uma vez, a linha diz até quando o anterior vale, e a API aceita os dois. Troque de novo com No time → só o segredo mais novo funciona, e a chave mantém nome e permissões.
 
 ## Expected result
 
