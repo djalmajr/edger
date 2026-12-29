@@ -223,8 +223,10 @@ export type OperationalEvent = {
   kind?: string;
   level?: string;
   message?: string;
+  method?: string;
   namespace?: string;
   outcome?: string;
+  path?: string;
   processId?: string;
   requestId?: string;
   source?: string;

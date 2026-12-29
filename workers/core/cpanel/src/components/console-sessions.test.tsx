@@ -3,7 +3,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import type { Principal } from "../lib/api";
 import type { AdminSession } from "./console-sessions";
 
-const { act, cleanup, render, screen, waitFor, within } = await import(
+const { act, cleanup, fireEvent, render, screen, waitFor, within } = await import(
   "@testing-library/react"
 );
 const { default: userEvent } = await import("@testing-library/user-event");
@@ -186,10 +186,15 @@ describe("ConsoleSessions", () => {
       "button",
       { name: "Revoke" },
     );
-    expect(currentButton.hasAttribute("disabled")).toBe(true);
-    expect(currentButton.getAttribute("title")).toBe(
+    // Off, and still reachable: the reason is what the person looks for.
+    expect(currentButton.getAttribute("aria-disabled")).toBe("true");
+    expect(currentButton.hasAttribute("disabled")).toBe(false);
+    const reason = currentButton.getAttribute("aria-describedby")!;
+    expect(document.getElementById(reason)?.textContent).toBe(
       "To end this session, use Log out.",
     );
+    fireEvent.click(currentButton);
+    expect(screen.queryByRole("dialog")).toBeNull();
     // A session the caller cannot revoke renders no action at all.
     expect(within(rootRow as HTMLElement).queryByRole("button")).toBeNull();
     // …while the covered operator's session keeps a live revoke.
@@ -250,10 +255,8 @@ describe("ConsoleSessions", () => {
     const currentButton = within(rowOf("root")).getByRole("button", {
       name: "Revoke",
     });
-    expect(currentButton.hasAttribute("disabled")).toBe(true);
-    expect(currentButton.getAttribute("title")).toBe(
-      "To end this session, use Log out.",
-    );
+    expect(currentButton.getAttribute("aria-disabled")).toBe("true");
+    expect(currentButton.getAttribute("aria-describedby")).toBeTruthy();
     expect(
       within(rowOf("analyst-01"))
         .getByRole("button", { name: "Revoke" })

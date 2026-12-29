@@ -154,7 +154,7 @@ describe("Workers, Observability and Logs in Portuguese", () => {
   it("shows Workers, its actions and its empty state in Portuguese", async () => {
     const user = userEvent.setup();
     await openWorkers(user);
-    expect(screen.getByPlaceholderText("Buscar aplicações…")).toBeTruthy();
+    expect(screen.getByPlaceholderText("Buscar workers…")).toBeTruthy();
     expect(screen.getByLabelText("Buscar workers")).toBeTruthy();
     expect(
       screen.getAllByRole("button", { name: "Atualizar" }).length,
@@ -256,7 +256,7 @@ describe("Workers, Observability and Logs in Portuguese", () => {
     await screen.findByText("Implantar app");
   }, 30000);
 
-  it("shows Logs in Portuguese, with the Time column by day", async () => {
+  it("shows Logs in Portuguese, with the date of every event", async () => {
     const user = userEvent.setup();
     await user.click(await screen.findByRole("button", { name: "Observabilidade" }));
     await user.click(await screen.findByRole("tab", { name: "Logs" }));
@@ -270,7 +270,7 @@ describe("Workers, Observability and Logs in Portuguese", () => {
       .getAllByRole("columnheader")
       .map((header) => header.textContent);
     expect(headers).toEqual(
-      expect.arrayContaining(["Hora", "Nível", "Worker", "Evento", "Resultado", "Duração"]),
+      expect.arrayContaining(["Data e hora", "Nível", "Worker", "Evento", "Resultado", "Duração"]),
     );
     expect(screen.getByLabelText("Buscar logs")).toBeTruthy();
     const rows = () =>
@@ -280,7 +280,7 @@ describe("Workers, Observability and Logs in Portuguese", () => {
     await screen.findByText("today-event");
     const todayRow = rows().find((row) => row.textContent?.includes("today-event"))!;
     expect(todayRow.querySelector("td")?.textContent).toBe(
-      today.toLocaleTimeString("pt-BR"),
+      today.toLocaleString("pt-BR"),
     );
     const yesterdayRow = rows().find((row) => row.textContent?.includes("yesterday-event"))!;
     expect(yesterdayRow.querySelector("td")?.textContent).toBe(
@@ -328,17 +328,17 @@ describe("Workers, Observability and Logs in Portuguese", () => {
       .getAllByRole("columnheader")
       .map((header) => header.textContent);
     expect(headers).toEqual(
-      expect.arrayContaining(["Hora", "Nivel", "Worker", "Evento", "Resultado", "Duración"]),
+      expect.arrayContaining(["Fecha y hora", "Nivel", "Worker", "Evento", "Resultado", "Duración"]),
     );
     const todayRow = screen
       .getAllByRole("row")
       .find((candidate) => candidate.textContent?.includes("today-event"))!;
     expect(todayRow.querySelector("td")?.textContent).toBe(
-      today.toLocaleTimeString("es-ES"),
+      today.toLocaleString("es-ES"),
     );
 
     await user.click(screen.getByRole("button", { name: "Workers" }));
-    expect(await screen.findByPlaceholderText("Buscar aplicaciones…")).toBeTruthy();
+    expect(await screen.findByPlaceholderText("Buscar workers…")).toBeTruthy();
     expect(await screen.findByText("Página 1 de 2")).toBeTruthy();
     for (const label of [
       "Primera página",

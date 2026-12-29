@@ -22,6 +22,7 @@ import { useI18n } from "../lib/i18n";
 import { useLiveQuery } from "../lib/live-query";
 import { ConfirmDialog } from "./confirm-dialog";
 import { StaleNotice } from "./live-state";
+import { ReasonedButton } from "./reasoned-button";
 
 // The backend contract serves only the connected sessions, epochs in
 // seconds, and never a token or hash. The server is the real barrier
@@ -182,15 +183,23 @@ function SessionsPanel({ apiKey }: { apiKey: string }) {
           if (!session.current && !session.revocable) return null;
           return (
             <div className="flex justify-end">
-              <Button
-                disabled={session.current}
-                size="sm"
-                title={session.current ? t("sessions.currentHint") : undefined}
-                variant="outline"
-                onClick={() => setRevoking(session)}
-              >
-                {t("sessions.revoke")}
-              </Button>
+              {session.current ? (
+                <ReasonedButton
+                  reason={t("sessions.currentHint")}
+                  size="sm"
+                  variant="outline"
+                >
+                  {t("sessions.revoke")}
+                </ReasonedButton>
+              ) : (
+                <Button
+                  onClick={() => setRevoking(session)}
+                  size="sm"
+                  variant="outline"
+                >
+                  {t("sessions.revoke")}
+                </Button>
+              )}
             </div>
           );
         },
