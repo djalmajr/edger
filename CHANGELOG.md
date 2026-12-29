@@ -4,6 +4,16 @@ All notable changes to EdgeR will be documented here.
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-29
+
+Before you update from a release candidate:
+
+- A credential that does manual health checks needs `workers:invoke` and the app in its scope; the role `admin` alone is no longer enough (EDG-62).
+- Look for `open network` in the log after the update. It names the apps that do not declare `allowNet`: a later version will close their network (EDG-68).
+- The persistent Deno cache (`denoCache.persistent`) and the console root account (`consoleAuth.rootUsername`) stay as they are until you set them (EDG-92, EDG-58).
+
+What changed since `v0.3.2-rc.41`:
+
 - A package can be checked before it is installed: `POST /api/admin/workers/inspect` runs the same checks as install, with no effect, the console shows the result before Deploy, and `edger admin workers inspect` prints it (EDG-71).
 - A list of the console without a search field, such as Rows per page, can be used with the keyboard. A refusal leaves the form when it changes, and the notice of a reset password leaves the list of users with the next action. The Deploy dialog names the chosen file, also in a refusal, and takes the same file again after it is corrected, and a file that is not a zip is refused in plain words (EDG-198).
 - An account without `workers:read` can use the console: it opens with the screens that the account may see, and Overview says which permission is missing. Before, the console took the refusal of the list of apps for a refused credential and went back to the sign-in (EDG-201).
@@ -45,7 +55,7 @@ All notable changes to EdgeR will be documented here.
 
 - The emergency `EDGER_JS_RUNTIME=bridge` fallback refuses workers declaring `sse:` before guest execution with `SSE_RUNTIME_UNSUPPORTED` (HTTP 500 `WORKER_ERROR`), without subscribing, publishing or changing the broker; workers without `sse:`, persistent Deno and WASM are unchanged.
 
-Toward 0.3.2. Release candidates: `v0.3.2-rc.33` (dependency security
+Release candidates up to `v0.3.2-rc.33`, whose changes are below; the sections of the later ones follow this one: `v0.3.2-rc.33` (dependency security
 updates with `wasmtime` 50.0.5, version retention on a default change, on
 by default, and per-app request path redaction in the log);
 `v0.3.2-rc.32` (disable releases worker

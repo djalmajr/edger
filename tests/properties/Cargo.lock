@@ -654,21 +654,19 @@ dependencies = [
 
 [[package]]
 name = "edger-core"
-version = "0.3.2-rc.41"
+version = "0.3.2"
 dependencies = [
- "anyhow",
  "async-trait",
  "bytes",
  "futures-core",
  "serde",
  "serde_json",
- "tracing",
  "uuid",
 ]
 
 [[package]]
 name = "edger-isolation"
-version = "0.3.2-rc.41"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -690,6 +688,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "uuid",
  "wasmtime",
  "wasmtime-wasi",
  "wat",
@@ -697,8 +696,9 @@ dependencies = [
 
 [[package]]
 name = "edger-orchestrator"
-version = "0.3.2-rc.41"
+version = "0.3.2"
 dependencies = [
+ "aho-corasick",
  "anyhow",
  "argon2",
  "async-trait",
@@ -768,7 +768,7 @@ dependencies = [
 
 [[package]]
 name = "edger-worker"
-version = "0.3.2-rc.41"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "async-trait",
