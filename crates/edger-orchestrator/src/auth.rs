@@ -363,6 +363,45 @@ fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
         .filter(|token| !token.is_empty())
 }
 
+/// The credential `edger admin` sends: the same precedence as
+/// [`ControlAuth`] (`EDGER_ROOT_KEY_FILE` before `ROOT_API_KEY`), read once
+/// and trimmed. Only when neither variable is set does the request go out
+/// without a credential: a variable that is set but cannot be read, is
+/// empty, or holds characters that cannot go in a header is an error
+/// naming the variable, never a silent unauthenticated request.
+pub(crate) fn read_root_credential_from_env() -> Result<Option<String>, String> {
+    let file = non_empty_env(EDGER_ROOT_KEY_FILE_ENV).map(PathBuf::from);
+    resolve_credential(file, non_empty_env(ROOT_API_KEY_ENV))
+}
+
+fn resolve_credential(
+    file: Option<PathBuf>,
+    env_value: Option<String>,
+) -> Result<Option<String>, String> {
+    if let Some(path) = file {
+        let raw = std::fs::read_to_string(&path)
+            .map_err(|_| format!("{EDGER_ROOT_KEY_FILE_ENV}: file cannot be read"))?;
+        let trimmed = raw.trim().to_string();
+        if trimmed.is_empty() {
+            return Err(format!("{EDGER_ROOT_KEY_FILE_ENV}: file is empty"));
+        }
+        return check_header_value(EDGER_ROOT_KEY_FILE_ENV, trimmed);
+    }
+    match env_value {
+        None => Ok(None),
+        Some(value) => check_header_value(ROOT_API_KEY_ENV, value),
+    }
+}
+
+fn check_header_value(variable: &str, value: String) -> Result<Option<String>, String> {
+    if !value.bytes().all(|byte| (0x21..=0x7e).contains(&byte)) {
+        return Err(format!(
+            "{variable}: value contains characters that cannot go in a header"
+        ));
+    }
+    Ok(Some(value))
+}
+
 fn non_empty_env(name: &str) -> Option<String> {
     std::env::var(name)
         .ok()
@@ -730,5 +769,44 @@ mod tests {
         let open =
             ControlAuth::new(ControlAuthConfig::default()).with_console_service(Arc::new(unseeded));
         assert!(open.is_open());
+    }
+
+    #[test]
+    fn credential_from_file_takes_precedence_over_env() {
+        let mut file = NamedTempFile::new().unwrap();
+        writeln!(file, "file-key").unwrap();
+        assert_eq!(
+            resolve_credential(Some(file.path().to_path_buf()), Some("env-key".into())),
+            Ok(Some("file-key".into()))
+        );
+    }
+
+    #[test]
+    fn credential_configured_but_unreadable_is_an_error_not_open() {
+        let missing = std::env::temp_dir().join("edger-missing-root-key-9f31c2");
+        let err = resolve_credential(Some(missing), Some("env-key".into())).unwrap_err();
+        assert!(err.contains("EDGER_ROOT_KEY_FILE"), "{err}");
+        let mut empty = NamedTempFile::new().unwrap();
+        writeln!(empty).unwrap();
+        let err = resolve_credential(Some(empty.path().to_path_buf()), None).unwrap_err();
+        assert!(
+            err.contains("EDGER_ROOT_KEY_FILE") && err.contains("empty"),
+            "{err}"
+        );
+        let mut spaced = NamedTempFile::new().unwrap();
+        writeln!(spaced, "has space").unwrap();
+        let err = resolve_credential(Some(spaced.path().to_path_buf()), None).unwrap_err();
+        assert!(err.contains("header"), "{err}");
+    }
+
+    #[test]
+    fn credential_env_invalid_is_an_error_and_neither_set_is_open() {
+        let err = resolve_credential(None, Some("has space".into())).unwrap_err();
+        assert!(err.contains("ROOT_API_KEY"), "{err}");
+        assert_eq!(resolve_credential(None, None), Ok(None));
+        assert_eq!(
+            resolve_credential(None, Some("env-key".into())),
+            Ok(Some("env-key".into()))
+        );
     }
 }

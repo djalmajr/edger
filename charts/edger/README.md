@@ -687,6 +687,19 @@ mutually disables. HTTP and MCP toggles share this behavior.
 restart an enabled version from its current files or apply changed secrets;
 it keeps the enabled flag and schedules its floor prewarm when configured.
 
+## Admin CLI inside the pod
+
+`kubectl -n edger exec deploy/edger -- edger admin workers list` (or
+`kubectl -n edger exec deploy/edger -- edger admin state export > estado.zip`)
+operates
+the local instance through its Admin API: no new tool in the image, no
+direct file access, and the same rules, locks and events as the API.
+Commands cover workers, secrets, keys, managed database and workerd data,
+cron, events, stats and state export, plus `call` for any other Admin API
+route. Details and exit codes: `planning/edger/docs/admin-cli.md`. Anyone
+with `exec` in the pod already holds the mounted root key, so this adds no
+new privilege.
+
 ## Upgrade notes
 
 With worker persistence enabled, the Deployment uses the `Recreate` strategy by
