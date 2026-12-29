@@ -3762,8 +3762,7 @@ const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 /// `manife\u{17F}t.yaml`) — refused even without `release`, so a Unicode
 /// alias of the manifest is never written by a non-root key.
 fn uploaded_zip_has_unicode_manifest_alias(zip_bytes: &[u8]) -> Result<bool, CoreError> {
-    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes))
-        .map_err(|err| CoreError::new("DEPLOY_INVALID_PACKAGE", format!("invalid zip: {err}")))?;
+    let mut archive = crate::deploy::open_zip(zip_bytes)?;
     for index in 0..archive.len() {
         let entry = archive.by_index(index).map_err(|err| {
             CoreError::new(
@@ -3796,8 +3795,7 @@ fn uploaded_zip_has_unicode_manifest_alias(zip_bytes: &[u8]) -> Result<bool, Cor
 /// Every version-root manifest of an uploaded zip that parses, read under the
 /// limits above. A manifest that does not parse is left out.
 fn uploaded_root_manifests(zip_bytes: &[u8]) -> Result<Vec<WorkerManifest>, CoreError> {
-    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes))
-        .map_err(|err| CoreError::new("DEPLOY_INVALID_PACKAGE", format!("invalid zip: {err}")))?;
+    let mut archive = crate::deploy::open_zip(zip_bytes)?;
     // G1, pass 1: collect the root manifest candidates (same normalization
     // as `extract_zip`: `enclosed_name` — escaping entries are left for
     // `extract_zip` to reject) and their DECLARED sizes.

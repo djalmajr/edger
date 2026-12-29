@@ -2546,6 +2546,20 @@ pub(crate) struct ExtractedEntry {
     pub(crate) is_dir: bool,
 }
 
+/// Opens an uploaded zip. What the library says of a file that is not one speaks of its
+/// internal records, which nobody who chose the file knows.
+pub(crate) fn open_zip(bytes: &[u8]) -> Result<zip::ZipArchive<Cursor<&[u8]>>, CoreError> {
+    zip::ZipArchive::new(Cursor::new(bytes)).map_err(|err| {
+        let message = match err {
+            zip::result::ZipError::InvalidArchive(_) => {
+                "the file is not a zip, or part of it is missing".to_string()
+            }
+            err => format!("invalid zip: {err}"),
+        };
+        CoreError::new("DEPLOY_INVALID_PACKAGE", message)
+    })
+}
+
 /// Same checks and effects as `extract_zip`, plus the list of entries it
 /// wrote in archive order (a repeated name appears once per entry; the file
 /// on disk holds the last one). EDG-39: the files upload extracts into a
@@ -2563,8 +2577,7 @@ pub(crate) fn extract_zip_entries(
             format!("deploy package exceeds the {MAX_DEPLOY_PACKAGE_BYTES} byte limit"),
         ));
     }
-    let mut archive = zip::ZipArchive::new(Cursor::new(bytes))
-        .map_err(|err| CoreError::new("DEPLOY_INVALID_PACKAGE", format!("invalid zip: {err}")))?;
+    let mut archive = open_zip(bytes)?;
     if archive.is_empty() {
         return Err(CoreError::new("DEPLOY_INVALID_PACKAGE", "zip is empty"));
     }
