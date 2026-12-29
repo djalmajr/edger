@@ -211,11 +211,12 @@ impl Edger {
     }
 
     pub fn send(&self, token: Option<&str>, method: &str, path: &str, body: &str) -> Option<Reply> {
+        let mut stream = self.ask(token, method, path, body)?;
+        // From the connection: the network can lose the packet that asks for it,
+        // which is asked for again only after a second (EDG-173).
         let started = Instant::now();
         let mut text = String::new();
-        self.ask(token, method, path, body)?
-            .read_to_string(&mut text)
-            .ok()?;
+        stream.read_to_string(&mut text).ok()?;
         let (head, body) = text.split_once("\r\n\r\n")?;
         Some(Reply {
             status: head.split(' ').nth(1)?.parse().ok()?,
