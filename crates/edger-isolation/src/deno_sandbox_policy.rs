@@ -14,7 +14,8 @@ pub(crate) struct DenoDirSelection {
 }
 
 /// `--allow-net` for a persistent process: the manifest/env hosts plus the
-/// dispatch socket. With `guard_socket` (EDG-38: the version has
+/// `sockets` of the harness: the one of the dispatch and, for an app that has a
+/// real `node:http` server, the one that this server listens on. With `guard_socket` (EDG-38: the version has
 /// `egress.enabled`) the guard socket and the never-resolving guard host
 /// (port 80, the scheme of the guard URL) are added too: Deno checks a
 /// proxy call against the DESTINATION host, not the proxy.
@@ -22,7 +23,7 @@ pub(crate) struct DenoDirSelection {
 pub(crate) fn deno_network_permission_args_with_uds(
     manifest_allow_net: Option<&[String]>,
     env_allow_net: Option<&str>,
-    socket_path: &Path,
+    sockets: &[&Path],
     guard_socket: Option<&Path>,
 ) -> Vec<String> {
     let args = deno_network_permission_args(manifest_allow_net, env_allow_net);
@@ -30,7 +31,10 @@ pub(crate) fn deno_network_permission_args_with_uds(
         return args;
     }
 
-    let mut permissions = vec![format!("unix:{}", socket_path.display())];
+    let mut permissions: Vec<String> = sockets
+        .iter()
+        .map(|socket| format!("unix:{}", socket.display()))
+        .collect();
     if let Some(guard_socket) = guard_socket {
         permissions.push(format!("unix:{}", guard_socket.display()));
         permissions.push(format!("{}:80", crate::egress::EGRESS_GUARD_HOST));
@@ -281,7 +285,7 @@ mod tests {
     #[cfg(feature = "multiproc")]
     #[test]
     fn spawn_args_keep_internal_socket_when_network_is_restricted() {
-        let socket = Path::new("/tmp/edger/worker.sock");
+        let socket = &[Path::new("/tmp/edger/worker.sock")][..];
 
         assert_eq!(
             deno_network_permission_args_with_uds(
@@ -300,6 +304,11 @@ mod tests {
             deno_network_permission_args_with_uds(None, None, socket, None),
             vec!["--allow-net=unix:/tmp/edger/worker.sock"]
         );
+        let with_node_http = [socket[0], Path::new("/tmp/edger/worker.sock.http")];
+        assert_eq!(
+            deno_network_permission_args_with_uds(Some(&[]), None, &with_node_http, None),
+            vec!["--allow-net=unix:/tmp/edger/worker.sock,unix:/tmp/edger/worker.sock.http"]
+        );
     }
 
     /// (EDG-38) with the egress guard the guard socket and the fake host
@@ -308,7 +317,7 @@ mod tests {
     #[cfg(feature = "multiproc")]
     #[test]
     fn spawn_args_add_the_guard_socket_and_host_with_egress() {
-        let socket = Path::new("/tmp/edger/w.sock");
+        let socket = &[Path::new("/tmp/edger/w.sock")][..];
         let guard = Path::new("/tmp/edger/guard.sock");
 
         assert_eq!(
@@ -336,7 +345,7 @@ mod tests {
     #[cfg(feature = "multiproc")]
     #[test]
     fn spawn_args_without_egress_never_mention_the_guard() {
-        let socket = Path::new("/tmp/edger/w.sock");
+        let socket = &[Path::new("/tmp/edger/w.sock")][..];
         for allow_net in [
             Some(vec!["collector:4318".to_string()]),
             Some(Vec::new()),
@@ -357,7 +366,7 @@ mod tests {
     #[cfg(feature = "multiproc")]
     #[test]
     fn spawn_args_keep_an_open_network_bare_with_egress() {
-        let socket = Path::new("/tmp/edger/w.sock");
+        let socket = &[Path::new("/tmp/edger/w.sock")][..];
         let guard = Path::new("/tmp/edger/guard.sock");
         assert_eq!(
             deno_network_permission_args_with_uds(None, Some("true"), socket, Some(guard)),
