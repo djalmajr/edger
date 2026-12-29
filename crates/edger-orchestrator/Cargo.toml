@@ -113,7 +113,7 @@ httparse = "1"
 brotli = "9"
 flate2 = "1"
 zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
-edger-isolation = { path = "../edger-isolation", features = ["deno", "wasm", "multiproc"] }
+edger-isolation = { path = "../edger-isolation", features = ["deno", "wasm", "multiproc", "test-hooks"] }
 rusqlite.workspace = true
 rand = "0.8"
 # Runtime-generated test CA and server certificate for the egress guard tests

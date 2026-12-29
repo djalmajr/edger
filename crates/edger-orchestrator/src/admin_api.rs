@@ -3987,7 +3987,13 @@ fn upload_io(message: String) -> CoreError {
 // through a symbolic link, in an intermediate or in the final component: on
 // the version side everything goes through the descriptors of `version_dir`.
 // The staging and backup dirs (private and new) stay path-based.
-impl DirError {
+/// What a route answers for a path that cannot be followed.
+trait PathRefusal {
+    fn path_error(self) -> CoreError;
+    fn entry_error(self, entry: &std::path::Path, context: &str) -> CoreError;
+}
+
+impl PathRefusal for DirError {
     // A link met by a segment of `?path=` (403) or by a zip entry (400).
     fn path_error(self) -> CoreError {
         match self {

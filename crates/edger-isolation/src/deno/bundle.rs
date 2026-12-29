@@ -1,13 +1,17 @@
 //! Deno module bundling hooks.
 
+use rustix::fs::FileType;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
+use std::io::Read;
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
+use crate::version_dir;
 use edger_core::IsolationError;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
@@ -699,14 +703,30 @@ static BUNDLE_CACHE_COUNTERS: BundleCacheCounters = BundleCacheCounters {
     uncached: AtomicU64::new(0),
 };
 
+impl BundleCacheCounters {
+    fn stats(&self) -> BundleCacheStats {
+        BundleCacheStats {
+            hit_total: self.hit.load(Ordering::Acquire),
+            miss_total: self.miss.load(Ordering::Acquire),
+            error_total: self.error.load(Ordering::Acquire),
+            uncached_total: self.uncached.load(Ordering::Acquire),
+        }
+    }
+
+    fn record(&self, outcome: BundleOutcome) {
+        let counter = match outcome {
+            BundleOutcome::Hit => &self.hit,
+            BundleOutcome::Miss => &self.miss,
+            BundleOutcome::Error => &self.error,
+            BundleOutcome::Uncached => &self.uncached,
+        };
+        counter.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
 /// Snapshot of the process-wide bundle-cache counters.
 pub fn bundle_cache_stats() -> BundleCacheStats {
-    BundleCacheStats {
-        hit_total: BUNDLE_CACHE_COUNTERS.hit.load(Ordering::Acquire),
-        miss_total: BUNDLE_CACHE_COUNTERS.miss.load(Ordering::Acquire),
-        error_total: BUNDLE_CACHE_COUNTERS.error.load(Ordering::Acquire),
-        uncached_total: BUNDLE_CACHE_COUNTERS.uncached.load(Ordering::Acquire),
-    }
+    BUNDLE_CACHE_COUNTERS.stats()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -718,13 +738,7 @@ pub(crate) enum BundleOutcome {
 }
 
 pub(crate) fn record_bundle_outcome(outcome: BundleOutcome) {
-    let counter = match outcome {
-        BundleOutcome::Hit => &BUNDLE_CACHE_COUNTERS.hit,
-        BundleOutcome::Miss => &BUNDLE_CACHE_COUNTERS.miss,
-        BundleOutcome::Error => &BUNDLE_CACHE_COUNTERS.error,
-        BundleOutcome::Uncached => &BUNDLE_CACHE_COUNTERS.uncached,
-    };
-    counter.fetch_add(1, Ordering::AcqRel);
+    BUNDLE_CACHE_COUNTERS.record(outcome);
 }
 
 fn is_bundle_excluded_name(name: &str) -> bool {
@@ -1027,30 +1041,87 @@ async fn wait_for_bundle_job(
     }
 }
 
-/// A reusable bundle file: a regular file as it is (never a symlink), whose
-/// canonical path is INSIDE the canonical worker dir's cache dir
-/// (`worker_dir` must be canonical). A planted or swapped symlink — or any
-/// path that resolves outside the worker dir — is rejected: the caller
-/// treats it as a miss and never executes it.
-fn validated_bundle_file(worker_dir: &Path, path: &Path) -> Option<String> {
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    if !meta.is_file() {
-        return None;
-    }
-    let canonical = path.canonicalize().ok()?;
-    let cache_root = worker_dir.join(BUNDLE_CACHE_DIR);
-    if !canonical.starts_with(cache_root) {
-        return None;
-    }
-    Some(canonical.to_string_lossy().into_owned())
+/// The cache root of a version, open. Everything that EdgeR does in the cache
+/// goes through the descriptor, so a link put at the path later is not followed.
+/// Two things go by the path, because another process opens it: what
+/// `deno bundle` writes and what the process of the app runs. `is_in_place` is
+/// looked at just before each of them; a swap after that look is not seen.
+struct CacheRoot {
+    path: PathBuf,
+    fd: OwnedFd,
 }
 
-/// `remove_dir_all` guarded by a symlink check: never removes through a path
-/// whose `symlink_metadata` is a symlink (a swapped entry must not be
-/// followed, its target left alone).
-fn remove_real_dir(path: &Path) {
-    if std::fs::symlink_metadata(path).is_ok_and(|meta| !meta.is_symlink()) {
-        let _ = std::fs::remove_dir_all(path);
+impl CacheRoot {
+    /// Whether the path is still this directory, and not a link or another one.
+    fn is_in_place(&self) -> bool {
+        match (rustix::fs::lstat(&self.path), rustix::fs::fstat(&self.fd)) {
+            (Ok(path), Ok(fd)) => (path.st_dev, path.st_ino) == (fd.st_dev, fd.st_ino),
+            _ => false,
+        }
+    }
+
+    /// The path of the bundle of `key`: a regular file, never behind a link.
+    fn bundle(&self, key: &str, entrypoint: &Path) -> Option<String> {
+        let file_name = bundle_file_name(entrypoint);
+        let key_fd =
+            version_dir::open_subdir(&self.fd, key.as_ref(), version_dir::SEARCH_DIR).ok()?;
+        let kind = version_dir::entry_kind(&key_fd, file_name.as_ref()).ok()?;
+        if kind != Some(FileType::RegularFile) || !self.is_in_place() {
+            return None;
+        }
+        let path = self.path.join(key).join(file_name);
+        Some(path.to_string_lossy().into_owned())
+    }
+
+    /// The error of an operation in the cache: a cache that left its place is
+    /// not a failure of the bundle.
+    fn error(&self, code: &str, what: &str, err: std::io::Error) -> IsolationError {
+        if self.is_in_place() {
+            IsolationError::new(code, format!("{what}: {err}"))
+        } else {
+            root_lost_error(what)
+        }
+    }
+}
+
+/// A directory of the cache in which one bundle is made. What is still there
+/// goes with it; after `publish` there is nothing.
+struct Staging<'a> {
+    root: &'a CacheRoot,
+    name: String,
+    fd: OwnedFd,
+}
+
+impl<'a> Staging<'a> {
+    fn create(root: &'a CacheRoot) -> Result<Self, IsolationError> {
+        version_dir::reached(version_dir::Point::CacheStagingOpened);
+        // Never from the PID: two instances that share the volume have the same.
+        let name = format!("{BUNDLE_STAGING_PREFIX}{}", uuid::Uuid::new_v4());
+        match version_dir::create_subdir(&root.fd, name.as_ref(), 0o700) {
+            Ok(fd) => Ok(Self { root, name, fd }),
+            Err(err) => {
+                let what = "failed to create bundle staging dir";
+                Err(root.error("DENO_BUNDLE_STAGING", what, err))
+            }
+        }
+    }
+
+    fn publish(&self, key: &str) -> std::io::Result<()> {
+        let root = &self.root.fd;
+        version_dir::rename_entry(root, self.name.as_ref(), root, key.as_ref())
+    }
+}
+
+impl Drop for Staging<'_> {
+    fn drop(&mut self) {
+        version_dir::reached(version_dir::Point::CacheCleanupSeen);
+        let _ = version_dir::remove_entry(&self.root.fd, self.name.as_ref());
+        if !self.root.is_in_place() {
+            // `deno bundle` wrote by the path, in the cache that was made there.
+            if let Ok(other) = version_dir::open_canonical_dir(&self.root.path) {
+                let _ = version_dir::remove_entry(&other, self.name.as_ref());
+            }
+        }
     }
 }
 
@@ -1073,200 +1144,74 @@ fn root_lost_error(stage: &str) -> IsolationError {
     )
 }
 
-/// The cache root is STILL the verified real directory: `symlink_metadata`
-/// says a real dir (not a symlink) AND `canonicalize()` equals the expected
-/// `<canonical worker dir>/.edger-bundle-cache` (`worker_dir` must be
-/// canonical). Called right before every operation that would follow the
-/// root (staging mkdir, publish rename, prune) so a root swapped for a
-/// symlink after the probe is never written into, renamed through or
-/// pruned.
-fn cache_root_still_real(worker_dir: &Path, cache_root: &Path) -> bool {
-    let Ok(meta) = std::fs::symlink_metadata(cache_root) else {
-        return false;
-    };
-    if meta.is_symlink() || !meta.is_dir() {
-        return false;
-    }
-    cache_root
-        .canonicalize()
-        .is_ok_and(|canon| canon == worker_dir.join(BUNDLE_CACHE_DIR))
+/// The bundle of `key`, when it was already published.
+fn cache_hit(root: &CacheRoot, key: &str, entrypoint: &Path) -> Option<String> {
+    version_dir::reached(version_dir::Point::CacheHitOpened);
+    root.bundle(key, entrypoint)
 }
 
-/// The staging dir returned by `tempdir_in` is a real directory (not a
-/// symlink) whose canonical parent is the verified cache root (which must
-/// itself still be the expected `<canonical worker dir>/.edger-bundle-cache`).
-fn staging_dir_verified(worker_dir: &Path, cache_root: &Path, staging: &Path) -> bool {
-    let Ok(meta) = std::fs::symlink_metadata(staging) else {
-        return false;
-    };
-    if meta.is_symlink() || !meta.is_dir() {
-        return false;
-    }
-    let Ok(staging_canon) = staging.canonicalize() else {
-        return false;
-    };
-    let Ok(cache_canon) = cache_root.canonicalize() else {
-        return false;
-    };
-    staging_canon.parent() == Some(&cache_canon) && cache_canon == worker_dir.join(BUNDLE_CACHE_DIR)
-}
-
-/// Remove a staging dir only when it can be verified (by
-/// `symlink_metadata`) to be a real directory inside the real worker dir;
-/// a swapped staging path is left alone (its target is unknown — the
-/// `TempDir` handle's drop then unlinks the symlink without following it).
-fn cleanup_staging(worker_dir: &Path, staging: &Path) {
-    let Ok(meta) = std::fs::symlink_metadata(staging) else {
-        return;
-    };
-    if meta.is_symlink() || !meta.is_dir() {
-        return;
-    }
-    let Ok(canon) = staging.canonicalize() else {
-        return;
-    };
-    if !canon.starts_with(worker_dir) {
-        return;
-    }
-    let _ = std::fs::remove_dir_all(staging);
-}
-
-/// Classify a failed publish rename (first publish or collision retry):
-/// when the cache root is no longer the real directory, the swap made the
-/// rename fail (`ENOENT`) — return the root-lost error so the caller takes
-/// the per-process fallback; otherwise keep the regular publish error.
-fn classify_publish_rename_error(
-    worker_dir: &Path,
-    cache_root: &Path,
-    rename_err: &std::io::Error,
-) -> IsolationError {
-    if !cache_root_still_real(worker_dir, cache_root) {
-        return root_lost_error("during the publish rename");
-    }
-    IsolationError::new(
-        "DENO_BUNDLE_PUBLISH",
-        format!("failed to publish the bundle cache: {rename_err}"),
-    )
-}
-
-/// Bundle and publish into the verified cache root (EDG-20/EDG-30).
-/// `worker_dir` must be canonical and the cache root a verified real
-/// directory (the caller probed it). The root is re-verified right before the
-/// staging mkdir, before the publish rename, before the collision retry and
-/// before the prune: a root swapped for a symlink after the probe is never
-/// written into, renamed through or pruned — the `DENO_BUNDLE_ROOT_LOST`
-/// error then makes the caller take the per-process fallback.
+/// Bundle and publish into the opened cache root (EDG-20/EDG-30).
 ///
 /// A bundle produced by the minimal relative-module fallback (the real
 /// `deno bundle` failed on a registry error, EDG-30) is NEVER published:
 /// it comes back as `BundleBuildStep::Inline` (file name + bytes) so every
 /// consumer keeps its own per-process copy, the cache stays entry-less and
-/// the next spawn retries the real `deno bundle`.
+/// the next spawn retries the real `deno bundle`. A failed bundle is never
+/// cached either.
 fn build_and_publish(
     bundler: &DenoCliBundler,
     worker_dir: &Path,
     entrypoint: &Path,
     key: &str,
-    cache_root: &Path,
+    root: &CacheRoot,
     run: &BundleRun,
 ) -> Result<BundleBuildStep, IsolationError> {
-    // Fresh check right before the staging mkdir: the probe ran earlier and
-    // the root may have been swapped since.
-    if !cache_root_still_real(worker_dir, cache_root) {
-        return Err(root_lost_error("before the staging dir"));
+    let staging = Staging::create(root)?;
+    if !root.is_in_place() {
+        return Err(root_lost_error("before the bundle"));
     }
-    let mut staging_builder = tempfile::Builder::new();
-    staging_builder.prefix(BUNDLE_STAGING_PREFIX);
-    let staging = staging_builder.tempdir_in(cache_root).map_err(|err| {
-        IsolationError::new(
-            "DENO_BUNDLE_STAGING",
-            format!("failed to create bundle staging dir: {err}"),
-        )
-    })?;
-    // Before anything is written into it: the staging dir must be a real
-    // directory whose canonical parent is the verified cache root.
-    if !staging_dir_verified(worker_dir, cache_root, staging.path()) {
-        cleanup_staging(worker_dir, staging.path());
-        return Err(root_lost_error("after the staging mkdir"));
-    }
-    // A failed bundle is never cached: drop the staging dir and surface the
-    // same error as before.
-    let (bundle, cacheable) = bundler
-        .bundle_entrypoint_origin(worker_dir, entrypoint, staging.path(), run)
-        .inspect_err(|_err| {
-            cleanup_staging(worker_dir, staging.path());
-        })?;
-    // EDG-30: a minimal relative-module fallback bundle is NEVER published
-    // into the per-version cache: the current spawn may use it (its bytes
-    // go to every consumer's own per-process tempdir) but the cache stays
-    // entry-less, so the next spawn retries the real `deno bundle`.
+    let staging_path = root.path.join(&staging.name);
+    let (_, cacheable) =
+        bundler.bundle_entrypoint_origin(worker_dir, entrypoint, &staging_path, run)?;
     if !cacheable {
-        let bytes = match std::fs::read(&bundle.path) {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                cleanup_staging(worker_dir, staging.path());
-                return Err(IsolationError::new(
-                    "DENO_BUNDLE_FALLBACK",
-                    format!("failed to read the fallback bundle from the staging dir: {err}"),
-                ));
-            }
-        };
         let file_name = bundle_file_name(entrypoint);
-        cleanup_staging(worker_dir, staging.path());
+        let mut bytes = Vec::new();
+        version_dir::open_file(&staging.fd, file_name.as_ref())
+            .map_err(version_dir::DirError::into_io)
+            .and_then(|mut file| file.read_to_end(&mut bytes))
+            .map_err(|err| {
+                let what = "failed to read the fallback bundle from the staging dir";
+                root.error("DENO_BUNDLE_FALLBACK", what, err)
+            })?;
         return Ok(BundleBuildStep::Inline { file_name, bytes });
     }
-    let final_dir = cache_root.join(key);
-    // Fresh check right before the publish rename.
-    if !cache_root_still_real(worker_dir, cache_root) {
-        cleanup_staging(worker_dir, staging.path());
-        return Err(root_lost_error("before the publish rename"));
-    }
-    match std::fs::rename(staging.path(), &final_dir) {
-        Ok(()) => publish_from_staging(worker_dir, entrypoint, cache_root, key)
-            .map(BundleBuildStep::Published),
-        Err(first_err) => {
-            // A concurrent publish already owns this key with a VALID
-            // bundle: adopt it.
-            let expected = final_dir.join(bundle_file_name(entrypoint));
-            if let Some(path) = validated_bundle_file(worker_dir, &expected) {
-                remove_real_dir(staging.path());
-                return Ok(BundleBuildStep::Published(ModuleBundle {
-                    path,
-                    format: BundleFormat::JavaScript,
-                }));
-            }
-            // An invalid entry (a planted symlink, a crashed publish)
-            // occupies the key dir: clear it — only a REAL, non-symlink
-            // directory at the exact key we are about to publish — and retry
-            // the rename once. A symlinked entry is never removed through.
-            // The collision path runs later than the pre-rename check, so
-            // re-verify the root before clearing or retrying.
-            let occupied = std::fs::symlink_metadata(&final_dir)
-                .ok()
-                .is_some_and(|meta| !meta.is_symlink() && meta.is_dir());
-            if occupied && cache_root_still_real(worker_dir, cache_root) {
-                remove_real_dir(&final_dir);
-                match std::fs::rename(staging.path(), &final_dir) {
-                    Ok(()) => {
-                        return publish_from_staging(worker_dir, entrypoint, cache_root, key)
-                            .map(BundleBuildStep::Published);
-                    }
-                    Err(second_err) => {
-                        cleanup_staging(worker_dir, staging.path());
-                        return Err(classify_publish_rename_error(
-                            worker_dir,
-                            cache_root,
-                            &second_err,
-                        ));
-                    }
+    version_dir::reached(version_dir::Point::CacheRenameReady);
+    if let Err(mut err) = staging.publish(key) {
+        // Published meanwhile, by another instance: that one serves.
+        if let Some(path) = cache_hit(root, key, entrypoint) {
+            return Ok(BundleBuildStep::Published(ModuleBundle {
+                path,
+                format: BundleFormat::JavaScript,
+            }));
+        }
+        // What a cut publication left under the key goes, never a link.
+        let kind = version_dir::entry_kind(&root.fd, key.as_ref());
+        let cleared = matches!(kind, Ok(Some(FileType::Directory)))
+            && version_dir::remove_entry(&root.fd, key.as_ref()).is_ok();
+        let published = cleared
+            && match staging.publish(key) {
+                Ok(()) => true,
+                Err(second) => {
+                    err = second;
+                    false
                 }
-            }
-            cleanup_staging(worker_dir, staging.path());
-            Err(classify_publish_rename_error(
-                worker_dir, cache_root, &first_err,
-            ))
+            };
+        if !published {
+            let what = "failed to publish the bundle cache";
+            return Err(root.error("DENO_BUNDLE_PUBLISH", what, err));
         }
     }
+    published_bundle(root, entrypoint, key).map(BundleBuildStep::Published)
 }
 
 /// The build step of the per-version cache (EDG-20/EDG-30).
@@ -1293,32 +1238,17 @@ struct BuiltBundle {
     elapsed_ms: u64,
 }
 
-/// After a successful rename: validate the published path (it must be a
-/// regular file inside the verified cache root — a path that escaped is
-/// never executed) and prune the older keys of this version (never through
-/// a root that is no longer the real directory).
-fn publish_from_staging(
-    worker_dir: &Path,
+/// The bundle that was just published; the older keys of the version go.
+fn published_bundle(
+    root: &CacheRoot,
     entrypoint: &Path,
-    cache_root: &Path,
     key: &str,
 ) -> Result<ModuleBundle, IsolationError> {
-    let final_dir = cache_root.join(key);
-    let published = final_dir.join(bundle_file_name(entrypoint));
-    let Some(path) = validated_bundle_file(worker_dir, &published) else {
-        // The rename landed but the path does not validate inside the
-        // worker dir: the root was swapped between the rename and now. No
-        // prune, no removal through it; the caller takes the fallback.
-        return Err(IsolationError::new(
-            BUNDLE_ROOT_LOST_CODE,
-            "the published bundle path did not validate inside the worker dir",
-        ));
+    version_dir::reached(version_dir::Point::CachePublished);
+    let Some(path) = root.bundle(key, entrypoint) else {
+        return Err(root_lost_error("after the publish rename"));
     };
-    // Fresh check before the prune (the rename ran earlier).
-    if !cache_root_still_real(worker_dir, cache_root) {
-        return Err(root_lost_error("before the prune"));
-    }
-    prune_old_bundle_keys(cache_root, key);
+    prune_old_bundle_keys(root, key);
     Ok(ModuleBundle {
         path,
         format: BundleFormat::JavaScript,
@@ -1326,34 +1256,17 @@ fn publish_from_staging(
 }
 
 /// Remove the older keys of this version (a version keeps only its current
-/// key). Staging dirs are left for their builders. Only REAL directories
-/// whose name matches the key format are removed — never through a symlink
-/// (the cache root itself or any entry), never any other name.
-fn prune_old_bundle_keys(cache_root: &Path, keep: &str) {
-    let Ok(root_meta) = std::fs::symlink_metadata(cache_root) else {
-        return;
-    };
-    if root_meta.is_symlink() || !root_meta.is_dir() {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(cache_root) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name == keep || name.starts_with(BUNDLE_STAGING_PREFIX) {
-            continue;
+/// key) through the opened cache root. Staging dirs are left for their
+/// builders. Only real directories whose name matches the key format are
+/// removed — never through a link.
+fn prune_old_bundle_keys(root: &CacheRoot, keep: &str) {
+    version_dir::reached(version_dir::Point::CachePruneSeen);
+    for name in version_dir::names(&root.fd).unwrap_or_default() {
+        let is_old = name != keep && name.to_str().is_some_and(is_bundle_key_name);
+        let kind = is_old.then(|| version_dir::entry_kind(&root.fd, &name));
+        if matches!(kind, Some(Ok(Some(FileType::Directory)))) {
+            let _ = version_dir::remove_entry(&root.fd, &name);
         }
-        if !is_bundle_key_name(&name) {
-            continue;
-        }
-        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
-            continue;
-        };
-        if meta.is_symlink() || !meta.is_dir() {
-            continue;
-        }
-        let _ = std::fs::remove_dir_all(entry.path());
     }
 }
 
@@ -1459,50 +1372,58 @@ async fn materialize_fallback_bundle(
     result
 }
 
-/// State of `<worker>/.edger-bundle-cache` before the cache is created,
-/// used, published into or pruned (EDG-20). A symlink (or anything but a
-/// real directory) is never followed or modified; a missing dir is created
-/// with `create_dir` (not `create_dir_all`) and re-checked after creation,
-/// so a race that swaps in a symlink is not followed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// `<worker>/.edger-bundle-cache` before the cache is used (EDG-20). A link, or
+/// anything but a directory, is never followed or changed; a missing one is
+/// created in the opened worker directory.
 enum CacheRootProbe {
-    /// A real directory the cache may use (pre-existing or just created).
-    Usable,
-    /// Missing and not creatable (e.g. the worker dir is not writable).
+    Usable(CacheRoot),
+    /// Missing, and it cannot be created or opened (a worker directory without
+    /// write access).
     Uncreatable,
-    /// Exists but is a symlink or not a directory: never follow or modify it.
+    /// A link, or not a directory: it is never touched.
     Ineligible,
 }
 
+impl CacheRootProbe {
+    /// Why the bundle is made for one process, in the `warn`.
+    fn reason(&self) -> &'static str {
+        match self {
+            Self::Ineligible => "the .edger-bundle-cache path is a symlink or not a directory; it is never followed",
+            _ => "the .edger-bundle-cache path cannot be created (the worker dir is probably not writable)",
+        }
+    }
+}
+
+/// The canonical worker directory and what it has as cache root.
 fn probe_cache_root(worker_dir: &Path) -> Result<(PathBuf, CacheRootProbe), IsolationError> {
+    use version_dir::DirError;
     let worker_dir = worker_dir.canonicalize().map_err(|err| {
         IsolationError::new(
             "DENO_BUNDLE_CACHE_DIR",
             format!("cannot canonicalize the worker dir: {err}"),
         )
     })?;
-    let root = worker_dir.join(BUNDLE_CACHE_DIR);
-    let meta = match std::fs::symlink_metadata(&root) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            // Create with `create_dir` (one level, after the check)...
-            match std::fs::create_dir(&root) {
-                Ok(()) => {}
-                Err(create_err) if create_err.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(_) => return Ok((worker_dir, CacheRootProbe::Uncreatable)),
-            }
-            // ...and re-check AFTER creation.
-            match std::fs::symlink_metadata(&root) {
-                Ok(meta) => meta,
-                Err(_) => return Ok((worker_dir, CacheRootProbe::Uncreatable)),
-            }
-        }
-        Err(_) => return Ok((worker_dir, CacheRootProbe::Uncreatable)),
+    let Ok(worker_fd) = version_dir::open_canonical_dir(&worker_dir) else {
+        return Ok((worker_dir, CacheRootProbe::Uncreatable));
     };
-    let probe = if meta.is_symlink() || !meta.is_dir() {
-        CacheRootProbe::Ineligible
-    } else {
-        CacheRootProbe::Usable
+    version_dir::reached(version_dir::Point::CacheRootOpened);
+    let name = BUNDLE_CACHE_DIR.as_ref();
+    let opened = match version_dir::create_subdir(&worker_fd, name, 0o777) {
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            version_dir::open_subdir(&worker_fd, name, version_dir::READ_DIR)
+        }
+        created => created.map_err(DirError::Io),
+    };
+    let probe = match opened {
+        Ok(fd) => CacheRootProbe::Usable(CacheRoot {
+            path: worker_dir.join(BUNDLE_CACHE_DIR),
+            fd,
+        }),
+        Err(DirError::Link) => CacheRootProbe::Ineligible,
+        Err(DirError::Io(err)) if err.kind() == std::io::ErrorKind::NotADirectory => {
+            CacheRootProbe::Ineligible
+        }
+        Err(DirError::Io(_)) => CacheRootProbe::Uncreatable,
     };
     Ok((worker_dir, probe))
 }
@@ -1554,12 +1475,12 @@ impl DenoCliBundler {
             )
         })??;
 
-        // 2. Probe the cache root, off the runtime: canonical worker dir +
-        // a symlink check on `.edger-bundle-cache` + `create_dir` when
-        // missing (re-checked after creation). A symlinked or non-directory
+        // 2. Probe the cache root, off the runtime: the canonical worker
+        // directory opened, and `.edger-bundle-cache` created or opened
+        // through it without following a link. A symlinked or non-directory
         // cache root is never followed: the per-process fallback is used.
         let probe_worker_dir = worker_dir.clone();
-        let (canonical_worker_dir, root_probe) =
+        let (canonical_worker_dir, probe) =
             tokio::task::spawn_blocking(move || probe_cache_root(&probe_worker_dir))
                 .await
                 .map_err(|err| {
@@ -1568,31 +1489,26 @@ impl DenoCliBundler {
                         format!("bundle cache root probe failed: {err}"),
                     )
                 })??;
-        if root_probe != CacheRootProbe::Usable {
-            let reason = if root_probe == CacheRootProbe::Ineligible {
-                "the .edger-bundle-cache path is a symlink or not a directory; it is never followed"
-            } else {
-                "the .edger-bundle-cache path cannot be created (the worker dir is probably not writable)"
-            };
-            return self
-                .fallback_bundle(
-                    &key,
-                    &canonical_worker_dir,
-                    &entrypoint,
-                    &fallback_dir,
-                    reason,
-                    timeout,
-                )
-                .await;
-        }
+        let root = match probe {
+            CacheRootProbe::Usable(root) => root,
+            unusable => {
+                return self
+                    .fallback_bundle(
+                        &key,
+                        &canonical_worker_dir,
+                        &entrypoint,
+                        &fallback_dir,
+                        unusable.reason(),
+                        timeout,
+                    )
+                    .await;
+            }
+        };
 
-        let cache_root = canonical_worker_dir.join(BUNDLE_CACHE_DIR);
-
-        // 3. Already published? (a cheap stat: the hot path after the first
-        // process of the version). A reusable entry must be a regular file
-        // inside the verified cache root — never a symlink, never outside.
-        let entry_file = cache_root.join(&key).join(bundle_file_name(&entrypoint));
-        if let Some(path) = validated_bundle_file(&canonical_worker_dir, &entry_file) {
+        // 3. Already published? (the hot path after the first process of
+        // the version). A reusable entry must be a regular file inside the
+        // opened cache root — never a symlink, never outside.
+        if let Some(path) = cache_hit(&root, &key, &entrypoint) {
             record_bundle_outcome(BundleOutcome::Hit);
             return Ok(BundleEntry {
                 bundle: ModuleBundle {
@@ -1658,8 +1574,7 @@ impl DenoCliBundler {
             builder,
             canonical_worker_dir.clone(),
             entrypoint.clone(),
-            cache_root,
-            entry_file,
+            root,
             fallback_dir.clone(),
             timeout,
         ));
@@ -1695,8 +1610,7 @@ impl DenoCliBundler {
         builder: BuilderJob,
         worker_dir: PathBuf,
         entrypoint: PathBuf,
-        cache_root: PathBuf,
-        entry_file: PathBuf,
+        root: CacheRoot,
         fallback_dir: PathBuf,
         timeout: Duration,
     ) -> Result<BundleEntry, IsolationError> {
@@ -1722,8 +1636,8 @@ impl DenoCliBundler {
             // Re-check: the entry may have been published between the
             // step-3 lookup and this point (leftover from a previous
             // process). Same validation: regular file inside the
-            // verified cache root, never a symlink.
-            if let Some(path) = validated_bundle_file(&build_worker_dir, &entry_file) {
+            // opened cache root, never a symlink.
+            if let Some(path) = cache_hit(&root, &build_key, &entrypoint) {
                 return Ok(BuiltBundle {
                     bundle: ModuleBundle {
                         path,
@@ -1740,7 +1654,7 @@ impl DenoCliBundler {
                 &build_worker_dir,
                 &entrypoint,
                 &build_key,
-                &cache_root,
+                &root,
                 &run,
             )?;
             let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
@@ -2617,16 +2531,25 @@ export default () => new Response(message);
 
     #[test]
     fn bundle_cache_counters_record_outcomes() {
-        let before = bundle_cache_stats();
-        record_bundle_outcome(BundleOutcome::Miss);
-        record_bundle_outcome(BundleOutcome::Hit);
-        record_bundle_outcome(BundleOutcome::Error);
-        record_bundle_outcome(BundleOutcome::Uncached);
-        let after = bundle_cache_stats();
-        assert_eq!(after.miss_total, before.miss_total + 1);
-        assert_eq!(after.hit_total, before.hit_total + 1);
-        assert_eq!(after.error_total, before.error_total + 1);
-        assert_eq!(after.uncached_total, before.uncached_total + 1);
+        // Counters of its own: other tests bundle at the same time.
+        let counters = BundleCacheCounters::default();
+        counters.record(BundleOutcome::Miss);
+        for _ in 0..2 {
+            counters.record(BundleOutcome::Hit);
+        }
+        for _ in 0..3 {
+            counters.record(BundleOutcome::Error);
+        }
+        for _ in 0..4 {
+            counters.record(BundleOutcome::Uncached);
+        }
+        let expected = BundleCacheStats {
+            miss_total: 1,
+            hit_total: 2,
+            error_total: 3,
+            uncached_total: 4,
+        };
+        assert_eq!(counters.stats(), expected);
     }
 
     #[test]
@@ -2865,80 +2788,397 @@ export default () => new Response(message);
         out
     }
 
-    /// A cache root swapped for a symlink AFTER the probe (the state
-    /// `build_and_publish` sees) is refused before any write: the publish
-    /// step returns `DENO_BUNDLE_ROOT_LOST` (no rename, no prune, no
-    /// staging), the victim tree is byte-for-byte unchanged, and the
-    /// per-process fallback that the caller takes on this error resolves
-    /// the entry as `uncached`.
+    fn swap_dir_to_link(path: &Path, moved: &Path, victim: &Path) {
+        std::fs::rename(path, moved).unwrap();
+        std::os::unix::fs::symlink(victim, path).unwrap();
+    }
+
+    fn usable(worker: &Path) -> CacheRoot {
+        match probe_cache_root(worker).unwrap().1 {
+            CacheRootProbe::Usable(root) => root,
+            unusable => panic!("{}", unusable.reason()),
+        }
+    }
+
+    fn hex_key(seed: u8) -> String {
+        format!("{BUNDLE_KEY_PREFIX}{:064x}", seed as u64)
+    }
+
+    /// (EDG-150) Creating the cache root: a link planted at the path after the
+    /// worker directory is open is never opened, and the victim is untouched.
+    #[cfg(unix)]
+    #[test]
+    fn cache_root_created_through_a_link_is_ineligible() {
+        use crate::version_dir::testing::{at, still_waiting};
+        use crate::version_dir::Point;
+        let root = tempfile::tempdir().unwrap();
+        let worker = write_worker_fixture(root.path());
+        let worker = worker.canonicalize().unwrap();
+        let victim = root.path().join("victim-root");
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join("KEEP_ME.txt"), b"keep-me").unwrap();
+        let before = tree_snapshot(&victim);
+        let link = worker.join(BUNDLE_CACHE_DIR);
+        let (hook_victim, hook_link) = (victim.clone(), link.clone());
+        at(Point::CacheRootOpened, move || {
+            std::os::unix::fs::symlink(&hook_victim, &hook_link).unwrap();
+        });
+        let (_, probed) = probe_cache_root(&worker).unwrap();
+        assert!(!still_waiting());
+        assert!(matches!(probed, CacheRootProbe::Ineligible));
+        assert_eq!(tree_snapshot(&victim), before);
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+    }
+
+    /// (EDG-150) Creating the staging directory: after the cache root is open,
+    /// swapping its path for a link does not move the staging directory
+    /// into the link target.
+    #[cfg(unix)]
+    #[test]
+    fn staging_is_created_in_the_opened_cache_root_after_the_path_becomes_a_link() {
+        use crate::version_dir::testing::{at, still_waiting};
+        use crate::version_dir::Point;
+        let root = tempfile::tempdir().unwrap();
+        let worker = write_worker_fixture(root.path());
+        let worker = worker.canonicalize().unwrap();
+        let probed = usable(&worker);
+        let cache_root = probed.path.clone();
+        let moved = root.path().join("moved-cache-root");
+        let victim = root.path().join("victim-staging");
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join("KEEP_ME.txt"), b"keep-me").unwrap();
+        let (hook_root, hook_moved, hook_victim) =
+            (cache_root.clone(), moved.clone(), victim.clone());
+        at(Point::CacheStagingOpened, move || {
+            swap_dir_to_link(&hook_root, &hook_moved, &hook_victim);
+        });
+        let staging = Staging::create(&probed).unwrap();
+        assert!(!still_waiting());
+        // Another instance on the volume may have the same PID.
+        let unique = staging.name.strip_prefix(BUNDLE_STAGING_PREFIX).unwrap();
+        uuid::Uuid::parse_str(unique).unwrap();
+        assert!(std::fs::read_dir(&victim).unwrap().all(|entry| !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(BUNDLE_STAGING_PREFIX)));
+        let staged: Vec<_> = std::fs::read_dir(&moved)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(BUNDLE_STAGING_PREFIX)
+            })
+            .collect();
+        assert_eq!(staged.len(), 1, "the staging dir is in the opened root");
+        // As before: only the user of EdgeR reads what is being made.
+        use std::os::unix::fs::PermissionsExt;
+        let mode = staged[0].metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        drop(staging);
+        assert_eq!(std::fs::read_dir(&moved).unwrap().count(), 0);
+    }
+
+    /// (EDG-150) Reading a cache hit: a key directory swapped for a link after
+    /// the cache root is open is a miss, not a read through the link.
+    #[cfg(unix)]
+    #[test]
+    fn cache_hit_does_not_read_through_a_key_swapped_for_a_link() {
+        use crate::version_dir::testing::{at, still_waiting};
+        use crate::version_dir::Point;
+        let root = tempfile::tempdir().unwrap();
+        let worker = write_worker_fixture(root.path());
+        let worker = worker.canonicalize().unwrap();
+        let entrypoint = worker.join("index.ts");
+        let probed = usable(&worker);
+        let key = hex_key(7);
+        let key_dir = probed.path.join(&key);
+        std::fs::create_dir_all(&key_dir).unwrap();
+        std::fs::write(key_dir.join("index.bundle.mjs"), b"real").unwrap();
+        assert!(
+            cache_hit(&probed, &key, &entrypoint).is_some(),
+            "control: a real hit"
+        );
+        let moved = root.path().join("moved-key");
+        let victim_key = root.path().join("victim-key");
+        std::fs::create_dir_all(&victim_key).unwrap();
+        std::fs::write(victim_key.join("index.bundle.mjs"), b"victim").unwrap();
+        let (hook_key, hook_moved, hook_victim) =
+            (key_dir.clone(), moved.clone(), victim_key.clone());
+        at(Point::CacheHitOpened, move || {
+            swap_dir_to_link(&hook_key, &hook_moved, &hook_victim);
+        });
+        assert_eq!(cache_hit(&probed, &key, &entrypoint), None);
+        assert!(!still_waiting());
+        assert_eq!(
+            std::fs::read_to_string(victim_key.join("index.bundle.mjs")).unwrap(),
+            "victim"
+        );
+        assert_eq!(
+            std::fs::read_to_string(moved.join("index.bundle.mjs")).unwrap(),
+            "real"
+        );
+    }
+
+    /// (EDG-150) A cache root swapped for a link is a miss even when what is
+    /// behind the link has the same bundle: the process would run that one.
+    #[cfg(unix)]
+    #[test]
+    fn a_hit_never_gives_a_path_behind_a_swapped_root() {
+        let root = tempfile::tempdir().unwrap();
+        let worker = write_worker_fixture(root.path()).canonicalize().unwrap();
+        let entrypoint = worker.join("index.ts");
+        let probed = usable(&worker);
+        let key = hex_key(8);
+        let victim = root.path().join("victim-hit");
+        for place in [&probed.path, &victim] {
+            std::fs::create_dir_all(place.join(&key)).unwrap();
+            std::fs::write(place.join(&key).join("index.bundle.mjs"), b"x").unwrap();
+        }
+        assert!(cache_hit(&probed, &key, &entrypoint).is_some());
+        swap_dir_to_link(&probed.path, &root.path().join("moved-hit"), &victim);
+        assert_eq!(cache_hit(&probed, &key, &entrypoint), None);
+    }
+
+    /// The cache that an uninstall removed and another start made again, while
+    /// the bundle was made: nothing stays in it, and the caller falls back.
+    #[cfg(unix)]
+    #[test]
+    fn a_cache_made_again_during_the_bundle_keeps_no_staging() {
+        let root = tempfile::tempdir().unwrap();
+        let worker = write_worker_fixture(root.path()).canonicalize().unwrap();
+        let entrypoint = worker.join("index.ts");
+        let probed = usable(&worker);
+        let fake = write_fake_deno(root.path(), &worker, &entrypoint, 0);
+        let swapping = root.path().join("swapping-deno");
+        let (cache, moved) = (probed.path.clone(), root.path().join("moved-cache"));
+        write_script(
+            &swapping,
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = bundle ]; then\n  mv '{0}' '{1}'; mkdir '{0}'\n  for a in \"$@\"; do if [ \"$prev\" = --output ]; then mkdir \"$(dirname \"$a\")\"; fi; prev=$a; done\nfi\nexec '{2}' \"$@\"\n",
+                cache.display(),
+                moved.display(),
+                fake.display()
+            ),
+        );
+        let bundler = DenoCliBundler::new(swapping.to_string_lossy().into_owned());
+        let key = hex_key(3);
+        let err = build_and_publish(&bundler, &worker, &entrypoint, &key, &probed, &test_run())
+            .expect_err("the bundle is not in the cache that was open");
+        assert_eq!(err.code, BUNDLE_ROOT_LOST_CODE, "{err}");
+        assert!(moved.is_dir());
+        assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 0);
+    }
+
+    /// What a cut publication left under the key gives place to the new one.
+    #[cfg(unix)]
+    #[test]
+    fn a_key_without_its_bundle_is_replaced() {
+        let root = tempfile::tempdir().unwrap();
+        let worker = write_worker_fixture(root.path()).canonicalize().unwrap();
+        let entrypoint = worker.join("index.ts");
+        let probed = usable(&worker);
+        let fake = write_fake_deno(root.path(), &worker, &entrypoint, 0);
+        let bundler = DenoCliBundler::new(fake.to_string_lossy().into_owned());
+        let key = hex_key(4);
+        std::fs::create_dir_all(probed.path.join(&key).join("cut")).unwrap();
+        build_and_publish(&bundler, &worker, &entrypoint, &key, &probed, &test_run()).unwrap();
+        assert!(cache_hit(&probed, &key, &entrypoint).is_some());
+        assert!(!probed.path.join(&key).join("cut").exists());
+        let left: Vec<_> = version_dir::names(&probed.fd).unwrap();
+        assert_eq!(left, [std::ffi::OsString::from(&key)]);
+        // Listed again by the same descriptor.
+        assert_eq!(version_dir::names(&probed.fd).unwrap(), left);
+    }
+
+    /// (EDG-150) Reading the published package: after the rename, a key
+    /// directory swapped for a link is refused, with no prune through it.
+    #[cfg(unix)]
+    #[test]
+    fn publish_reads_the_published_file_through_the_opened_root() {
+        use crate::version_dir::testing::{at, still_waiting};
+        use crate::version_dir::Point;
+        let root = tempfile::tempdir().unwrap();
+        let worker = write_worker_fixture(root.path());
+        let worker = worker.canonicalize().unwrap();
+        let entrypoint = worker.join("index.ts");
+        let probed = usable(&worker);
+        let key = hex_key(9);
+        let key_dir = probed.path.join(&key);
+        std::fs::create_dir_all(&key_dir).unwrap();
+        std::fs::write(key_dir.join("index.bundle.mjs"), b"published").unwrap();
+        let moved = root.path().join("moved-published");
+        let victim_key = root.path().join("victim-published");
+        std::fs::create_dir_all(&victim_key).unwrap();
+        std::fs::write(victim_key.join("index.bundle.mjs"), b"victim").unwrap();
+        let (hook_key, hook_moved, hook_victim) =
+            (key_dir.clone(), moved.clone(), victim_key.clone());
+        at(Point::CachePublished, move || {
+            swap_dir_to_link(&hook_key, &hook_moved, &hook_victim);
+        });
+        let err = published_bundle(&probed, &entrypoint, &key)
+            .expect_err("a published file behind a link is not read");
+        assert!(!still_waiting());
+        assert_eq!(err.code, BUNDLE_ROOT_LOST_CODE, "{err}");
+        assert_eq!(
+            std::fs::read_to_string(victim_key.join("index.bundle.mjs")).unwrap(),
+            "victim"
+        );
+        assert_eq!(
+            std::fs::read_to_string(moved.join("index.bundle.mjs")).unwrap(),
+            "published"
+        );
+    }
+
+    /// (EDG-150) Publishing: after the bundle is built, swapping the cache root
+    /// path for a link does not move the rename into the link target, and the
+    /// process never gets a path that goes through the link.
+    #[cfg(unix)]
+    #[test]
+    fn publish_rename_goes_to_the_opened_root_after_the_path_becomes_a_link() {
+        use crate::version_dir::testing::{at, still_waiting};
+        use crate::version_dir::Point;
+        let root = tempfile::tempdir().unwrap();
+        let worker = write_worker_fixture(root.path());
+        let worker = worker.canonicalize().unwrap();
+        let entrypoint = worker.join("index.ts");
+        let probed = usable(&worker);
+        let cache_root = probed.path.clone();
+        let fake = write_fake_deno(root.path(), &worker, &entrypoint, 0);
+        let bundler = DenoCliBundler::new(fake.to_string_lossy().into_owned());
+        let key = worker_bundle_key(&worker, "deno 2.9.7 (test)").unwrap();
+        let moved = root.path().join("moved-publish-root");
+        let victim = root.path().join("victim-publish");
+        std::fs::create_dir_all(&victim).unwrap();
+        let (hook_root, hook_moved, hook_victim) =
+            (cache_root.clone(), moved.clone(), victim.clone());
+        at(Point::CacheRenameReady, move || {
+            swap_dir_to_link(&hook_root, &hook_moved, &hook_victim);
+        });
+        let err = build_and_publish(&bundler, &worker, &entrypoint, &key, &probed, &test_run())
+            .expect_err("the path of the bundle is behind a link");
+        assert!(!still_waiting());
+        assert_eq!(err.code, BUNDLE_ROOT_LOST_CODE, "{err}");
+        assert_eq!(
+            std::fs::read_to_string(moved.join(&key).join("index.bundle.mjs")).unwrap(),
+            "var recovered = true;\n",
+            "the bundle lands in the opened root"
+        );
+        assert_eq!(
+            std::fs::read_dir(&victim).unwrap().count(),
+            0,
+            "nothing is written through the link"
+        );
+    }
+
+    /// (EDG-150) Pruning: after the cache root is open, swapping its path for a
+    /// link prunes only the opened root, never the link target.
+    #[cfg(unix)]
+    #[test]
+    fn prune_removes_old_keys_in_the_opened_root_after_the_path_becomes_a_link() {
+        use crate::version_dir::testing::{at, still_waiting};
+        use crate::version_dir::Point;
+        let root = tempfile::tempdir().unwrap();
+        let worker = write_worker_fixture(root.path());
+        let worker = worker.canonicalize().unwrap();
+        let probed = usable(&worker);
+        let keep = hex_key(1);
+        let old = hex_key(2);
+        for key in [&keep, &old] {
+            let dir = probed.path.join(key);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("index.bundle.mjs"), b"x").unwrap();
+        }
+        let moved = root.path().join("moved-prune-root");
+        let victim = root.path().join("victim-prune");
+        std::fs::create_dir_all(victim.join(&old)).unwrap();
+        std::fs::write(victim.join(&old).join("index.bundle.mjs"), b"victim").unwrap();
+        let before = tree_snapshot(&victim);
+        let (hook_root, hook_moved, hook_victim) =
+            (probed.path.clone(), moved.clone(), victim.clone());
+        at(Point::CachePruneSeen, move || {
+            swap_dir_to_link(&hook_root, &hook_moved, &hook_victim);
+        });
+        prune_old_bundle_keys(&probed, &keep);
+        assert!(!still_waiting());
+        assert!(
+            !moved.join(&old).exists(),
+            "the old key is pruned in the opened root"
+        );
+        assert!(moved.join(&keep).exists(), "the kept key stays");
+        assert_eq!(
+            tree_snapshot(&victim),
+            before,
+            "the link target is untouched"
+        );
+    }
+
+    /// (EDG-150) Cleaning a staging directory: a staging entry swapped for a
+    /// link is removed as the link, never through it.
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_staging_removes_the_link_not_its_target() {
+        use crate::version_dir::testing::{at, still_waiting};
+        use crate::version_dir::Point;
+        let root = tempfile::tempdir().unwrap();
+        let worker = write_worker_fixture(root.path());
+        let worker = worker.canonicalize().unwrap();
+        let probed = usable(&worker);
+        let staging = Staging::create(&probed).unwrap();
+        let staging_path = probed.path.join(&staging.name);
+        let moved = root.path().join("moved-staging");
+        let victim = root.path().join("victim-cleanup");
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join("KEEP_ME.txt"), b"keep-me").unwrap();
+        let (hook_staging, hook_moved, hook_victim) =
+            (staging_path.clone(), moved.clone(), victim.clone());
+        at(Point::CacheCleanupSeen, move || {
+            swap_dir_to_link(&hook_staging, &hook_moved, &hook_victim);
+        });
+        drop(staging);
+        assert!(!still_waiting());
+        assert!(
+            std::fs::symlink_metadata(&staging_path).is_err(),
+            "the swapped staging entry is removed as a link"
+        );
+        assert_eq!(
+            std::fs::read_to_string(victim.join("KEEP_ME.txt")).unwrap(),
+            "keep-me"
+        );
+        assert!(moved.exists(), "the original staging directory stays");
+    }
+
+    /// A cache root swapped for a link after the probe is refused before the
+    /// bundler runs (it writes by the path), and the per-process fallback that
+    /// the caller takes on this error resolves the entry as `uncached`.
     #[cfg(unix)]
     #[tokio::test]
-    async fn swapped_cache_root_publish_is_rejected_and_falls_back() {
+    async fn a_cache_root_swapped_after_the_probe_is_refused_and_falls_back() {
         let root = tempfile::tempdir().unwrap();
         let worker = write_worker_fixture(root.path());
         let worker = worker.canonicalize().unwrap_or_else(|_| worker.clone());
         let cache_root = worker.join(BUNDLE_CACHE_DIR);
-        std::fs::create_dir(&cache_root).unwrap();
-        // The victim: a sibling dir with a subdirectory and a file.
-        let victim = root.path().join("victim-swap");
+        let victim = root.path().join("victim-ineligible");
         std::fs::create_dir_all(victim.join("inner")).unwrap();
         std::fs::write(victim.join("KEEP_ME.txt"), b"keep-me").unwrap();
         std::fs::write(victim.join("inner").join("nested.txt"), b"nested").unwrap();
         let before = tree_snapshot(&victim);
-        // The swap: the verified real dir is replaced by a symlink OUTSIDE
-        // the worker dir (the state the probe cannot see after it returns).
-        std::fs::remove_dir(&cache_root).unwrap();
-        std::os::unix::fs::symlink(&victim, &cache_root).unwrap();
+        let probed = usable(&worker);
+        let moved = root.path().join("moved-ineligible");
+        swap_dir_to_link(&cache_root, &moved, &victim);
 
         let bundler = DenoCliBundler::default();
         let entrypoint = worker.join("index.ts");
         let key = worker_bundle_key(&worker, "deno 2.9.7 (test)").unwrap();
-        let err = build_and_publish(
-            &bundler,
-            &worker,
-            &entrypoint,
-            &key,
-            &cache_root,
-            &test_run(),
-        )
-        .expect_err("a swapped cache root must not be written into");
-        assert_eq!(
-            err.code, BUNDLE_ROOT_LOST_CODE,
-            "the typed root-lost error makes the caller fall back: {err}"
-        );
-        // The victim tree is byte-for-byte unchanged; nothing was renamed or
-        // pruned through the link.
-        let after = tree_snapshot(&victim);
-        assert_eq!(
-            before, after,
-            "the symlink target is byte-for-byte unchanged"
-        );
-        for (rel, _bytes) in &after {
-            assert!(
-                !rel.starts_with("v1-"),
-                "a key dir appeared in the victim: {rel}"
-            );
-        }
-        // No staging dir was created (the check runs before the mkdir), and
-        // the symlink itself was not replaced or deleted.
-        let worker_names: Vec<String> = std::fs::read_dir(&worker)
-            .unwrap()
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .collect();
-        assert!(
-            worker_names
-                .iter()
-                .all(|name| !name.starts_with(BUNDLE_STAGING_PREFIX)),
-            "no staging dir was left behind: {worker_names:?}"
-        );
-        assert!(
-            std::fs::symlink_metadata(&cache_root).unwrap().is_symlink(),
-            "the symlink was not replaced or deleted"
-        );
+        let err = build_and_publish(&bundler, &worker, &entrypoint, &key, &probed, &test_run())
+            .expect_err("an ineligible cache root must not be written into");
+        assert_eq!(err.code, BUNDLE_ROOT_LOST_CODE, "{err}");
+        assert_eq!(tree_snapshot(&victim), before);
+        assert!(std::fs::symlink_metadata(&cache_root).unwrap().is_symlink());
+        assert_eq!(std::fs::read_dir(&moved).unwrap().count(), 0);
 
-        // The fallback the caller takes on this error: a per-process bundle,
-        // counted `uncached`.
         let before_stats = bundle_cache_stats();
         let entry = bundler
             .fallback_bundle(
@@ -2952,98 +3192,34 @@ export default () => new Response(message);
             .await
             .expect("the fallback resolves the entry");
         let after_stats = bundle_cache_stats();
-        assert!(
-            entry.dir.is_some(),
-            "the fallback keeps a per-process tempdir"
-        );
-        assert!(
-            !entry.bundle.path.contains(BUNDLE_CACHE_DIR),
-            "the fallback bundle does not go through the cache dir: {}",
-            entry.bundle.path
-        );
-        assert_eq!(
-            after_stats.uncached_total - before_stats.uncached_total,
-            1,
-            "the fallback counts as uncached"
-        );
-        assert_eq!(
-            after_stats.miss_total - before_stats.miss_total,
-            0,
-            "nothing was published"
-        );
+        assert!(entry.dir.is_some());
+        assert!(!entry.bundle.path.contains(BUNDLE_CACHE_DIR));
+        // Of the whole process, and other tests bundle at the same time: the
+        // exact count is in `tests/bundle_cache.rs`.
+        assert!(after_stats.uncached_total > before_stats.uncached_total);
     }
 
-    /// The fresh root/staging checks see a swap that happened after the
-    /// probe: `cache_root_still_real` and `staging_dir_verified` are true
-    /// while the root is the real directory and false once it is a symlink.
+    /// Publishing prunes the older keys of the version, keeping only the
+    /// published one.
     #[cfg(unix)]
     #[test]
-    fn fresh_checks_reject_a_swapped_cache_root() {
+    fn a_publication_prunes_the_old_keys() {
         let root = tempfile::tempdir().unwrap();
         let worker = write_worker_fixture(root.path());
-        let worker = worker.canonicalize().unwrap_or_else(|_| worker.clone());
-        let cache_root = worker.join(BUNDLE_CACHE_DIR);
-        std::fs::create_dir(&cache_root).unwrap();
-        let staging = cache_root.join(format!("{BUNDLE_STAGING_PREFIX}test-staging"));
-        std::fs::create_dir(&staging).unwrap();
-        // Real root: both checks pass.
-        assert!(
-            cache_root_still_real(&worker, &cache_root),
-            "real root is verified"
-        );
-        assert!(
-            staging_dir_verified(&worker, &cache_root, &staging),
-            "staging inside the real root is verified"
-        );
-        // Swapped root (after the probe): both checks fail.
-        let victim = root.path().join("victim-fresh");
-        std::fs::create_dir_all(&victim).unwrap();
-        // cache_root is the real dir this test created (staging inside):
-        // remove it whole, then swap in the symlink.
-        std::fs::remove_dir_all(&cache_root).unwrap();
-        std::os::unix::fs::symlink(&victim, &cache_root).unwrap();
-        assert!(
-            !cache_root_still_real(&worker, &cache_root),
-            "a symlinked root is not the real dir"
-        );
-        assert!(
-            !staging_dir_verified(&worker, &cache_root, &staging),
-            "a staging dir reached through a symlinked root is not verified"
-        );
-    }
-
-    /// A publish rename that fails while the cache root is no longer the
-    /// real directory is root-lost (the caller takes the per-process
-    /// fallback); with the real root it stays the regular publish error.
-    #[cfg(unix)]
-    #[test]
-    fn classify_publish_rename_error_sees_the_swapped_root() {
-        let not_found = std::io::Error::from(std::io::ErrorKind::NotFound);
-        let root = tempfile::tempdir().unwrap();
-        let worker = write_worker_fixture(root.path());
-        let worker = worker.canonicalize().unwrap_or_else(|_| worker.clone());
-        let cache_root = worker.join(BUNDLE_CACHE_DIR);
-        std::fs::create_dir(&cache_root).unwrap();
-        // The swap: the verified real dir is replaced by a symlink to a
-        // victim outside the worker dir (a rename that fails in this state
-        // is the root being swapped, not a publish failure).
-        let victim = root.path().join("victim-rename-classify");
-        std::fs::create_dir_all(&victim).unwrap();
-        std::fs::remove_dir(&cache_root).unwrap();
-        std::os::unix::fs::symlink(&victim, &cache_root).unwrap();
-        let err = classify_publish_rename_error(&worker, &cache_root, &not_found);
-        assert_eq!(
-            err.code, BUNDLE_ROOT_LOST_CODE,
-            "swapped root: the rename failure is root-lost: {err}"
-        );
-        // The real root: the regular publish error.
-        std::fs::remove_file(&cache_root).unwrap();
-        std::fs::create_dir(&cache_root).unwrap();
-        let err = classify_publish_rename_error(&worker, &cache_root, &not_found);
-        assert_eq!(
-            err.code, "DENO_BUNDLE_PUBLISH",
-            "real root: the regular publish error: {err}"
-        );
+        let worker = worker.canonicalize().unwrap();
+        let entrypoint = worker.join("index.ts");
+        let probed = usable(&worker);
+        let keep = hex_key(5);
+        let old = hex_key(6);
+        for key in [&keep, &old] {
+            let dir = probed.path.join(key);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("index.bundle.mjs"), b"x").unwrap();
+        }
+        let bundle = published_bundle(&probed, &entrypoint, &keep).unwrap();
+        assert!(bundle.path.ends_with("index.bundle.mjs"));
+        assert!(probed.path.join(&keep).exists());
+        assert!(!probed.path.join(&old).exists(), "the old key is pruned");
     }
 
     /// EDG-14: a fake `deno` executable for the retry tests. `info` answers

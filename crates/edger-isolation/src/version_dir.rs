@@ -22,7 +22,7 @@ use rustix::fs::{AtFlags, FileType, Mode, OFlags, CWD};
 use rustix::io::Errno;
 
 /// A directory whose entries are read.
-pub(crate) const READ_DIR: OFlags = OFlags::RDONLY
+pub const READ_DIR: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
@@ -30,16 +30,16 @@ pub(crate) const READ_DIR: OFlags = OFlags::RDONLY
 /// A directory only gone through. As with a path, it needs no read permission
 /// where the system has `O_PATH`.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-pub(crate) const SEARCH_DIR: OFlags = READ_DIR.union(OFlags::PATH);
+pub const SEARCH_DIR: OFlags = READ_DIR.union(OFlags::PATH);
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
-pub(crate) const SEARCH_DIR: OFlags = READ_DIR;
+pub const SEARCH_DIR: OFlags = READ_DIR;
 
 /// Directories one inside the other that a version may have below its own. An
 /// upload or an install that would pass it is refused before any write, and a
 /// download of a deeper tree, which only something else can have made, too.
-pub(crate) const MAX_LEVELS: usize = 256;
+pub const MAX_LEVELS: usize = 256;
 
-pub(crate) enum DirError {
+pub enum DirError {
     /// A symbolic link: refused, never followed.
     Link,
     Io(std::io::Error),
@@ -58,7 +58,7 @@ impl From<Errno> for DirError {
 }
 
 impl DirError {
-    pub(crate) fn into_io(self) -> std::io::Error {
+    pub fn into_io(self) -> std::io::Error {
         match self {
             DirError::Link => Errno::LOOP.into(),
             DirError::Io(err) => err,
@@ -68,7 +68,7 @@ impl DirError {
 
 /// Where a test stops an operation, to change the directory under it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Point {
+pub enum Point {
     /// The path of a delete was checked; nothing is open yet.
     DeleteChecked,
     /// The parent of the deleted entry is open; the entry is still there.
@@ -85,12 +85,26 @@ pub(crate) enum Point {
     ReadSeen,
     /// The file of a routing policy is published; the index still has the old one.
     PolicyPublished,
+    /// The worker directory of a bundle cache is open; its cache root is not.
+    CacheRootOpened,
+    /// The cache root of a bundle is open; its staging directory is not.
+    CacheStagingOpened,
+    /// The cache root of a bundle is open; the key directory is not.
+    CacheHitOpened,
+    /// A staging directory was built; its rename into the key is not done.
+    CacheRenameReady,
+    /// A staging directory was renamed; the published file is not read yet.
+    CachePublished,
+    /// The cache root of a bundle is open; its entries are not listed yet.
+    CachePruneSeen,
+    /// A staging directory is about to be removed through its parent.
+    CacheCleanupSeen,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 type Hook = (Point, Box<dyn FnOnce()>);
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
     static HOOK: std::cell::RefCell<Option<Hook>> = const { std::cell::RefCell::new(None) };
     // What a published marker did on disk, in order.
@@ -98,8 +112,8 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-pub(crate) fn reached(point: Point) {
-    #[cfg(test)]
+pub fn reached(point: Point) {
+    #[cfg(any(test, feature = "test-hooks"))]
     {
         let hook = HOOK.with(|slot| {
             let mut slot = slot.borrow_mut();
@@ -114,13 +128,13 @@ pub(crate) fn reached(point: Point) {
 }
 
 fn durable_step(step: &'static str) {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     DURABLE_STEPS.with(|steps| steps.borrow_mut().push(step));
     let _ = step;
 }
 
 /// Opens the directory of a version by its path, a link there included.
-pub(crate) fn open_version_dir(dir: &Path) -> std::io::Result<OwnedFd> {
+pub fn open_version_dir(dir: &Path) -> std::io::Result<OwnedFd> {
     let flags = SEARCH_DIR.difference(OFlags::NOFOLLOW);
     let dir = rustix::fs::openat(CWD, dir, flags, Mode::empty())?;
     reached(Point::MarkerDirOpened);
@@ -128,13 +142,13 @@ pub(crate) fn open_version_dir(dir: &Path) -> std::io::Result<OwnedFd> {
 }
 
 /// Opens a directory by its canonical path: a link there is refused.
-pub(crate) fn open_canonical_dir(dir: &Path) -> std::io::Result<OwnedFd> {
+pub fn open_canonical_dir(dir: &Path) -> std::io::Result<OwnedFd> {
     Ok(rustix::fs::openat(CWD, dir, READ_DIR, Mode::empty())?)
 }
 
 /// The type of `name` in `dir`, links not followed: `None` when absent, a
 /// link is `DirError::Link`.
-pub(crate) fn entry_kind(dir: &OwnedFd, name: &OsStr) -> Result<Option<FileType>, DirError> {
+pub fn entry_kind(dir: &OwnedFd, name: &OsStr) -> Result<Option<FileType>, DirError> {
     match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(stat) => match FileType::from_raw_mode(stat.st_mode) {
             FileType::Symlink => Err(DirError::Link),
@@ -145,10 +159,19 @@ pub(crate) fn entry_kind(dir: &OwnedFd, name: &OsStr) -> Result<Option<FileType>
     }
 }
 
+/// Creates the directory `name` in `dir` and opens it, never through a link.
+/// What is already there is `AlreadyExists`.
+pub fn create_subdir(dir: &OwnedFd, name: &OsStr, mode: u32) -> std::io::Result<OwnedFd> {
+    match rustix::fs::mkdirat(dir, name, Mode::from_raw_mode(mode)) {
+        Ok(()) => open_subdir(dir, name, READ_DIR).map_err(DirError::into_io),
+        Err(errno) => Err(errno.into()),
+    }
+}
+
 /// Opens the directory `name` of `dir` without following a link: a link
 /// there (`ELOOP`, or `ENOTDIR` where a platform answers that) is
 /// `DirError::Link`.
-pub(crate) fn open_subdir(dir: &OwnedFd, name: &OsStr, flags: OFlags) -> Result<OwnedFd, DirError> {
+pub fn open_subdir(dir: &OwnedFd, name: &OsStr, flags: OFlags) -> Result<OwnedFd, DirError> {
     match rustix::fs::openat(dir, name, flags, Mode::empty()) {
         Ok(fd) => Ok(fd),
         Err(Errno::LOOP) => Err(DirError::Link),
@@ -162,7 +185,7 @@ pub(crate) fn open_subdir(dir: &OwnedFd, name: &OsStr, flags: OFlags) -> Result<
 
 /// The normal segments of a relative path (`.` dropped; the callers refuse or
 /// normalize `..` before).
-pub(crate) fn segments(relative: &Path) -> Vec<&OsStr> {
+pub fn segments(relative: &Path) -> Vec<&OsStr> {
     relative
         .components()
         .filter_map(|component| match component {
@@ -174,11 +197,7 @@ pub(crate) fn segments(relative: &Path) -> Vec<&OsStr> {
 
 /// Opens the directory `relative` below `root`, one segment at a time and
 /// without following links; the last one with `flags`.
-pub(crate) fn open_beneath(
-    root: &OwnedFd,
-    relative: &Path,
-    flags: OFlags,
-) -> Result<OwnedFd, DirError> {
+pub fn open_beneath(root: &OwnedFd, relative: &Path, flags: OFlags) -> Result<OwnedFd, DirError> {
     let segments = segments(relative);
     let Some((last, parents)) = segments.split_last() else {
         return Ok(rustix::fs::openat(root, ".", flags, Mode::empty())?);
@@ -193,7 +212,7 @@ pub(crate) fn open_beneath(
 /// Opens the regular file `name` of `dir` to read it. A link is
 /// `DirError::Link`; a FIFO, a device or a directory is an error, and the open
 /// does not wait for a writer.
-pub(crate) fn open_file(dir: &OwnedFd, name: &OsStr) -> Result<File, DirError> {
+pub fn open_file(dir: &OwnedFd, name: &OsStr) -> Result<File, DirError> {
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
     let file = match rustix::fs::openat(dir, name, flags, Mode::empty()) {
         Ok(fd) => File::from(fd),
@@ -206,12 +225,13 @@ pub(crate) fn open_file(dir: &OwnedFd, name: &OsStr) -> Result<File, DirError> {
     Ok(file)
 }
 
-/// The names in `dir` (opened with [`READ_DIR`], not read before), in the order
-/// of the disk, without `.` and `..`.
-pub(crate) fn names(dir: &OwnedFd) -> std::io::Result<Vec<OsString>> {
+/// The names in `dir`, in the order of the disk, without `.` and `..`. Read by a
+/// descriptor of its own: one that was read before is at its end.
+pub fn names(dir: &OwnedFd) -> std::io::Result<Vec<OsString>> {
     use std::os::unix::ffi::OsStrExt;
+    let listing = open_subdir(dir, OsStr::new("."), READ_DIR).map_err(DirError::into_io)?;
     let mut names = Vec::new();
-    for entry in rustix::fs::Dir::new(dir.try_clone()?)? {
+    for entry in rustix::fs::Dir::new(listing)? {
         let entry = entry?;
         let name = entry.file_name().to_bytes();
         if name != b"." && name != b".." {
@@ -224,7 +244,7 @@ pub(crate) fn names(dir: &OwnedFd) -> std::io::Result<Vec<OsString>> {
 /// Replaces `name` in `dir` with a regular file: a temporary file, `fsync`,
 /// rename, `fsync` of the directory. A crash leaves the old file or the new
 /// one. A link at `name` is replaced, never written through.
-pub(crate) fn publish_file(dir: &OwnedFd, name: &str, contents: &str) -> std::io::Result<()> {
+pub fn publish_file(dir: &OwnedFd, name: &str, contents: &str) -> std::io::Result<()> {
     let temporary = format!("{name}-{}.tmp", uuid::Uuid::new_v4());
     let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let mode = Mode::from_raw_mode(0o666);
@@ -247,7 +267,7 @@ pub(crate) fn publish_file(dir: &OwnedFd, name: &str, contents: &str) -> std::io
 }
 
 /// Best effort: a file system that cannot sync a directory is not an error.
-pub(crate) fn sync_dir(dir: &OwnedFd) {
+pub fn sync_dir(dir: &OwnedFd) {
     let synced = rustix::fs::openat(dir, ".", READ_DIR, Mode::empty()).and_then(rustix::fs::fsync);
     if synced.is_ok() {
         durable_step("directory synced");
@@ -261,7 +281,7 @@ pub(crate) fn sync_dir(dir: &OwnedFd) {
 /// Any depth: it neither calls itself nor keeps a descriptor per level. It goes
 /// back up by `..`, and stops with an error when that is not the directory it
 /// came down from (somebody moved the tree meanwhile).
-pub(crate) fn remove_entry(dir: &OwnedFd, name: &OsStr) -> std::io::Result<()> {
+pub fn remove_entry(dir: &OwnedFd, name: &OsStr) -> std::io::Result<()> {
     let mut at = dir.try_clone()?;
     let mut levels = vec![Level {
         name: OsString::new(),
@@ -365,7 +385,7 @@ fn allow_removal_inside(dir: &OwnedFd) {
 
 /// Renames `from` in `from_dir` to `to` in `to_dir`. Neither descriptor is
 /// followed into: the entry itself is renamed, as a link would be.
-pub(crate) fn rename_entry(
+pub fn rename_entry(
     from_dir: &OwnedFd,
     from: &OsStr,
     to_dir: &OwnedFd,
@@ -377,7 +397,7 @@ pub(crate) fn rename_entry(
 
 /// [`remove_entry`] by path, for a whole version directory: only `path` itself
 /// is not followed.
-pub(crate) fn remove_tree(path: &Path) -> std::io::Result<()> {
+pub fn remove_tree(path: &Path) -> std::io::Result<()> {
     let name = path
         .file_name()
         .ok_or_else(|| std::io::Error::other("not the path of an entry"))?;
@@ -390,27 +410,27 @@ pub(crate) fn remove_tree(path: &Path) -> std::io::Result<()> {
     remove_entry(&parent, name)
 }
 
-#[cfg(test)]
-pub(crate) mod testing {
+#[cfg(any(test, feature = "test-hooks"))]
+pub mod testing {
     use super::{Point, DURABLE_STEPS, HOOK};
 
     /// Runs `hook` once, the next time this thread gets to `point`.
-    pub(crate) fn at(point: Point, hook: impl FnOnce() + 'static) {
+    pub fn at(point: Point, hook: impl FnOnce() + 'static) {
         HOOK.with(|slot| *slot.borrow_mut() = Some((point, Box::new(hook))));
     }
 
     /// Whether the hook of [`at`] is still waiting; it is dropped.
-    pub(crate) fn still_waiting() -> bool {
+    pub fn still_waiting() -> bool {
         HOOK.with(|slot| slot.borrow_mut().take()).is_some()
     }
 
-    pub(crate) fn take_durable_steps() -> Vec<&'static str> {
+    pub fn take_durable_steps() -> Vec<&'static str> {
         DURABLE_STEPS.with(|steps| std::mem::take(&mut *steps.borrow_mut()))
     }
 
     /// The descriptors of this process on something below `root`.
     #[cfg(target_os = "linux")]
-    pub(crate) fn open_below(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    pub fn open_below(root: &std::path::Path) -> Vec<std::path::PathBuf> {
         std::fs::read_dir("/proc/self/fd")
             .unwrap()
             .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())

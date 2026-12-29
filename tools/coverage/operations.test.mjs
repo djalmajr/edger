@@ -68,7 +68,7 @@ const DECIDES = {
   "GET /workers/{name}/errors": ["worker_errors", "manifest_index_stub"],
   "GET /workers/error-summary": ["worker_errors", "manifest_index_stub"],
   "DELETE /workers/{name}": ["deploy", "worker_errors", "workerd_data", "workerd_backup"],
-  "POST /workers/install": ["deploy", "manifest_loader", "js_engine", "version_dir", "observability"],
+  "POST /workers/install": ["deploy", "manifest_loader", "js_engine", "observability"],
   "POST /workers/{name}/enable": ["manifest_loader", "workerd_data", "observability"],
   "POST /workers/{name}/health-check": ["observability", "bin/edger", "bin/edger/managed_database_boot"],
   "ANY /workers/{name}/invoke": ["pipeline", "wire", "service_worker", "rate_limit"],
@@ -76,7 +76,7 @@ const DECIDES = {
   "PUT /workers/{name}/database": ["managed_database_config", "sqld_provision", "sqld_registry", "sqld_admin", "sqld_signer", "app_secrets"],
   "POST /workers/{name}/database/backup": ["sqld_backup"],
   "PUT /workers/{name}/secrets/{secret}": ["app_secrets", "app_secrets_file", "observability"],
-  "POST /workers/{name}/files": ["version_dir", "deploy", "manifest_loader"],
+  "POST /workers/{name}/files": ["deploy", "manifest_loader"],
   "GET /observability/events": ["observability", "operational_log"],
   "GET /observability/series": ["observability"],
   "GET /observability/events/stream": ["observability"],
@@ -101,6 +101,8 @@ test("the operations that reach a process expire with the code of the engines", 
     ["POST /workers/{name}/data/backup", "crates/edger-isolation/src/workerd/still.rs"],
     ["ANY /workers/{name}/invoke/{*path}", "crates/edger-isolation/src/multiproc_harness.mjs"],
     ["POST /workers/{name}/recycle", "crates/edger-worker/src/pool.rs"],
+    ["POST /workers/install", "crates/edger-isolation/src/version_dir.rs"],
+    ["POST /workers/{name}/files", "crates/edger-isolation/src/version_dir.rs"],
   ]) assert.ok(items.get(operation.replace(" ", " /api/admin")).includes(file), `${operation}: ${file}`)
 })
 

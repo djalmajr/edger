@@ -72,7 +72,7 @@ pub mod tenant_identity;
 pub mod tracing_init;
 #[cfg(test)]
 mod undo_tests;
-mod version_dir;
+pub(crate) use edger_isolation::version_dir;
 #[cfg(test)]
 mod version_dir_tests;
 pub mod wire;
