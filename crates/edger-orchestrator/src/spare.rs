@@ -1093,6 +1093,23 @@ mod linux {
             }
         }
 
+        /// While an instance takes the place of another nobody accepts, and the
+        /// port keeps who comes. The time is only for a connection that the
+        /// network loses, and that is asked for again (EDG-173). A kernel can cut
+        /// the queue to 128.
+        #[tokio::test]
+        async fn the_port_keeps_the_connections_that_nobody_accepts_yet() {
+            let port = open_port(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+            let address = port.local_addr().unwrap();
+            let waiting: Vec<_> = (0..100)
+                .map(|n| {
+                    std::net::TcpStream::connect_timeout(&address, Duration::from_secs(10))
+                        .unwrap_or_else(|error| panic!("connection {n}: {error}"))
+                })
+                .collect();
+            assert_eq!(waiting.len(), 100);
+        }
+
         /// A spare that was already leaving for memory when it got the place ends
         /// as the active one, and the next spare waits all the same.
         #[tokio::test]

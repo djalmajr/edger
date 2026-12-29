@@ -69,7 +69,8 @@ fn visit(stream: &mut TcpStream) -> std::io::Result<()> {
 /// A visit counts from its connection. The kernel makes that one alone while the
 /// port is open, whoever accepts it later, and a closed port is a refusal. What it
 /// can lose is the packet that asks for it, when the table of the firewall is full,
-/// and then it asks again only after a whole second (EDG-173).
+/// and then it asks again only after a whole second (EDG-173). How many the port
+/// keeps is of `the_port_keeps_the_connections_that_nobody_accepts_yet`.
 fn visit_until(stop: &AtomicBool, port: u16, keep: bool, visits: &Mutex<Visits>) {
     let mut kept: Option<(TcpStream, Instant)> = None;
     while !stop.load(Ordering::Relaxed) {
