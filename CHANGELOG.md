@@ -4,9 +4,6 @@ All notable changes to EdgeR will be documented here.
 
 ## [Unreleased]
 
-- An empty Namespaces or Workers field in the forms of users and API keys is refused beside the field. Before, the console sent it as `*`, so clearing the field gave access to every app. To give access to everything, write `*` (EDG-202).
-- An entry of `namespaces` or `workers` that no app can match, such as `acme` without `@` or `shop@1.0.0`, is refused with 400 `VALIDATION_ERROR` when a key or a user is created or edited. What is already stored stays, and does not block the other changes of the account (EDG-202).
-- The Workers screen of an account that sees no app says so, instead of blaming the filters (EDG-202).
 Before you update from 0.3.2:
 
 - An app on Deno that does not declare `allowNet` no longer reaches any address. The log of 0.3.2 names these apps with `open network`. Declare the hosts that each one uses in its manifest, or set `EDGER_DENO_ALLOW_NET` to a list, or to `true` for the network as it was (EDG-68).
@@ -14,6 +11,10 @@ Before you update from 0.3.2:
 What changed since `v0.3.2`:
 
 - The network of an app that does not declare `allowNet` is closed by default, in the persistent process and in the bridge, which now also applies the `allowNet` of the manifest. The log says it once for each version, with `closed network`. Loading modules and packages does not need it (EDG-68).
+- An app with a real `node:http` server (Next.js, or `nodeHttpProxy: true` for NestJS, Fastify and Koa) starts also when it declares `allowNet`. Before, the list left out the internal socket of that server and the app failed to start (EDG-68).
+- An empty Namespaces or Workers field in the forms of users and API keys is refused beside the field. Before, the console sent it as `*`, so clearing the field gave access to every app. To give access to everything, write `*` (EDG-202).
+- An entry of `namespaces` or `workers` that no app can match, such as `acme` without `@` or `shop@1.0.0`, is refused with 400 `VALIDATION_ERROR` when a key or a user is created or edited. What is already stored stays, and does not block the other changes of the account (EDG-202).
+- The Workers screen of an account that sees no app says so, instead of blaming the filters (EDG-202).
 
 ## [0.3.2] - 2026-12-29
 
