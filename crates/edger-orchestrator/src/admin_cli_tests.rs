@@ -512,6 +512,32 @@ async fn install_sends_zip_bytes_and_query_flags() {
 }
 
 #[tokio::test]
+async fn inspect_sends_the_same_package_as_install() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("app.zip");
+    std::fs::write(&file, b"PK zip bytes").unwrap();
+    let file = file.to_str().unwrap();
+    let server = FakeServer::start(vec![
+        Reply::Json(200, "{}".into()),
+        Reply::Json(201, "{}".into()),
+    ])
+    .await;
+    for name in ["inspect", "install"] {
+        let (code, _, err) = run(&server, &["workers", name, file, "--staged"], &[]).await;
+        assert!(is(code, 0), "{err}");
+    }
+    let requests = server.requests();
+    for (request, name) in requests.iter().zip(["inspect", "install"]) {
+        assert_eq!(request.method, "POST");
+        let target = format!("/api/admin/workers/{name}?staged=true");
+        assert_eq!(request.target, target);
+        assert_eq!(request.body, b"PK zip bytes");
+        assert_eq!(header(request, "content-type"), Some("application/zip"));
+        assert_eq!(header(request, "x-edger-package-name"), Some("app.zip"));
+    }
+}
+
+#[tokio::test]
 async fn rescan_default_is_real_and_dry_run_is_explicit() {
     let server = FakeServer::start(vec![
         Reply::Json(200, "{}".into()),

@@ -593,6 +593,300 @@ fn without_staging_dirs(message: String, staging_dirs: &[PathBuf]) -> String {
     })
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InspectionWarning {
+    pub code: String,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub names: Option<Vec<String>>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InspectedPackage {
+    pub name: String,
+    pub version: String,
+    pub namespace: Option<String>,
+    pub kind: String,
+    pub adapter: Option<String>,
+    pub entrypoint: Option<String>,
+    pub base: Option<String>,
+    pub hosts: Vec<String>,
+    pub visibility: WorkerVisibility,
+    pub files: usize,
+    pub expanded_bytes: u64,
+    pub current_default: Option<String>,
+    pub warnings: Vec<InspectionWarning>,
+    #[serde(skip)]
+    pub declared_secrets: Vec<String>,
+}
+
+struct StagedInspection {
+    manifest: WorkerManifest,
+    worker: WorkerRef,
+    package_dir: PathBuf,
+    files: usize,
+    expanded_bytes: u64,
+    _inspection: tempfile::TempDir,
+}
+
+/// The first stage of an install, shared with the inspection route (EDG-71):
+/// extract into a system tempdir, load, check the credential and the claims,
+/// then look at the files. No write to the install root, no slot, no event.
+fn inspect_staged(
+    index: &ManifestIndex,
+    principal: &ApiKeyPrincipal,
+    bytes: &[u8],
+    package_name_hint: Option<&str>,
+    staging_dirs: &mut Vec<PathBuf>,
+) -> Result<StagedInspection, CoreError> {
+    let inspection = tempfile::Builder::new()
+        .prefix(".edger-install-")
+        .tempdir()
+        .map_err(|err| deploy_io(format!("failed to create staging dir: {err}")))?;
+    staging_dirs.push(inspection.path().to_path_buf());
+    let (entries, expanded_bytes) =
+        extract_zip_entries(bytes, inspection.path(), true, Below::Package)?;
+    let package_dir = package_root(inspection.path())?;
+    let manifest = load_worker_manifest_with_name_fallback(
+        &package_dir,
+        package_name_hint,
+        index.js_engine(),
+    )?;
+    let worker = create_worker_ref(package_dir.clone(), manifest.clone())?;
+    // EDG-107: before the key scope, so a core app always gets this answer.
+    require_core_root(principal, &worker.name)?;
+    // Escopo por worker da key, ANTES de qualquer efeito no root de install:
+    // o nome definitivo só existe depois de inspecionar o manifest do ZIP.
+    if !edger_core::principal_can_access_worker(principal, &worker.name) {
+        return Err(CoreError::new(
+            "FORBIDDEN",
+            format!("api key is not scoped to worker: {}", worker.name),
+        ));
+    }
+    let core = is_core_app(&worker.name);
+    let origin = if core {
+        WorkerOrigin::CoreOverlay
+    } else {
+        WorkerOrigin::User
+    };
+    let owner = ManifestOwner {
+        principal,
+        origin,
+        name: &worker.name,
+        version: &worker.version,
+        advice: "declare name in manifest.yaml or package.json",
+    };
+    // EDG-24/EDG-103/EDG-109: root and staged installs included, and before any
+    // write to the install root, so a refused package leaves no staging dir,
+    // slot, version dir or index entry. Checked again below for the name the
+    // target directory gives.
+    refuse_package_claims(
+        index,
+        &owner,
+        &package_dir,
+        &package_dir,
+        Some(&worker.name),
+    )?;
+    if !principal_can_access_optional_namespace(principal, worker.namespace.as_deref()) {
+        return Err(CoreError::new(
+            "FORBIDDEN",
+            format!(
+                "principal cannot install into namespace {}",
+                worker.namespace.as_deref().unwrap_or("(root)")
+            ),
+        ));
+    }
+    // EDG-129: the files are looked at only after every refusal of the
+    // credential, so a caller that may not install learns only that.
+    validate_package_manifest(
+        &manifest,
+        &worker,
+        package_dir != inspection.path()
+            || package_name_hint.is_some()
+            || package_declares_name(&package_dir)?,
+        index.js_engine(),
+    )?;
+    Ok(StagedInspection {
+        files: entries.iter().filter(|entry| !entry.is_dir).count(),
+        expanded_bytes,
+        manifest,
+        worker,
+        package_dir,
+        _inspection: inspection,
+    })
+}
+
+fn refuse_disabled_or_staged(
+    manifest: &WorkerManifest,
+    worker: &WorkerRef,
+    staged: bool,
+) -> Result<(), CoreError> {
+    if manifest.enabled == Some(false) {
+        return Err(CoreError::new(
+            "DEPLOY_INVALID_PACKAGE",
+            "package manifest is disabled (enabled: false)",
+        ));
+    }
+    if staged && worker.config.visibility != WorkerVisibility::Public {
+        return Err(CoreError::new(
+            "DEPLOY_STAGED_REQUIRES_PUBLIC",
+            format!(
+                "worker {}@{} must be public when installed with staged=true",
+                worker.name, worker.version
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn refuse_existing_version(index: &ManifestIndex, worker: &WorkerRef) -> Result<(), CoreError> {
+    if index
+        .worker_refs()
+        .iter()
+        .any(|candidate| candidate.name == worker.name && candidate.version == worker.version)
+    {
+        return Err(CoreError::new(
+            "COLLISION",
+            format!(
+                "{}@{} is already installed. Deploy another version, or delete this one first.",
+                worker.name, worker.version
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn refuse_target_claims(
+    index: &ManifestIndex,
+    principal: &ApiKeyPrincipal,
+    staged: &StagedInspection,
+) -> Result<(), CoreError> {
+    let core = is_core_app(&staged.worker.name);
+    let root = index
+        .install_root(core)
+        .ok_or_else(|| CoreError::new("DEPLOY_NO_ROOT", "no worker roots configured"))?;
+    let root = fs::canonicalize(&root).unwrap_or(root);
+    let target = target_dir(&root, &staged.worker.name, &staged.worker.version)?;
+    let origin = if core {
+        WorkerOrigin::CoreOverlay
+    } else {
+        WorkerOrigin::User
+    };
+    let owner = ManifestOwner {
+        principal,
+        origin,
+        name: &staged.worker.name,
+        version: &staged.worker.version,
+        advice: "declare name in manifest.yaml or package.json",
+    };
+    refuse_package_claims(index, &owner, &staged.package_dir, &target, None)
+}
+
+pub fn inspect_package(
+    index: &ManifestIndex,
+    principal: &ApiKeyPrincipal,
+    bytes: &[u8],
+    package_name_hint: Option<&str>,
+    staged_flag: bool,
+) -> Result<InspectedPackage, CoreError> {
+    let mut staging_dirs = Vec::new();
+    inspect_package_inner(
+        index,
+        principal,
+        bytes,
+        package_name_hint,
+        staged_flag,
+        &mut staging_dirs,
+    )
+    .map_err(|mut error| {
+        error.message = without_staging_dirs(error.message, &staging_dirs);
+        error
+    })
+}
+
+fn inspect_package_inner(
+    index: &ManifestIndex,
+    principal: &ApiKeyPrincipal,
+    bytes: &[u8],
+    package_name_hint: Option<&str>,
+    staged_flag: bool,
+    staging_dirs: &mut Vec<PathBuf>,
+) -> Result<InspectedPackage, CoreError> {
+    let package_name_hint = package_name_hint.and_then(package_name_from_hint);
+    let staged = inspect_staged(
+        index,
+        principal,
+        bytes,
+        package_name_hint.as_deref(),
+        staging_dirs,
+    )?;
+    refuse_disabled_or_staged(&staged.manifest, &staged.worker, staged_flag)?;
+    refuse_existing_version(index, &staged.worker)?;
+    refuse_target_claims(index, principal, &staged)?;
+    let current_default = index
+        .resolve_public_worker(&staged.worker.name, None)
+        .ok()
+        .map(|resolved| resolved.version);
+    let mut warnings = Vec::new();
+    if package_name_hint.is_some() && !package_declares_name(&staged.package_dir).unwrap_or(false) {
+        warnings.push(InspectionWarning {
+            code: "NAME_FROM_FILE".into(),
+            message: "the package name came from the zip file name".into(),
+            names: None,
+        });
+    }
+    if staged.manifest.version.is_none() {
+        warnings.push(InspectionWarning {
+            code: "VERSION_LATEST".into(),
+            message: "no version was declared; the version is latest".into(),
+            names: None,
+        });
+    }
+    if staged
+        .worker
+        .config
+        .release_command
+        .as_deref()
+        .is_some_and(|command| !command.trim().is_empty())
+    {
+        warnings.push(InspectionWarning {
+            code: "RUNS_RELEASE".into(),
+            message: "the package declares a release command".into(),
+            names: None,
+        });
+    }
+    if !staged_flag && index.would_be_public_default(&staged.worker) {
+        warnings.push(InspectionWarning {
+            code: "REPLACES_DEFAULT".into(),
+            message: "this version becomes the one served at the unversioned address".into(),
+            names: None,
+        });
+    }
+    Ok(InspectedPackage {
+        name: staged.worker.name.clone(),
+        version: staged.worker.version.clone(),
+        namespace: staged.worker.namespace.clone(),
+        kind: kind_label(&staged.worker.kind),
+        adapter: staged
+            .worker
+            .config
+            .fullstack
+            .as_ref()
+            .map(|fullstack| fullstack.adapter.clone()),
+        entrypoint: staged.worker.config.entrypoint.clone(),
+        base: staged.manifest.base.clone(),
+        hosts: staged.worker.config.hosts.clone(),
+        visibility: staged.worker.config.visibility,
+        files: staged.files,
+        expanded_bytes: staged.expanded_bytes,
+        current_default,
+        warnings,
+        declared_secrets: staged.worker.config.secrets.clone(),
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn install_worker_from_zip_inner(
     index: &ManifestIndex,
@@ -605,74 +899,14 @@ fn install_worker_from_zip_inner(
     staging_dirs: &mut Vec<PathBuf>,
 ) -> Result<InstallTransaction, CoreError> {
     let package_name_hint = package_name_hint.and_then(package_name_from_hint);
-    let inspection = tempfile::Builder::new()
-        .prefix(".edger-install-")
-        .tempdir()
-        .map_err(|err| deploy_io(format!("failed to create staging dir: {err}")))?;
-    staging_dirs.push(inspection.path().to_path_buf());
-
-    extract_zip(bytes, inspection.path(), true)?;
-    let inspected_package_dir = package_root(inspection.path())?;
-    let inspected_manifest = load_worker_manifest_with_name_fallback(
-        &inspected_package_dir,
-        package_name_hint.as_deref(),
-        index.js_engine(),
-    )?;
-    let inspected_worker =
-        create_worker_ref(inspected_package_dir.clone(), inspected_manifest.clone())?;
-    // EDG-107: before the key scope, so a core app always gets this answer.
-    require_core_root(principal, &inspected_worker.name)?;
-    // Escopo por worker da key, ANTES de qualquer efeito no root de install:
-    // o nome definitivo só existe depois de inspecionar o manifest do ZIP.
-    if !edger_core::principal_can_access_worker(principal, &inspected_worker.name) {
-        return Err(CoreError::new(
-            "FORBIDDEN",
-            format!("api key is not scoped to worker: {}", inspected_worker.name),
-        ));
-    }
-    let core = is_core_app(&inspected_worker.name);
-    let origin = if core {
-        WorkerOrigin::CoreOverlay
-    } else {
-        WorkerOrigin::User
-    };
-    let owner = ManifestOwner {
-        principal,
-        origin,
-        name: &inspected_worker.name,
-        version: &inspected_worker.version,
-        advice: "declare name in manifest.yaml or package.json",
-    };
-    // EDG-24/EDG-103/EDG-109: root and staged installs included, and before any
-    // write to the install root, so a refused package leaves no staging dir,
-    // slot, version dir or index entry. Checked again below for the name the
-    // target directory gives.
-    refuse_package_claims(
+    let staged_inspection = inspect_staged(
         index,
-        &owner,
-        &inspected_package_dir,
-        &inspected_package_dir,
-        Some(&inspected_worker.name),
+        principal,
+        bytes,
+        package_name_hint.as_deref(),
+        staging_dirs,
     )?;
-    if !principal_can_access_optional_namespace(principal, inspected_worker.namespace.as_deref()) {
-        return Err(CoreError::new(
-            "FORBIDDEN",
-            format!(
-                "principal cannot install into namespace {}",
-                inspected_worker.namespace.as_deref().unwrap_or("(root)")
-            ),
-        ));
-    }
-    // EDG-129: the files are looked at only after every refusal of the
-    // credential, so a caller that may not install learns only that.
-    validate_package_manifest(
-        &inspected_manifest,
-        &inspected_worker,
-        inspected_package_dir != inspection.path()
-            || package_name_hint.is_some()
-            || package_declares_name(&inspected_package_dir)?,
-        index.js_engine(),
-    )?;
+    let core = is_core_app(&staged_inspection.worker.name);
     let root = install_root(index, core)?;
     let staging = tempfile::Builder::new()
         .prefix(".edger-install-")
@@ -687,23 +921,20 @@ fn install_worker_from_zip_inner(
         package_name_hint.as_deref(),
         index.js_engine(),
     )?;
-    if manifest.enabled == Some(false) {
-        return Err(CoreError::new(
-            "DEPLOY_INVALID_PACKAGE",
-            "package manifest is disabled (enabled: false)",
-        ));
-    }
-
     let worker = create_worker_ref(package_dir.clone(), manifest.clone())?;
-    if staged && worker.config.visibility != WorkerVisibility::Public {
-        return Err(CoreError::new(
-            "DEPLOY_STAGED_REQUIRES_PUBLIC",
-            format!(
-                "worker {}@{} must be public when installed with staged=true",
-                worker.name, worker.version
-            ),
-        ));
-    }
+    refuse_disabled_or_staged(&manifest, &worker, staged)?;
+    let origin = if core {
+        WorkerOrigin::CoreOverlay
+    } else {
+        WorkerOrigin::User
+    };
+    let owner = ManifestOwner {
+        principal,
+        origin,
+        name: &worker.name,
+        version: &worker.version,
+        advice: "declare name in manifest.yaml or package.json",
+    };
 
     // EDG-4: fingerprinted assets are immutable per version — generate their
     // .br/.gz variants here, inside staging, so they travel with the atomic
@@ -751,14 +982,8 @@ fn install_worker_from_zip_inner(
         .worker_refs()
         .into_iter()
         .find(|candidate| candidate.name == worker.name && candidate.version == worker.version);
-    if existing.is_some() && !force {
-        return Err(CoreError::new(
-            "COLLISION",
-            format!(
-                "{}@{} is already installed. Deploy another version, or delete this one first.",
-                worker.name, worker.version
-            ),
-        ));
+    if !force {
+        refuse_existing_version(index, &worker)?;
     }
     if force && existing.is_none() {
         return Err(CoreError::new(
@@ -2330,7 +2555,7 @@ pub(crate) fn extract_zip_entries(
     destination: &Path,
     ignore_root_markers: bool,
     below: Below,
-) -> Result<Vec<ExtractedEntry>, CoreError> {
+) -> Result<(Vec<ExtractedEntry>, u64), CoreError> {
     let mut extracted = Vec::new();
     if bytes.len() > MAX_DEPLOY_PACKAGE_BYTES {
         return Err(CoreError::new(
@@ -2421,7 +2646,7 @@ pub(crate) fn extract_zip_entries(
             is_dir: false,
         });
     }
-    Ok(extracted)
+    Ok((extracted, expanded_bytes))
 }
 
 fn path_denied(raw_name: &[u8]) -> CoreError {

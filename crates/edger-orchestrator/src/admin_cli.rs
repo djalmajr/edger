@@ -271,6 +271,32 @@ pub const COMMANDS: &[Spec] = &[
     },
     Spec {
         group: "workers",
+        name: "inspect",
+        usage: "workers inspect <file.zip|-> [--staged] [--json]",
+        method: "POST",
+        path: "/api/admin/workers/inspect",
+        args: &[
+            Arg {
+                name: "file",
+                takes_value: false,
+                required: true,
+                bindings: &[],
+            },
+            Arg {
+                name: "--staged",
+                takes_value: false,
+                required: false,
+                bindings: &[Binding::QueryTrue("staged")],
+            },
+        ],
+        destructive: false,
+        body: BodyKind::Install,
+        output: OutputKind::Fields,
+        columns: &[],
+        list_key: None,
+    },
+    Spec {
+        group: "workers",
         name: "install",
         usage: "workers install <file.zip|-> [--force --expected-revision <rev>] [--staged] [--json]",
         method: "POST",

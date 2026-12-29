@@ -1,4 +1,4 @@
-import { unzipSync, zipSync } from "fflate";
+import { zipSync } from "fflate";
 import {
   QueryClient,
   QueryClientProvider,
@@ -1823,6 +1823,30 @@ function Files({
   );
 }
 
+interface InspectedPackage {
+  adapter: string | null;
+  base: string | null;
+  currentDefault: string | null;
+  entrypoint: string | null;
+  expandedBytes: number;
+  files: number;
+  hosts: string[];
+  kind: string;
+  name: string;
+  namespace: string | null;
+  version: string;
+  visibility: string;
+  warnings: { code: string; message: string; names?: string[] }[];
+}
+
+const INSPECT_WARNING_KEYS: Record<string, string> = {
+  MISSING_SECRETS: "deploy.inspect.missing_secrets",
+  NAME_FROM_FILE: "deploy.inspect.name_from_file",
+  REPLACES_DEFAULT: "deploy.inspect.replaces_default",
+  RUNS_RELEASE: "deploy.inspect.runs_release",
+  VERSION_LATEST: "deploy.inspect.version_latest",
+};
+
 function DeployDialog({
   apiKey,
   onDeployed,
@@ -1837,81 +1861,67 @@ function DeployDialog({
   const [stage, setStage] = React.useState<{
     error?: Error;
     file?: File;
-    preview?: {
-      entrypoint: string;
-      files: string[];
-      name: string;
-      version: string;
-    };
+    inspecting?: boolean;
+    inspection?: InspectedPackage;
     zip?: Uint8Array;
   }>({});
   const [dragging, setDragging] = React.useState(false);
-  const { plural } = useI18n();
+  const { plural, t } = useI18n();
   const input = React.useRef<HTMLInputElement>(null);
+  const generation = React.useRef(0);
+  const inspectController = React.useRef<AbortController | null>(null);
+  React.useEffect(
+    () => () => {
+      generation.current += 1;
+      inspectController.current?.abort();
+    },
+    [],
+  );
   async function stageFile(file: File) {
-    try {
-      if (file.size > 64 * 1024 * 1024)
-        throw new Error("The archive exceeds the 64 MiB limit");
-      const zip = new Uint8Array(await file.arrayBuffer());
-      const files = unzipSync(zip);
-      const names = Object.keys(files).filter((name) => !name.endsWith("/"));
-      const firstSegment = names[0]?.split("/")[0];
-      const rootPrefix =
-        firstSegment &&
-        names.every(
-          (name) => name.includes("/") && name.split("/")[0] === firstSegment,
-        )
-          ? `${firstSegment}/`
-          : "";
-      const packageFiles = names.map((name) => ({
-        contents: files[name],
-        name: name.slice(rootPrefix.length),
-      }));
-      const manifestFile = packageFiles.find(({ name }) =>
-        ["manifest.yaml", "manifest.yml"].includes(name),
-      );
-      const manifest = manifestFile
-        ? new TextDecoder().decode(manifestFile.contents)
-        : "";
-      const read = (key: string) =>
-        manifest
-          .match(new RegExp(`^${key}:\\s*["']?([^"'\\n]+)`, "m"))?.[1]
-          ?.trim();
-      const packageJsonFile = packageFiles.find(
-        ({ name }) => name === "package.json",
-      );
-      const packageJson = packageJsonFile
-        ? (JSON.parse(
-            new TextDecoder().decode(packageJsonFile.contents),
-          ) as { main?: string; module?: string; name?: string; version?: string })
-        : undefined;
-      const fallbackName =
-        file.name
-          .replace(/\.zip$/i, "")
-          .replace(/[^A-Za-z0-9._-]+/g, "-")
-          .replace(/^[-.]+|[-.]+$/g, "") || "app";
-      const name = read("name") || packageJson?.name || fallbackName;
-      const version = read("version") || packageJson?.version || "latest";
-      const entrypoint =
-        read("entrypoint") ||
-        read("ssrEntrypoint") ||
-        packageJson?.module ||
-        packageJson?.main ||
-        ["index.html", "index.ts", "index.js", "index.mjs", "index.wasm", "index.wat"].find(
-          (candidate) => packageFiles.some(({ name }) => name === candidate),
-        );
-      if (!entrypoint)
-        throw new Error(
-          "No supported entrypoint found (index.html, index.ts, index.js, index.mjs, index.wasm, or index.wat)",
-        );
+    const current = ++generation.current;
+    inspectController.current?.abort();
+    const controller = new AbortController();
+    inspectController.current = controller;
+    if (file.size > 64 * 1024 * 1024) {
       setStage({
-        file,
-        preview: { entrypoint, files: names, name, version },
-        zip,
+        error: new Error("The archive exceeds the 64 MiB limit"),
       });
+      return;
+    }
+    // Nothing to deploy while the new file is read: the accepted one is gone.
+    setStage({ inspecting: true });
+    let zip: Uint8Array;
+    try {
+      zip = new Uint8Array(await file.arrayBuffer());
+    } catch {
+      if (generation.current !== current) return;
+      setStage({ error: new Error("The package could not be read") });
+      return;
+    }
+    if (generation.current !== current) return;
+    setStage({ file, inspecting: true, zip });
+    try {
+      const inspection = await apiJson<InspectedPackage>(
+        apiKey,
+        "/api/admin/workers/inspect",
+        {
+          body: bytesBody(zip),
+          headers: {
+            "content-type": "application/zip",
+            "x-edger-package-name": file.name,
+          },
+          method: "POST",
+          signal: controller.signal,
+        },
+      );
+      if (generation.current !== current) return;
+      setStage({ file, inspection, zip });
     } catch (reason) {
+      if (generation.current !== current || controller.signal.aborted) return;
       setStage({
         error: reason instanceof Error ? reason : new Error(String(reason)),
+        file,
+        zip,
       });
     }
   }
@@ -1939,6 +1949,8 @@ function DeployDialog({
   });
   function close() {
     if (deploy.isPending) return;
+    inspectController.current?.abort();
+    generation.current += 1;
     setStage({});
     onOpenChange(false);
   }
@@ -1979,6 +1991,8 @@ function DeployDialog({
             const file = event.dataTransfer.files[0];
             if (!file) return;
             if (!file.name.toLowerCase().endsWith(".zip")) {
+              generation.current += 1;
+              inspectController.current?.abort();
               setStage({ error: new Error("Only .zip packages are supported.") });
               return;
             }
@@ -2010,23 +2024,61 @@ function DeployDialog({
         <ActionError className="rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-red-700 dark:text-destructive" error={stage.error}>
           {stage.error?.message}
         </ActionError>
-        {stage.preview && (
+        {stage.inspecting && (
+          <p role="status" className="text-sm text-muted-foreground">
+            {t("deploy.inspecting")}
+          </p>
+        )}
+        {stage.inspection && (
           <Card>
             <CardContent className="grid gap-2 p-4">
               <div className="flex items-center gap-2">
                 <FileArchiveIcon className="size-5 text-primary" />
                 <strong>
-                  {stage.preview.name}@{stage.preview.version}
+                  {stage.inspection.name}@{stage.inspection.version}
                 </strong>
               </div>
               <p className="text-sm text-muted-foreground">
-                Entrypoint {stage.preview.entrypoint} ·{" "}
+                Entrypoint {stage.inspection.entrypoint ?? "—"} ·{" "}
                 {plural(
-                  stage.preview.files.length,
+                  stage.inspection.files,
                   "deploy.files.one",
                   "deploy.files.other",
-                ).replace("{count}", String(stage.preview.files.length))}
+                ).replace("{count}", String(stage.inspection.files))}{" "}
+                ·{" "}
+                {formatBytes(stage.inspection.expandedBytes)}
               </p>
+              {stage.inspection.hosts.length > 0 && (
+                <p className="text-sm text-muted-foreground">
+                  {t("deploy.inspect.hosts")}: {stage.inspection.hosts.join(", ")}
+                </p>
+              )}
+              {stage.inspection.base && (
+                <p className="text-sm text-muted-foreground">
+                  {t("deploy.inspect.base")}: {stage.inspection.base}
+                </p>
+              )}
+              {stage.inspection.currentDefault && (
+                <p className="text-sm text-muted-foreground">
+                  {t("deploy.inspect.currentDefault")}:{" "}
+                  {stage.inspection.currentDefault}
+                </p>
+              )}
+              {stage.inspection.warnings.length > 0 && (
+                <ul className="list-disc pl-5 text-sm">
+                  {stage.inspection.warnings.map((warning) => (
+                    <li key={warning.code}>
+                      {t(
+                        (INSPECT_WARNING_KEYS[warning.code] ??
+                          "deploy.inspect.unknown") as TranslationKey,
+                      )}
+                      {warning.names && warning.names.length > 0
+                        ? `: ${warning.names.join(", ")}`
+                        : ""}
+                    </li>
+                  ))}
+                </ul>
+              )}
             </CardContent>
           </Card>
         )}
@@ -2039,7 +2091,7 @@ function DeployDialog({
             Cancel
           </Button>
           <Button
-            disabled={!stage.zip || deploy.isPending}
+            disabled={!stage.inspection || stage.inspecting || deploy.isPending}
             onClick={() => deploy.mutate()}
           >
             <RocketIcon />
