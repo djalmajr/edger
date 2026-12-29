@@ -151,7 +151,9 @@ struct Assets {
 /// An app that workerd can run, already checked.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WorkerdApp {
+    /// Absolute, links followed.
     main: PathBuf,
+    main_place: PathBuf,
     compatibility_date: String,
     compatibility_flags: Vec<String>,
     /// `vars` of the app and `env` of the manifest, which wins.
@@ -597,7 +599,7 @@ fn resolve(
         ));
     }
     // One that the release still has to write is judged by its name.
-    let of_app = main.found.clone().unwrap_or(main.place);
+    let of_app = main.found.clone().unwrap_or_else(|| main.place.clone());
     let mut private = vec![("the main file", of_app)];
     let mut migrations = Vec::new();
     let mut complete = true;
@@ -636,11 +638,13 @@ fn resolve(
         Some((None, _)) => return Ok(None),
         None => None,
     };
+    let main_at = main.place;
     let Some(main) = main.found.filter(|_| complete) else {
         return Ok(None);
     };
     Ok(Some(WorkerdApp {
         main,
+        main_place: main_at,
         compatibility_date,
         compatibility_flags,
         vars,
@@ -909,9 +913,9 @@ fn is_date(value: &str) -> bool {
 }
 
 impl WorkerdApp {
-    /// The file of `main`, absolute, links followed.
-    pub fn main_file(&self) -> &Path {
-        &self.main
+    /// Where `main` is, absolute, with the links that are in its path.
+    pub fn main_place(&self) -> &Path {
+        &self.main_place
     }
 
     /// The file that workerd reads. `secrets` are the names whose value is in

@@ -26,7 +26,7 @@ use crate::manifest_index_stub::{
     ManifestOwner,
 };
 use crate::manifest_loader::{
-    clear_persisted_default_version, load_worker_manifest, load_worker_manifest_with_name_fallback,
+    clear_persisted_default_version, load_after_removal, load_worker_manifest_with_name_fallback,
     read_persisted_routing_policies, refuse_outside_links, refuse_package_claims,
     refuse_unsupported, release_on_disk, reload_persisted_default_versions_except,
     reload_routing_policies_for_rescan, scan_worker_manifests, settle_claims,
@@ -2631,31 +2631,32 @@ fn refuse_missing_main_file(
 
 /// (EDG-140) The files of `dir`, the canonical directory of `name@version`, that
 /// start the app: the ones of the configuration in use, which answers until the
-/// next load, and the ones that the manifest now on disk declares. Only the ones
-/// that are there, judged as an install does (`validate_package_manifest`).
+/// next load, and the ones that this load would find, with and without the
+/// `removed` files, because another manifest may take effect. Only the ones that
+/// are there, judged as an install does (`validate_package_manifest`).
 pub(crate) fn main_files(
     index: &ManifestIndex,
     name: &str,
     version: &str,
     dir: &Path,
+    removed: &[PathBuf],
 ) -> Vec<PathBuf> {
     let engine = index.js_engine();
     let in_use = index
         .worker_refs()
         .into_iter()
         .find(|worker| worker.name == name && worker.version == version);
-    let on_disk = load_worker_manifest(dir, engine)
-        .and_then(|manifest| edger_core::create_worker_ref(dir.to_path_buf(), manifest))
-        .ok();
-    let mut found: Vec<PathBuf> = in_use
-        .iter()
-        .chain(&on_disk)
-        .flat_map(|worker| main_files_of(worker, engine))
+    let on_disk = [&[], removed].into_iter().filter_map(|removed| {
+        let manifest = load_after_removal(dir, removed, engine).ok()?;
+        edger_core::create_worker_ref(dir.to_path_buf(), manifest).ok()
+    });
+    in_use
+        .into_iter()
+        .chain(on_disk)
+        .flat_map(|worker| main_files_of(&worker, engine))
         .map(|path| dir.join(path))
         .filter(|path| path.is_file())
-        .collect();
-    found.dedup();
-    found
+        .collect()
 }
 
 fn main_files_of(worker: &WorkerRef, engine: JsEngine) -> Vec<PathBuf> {
