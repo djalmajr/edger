@@ -8,6 +8,7 @@ All notable changes to EdgeR will be documented here.
 - An entry of `namespaces` or `workers` that no app can match, such as `acme` without `@` or `shop@1.0.0`, is refused with 400 `VALIDATION_ERROR` when a key or a user is created or edited. What is already stored stays, and does not block the other changes of the account (EDG-202).
 - The Workers screen of an account that sees no app says so, instead of blaming the filters (EDG-202).
 - On a volume that ignores case (macOS), a files upload that was cut in the middle gives the whole old version back also when two of its folders differ only in case (EDG-196).
+- The chart has `spare.enabled` (off by default), which sets `EDGER_SPARE=on`: a second process, ready in the same pod, takes over when the active one dies or hangs. Look at the memory limit first: both share it (EDG-176).
 
 ## [0.3.2] - 2026-12-29
 

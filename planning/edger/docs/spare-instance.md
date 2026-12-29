@@ -93,6 +93,11 @@ processos.
 - O evento `instance.takeover`: `code` é `crash` ou `hang`, `outcome` é `completed` ou `timed_out` (o
   limite de 5 s), e `durationMs` conta desde a queda.
 
+## No chart
+
+`spare.enabled: true` liga a opção (padrão `false`). Antes, confira o limite de memória, como diz a
+seção "Memória". As probes do chart já servem.
+
 ## O que o contêiner precisa
 
 - O guardião deve ser o processo que recebe os sinais do contêiner.
