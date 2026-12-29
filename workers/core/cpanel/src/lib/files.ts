@@ -3,6 +3,8 @@
 // shapes the dialog copy and the path list, which keeps it testable without
 // the runtime.
 
+import { fill, type Locale, type TranslationKey } from "./i18n";
+
 export type FileEntry = {
   kind: "dir" | "file";
   name: string;
@@ -33,26 +35,33 @@ export type DeleteTarget = {
 };
 
 // Confirmation copy for the delete dialog, mirroring the "Delete key"
-// dialog: one file, one folder, or a batch.
+// dialog: one file, one folder, or a batch. The single place that shapes
+// this copy; `Files` calls it with its own `t` and locale.
 export function deleteDialogText(
   targets: DeleteTarget[],
+  t: (key: TranslationKey) => string,
+  locale: Locale,
 ): { description: string; title: string } {
   const single = targets.length === 1 ? targets[0] : undefined;
   if (single) {
     return single.isDir
       ? {
-          description: `Delete "${single.path}" and everything inside it? This cannot be undone.`,
-          title: "Delete folder",
+          description: fill(t("files.delete.description.folder"), {
+            path: single.path,
+          }),
+          title: t("files.delete.title.folder"),
         }
       : {
-          description: `Delete "${single.path}"? This cannot be undone.`,
-          title: "Delete file",
+          description: fill(t("files.delete.description.file"), {
+            path: single.path,
+          }),
+          title: t("files.delete.title.file"),
         };
   }
-  const count = targets.length;
+  const count = new Intl.NumberFormat(locale).format(targets.length);
   return {
-    description: `Delete ${count} selected items? Folders are deleted with everything inside them. This cannot be undone.`,
-    title: `Delete ${count} items`,
+    description: fill(t("files.delete.description.batch"), { count }),
+    title: fill(t("files.delete.title.batch"), { count }),
   };
 }
 

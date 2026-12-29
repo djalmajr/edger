@@ -144,11 +144,11 @@ describe("root app: deleting a file updates the rendered listing", () => {
     await user.click(
       await screen.findByRole("button", { name: /hello.*Fetch/i }),
     );
-    await user.click(screen.getByRole("button", { name: "Browse files" }));
+    await user.click(screen.getByRole("button", { name: "Explorar arquivos" }));
     await screen.findByText("old.txt");
-    await user.click(screen.getByRole("button", { name: "Delete old.txt" }));
+    await user.click(screen.getByRole("button", { name: "Excluir old.txt" }));
     const dialog = await screen.findByRole("dialog");
-    await user.click(within(dialog).getByRole("button", { name: "Delete" }));
+    await user.click(within(dialog).getByRole("button", { name: "Excluir" }));
     // The server accepted the delete…
     await waitFor(() => expect(deleted).toBe(true));
     // …the confirmation closed…
