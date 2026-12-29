@@ -1,6 +1,8 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -102,6 +104,66 @@ async function otherRunner(work: string, binary: string, after = "") {
   return { directories: () => readdir(tmp), ended, output: () => output, runner };
 }
 
+/**
+ * Runs explore/run.ts with a model that never answers. `during` runs once the
+ * model was asked, with the directory of its EdgeR, and ends the exploration, which exits with `code`.
+ */
+async function exploration(code: number, during: (explorer: ProcessId, dir: string) => void): Promise<void> {
+  await withWork(async (work, started) => {
+    const tmp = join(work, "tmp");
+    await mkdir(tmp);
+    // The runner writes a report only inside its project.
+    const results = resolve(import.meta.dirname, "../.e2e");
+    await mkdir(results, { recursive: true });
+    const output = await mkdtemp(join(results, "launcher-"));
+    let asked = 0;
+    const model = createServer(() => (asked += 1));
+    await new Promise<void>((done) => model.listen(0, "127.0.0.1", done));
+    const logs = resolve(import.meta.dirname, "../.logs");
+    const logsOf = async () => (await readdir(logs)).filter((name) => name.startsWith("sign-in-and-out-"));
+    const before = await logsOf();
+    const explorer = spawn(process.execPath, [resolve(import.meta.dirname, "../explore/run.ts"), "sign-in-and-out"], {
+      env: {
+        ...process.env,
+        E2E_MODEL_API_KEY: "k",
+        E2E_MODEL_BASE_URL: `http://127.0.0.1:${(model.address() as AddressInfo).port}/v1`,
+        E2E_MODEL_ID: "silent",
+        EXPLORE_OUTPUT: output,
+        TMPDIR: tmp,
+      },
+      stdio: "ignore",
+    });
+    started.push(identify(explorer.pid!)!);
+    const ended = new Promise<number | null>((done) => explorer.once("close", done));
+    let log: string | undefined;
+    try {
+      await expect.poll(() => asked, { timeout: 60_000 }).toBeGreaterThan(0);
+      const [name] = (await readdir(tmp)).filter((entry) => entry.startsWith("edger-browser-"));
+      const dir = join(tmp, name!);
+      started.push(...descendants(explorer.pid!));
+      const [added] = (await logsOf()).filter((entry) => !before.includes(entry));
+      log = join(logs, added!);
+      // What a report and a log can have: they are read by people.
+      const secret = newSecret();
+      await writeFile(join(output, "page.txt"), secret);
+      await appendFile(log, `${secret}\n`);
+
+      during(started[0]!, dir);
+
+      expect(await ended).toBe(code);
+      expect(existsSync(dir)).toBe(false);
+      expect(started.filter(isAlive)).toEqual([]);
+      expect(await readFile(join(output, "page.txt"), "utf8")).toBe("[secret]");
+      expect(await readFile(log, "utf8")).not.toContain(secret);
+    } finally {
+      model.closeAllConnections();
+      model.close();
+      if (log) await rm(log, { force: true });
+      await rm(output, { force: true, recursive: true });
+    }
+  });
+}
+
 test.describe("launcher", () => {
   launched("launcher: stopping EdgeR ends its app processes and removes its directory", async ({ edger }) => {
     await install(edger, "launched", "1.0.0");
@@ -177,6 +239,19 @@ test.describe("launcher", () => {
       const fake = await startEdger({ binary, logFile: join(work, "edger.log"), rootKey: newSecret() });
       expect(await stopError(fake)).toBe("EdgeR did not stop cleanly: it ended with 7");
       expect(existsSync(fake.dir)).toBe(false);
+    });
+  });
+
+  for (const [signal, code] of [["SIGINT", 130], ["SIGTERM", 143]] as const) {
+    test(`launcher: an exploration that ${signal} ends leaves no EdgeR and no key`, { timeout: 120_000 }, async () => {
+      await exploration(code, (explorer) => process.kill(explorer.pid, signal));
+    });
+  }
+
+  test("launcher: an exploration whose EdgeR died leaves no key", { timeout: 120_000 }, async () => {
+    await exploration(1, (explorer, dir) => {
+      startedWith("TMPDIR", dir).forEach(end);
+      process.kill(explorer.pid, "SIGTERM");
     });
   });
 

@@ -29,7 +29,14 @@ function keep(counters) {
   renameSync(`${out}.tmp`, out);
 }
 
+/** An app that a journey opens has no counters, and that is no loss: only the console is measured. */
+function onlyTheConsole(page) {
+  const collect = page.collectCoverage;
+  page.collectCoverage = async () => (new URL(page.url()).pathname.startsWith("/cpanel") ? collect?.() : undefined);
+}
+
 function watch(page) {
+  onlyTheConsole(page);
   for (const name of ["goto", "reload", "goBack", "goForward"]) {
     const leave = page[name].bind(page);
     page[name] = async (...args) => {

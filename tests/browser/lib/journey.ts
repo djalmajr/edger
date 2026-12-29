@@ -84,6 +84,15 @@ export async function replaceEdger(
   return withCalls(next, logFile, rootKey, rootPassword);
 }
 
+/** Starts the EdgeR of one journey, with empty state and its own log file. The caller stops it. */
+export async function startRuntime(id: string, options: Pick<EdgerOptions, "appsHost"> = {}): Promise<Runtime> {
+  const logFile = newLogFile(id);
+  const rootKey = newSecret();
+  const rootPassword = newSecret();
+  const edger = await startEdger({ ...options, logFile, rootKey, rootPassword });
+  return withCalls(edger, logFile, rootKey, rootPassword);
+}
+
 /**
  * The `test` of one journey. Each test that names `edger` gets its own EdgeR
  * with empty state, so the tests run in any order, and its own log file.
@@ -91,12 +100,9 @@ export async function replaceEdger(
 export function journey(id: string, options: Pick<EdgerOptions, "appsHost"> = {}) {
   return base.extend<{ edger: Runtime }>({
     edger: async ({}, use) => {
-      const logFile = newLogFile(id);
-      const rootKey = newSecret();
-      const rootPassword = newSecret();
-      const edger = await startEdger({ ...options, logFile, rootKey, rootPassword });
+      const edger = await startRuntime(id, options);
       try {
-        await use(withCalls(edger, logFile, rootKey, rootPassword));
+        await use(edger);
       } finally {
         await edger.stop();
       }
