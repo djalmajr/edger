@@ -330,16 +330,14 @@ impl IsolateFactory for RuntimeIsolateFactory {
                 }
             }
             _ if self.js_engine == JsEngine::Deno => {
+                let app = ConsoleLogContext {
+                    namespace: worker_ref.namespace.clone(),
+                    worker: worker_ref.name.clone(),
+                    version: worker_ref.version.clone(),
+                };
                 let isolate = match self.console_sender.as_ref() {
-                    Some(sender) => DenoProcessIsolate::with_console(
-                        sender.clone(),
-                        ConsoleLogContext {
-                            namespace: worker_ref.namespace.clone(),
-                            worker: worker_ref.name.clone(),
-                            version: worker_ref.version.clone(),
-                        },
-                    ),
-                    None => DenoProcessIsolate::new(),
+                    Some(sender) => DenoProcessIsolate::with_console(sender.clone(), app),
+                    None => DenoProcessIsolate::for_app(app),
                 };
                 // (EDG-38) segredos de app: resolvidos do cofre e injetados
                 // só no env do processo Deno, no spawn (o nome do worker vem

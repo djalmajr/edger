@@ -22,6 +22,8 @@ pub mod limits;
 #[cfg(feature = "multiproc")]
 pub mod memory_guard;
 pub mod mock;
+#[cfg(feature = "multiproc")]
+mod once;
 #[cfg(any(feature = "deno", feature = "multiproc"))]
 mod oom;
 mod outside_links;

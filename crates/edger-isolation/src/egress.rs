@@ -172,16 +172,8 @@ pub(crate) fn check_managed_origin(origin: &str) -> Result<(), IsolationError> {
 /// socket, no variables): once per worker and version for the life of the
 /// process, not once per spawned process.
 pub fn warn_egress_unavailable_once(worker: &str, version: &str, reason: &str) {
-    use std::collections::HashSet;
-    use std::sync::{Mutex, OnceLock, PoisonError};
-
-    static WARNED: OnceLock<Mutex<HashSet<(String, String)>>> = OnceLock::new();
-    let first = WARNED
-        .get_or_init(Mutex::default)
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert((worker.to_string(), version.to_string()));
-    if first {
+    static WARNED: crate::once::OncePerVersion = crate::once::OncePerVersion::new();
+    if WARNED.first(worker, version) {
         tracing::warn!(
             worker = %worker,
             version = %version,
