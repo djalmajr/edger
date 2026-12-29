@@ -428,6 +428,9 @@ describe("AdminLogin", () => {
     expect(passwordInput.getAttribute("aria-describedby")).toBe(
       "login-password-error",
     );
+    // Another way to sign in starts without the refusal of this one.
+    await user.click(screen.getByRole("button", { name: "Entrar com token" }));
+    expect(document.body.textContent).not.toContain("Usuário ou senha inválidos.");
   });
 
   it("shows the token error beside the token field", async () => {

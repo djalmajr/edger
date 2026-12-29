@@ -47,6 +47,10 @@ type ComboboxProps = {
   id?: string;
 };
 
+/** The name of an option inside the list, which is also what the search looks at. */
+const itemValue = (option: ComboboxOption) =>
+  `${option.label} ${option.keywords || option.value}`;
+
 /**
  * Popover + Command combobox (Base UI / shadcn pattern).
  * Prefer over Select for consistent UX. Pass `searchable` only when needed.
@@ -69,6 +73,7 @@ export function Combobox({
   id,
 }: ComboboxProps) {
   const [open, setOpen] = React.useState(false);
+  const listRef = React.useRef<HTMLDivElement>(null);
   const selected = options.find((o) => o.value === value);
   const label = selected?.label ?? placeholder;
 
@@ -103,9 +108,16 @@ export function Combobox({
             "w-(--anchor-width)! min-w-(--anchor-width)! max-w-(--anchor-width)! p-0",
             contentClassName,
           )}
+          // The list hears the keys only with the focus inside it, and without
+          // the search field nothing in it takes the focus by itself.
+          initialFocus={searchable ? undefined : listRef}
           side={side}
         >
-          <Command>
+          <Command
+            className="outline-none"
+            defaultValue={selected && itemValue(selected)}
+            ref={listRef}
+          >
             {searchable ? (
               <CommandInput placeholder={searchPlaceholder} />
             ) : null}
@@ -119,11 +131,7 @@ export function Combobox({
                     key={opt.value}
                     data-checked={value === opt.value || undefined}
                     disabled={opt.disabled}
-                    value={
-                      opt.keywords
-                        ? `${opt.label} ${opt.keywords}`
-                        : `${opt.label} ${opt.value}`
-                    }
+                    value={itemValue(opt)}
                     onSelect={() => {
                       onValueChange(opt.value);
                       setOpen(false);
@@ -246,11 +254,7 @@ export function MultiCombobox({
                       key={opt.value}
                       data-checked={on || undefined}
                       disabled={opt.disabled}
-                      value={
-                        opt.keywords
-                          ? `${opt.label} ${opt.keywords}`
-                          : `${opt.label} ${opt.value}`
-                      }
+                      value={itemValue(opt)}
                       onSelect={() => toggle(opt.value)}
                     >
                       <Check

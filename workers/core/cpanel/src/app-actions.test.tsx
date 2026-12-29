@@ -591,6 +591,23 @@ describe("the deploy dialog checks the package first", () => {
     api[INSPECT] = json({ message: "package is missing the file declared in entrypoint" }, 400);
     await choose("broken.zip");
     expect(text()).toContain("package is missing the file declared in entrypoint");
+    expect(text()).toContain("broken.zip");
+    expect(screen.getByRole("button", { name: "Deploy" }).hasAttribute("disabled")).toBe(true);
+  });
+
+  it("names the file of a refusal that the console makes by itself", async () => {
+    await openDeploy();
+    const big = new File(["x"], "big.zip", { type: "application/zip" });
+    Object.defineProperty(big, "size", { value: 64 * 1024 * 1024 + 1 });
+    const input = document.querySelector('input[type="file"]') as HTMLInputElement;
+    fireEvent.change(input, { target: { files: [big] } });
+    await pass(100);
+    expect(text()).toContain("big.zip");
+    const zone = screen.getByRole("button", { name: /Drop a zip package/ });
+    fireEvent.drop(zone, { dataTransfer: { files: [new File(["x"], "notes.txt")] } });
+    await pass(100);
+    expect(text()).toContain("notes.txt");
+    expect(text()).not.toContain("big.zip");
     expect(screen.getByRole("button", { name: "Deploy" }).hasAttribute("disabled")).toBe(true);
   });
 

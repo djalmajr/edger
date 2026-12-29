@@ -380,3 +380,38 @@ test("permissions-by-profile: a key that was not deleted says whether it still w
     await expect(screen.getByText("deployer")).toHaveCount(0);
   });
 });
+
+test("permissions-by-profile: the rows per page of a list are chosen with the keyboard", async ({
+  app,
+  browser,
+  edger,
+  screen,
+}) => {
+  await signIn(app, screen, edger, edger.rootKey);
+  await section(screen, "Users").tap();
+  const size = screen.getByRole("combobox", "Rows per page");
+  const options = screen.getByRole("listbox").getByRole("option");
+  const chosen = () =>
+    browser.evaluate(() => document.querySelector('[role="option"][aria-selected="true"]')?.textContent ?? "");
+  await expect(size).toHaveText("15");
+
+  await test.step("1. The arrows move from the chosen option and Enter takes another one", async () => {
+    await size.press("Enter");
+    await expect(options).toHaveCount(3);
+    await expect.poll(chosen).toBe("15");
+    await browser.keyboard.press("ArrowDown");
+    await browser.keyboard.press("Enter");
+    await expect(options).toHaveCount(0);
+    await expect(size).toHaveText("30");
+  });
+
+  await test.step("2. The list opens again at the chosen option, and Escape changes nothing", async () => {
+    await size.press("Enter");
+    await expect(options).toHaveCount(3);
+    await expect.poll(chosen).toBe("30");
+    await browser.keyboard.press("ArrowDown");
+    await browser.keyboard.press("Escape");
+    await expect(options).toHaveCount(0);
+    await expect(size).toHaveText("30");
+  });
+});

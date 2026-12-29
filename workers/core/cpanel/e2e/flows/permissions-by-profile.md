@@ -59,6 +59,7 @@ Dar a cada pessoa ou automação só o acesso necessário, sem depender do que a
 11. **com a mesma chave, abra pela URL Observability, Logs, API Keys e as telas Observability, Logs e Files de `shop`** → cada uma diz só `This account does not have the <permissão> permission. An administrator can grant it.`, sem erro nem número, e não pede o dado à API; `shop` não tem as abas Files, Observability e Logs.
 12. **entre com a chave root, abra API Keys, Users e Settings, e clique em Refresh enquanto a API falha** → cada tela mantém os dados, com o aviso `Outdated data. Last update: <data e hora>.` e o botão Try again; quando a API volta, Try again tira o aviso. Sem dados na tela, aparece o erro com o mesmo botão. A sessão continua.
 13. **em API Keys, clique em Delete numa chave e confirme enquanto a API falha** → a confirmação continua aberta e diz, com o foco na mensagem, se a chave continua valendo, se parou de valer ou se não dá para saber, com o motivo. Enquanto o pedido corre, a confirmação não fecha. Depois, Delete exclui a chave. As outras exclusões, Disable user e Revoke respondem do mesmo jeito.
+14. **em Users, escolha Rows per page só com o teclado: Enter, seta para baixo e Enter** → a lista abre na opção escolhida, a seta anda e Enter troca o valor; Escape fecha sem trocar.
 
 ## Expected result
 
