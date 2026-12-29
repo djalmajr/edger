@@ -116,6 +116,8 @@ export type ApiKey = {
   lastUsedAt?: number | null;
   expiresAt?: number | null;
   revokedAt?: number | null;
+  /** Until when the secret from before the last rotation works. */
+  previousValidUntil?: number | null;
 };
 
 export type CreateKeyRequest = {

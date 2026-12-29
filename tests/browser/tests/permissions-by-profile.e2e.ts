@@ -493,6 +493,40 @@ test("permissions-by-profile: a key that was not deleted says whether it still w
   });
 });
 
+test("permissions-by-profile: the secret of a key is rotated without a stop", async ({ app, edger, screen }) => {
+  const created = await edger.call("/api/admin/keys", {
+    body: { name: "deployer", namespaces: ["*"], permissions: ["workers:read"], workers: ["*"] },
+    key: edger.rootKey,
+    method: "POST",
+  });
+  const works = async (key: string) => (await edger.call("/api/admin/workers", { key })).status === 200;
+  const dialog = screen.getByRole("dialog", "Rotate the secret of the key");
+  const revealed = screen.getByRole("dialog", "Secret of the key");
+  const previous = screen.getByText(/^Previous secret until /);
+  const rotate = async (time: string) => {
+    await screen.getByRole("button", "Rotate the secret of deployer").tap();
+    await dialog.getByRole("button", time).tap();
+    await dialog.getByRole("button", "Rotate secret").tap();
+    await expect(dialog).toHaveCount(0);
+    const secret = (await revealed.getByText(/^egk_/).textContent()) ?? "";
+    await revealed.getByRole("button", "Done").tap();
+    await expect(screen.getByText(secret)).toHaveCount(0);
+    return secret;
+  };
+  await signIn(app, screen, edger, edger.rootKey);
+  await section(screen, "API Keys").tap();
+
+  await test.step("18. Both secrets work during the time chosen", async () => {
+    const second = await rotate("7 days");
+    await expect(previous).toBeVisible();
+    expect([await works(created.body.rawKey), await works(second)]).toEqual([true, true]);
+
+    const third = await rotate("No time: it ends now");
+    await expect(previous).toHaveCount(0);
+    expect([await works(created.body.rawKey), await works(second), await works(third)]).toEqual([false, false, true]);
+  });
+});
+
 test("permissions-by-profile: the rows per page of a list are chosen with the keyboard", async ({
   app,
   browser,
