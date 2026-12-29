@@ -1060,10 +1060,16 @@ impl DenoWorkerProcess {
             // node/npm frameworks (express etc.) may query os/sys info.
             .arg("--allow-sys")
             .env_clear();
+        // The harness derives this second path from the first one.
+        let node_http_socket = workdir.path().join("w.sock.http");
+        let sockets: &[&Path] = match node_http_mode {
+            NodeHttpMode::Proxy => &[&socket_path, &node_http_socket],
+            NodeHttpMode::Capture => &[&socket_path],
+        };
         for arg in deno_network_permission_args_with_uds(
             allow_net,
             std::env::var("EDGER_DENO_ALLOW_NET").ok().as_deref(),
-            &socket_path,
+            sockets,
             guard.as_ref().map(|_| guard_socket_path.as_path()),
         ) {
             command.arg(arg);
