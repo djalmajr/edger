@@ -533,6 +533,11 @@ impl Drop for FinishLogOnExit {
 }
 
 fn main() -> ExitCode {
+    // `edger admin` is a client of the local Admin API: no tracing, no
+    // database, no volume, no leader lock, and never a guardian.
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "admin") {
+        return edger_orchestrator::admin_cli::run(std::env::args_os().skip(2));
+    }
     // First, and before any other thread: see `instance.rs`.
     let instance = InstanceLink::from_args();
     let _finish_log = FinishLogOnExit;

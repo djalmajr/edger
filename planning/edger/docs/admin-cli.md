@@ -1,0 +1,117 @@
+# `edger admin`: operar o EdgeR de dentro do pod (EDG-102)
+
+`edger admin` é um cliente da API administrativa local. Não há ferramenta
+nova na imagem: o mesmo binário, chamado com `admin` como primeiro
+argumento, fala HTTP com a instância que roda no pod. Nunca lê nem escreve
+os arquivos do EdgeR direto; valem as mesmas regras, travas e eventos da
+API. Sem `admin`, o binário faz exatamente o de sempre.
+
+```sh
+kubectl -n edger exec deploy/edger -- edger admin workers list
+kubectl -n edger exec deploy/edger -- edger admin state export > estado.zip
+```
+
+## Endereço e credencial
+
+- Endereço: `PORT` e `EDGER_BIND`, pelas mesmas funções do servidor. Um
+  endereço "todos" (`0.0.0.0`, `::`) vira o loopback da mesma família.
+  Não há uso remoto nesta versão.
+- Credencial: a mesma leitura do `ControlAuth` — `EDGER_ROOT_KEY_FILE`
+  antes de `ROOT_API_KEY`. Nunca por argumento, e não existe opção para
+  passar uma. Sem nenhuma, o pedido vai sem credencial; uma configurada que
+  não pode ser lida é erro, com código 1 e sem pedido. A chave nunca
+  aparece na saída, em erro nem em `Debug`, e o cliente não segue
+  redirecionamento nem usa proxy (`no_proxy()`, limite de 5 s só para
+  conectar): a chave não sai da máquina.
+- O comando não inicia `tracing`, não abre banco, volume nem trava, e não
+  vira guardião com `EDGER_SPARE=on`.
+
+## Comandos
+
+| Comando | Rota |
+|---|---|
+| `workers list` | `GET /api/admin/workers` |
+| `workers enable <app> [--version <v>]` | `POST /api/admin/workers/{app}/enable` |
+| `workers disable <app> [--version <v>]` | `POST /api/admin/workers/{app}/disable` |
+| `workers promote <app> <version>` | `POST /api/admin/workers/{app}/promote?version=<v>` |
+| `workers recycle <app> <version>` | `POST /api/admin/workers/{app}/recycle?version=<v>` |
+| `workers health <app> <version>` | `POST /api/admin/workers/{app}/health-check?version=<v>` |
+| `workers delete <app> (--version <v> \| --all-versions) --yes` | `DELETE /api/admin/workers/{app}` |
+| `workers install <file.zip\|-> [--force --expected-revision <rev>] [--staged]` | `POST /api/admin/workers/install` |
+| `workers rescan [--dry-run]` | `POST /api/admin/workers/rescan` (sem `--dry-run`: `dryRun: false`) |
+| `secrets list <app>` | `GET /api/admin/workers/{app}/secrets` |
+| `secrets set <app> <name>` | `PUT /api/admin/workers/{app}/secrets/{name}` (valor só na entrada padrão) |
+| `secrets delete <app> <name> --yes` | `DELETE /api/admin/workers/{app}/secrets/{name}` |
+| `keys list` | `GET /api/admin/keys` |
+| `keys create <name> --permissions <a,b> [...]` | `POST /api/admin/keys` |
+| `keys revoke <id> --yes` | `POST /api/admin/keys/{id}/revoke` |
+| `keys delete <id> --yes` | `DELETE /api/admin/keys/{id}` |
+| `database show <app>` | `GET /api/admin/workers/{app}/database` |
+| `database create <app> --quota-bytes <bytes>` | `PUT /api/admin/workers/{app}/database` |
+| `database backup <app>` | `POST /api/admin/workers/{app}/database/backup` |
+| `data backup <app>` | `POST /api/admin/workers/{app}/data/backup` |
+| `data delete <app> --yes` | `DELETE /api/admin/workers/{app}/data?confirm=<app>` |
+| `cron list` | `GET /api/admin/cron/jobs` |
+| `events [--worker ...] [--limit ...]` | `GET /api/admin/observability/events` |
+| `stats` | `GET /metrics/stats` |
+| `state export [--output <file>]` | `GET /api/admin/state/export` |
+| `call <METHOD> </api/admin/...> [--body -]` | qualquer outra rota da Admin API |
+
+`edger admin --help` e `edger admin <grupo> --help` listam os comandos da
+tabela. Cada nome de app, versão, segredo e id entra no caminho ou na
+consulta com escape de porcentagem: um nome como `@escopo/app` ou `../x`
+nunca muda a rota.
+
+## Regras de uso
+
+- `secrets set`: o valor vem só da entrada padrão; um único `\n` final sai;
+  vazio é erro de uso, antes de qualquer pedido. Um valor passado como
+  argumento é erro de uso, e a mensagem não o repete.
+- `workers install <arquivo.zip|->`: `-` lê o zip da entrada padrão.
+- `state export` escreve na saída padrão ou em `--output <arquivo>` (que
+  não pode existir); com a saída padrão num terminal, recusa e diz como
+  redirecionar. Um download cortado termina com erro e, com `--output`,
+  sem o arquivo.
+- O que apaga (`workers delete`, `secrets delete`, `keys delete`,
+  `keys revoke`, `data delete`) exige `--yes`; sem ela, erro de uso que
+  diz o que seria apagado, sem pedido nenhum. `workers delete` pede ainda a
+  versão ou `--all-versions`.
+- `workers install --force` pede a revisão que vai ser trocada
+  (`--expected-revision`), como a API.
+- Depois de `--`, nada mais é opção: serve para um nome que começa com `--`.
+  Um valor de opção que começa com `--` vai com `=` (`--version=--x`).
+- Opção vazia é erro de uso. Uma chave que não pode dar host novo a nenhum
+  app se cria com `--hosts ,`; sem `--hosts`, vale o escopo de `workers`.
+- Em `call`, a barra do nome com namespace vai como `%2F`:
+  `/api/admin/workers/%40escopo%2Fapp/files`.
+
+## Limites
+
+- `call` mostra a resposta quando ela termina: não serve para o fluxo
+  contínuo de eventos (`observability/events/stream`).
+- Um `state export --output` interrompido (Ctrl-C) deixa o arquivo pela
+  metade: apague-o antes de repetir.
+- Com o `EDGER_APPS_URL` no próprio endereço local (`127.0.0.1`, só em
+  desenvolvimento), esse endereço responde os apps e o comando recebe 404.
+
+## Saída e códigos de saída
+
+Listas saem como tabela simples; o resto, como `campo: valor`. `--json`
+imprime o corpo da API como veio. Texto que vem da API e vai para um
+terminal perde os caracteres de controle (não em `--json`). Uma resposta de
+`call` que não é texto, como um arquivo baixado, sai como veio.
+
+| Código | Significado |
+|---|---|
+| `0` | sucesso |
+| `1` | recusa da API ou falha de conexão |
+| `2` | erro de uso |
+
+Erro de API sai como `CÓDIGO: mensagem` na saída de erro. Saída padrão
+fechada no meio (`| head`) não gera pânico.
+
+## Quem tem `exec` no pod opera como root
+
+A chave está montada no pod, então quem tem `exec` nele já pode chamar a
+Admin API com ela — isso já era verdade hoje, antes do comando. `edger
+admin` não muda esse fato: só dispensa a ferramenta externa.
