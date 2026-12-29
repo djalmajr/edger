@@ -57,7 +57,7 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.99
+      - uses: dtolnay/rust-toolchain@1.100
         with:
           components: clippy,rustfmt
       - uses: denoland/setup-deno@v2
@@ -78,7 +78,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.99
+      - uses: dtolnay/rust-toolchain@1.100
         with:
           components: clippy,rustfmt
       - uses: denoland/setup-deno@v2
@@ -108,17 +108,17 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.99
+      - uses: dtolnay/rust-toolchain@1.100
       - uses: denoland/setup-deno@v2
         with:
-          deno-version: 2.9.8
+          deno-version: 2.9.10
       - uses: actions/setup-go@v7
         with:
           go-version: 1.27.4
           cache: false
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: 1.4.3
+          bun-version: 1.4.5
       - uses: Swatinem/rust-cache@v2
       - name: Install sqld
         env:
@@ -168,7 +168,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.99
+      - uses: dtolnay/rust-toolchain@1.100
       - uses: denoland/setup-deno@v2
       - uses: Swatinem/rust-cache@v2
       - run: cargo test -p edger-orchestrator --features otel
@@ -184,7 +184,7 @@ jobs:
       - name: Install planning gate tools
         run: sudo apt-get update && sudo apt-get install --yes ripgrep
       - uses: oven-sh/setup-bun@v2
-      - uses: dtolnay/rust-toolchain@1.99
+      - uses: dtolnay/rust-toolchain@1.100
       - uses: Swatinem/rust-cache@v2
       - name: Install core frontend dependencies
         working-directory: workers
@@ -233,8 +233,8 @@ jobs:
       - uses: oven-sh/setup-bun@v2
       - uses: denoland/setup-deno@v2
         with:
-          deno-version: 2.9.8
-      - uses: dtolnay/rust-toolchain@1.99
+          deno-version: 2.9.10
+      - uses: dtolnay/rust-toolchain@1.100
       - uses: Swatinem/rust-cache@v2
       - run: cargo build -p edger-orchestrator --bin edger
       - name: Build the console
@@ -326,7 +326,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.99
+      - uses: dtolnay/rust-toolchain@1.100
       - uses: denoland/setup-deno@v2
       - uses: Swatinem/rust-cache@v2
         with:

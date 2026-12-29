@@ -269,6 +269,17 @@ fn empty_and_comment_only_documents_parse_to_the_default_manifest() {
     assert_eq!(m.name, "example");
 }
 
+// --- A list with no value: `serde-saphyr` 2 refuses it, and a version that is
+// already installed would stop loading (EDG-203).
+
+#[test]
+fn a_list_without_a_value_is_an_empty_list() {
+    let m = parse("name: example\nenvPrefix:\npublicEnv: ~\nenv:\n").expect("must parse");
+    assert_eq!(m.env_prefix, Vec::<String>::new());
+    assert_eq!(m.public_env, Vec::<String>::new());
+    assert_eq!(m.env, None);
+}
+
 // --- Merge keys: the previous parser did NOT expand `<<`; the key was an
 // ordinary (ignored) struct field and nothing merged.
 

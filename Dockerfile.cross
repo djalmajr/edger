@@ -10,7 +10,7 @@
 #
 # Mantenha os estágios espelhando o Dockerfile canônico ao mudar qualquer um.
 
-FROM --platform=$BUILDPLATFORM rust:1.99-bookworm AS builder
+FROM --platform=$BUILDPLATFORM rust:1.100-bookworm AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
       gcc-x86-64-linux-gnu g++-x86-64-linux-gnu libc6-dev-amd64-cross cmake \
@@ -28,7 +28,7 @@ RUN cargo build --release -p edger-orchestrator --bin edger --features otel \
       --target x86_64-unknown-linux-gnu \
     && cp target/x86_64-unknown-linux-gnu/release/edger /usr/local/bin/edger
 
-FROM --platform=$BUILDPLATFORM oven/bun:1.4.3 AS frontend-builder
+FROM --platform=$BUILDPLATFORM oven/bun:1.4.5 AS frontend-builder
 
 WORKDIR /src/workers
 COPY workers/package.json workers/bun.lock ./
@@ -39,7 +39,7 @@ RUN bun install --frozen-lockfile && bun run build
 
 # The engine of EDGER_JS_RUNTIME=workerd. The version is the one that CI tests:
 # change both together, with the two hashes.
-FROM --platform=$BUILDPLATFORM rust:1.99-bookworm AS workerd
+FROM --platform=$BUILDPLATFORM rust:1.100-bookworm AS workerd
 
 ARG TARGETARCH
 ARG WORKERD_VERSION=1.20261223.1
@@ -58,7 +58,7 @@ RUN set -eu; \
 
 # Pin Deno: the bundle cache key includes `deno --version`, so a new version
 # rebuilds every worker version's bundle on first boot.
-FROM denoland/deno:debian-2.9.8
+FROM denoland/deno:debian-2.9.10
 
 LABEL org.opencontainers.image.source="https://github.com/djalmajr/edger" \
       org.opencontainers.image.licenses="O'Saasy-1.0"

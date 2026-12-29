@@ -18,7 +18,7 @@ port.
 
 ## Prepare
 
-Node 24, Bun, Deno 2.9.8 on `PATH` (or `EDGER_DENO_BIN`), Rust and Linux.
+Node 24, Bun, Deno 2.9.10 on `PATH` (or `EDGER_DENO_BIN`), Rust and Linux.
 
 ```sh
 cargo build -p edger-orchestrator --bin edger
