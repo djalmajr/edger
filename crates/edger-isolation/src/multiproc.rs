@@ -2819,8 +2819,15 @@ fn emit_console_line(
     emitted: &mut usize,
     dropped: &mut u64,
 ) {
-    let (message, truncated_by_sanitizer) = sanitize_console_line(bytes);
+    let (mut message, truncated_by_sanitizer) = sanitize_console_line(bytes);
     let truncated = already_truncated || truncated_by_sanitizer;
+    if truncated && !message.ends_with('…') {
+        // A line cut by the drain keeps the same mark the sanitizer
+        // puts on a cut line, so the tail a dead process leaves says
+        // it was cut and the orchestrator can tell a value beginning
+        // from a whole one (EDG-64).
+        message.push('…');
+    }
     if let Some(tail) = stderr_tail {
         if let Ok(mut tail) = tail.lock() {
             if tail.len() == 20 {
@@ -3739,7 +3746,33 @@ mod per_worker_cache_symlink_tests {
 
 #[cfg(test)]
 mod console_tests {
-    use super::{sanitize_console_line, CONSOLE_LINE_MAX_BYTES};
+    use super::{emit_console_line, sanitize_console_line, ConsoleStream, CONSOLE_LINE_MAX_BYTES};
+    use std::sync::{Arc, Mutex};
+    use std::time::Instant;
+
+    #[test]
+    fn a_drain_truncated_line_is_marked_in_the_stderr_tail() {
+        let tail = Arc::new(Mutex::new(std::collections::VecDeque::new()));
+        let mut window_started = Instant::now();
+        let mut emitted = 0usize;
+        let mut dropped = 0u64;
+        emit_console_line(
+            b"partial line",
+            true,
+            ConsoleStream::Stderr,
+            None,
+            None,
+            "proc-1",
+            Some(&tail),
+            &mut window_started,
+            &mut emitted,
+            &mut dropped,
+        );
+        assert_eq!(
+            tail.lock().unwrap().front().map(String::as_str),
+            Some("partial line…")
+        );
+    }
 
     #[test]
     fn console_line_is_bounded_sanitized_and_redacted() {

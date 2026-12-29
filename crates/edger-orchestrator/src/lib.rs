@@ -31,6 +31,7 @@ pub mod interrupted_uploads;
 mod interrupted_uploads_tests;
 mod isolated_origin;
 mod js_engine;
+pub mod known_secrets;
 pub mod leadership;
 pub mod log_writer;
 pub mod managed_database_config;

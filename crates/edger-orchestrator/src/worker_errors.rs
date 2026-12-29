@@ -59,7 +59,14 @@ impl WorkerErrorLog {
         message: &str,
         current: impl FnOnce() -> bool,
     ) {
-        let mut trimmed = strip_ansi(message.trim());
+        // (EDG-64) A known secret is replaced before the cut, so no
+        // piece of it survives the limit. A message ending with the
+        // beginning of a known value (a stderr tail cut at 4 KiB) is
+        // replaced too.
+        let mut trimmed = crate::known_secrets::redact_truncated_tail(
+            &crate::known_secrets::redact(&strip_ansi(message.trim())),
+        )
+        .into_owned();
         if trimmed.len() > MAX_MESSAGE_LEN {
             trimmed.truncate(MAX_MESSAGE_LEN);
             trimmed.push('…');
@@ -161,4 +168,36 @@ fn now_ms() -> u128 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_known_secret_is_replaced_before_the_cut() {
+        let canary = "err-canary-3e88-qq";
+        crate::known_secrets::register_known_secret(canary);
+        let log = WorkerErrorLog::default();
+        log.record(
+            "app",
+            "1.0.0",
+            "req-1",
+            500,
+            "WORKER_ERROR",
+            &format!("{}{}", "x".repeat(490), canary),
+        );
+        let entries = log.recent("app", 1);
+        assert_eq!(entries.len(), 1);
+        assert!(
+            !entries[0].message.contains(canary),
+            "{}",
+            entries[0].message
+        );
+        assert!(
+            entries[0].message.ends_with("[redacted]"),
+            "{}",
+            entries[0].message
+        );
+    }
 }

@@ -848,6 +848,7 @@ dependencies = [
 name = "edger-orchestrator"
 version = "0.3.2-rc.41"
 dependencies = [
+ "aho-corasick",
  "anyhow",
  "argon2",
  "async-trait",

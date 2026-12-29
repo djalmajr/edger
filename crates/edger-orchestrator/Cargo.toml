@@ -37,6 +37,7 @@ getrandom = "0.4"
 # console_auth.rs uses argon2's re-exported rand_core::OsRng, which needs
 # rand_core/getrandom; declare it explicitly so it holds in the non-dev graph.
 password-hash = { version = "0.5", default-features = false, features = ["getrandom"] }
+aho-corasick = "1.1.4"
 serde.workspace = true
 serde_json.workspace = true
 serde-saphyr.workspace = true
@@ -121,6 +122,8 @@ rand = "0.8"
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 rsa = { version = "0.9", features = ["pem"] }
 serde_json.workspace = true
+# In-memory OTLP exporters for the redacting-processor tests (EDG-64).
+opentelemetry_sdk = { version = "0.33.1", features = ["testing"] }
 # `test-util` exposes `tokio::time::pause`/`advance` for the paused-clock
 # cron reconciliation tests (EDG-26); dev-only, not part of the product graph.
 tokio = { workspace = true, features = ["test-util"] }

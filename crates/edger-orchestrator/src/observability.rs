@@ -328,23 +328,35 @@ impl OperationalStore {
             id: inner.next_id,
             at_ms: now_ms(),
             source: input.source,
+            // (EDG-64) Identity fields are EdgeR's own: the filters and
+            // the key scope read them, and a secret equal to an app name
+            // must not hide that app's events. They keep the old rule.
             kind: sanitize_token(&input.kind),
             level: input.level,
             namespace: input.namespace.map(|value| sanitize_token(&value)),
             worker: input.worker.map(|value| sanitize_token(&value)),
             version: input.version.map(|value| sanitize_token(&value)),
             process_id: input.process_id.map(|value| sanitize_token(&value)),
-            request_id: input.request_id.map(|value| sanitize_token(&value)),
-            trace_id: input.trace_id.map(|value| sanitize_token(&value)),
+            request_id: input.request_id.map(|value| sanitize_field(&value)),
+            trace_id: input.trace_id.map(|value| sanitize_field(&value)),
             outcome: input.outcome.map(|value| sanitize_token(&value)),
             status: input.status,
             duration_ms: input.duration_ms,
             timeout_ms: input.timeout_ms,
-            method: input.method.map(|value| sanitize_token(&value)),
-            path: input.path.map(|value| sanitize_token(&value)),
-            content_type: input.content_type.map(|value| sanitize_token(&value)),
-            code: input.code.map(|value| sanitize_token(&value)),
-            message: input.message.map(|value| sanitize_message(&value)),
+            method: input.method.map(|value| sanitize_field(&value)),
+            path: input.path.map(|value| sanitize_field(&value)),
+            content_type: input.content_type.map(|value| sanitize_field(&value)),
+            code: input.code.map(|value| sanitize_field(&value)),
+            message: input.message.map(|value| {
+                let shown = sanitize_message(&value);
+                // (EDG-64) A cut line may end with the beginning of a
+                // known value: that tail is replaced too.
+                if input.truncated.unwrap_or(false) {
+                    crate::known_secrets::redact_truncated_tail(&shown).into_owned()
+                } else {
+                    shown
+                }
+            }),
             truncated: input.truncated,
             dropped_count: input.dropped_count,
         };
@@ -630,10 +642,19 @@ fn sanitize_token(value: &str) -> String {
         .collect()
 }
 
+/// (EDG-64) A known secret is replaced before the field is cut, so no
+/// piece of it survives the limit.
+fn sanitize_field(value: &str) -> String {
+    sanitize_token(&crate::known_secrets::redact(value))
+}
+
 /// What a message must not have. A word that announces a secret takes the whole
 /// message away, because nothing says where the secret ends. A path of the server
 /// loses its folders, and takes the message away only when its end is not certain.
 fn sanitize_message(value: &str) -> String {
+    // (EDG-64) Known secrets are replaced before any cut, then the
+    // existing rules apply to what is left.
+    let value = crate::known_secrets::redact(value);
     let lower = value.to_ascii_lowercase();
     if [
         "authorization",
@@ -650,7 +671,7 @@ fn sanitize_message(value: &str) -> String {
     {
         return "[redacted]".into();
     }
-    let Some(shown) = without_server_folders(value) else {
+    let Some(shown) = without_server_folders(&value) else {
         return "[redacted]".into();
     };
     shown
@@ -685,6 +706,133 @@ mod tests {
         ] {
             assert_eq!(sanitize_message(message), "[redacted]", "{message}");
         }
+    }
+
+    #[test]
+    fn a_known_secret_is_replaced_before_the_cut() {
+        let canary = "obs-canary-7d31-zz";
+        crate::known_secrets::register_known_secret(canary);
+        // 490 + "[redacted]" is exactly the limit: cutting first would
+        // leave the first bytes of the value.
+        let message = format!("{}{}", "x".repeat(490), canary);
+        let shown = sanitize_message(&message);
+        assert!(!shown.contains(canary), "{shown}");
+        assert!(shown.ends_with("[redacted]"), "{shown}");
+        assert_eq!(shown.chars().count(), MAX_MESSAGE_LEN);
+        assert_eq!(
+            sanitize_message(&format!("plain {canary} tail")),
+            "plain [redacted] tail"
+        );
+    }
+
+    #[test]
+    fn record_redacts_a_known_secret_in_every_text_field() {
+        use super::{OperationalEventInput, OperationalEventLevel, OperationalEventSource};
+        let canary = "rec-canary-4f66-aa";
+        crate::known_secrets::register_known_secret(canary);
+        let store = super::OperationalStore::default();
+        store.record(OperationalEventInput {
+            source: OperationalEventSource::Console,
+            kind: "console".into(),
+            level: OperationalEventLevel::Info,
+            namespace: None,
+            worker: Some("app".into()),
+            version: None,
+            process_id: None,
+            request_id: None,
+            trace_id: None,
+            outcome: None,
+            status: None,
+            duration_ms: None,
+            timeout_ms: None,
+            code: None,
+            message: Some(format!("line {canary} tail")),
+            truncated: None,
+            dropped_count: None,
+            method: None,
+            path: Some(format!("/{canary}")),
+            content_type: None,
+        });
+        let page = store.query(Default::default());
+        assert_eq!(page.events.len(), 1);
+        assert_eq!(
+            page.events[0].message.as_deref(),
+            Some("line [redacted] tail")
+        );
+        assert_eq!(page.events[0].path.as_deref(), Some("/[redacted]"));
+    }
+
+    #[test]
+    fn a_secret_equal_to_an_app_name_does_not_hide_its_events() {
+        use super::{OperationalEventInput, OperationalEventLevel, OperationalEventSource};
+        // The secret is exactly the name of the app.
+        crate::known_secrets::register_known_secret("shared-name");
+        let store = super::OperationalStore::default();
+        store.record(OperationalEventInput {
+            source: OperationalEventSource::Console,
+            kind: "console".into(),
+            level: OperationalEventLevel::Info,
+            namespace: None,
+            worker: Some("shared-name".into()),
+            version: Some("1.0.0".into()),
+            process_id: Some("proc-1".into()),
+            request_id: None,
+            trace_id: None,
+            outcome: Some("ok".into()),
+            status: None,
+            duration_ms: None,
+            timeout_ms: None,
+            code: None,
+            message: Some("hello shared-name world".into()),
+            truncated: None,
+            dropped_count: None,
+            method: None,
+            path: None,
+            content_type: None,
+        });
+        // The identity fields keep the name, so the app query finds it.
+        let page = store.query(super::OperationalEventQuery {
+            worker: Some("shared-name".into()),
+            ..Default::default()
+        });
+        assert_eq!(page.events.len(), 1);
+        assert_eq!(page.events[0].worker.as_deref(), Some("shared-name"));
+        // The message, which is app text, is redacted.
+        assert_eq!(
+            page.events[0].message.as_deref(),
+            Some("hello [redacted] world")
+        );
+    }
+
+    #[test]
+    fn a_truncated_message_ending_in_a_value_is_redacted() {
+        use super::{OperationalEventInput, OperationalEventLevel, OperationalEventSource};
+        crate::known_secrets::register_known_secret("trunc-canary-9f27");
+        let store = super::OperationalStore::default();
+        store.record(OperationalEventInput {
+            source: OperationalEventSource::Console,
+            kind: "console".into(),
+            level: OperationalEventLevel::Info,
+            namespace: None,
+            worker: Some("app".into()),
+            version: None,
+            process_id: None,
+            request_id: None,
+            trace_id: None,
+            outcome: None,
+            status: None,
+            duration_ms: None,
+            timeout_ms: None,
+            code: None,
+            message: Some("head trunc-canar".into()),
+            truncated: Some(true),
+            dropped_count: None,
+            method: None,
+            path: None,
+            content_type: None,
+        });
+        let page = store.query(Default::default());
+        assert_eq!(page.events[0].message.as_deref(), Some("head [redacted]"));
     }
 
     #[test]
