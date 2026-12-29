@@ -31,6 +31,30 @@ pub(crate) fn deno_network_permission_args(
     }
 }
 
+/// Whether the app reaches any address only because nobody said which ones: neither its
+/// manifest nor the operator (EDG-68).
+#[cfg(feature = "multiproc")]
+pub(crate) fn network_is_open_by_default(
+    manifest_allow_net: Option<&[String]>,
+    env_allow_net: Option<&str>,
+) -> bool {
+    manifest_allow_net.is_none()
+        && deno_network_permission_args(None, env_allow_net) == ["--allow-net"]
+}
+
+/// Says it once for each version. The next release closes the network of these apps.
+#[cfg(feature = "multiproc")]
+pub(crate) fn warn_open_network_once(worker: &str, version: &str) {
+    static WARNED: crate::once::OncePerVersion = crate::once::OncePerVersion::new();
+    if WARNED.first(worker, version) {
+        tracing::warn!(
+            worker = %worker,
+            version = %version,
+            "open network: the manifest does not declare allowNet, so this app may reach any address; declare the hosts that it uses, or [] for none, because a later version of EdgeR will close the network of an app that does not declare it"
+        );
+    }
+}
+
 /// `--allow-net` for a persistent process: the manifest/env hosts plus the
 /// dispatch socket. With `guard_socket` (EDG-38: the version has
 /// `egress.enabled`) the guard socket and the never-resolving guard host
@@ -377,6 +401,20 @@ mod tests {
                     .all(|arg| !arg.contains("guard.sock") && !arg.contains("edger-egress")),
                 "{args:?}"
             );
+        }
+    }
+
+    #[cfg(feature = "multiproc")]
+    #[test]
+    fn the_network_is_open_by_default_only_when_nobody_declared_it() {
+        let hosts = ["api.example.com".to_string()];
+        for env in [None, Some(""), Some("true"), Some(" 1 ")] {
+            assert!(network_is_open_by_default(None, env), "{env:?}");
+            assert!(!network_is_open_by_default(Some(&[]), env), "{env:?}");
+            assert!(!network_is_open_by_default(Some(&hosts), env), "{env:?}");
+        }
+        for env in ["false", "0", "none", "api.example.com"] {
+            assert!(!network_is_open_by_default(None, Some(env)), "{env}");
         }
     }
 

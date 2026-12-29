@@ -77,7 +77,8 @@ entrypoints convencionais na ordem `index.html`, `index.ts`, `index.js`,
 | Allowlist opcional de egress para workers Deno persistentes. Quando presente,
   gera `--allow-net=host1,host2`; lista vazia nega rede. Quando ausente, o
   runtime usa `EDGER_DENO_ALLOW_NET` e, se ela também estiver ausente, preserva
-  rede aberta por compatibilidade.
+  rede aberta por compatibilidade, com um aviso no log por versão. Declare sempre:
+  uma versão futura vai fechar a rede de quem não declara.
 
 | `denoCacheMode`
 | Modo do `DENO_DIR` para workers Deno persistentes: `per-worker` por default
