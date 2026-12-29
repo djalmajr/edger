@@ -1708,3 +1708,57 @@ async fn a_version_without_its_main_file_can_be_cleaned() {
     let (deleted, _) = delete_files(&lab, &["src"]).await;
     assert_eq!(deleted, json!(["src"]));
 }
+
+/// EdgeR answers for a site by itself, from the page of its folder.
+#[tokio::test]
+async fn the_page_of_a_site_that_covers_every_path_is_not_deleted() {
+    let lab = Lab::new();
+    let manifest = "kind: fullstack\nadapter: lume\nssrEntrypoint: gone.html\nclientDir: _site\n";
+    let site = [
+        ("_site/index.html", "<p>lume</p>"),
+        ("_site/about.html", "<p>about</p>"),
+    ];
+    let zip = package("1.0.0", manifest, &site);
+    let (status, body) = lab.admin("POST", INSTALL, zip).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let paths = ["_site", "_site/index.html", "_site/about.html"];
+    let (deleted, kept) = delete_files(&lab, &paths).await;
+    assert_eq!(deleted, json!(["_site/about.html"]));
+    assert_eq!(kept.len(), 2, "{kept:?}");
+    assert!(kept.values().all(|code| code == KEPT), "{kept:?}");
+    let (status, text) = lab.get("/demo/").await;
+    assert_eq!(
+        (status, text.contains("lume")),
+        (StatusCode::OK, true),
+        "{text}"
+    );
+}
+
+/// Loaded before it had any file: the process finds the `index.ts` that came
+/// later, and the manifest on disk, which does not parse, says nothing.
+#[tokio::test]
+async fn the_file_that_the_process_finds_by_itself_is_not_deleted() {
+    let lab = Lab::with_apps(|apps| {
+        let dir = apps.join("demo@1.0.0");
+        fs::create_dir(&dir).unwrap();
+        fs::write(
+            dir.join("manifest.yaml"),
+            "name: demo\nversion: 1.0.0\nkind: fetch\n",
+        )
+        .unwrap();
+    });
+    let dir = lab.apps.join("demo@1.0.0");
+    fs::write(dir.join("index.ts"), js("up")).unwrap();
+    fs::write(dir.join("index.html"), "<p>page</p>").unwrap();
+    fs::write(dir.join("notes.txt"), "x").unwrap();
+    fs::write(dir.join("manifest.yaml"), "name: [").unwrap();
+    let (status, text) = lab.get("/demo/").await;
+    assert_eq!(
+        (status, text.contains("up")),
+        (StatusCode::OK, true),
+        "{text}"
+    );
+    let (deleted, kept) = delete_files(&lab, &["index.ts", "notes.txt"]).await;
+    assert_eq!(deleted, json!(["notes.txt"]));
+    assert_eq!(kept["index.ts"], KEPT);
+}

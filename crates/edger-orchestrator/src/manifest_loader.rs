@@ -2161,7 +2161,7 @@ fn default_manifest(
     }
 }
 
-fn infer_entrypoint(worker_dir: &Path) -> Option<String> {
+pub(crate) fn infer_entrypoint(worker_dir: &Path) -> Option<String> {
     ENTRYPOINT_CANDIDATES
         .iter()
         .find(|entry| worker_dir.join(entry).is_file())
