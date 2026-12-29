@@ -220,6 +220,8 @@ export type RuntimeData = {
   tenantRoutingEnabled?: boolean;
   workerErrors: Record<string, { count?: number; latest?: { code?: string } }>;
   workerErrorsFailure?: PartFailure;
+  /** The console of the apps is kept on the volume. */
+  savedOutputEnabled?: boolean;
   weightedRoutingEnabled?: boolean;
   workers: Worker[];
 };
@@ -380,6 +382,7 @@ export interface AdminSession {
   mustChangePassword: boolean;
   principal: Principal;
   tenantRoutingEnabled: boolean;
+  savedOutputEnabled: boolean;
   weightedRoutingEnabled: boolean;
 }
 
@@ -399,6 +402,7 @@ export async function adminSession(
     appsUrl?: unknown;
     mustChangePassword?: unknown;
     principal: Principal;
+    savedOutputEnabled?: unknown;
     tenantRoutingEnabled?: unknown;
     weightedRoutingEnabled?: unknown;
   }>(apiKey, "/api/admin/session", signal ? { signal } : {});
@@ -411,6 +415,7 @@ export async function adminSession(
     appsUrl,
     mustChangePassword: data.mustChangePassword === true,
     principal: data.principal,
+    savedOutputEnabled: data.savedOutputEnabled === true,
     tenantRoutingEnabled: data.tenantRoutingEnabled === true,
     weightedRoutingEnabled: data.weightedRoutingEnabled === true,
   };
@@ -526,6 +531,7 @@ export async function loadAll(
     metricsFailure: metrics.failure,
     metricsStats: metrics.value ?? null,
     principal: identity.principal,
+    savedOutputEnabled: identity.savedOutputEnabled,
     tenantRoutingEnabled: identity.tenantRoutingEnabled,
     workerErrors: workerErrors.value ?? {},
     workerErrorsFailure: workerErrors.failure,

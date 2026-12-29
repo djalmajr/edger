@@ -392,6 +392,32 @@ deleted.
 Set `autoDisableOldVersions: false` to keep every version enabled. An invalid
 value of the variable logs a warning and falls back to `on`.
 
+## Console of the apps on the volume
+
+EdgeR keeps the last events of all the apps in memory: 2,000 in all and 200 for
+each version. A restart loses them, and a busy app pushes out its own older lines.
+With `consoleLogs.persistent: true`, each line that an app writes on its console
+also goes to `<first runtime.workerDirs>/.edger/console-logs/`, and the logs of a
+version in the console have the tab **Saved console**, with search.
+
+| Value | Variable | Default |
+| --- | --- | --- |
+| `consoleLogs.persistent` | `EDGER_CONSOLE_LOGS_PERSIST` (`on`/`off`) | `false` |
+| `consoleLogs.maxMbPerApp` | `EDGER_CONSOLE_LOGS_MAX_MB` (1 to 200) | `20` |
+| `consoleLogs.days` | `EDGER_CONSOLE_LOGS_DAYS` (1 to 90) | `7` |
+
+- The quota is of one app, with all its versions: a noisy app loses only its own
+  oldest lines. Count `maxMbPerApp` for each app in the size of the volume.
+- The lines are the ones that the console shows: at most 500 characters, without
+  the secrets that EdgeR gave to the app, and whole lines that announce a secret
+  are masked. Anything else that an app writes is kept, so personal data that it
+  prints stays for `days`.
+- It needs `userWorkers.persistence.enabled`, or a new Pod starts without them.
+- Deleting an app does not delete its lines; they leave after `days`.
+- The files are not in the state export. A line that could not be kept counts in
+  `edger_saved_output_lost_lines_total`, and the next one of that app says how
+  many are missing.
+
 ## Reserved hosts
 
 An app claims a domain by declaring it in `hosts:`, and then receives every

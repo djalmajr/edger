@@ -99,7 +99,12 @@ import {
   TableHeader,
   TableRow,
 } from "@edger/ui/components/ui/table";
-import { Tabs, TabsList, TabsTrigger } from "@edger/ui/components/ui/tabs";
+import {
+  Tabs,
+  TabsContent,
+  TabsList,
+  TabsTrigger,
+} from "@edger/ui/components/ui/tabs";
 import {
   Tooltip,
   TooltipContent,
@@ -152,6 +157,7 @@ import {
   RetiredVersions,
 } from "./components/deploy-result";
 import { ReasonedButton } from "./components/reasoned-button";
+import { SavedOutput } from "./components/saved-output";
 import {
   DataGrid,
   DataGridColumnHeader,
@@ -2761,13 +2767,37 @@ function Shell({
                 target={route.target}
               />
             )}
-            {route.view === "logs" && !missingPermission && (
-              <Logs
-                apiKey={apiKey}
-                openedEvent={openedEvent}
-                target={route.target}
-              />
-            )}
+            {route.view === "logs" &&
+              !missingPermission &&
+              (data.savedOutputEnabled && route.target ? (
+                <Tabs
+                  defaultValue="recent"
+                  key={`${route.target.name}@${route.target.version}`}
+                >
+                  <TabsList>
+                    <TabsTrigger value="recent">
+                      {t("saved.tabRecent")}
+                    </TabsTrigger>
+                    <TabsTrigger value="saved">{t("saved.tab")}</TabsTrigger>
+                  </TabsList>
+                  <TabsContent value="recent">
+                    <Logs
+                      apiKey={apiKey}
+                      openedEvent={openedEvent}
+                      target={route.target}
+                    />
+                  </TabsContent>
+                  <TabsContent value="saved">
+                    <SavedOutput apiKey={apiKey} target={route.target} />
+                  </TabsContent>
+                </Tabs>
+              ) : (
+                <Logs
+                  apiKey={apiKey}
+                  openedEvent={openedEvent}
+                  target={route.target}
+                />
+              ))}
             {route.view === "files" && !missingPermission && route.target &&
               // Without the list nothing says whether the app exists: the server does.
               (targetWorker || !can(data.principal, "workers:read")) && (

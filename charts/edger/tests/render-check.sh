@@ -50,6 +50,14 @@ if render --set runtime.jsRuntime=node >"$tmp/engine.yaml" 2>&1; then
   echo 'FAIL: an unknown engine was rendered' >&2
   exit 1
 fi
+if grep -F 'EDGER_CONSOLE_LOGS_' "$tmp/default.yaml"; then
+  echo 'FAIL: EDGER_CONSOLE_LOGS_* present without consoleLogs.persistent' >&2
+  exit 1
+fi
+render --set consoleLogs.persistent=true >"$tmp/console-logs.yaml"
+require 'EDGER_CONSOLE_LOGS_PERSIST: "on"' "$tmp/console-logs.yaml"
+require 'EDGER_CONSOLE_LOGS_MAX_MB: "20"' "$tmp/console-logs.yaml"
+require 'EDGER_CONSOLE_LOGS_DAYS: "7"' "$tmp/console-logs.yaml"
 render --set autoDisableOldVersions=false >"$tmp/keep-versions.yaml"
 require 'EDGER_AUTO_DISABLE_OLD_VERSIONS: "off"' "$tmp/keep-versions.yaml"
 if grep -F 'EDGER_ROOT_USERNAME' "$tmp/default.yaml"; then

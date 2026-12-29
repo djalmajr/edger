@@ -202,6 +202,9 @@ async fn metrics_handler(
     ));
     body.push_str(&state.server.spare_metrics_prometheus());
     body.push_str(&crate::metrics::log_metrics_prometheus());
+    body.push_str(&crate::metrics::saved_output_metrics_prometheus(
+        &state.server.operational_events(),
+    ));
     body.push_str(&cron_metrics_prometheus(&state.server.cron_metrics()));
     body.push_str(&crate::metrics::http_metrics_prometheus(
         &state.server.http_metrics(),
