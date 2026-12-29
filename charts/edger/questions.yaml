@@ -56,6 +56,13 @@ questions:
     show_if: "userWorkers.persistence.enabled=true"
     group: Runtime
 
+  - variable: spare.enabled
+    label: Spare Process
+    description: Keep a second EdgeR process ready in the same pod (EDGER_SPARE), which takes over when the active one dies or hangs. Not a second replica. Both share the memory limit, so count each app with minProcesses twice.
+    type: boolean
+    default: false
+    group: Runtime
+
   - variable: autoDisableOldVersions
     label: Disable Old Versions Automatically
     description: When the default version of an app changes, keep only the new default and the previous one enabled. Older versions are disabled, never deleted, and release their processes.
