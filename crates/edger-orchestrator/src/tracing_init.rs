@@ -628,9 +628,12 @@ mod tests {
             listener.local_addr().expect("receiver address")
         );
         let (sender, receiver) = mpsc::channel();
-        let server = std::thread::spawn(move || {
-            for _ in 0..2 {
-                let (mut stream, _) = listener.accept().expect("accept OTLP request");
+        // The subscriber is of the whole process, so the tests that run at the
+        // same time export here too, also during the shutdown: this one answers
+        // until the process ends.
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.expect("accept OTLP request");
                 stream
                     .set_read_timeout(Some(Duration::from_secs(5)))
                     .expect("read timeout");
@@ -661,7 +664,7 @@ mod tests {
                         break;
                     }
                 }
-                sender.send(bytes).expect("send captured request");
+                let _ = sender.send(bytes);
                 stream
                     .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/x-protobuf\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
                     .expect("write OTLP response");
@@ -737,13 +740,8 @@ mod tests {
         provider.force_flush().expect("flush OTLP trace");
         logger_provider.force_flush().expect("flush OTLP logs");
 
-        let requests = (0..2)
-            .map(|_| {
-                receiver
-                    .recv_timeout(Duration::from_secs(5))
-                    .expect("receiver observed export")
-            })
-            .collect::<Vec<_>>();
+        // A flush ends after the answer, which goes out after the send.
+        let requests = receiver.try_iter().collect::<Vec<_>>();
         assert!(requests
             .iter()
             .any(|request| request.starts_with(b"POST /v1/traces HTTP/1.1")));
@@ -773,7 +771,6 @@ mod tests {
         logger_provider
             .shutdown()
             .expect("shutdown logger provider");
-        server.join().expect("receiver thread");
     }
 
     #[cfg(feature = "otel")]
