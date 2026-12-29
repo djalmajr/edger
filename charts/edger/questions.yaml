@@ -70,6 +70,27 @@ questions:
     default: true
     group: Runtime
 
+  - variable: consoleLogs.persistent
+    label: Keep the Console of the Apps on the Volume
+    description: What the apps write on their console survives a restart, up to a size and a number of days for each app. Needs the persistence of the user workers.
+    type: boolean
+    default: false
+    show_subquestion_if: true
+    group: Runtime
+    subquestions:
+      - variable: consoleLogs.maxMbPerApp
+        label: Size for Each App (MB)
+        type: int
+        min: 1
+        max: 200
+        default: 20
+      - variable: consoleLogs.days
+        label: Days to Keep
+        type: int
+        min: 1
+        max: 90
+        default: 7
+
   - variable: reservedHosts
     label: Reserved Hosts
     description: Comma-separated hosts no app may declare. Include the console host.

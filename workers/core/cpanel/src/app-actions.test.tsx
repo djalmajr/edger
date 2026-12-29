@@ -66,10 +66,12 @@ const good: Record<string, Answer> = {
 };
 let api = { ...good };
 const asked: string[] = [];
+const searches: string[] = [];
 globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-  const { pathname } = new URL(String(input));
+  const { pathname, search } = new URL(String(input));
   const call = `${init?.method ?? "GET"} ${pathname}`;
   asked.push(call);
+  searches.push(search);
   return (api[call] ?? json({}))(init);
 }) as typeof fetch;
 const writes = () => asked.filter((call) => !call.startsWith("GET"));
@@ -831,5 +833,49 @@ describe("what the screens say before and after a choice", () => {
     expect(screen.queryByRole("button", { name: "Refresh" })).not.toBeNull();
     await open("/cpanel/nowhere");
     expect(screen.queryByRole("button", { name: "Refresh" })).toBeNull();
+  });
+
+  it("reads the saved console of a version, page by page and by a search", async () => {
+    const LOGS = "/cpanel/workers/shop/1.0.0/logs";
+    await open(LOGS);
+    // The server does not keep the output: there is nothing to choose.
+    expect(screen.queryByRole("tab", { name: "Saved console" })).toBeNull();
+    await signOut();
+    api = {
+      ...good,
+      "GET /api/admin/session": json({
+        principal: { isRoot: true, name: "root", role: "admin" }, savedOutputEnabled: true,
+      }),
+    };
+    const page = (message: string, nextCursor: string | null, droppedCount?: number) => json({
+      enabled: true, keepDays: 7, maxBytes: 20 * 1024 * 1024, nextCursor,
+      lines: [{ atMs: 1_798_286_400_000, droppedCount, level: "error", message, version: "1.0.0" }],
+    });
+    const OUTPUT = "GET /api/admin/observability/output";
+    api[OUTPUT] = page("payment refused", "5.0.ab", 3);
+    await signIn();
+    await open(LOGS);
+    await click(screen.getByRole("tab", { name: "Saved console" }));
+    await pass(500);
+    const list = () => screen.getByRole("list", { name: "Saved console" }).textContent;
+    expect(list()).toContain("payment refused");
+    expect(list()).toContain("3 lines before this one were lost");
+    expect(text()).toContain("for up to 7 days and 20 MB");
+    api[OUTPUT] = page("an older one", null);
+    await click(button("Show older lines"));
+    await pass(200);
+    expect(searches.at(-1)).toContain("before=5.0.ab");
+    expect(list()).toMatch(/payment refused.*an older one/);
+    expect(screen.queryByRole("button", { name: "Show older lines" })).toBeNull();
+    // One read for what was typed, and not one for each letter.
+    const reads = () => asked.filter((call) => call === OUTPUT).length;
+    const before = reads();
+    const field = screen.getByLabelText("Search the saved console");
+    for (const value of ["r", "re", "refused"]) fireEvent.change(field, { target: { value } });
+    api[OUTPUT] = json({ enabled: true, lines: [], nextCursor: null });
+    await pass(700);
+    expect(reads()).toBe(before + 1);
+    expect(searches.at(-1)).toContain("search=refused");
+    expect(text()).toContain("No saved line matches the filters.");
   });
 });

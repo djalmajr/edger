@@ -56,6 +56,7 @@ pub mod rate_limit;
 mod request_host;
 pub mod router;
 pub mod routing_policy;
+pub mod saved_output;
 pub mod security;
 pub mod server;
 mod service_worker;

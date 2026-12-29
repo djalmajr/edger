@@ -406,6 +406,21 @@ pub fn log_metrics_prometheus() -> String {
     out
 }
 
+/// (EDG-43) Only with the output of the apps kept on the volume.
+pub fn saved_output_metrics_prometheus(events: &crate::observability::OperationalStore) -> String {
+    let mut out = String::new();
+    if let Some(saved) = events.saved_output() {
+        push_metric(
+            &mut out,
+            "edger_saved_output_lost_lines_total",
+            "counter",
+            "Console lines of the apps that were not kept on the volume",
+            saved.lost_lines_total(),
+        );
+    }
+    out
+}
+
 pub fn http_metrics_prometheus(metrics: &HttpMetrics) -> String {
     let mut out = String::new();
     out.push_str("# HELP edger_http_requests_total HTTP requests handled by the orchestrator\n");

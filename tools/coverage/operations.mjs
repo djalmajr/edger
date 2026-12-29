@@ -47,6 +47,7 @@ export const AREAS = [
   [/^\/workers\/\{name\}\/data(?:\/backup)?$/, [...WORKERD_DATA, ...server("observability.rs")]],
   [/^\/workers\/\{name\}\/files(?:\/(?:delete|download))?$/, [...VERSIONS, ...PROCESSES]],
   [/^\/observability\/(?:events(?:\/stream)?|series)$/, server("observability.rs")],
+  [/^\/observability\/output$/, server("observability.rs", "saved_output.rs")],
   [/^\/cron\/jobs$/, [...VERSIONS, ...server("cron.rs", "cron_expression.rs")]],
   [/^\/state\/export$/, [...VERSIONS, ...SECRETS, ...server("state_export.rs")]],
 ]
