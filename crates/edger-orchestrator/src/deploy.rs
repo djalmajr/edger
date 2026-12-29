@@ -461,15 +461,20 @@ pub(crate) async fn begin_state_export(timeout: Duration) -> Result<StateExportG
 /// files): sem o bump, um force com a revisão antiga passaria por cima da
 /// edição sem conflito. Escrita temp+rename, como o resto da persistência.
 pub(crate) fn bump_worker_revision(dir: &OwnedFd) -> Result<String, CoreError> {
-    let revision = uuid::Uuid::new_v4().to_string();
+    bump_worker_revision_to(dir, &uuid::Uuid::new_v4().to_string())
+}
+
+/// Publishes a revision chosen before the files were written, so an
+/// interrupted upload can tell the revision it was going to write (EDG-195).
+pub(crate) fn bump_worker_revision_to(dir: &OwnedFd, revision: &str) -> Result<String, CoreError> {
     let path = Path::new(REVISION_FILE);
     let current = match read_marker_in(dir, REVISION_FILE) {
         Ok(raw) => parse_revision_marker(&raw, path)?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(marker_unreadable("revision", path, error)),
     };
-    publish_revision_marker(dir, &revision, current.is_some_and(|marker| marker.staged))?;
-    Ok(revision)
+    publish_revision_marker(dir, revision, current.is_some_and(|marker| marker.staged))?;
+    Ok(revision.to_owned())
 }
 
 #[derive(Debug, Serialize)]

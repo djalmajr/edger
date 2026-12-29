@@ -481,6 +481,58 @@ fn interrupted_swaps_wait_for_the_leader() {
     assert!(second.get("/api/admin/workers").body.contains("loja"));
 }
 
+/// EDG-195: an upload left interrupted is undone only when an instance
+/// leads. On standby the new file stays; after the takeover the old one
+/// is back and no upload folder is left.
+#[test]
+fn interrupted_upload_waits_for_the_leader() {
+    let volume = Volume::new();
+    let first = Edger::start(&volume);
+    let version = volume.apps().join("loja@1.0.0");
+    fs::create_dir_all(&version).unwrap();
+    fs::write(
+        version.join("manifest.yaml"),
+        "name: loja\nversion: \"1.0.0\"\nkind: static\nentrypoint: index.html\n",
+    )
+    .unwrap();
+    fs::write(version.join("index.html"), "new page").unwrap();
+    fs::write(version.join(".edger-revision"), "rev-before\n").unwrap();
+    let old = volume.apps().join(".edger-upload-old-dead");
+    fs::create_dir_all(&old).unwrap();
+    fs::write(old.join("0"), "previous page").unwrap();
+    let mut plan = b"EDG-UP1\0".to_vec();
+    let field = |out: &mut Vec<u8>, bytes: &[u8]| {
+        out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(bytes);
+    };
+    field(&mut plan, b"loja@1.0.0");
+    plan.push(1);
+    field(&mut plan, b"rev-before");
+    field(&mut plan, b"rev-after");
+    plan.extend_from_slice(&1u32.to_le_bytes());
+    plan.push(3);
+    field(&mut plan, b"index.html");
+    field(&mut plan, b"0");
+    fs::write(old.join("plan"), plan).unwrap();
+    let second = Edger::start(&volume);
+    assert!(!second.is_leader());
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(
+        fs::read_to_string(version.join("index.html")).unwrap(),
+        "new page"
+    );
+    assert!(old.exists());
+
+    first.signal("-TERM");
+    second.wait_leader();
+    assert_eq!(
+        fs::read_to_string(version.join("index.html")).unwrap(),
+        "previous page"
+    );
+    assert!(!old.exists());
+    assert!(second.get("/api/admin/workers").body.contains("loja"));
+}
+
 /// [boundary] Two on standby: one leads, the other one goes on waiting and
 /// leads after it. A signal ends an instance on standby at once.
 #[test]
