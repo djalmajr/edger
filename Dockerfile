@@ -1,4 +1,4 @@
-FROM rust:1.99-bookworm AS builder
+FROM rust:1.100-bookworm AS builder
 
 WORKDIR /src
 COPY . .
@@ -7,7 +7,7 @@ RUN cargo build --release -p edger-orchestrator --bin edger --features otel
 # O dist do frontend é estático e plataforma-neutro: rodar este estágio
 # na plataforma do BUILDER evita emular o bun x86_64, que exige AVX2 e
 # morre com SIGILL sob QEMU/Rosetta em cross-builds.
-FROM --platform=$BUILDPLATFORM oven/bun:1.4.3 AS frontend-builder
+FROM --platform=$BUILDPLATFORM oven/bun:1.4.5 AS frontend-builder
 
 WORKDIR /src/workers
 COPY workers/package.json workers/bun.lock ./
@@ -18,7 +18,7 @@ RUN bun install --frozen-lockfile && bun run build
 
 # The engine of EDGER_JS_RUNTIME=workerd. The version is the one that CI tests:
 # change both together, with the two hashes.
-FROM rust:1.99-bookworm AS workerd
+FROM rust:1.100-bookworm AS workerd
 
 ARG TARGETARCH
 ARG WORKERD_VERSION=1.20261223.1
@@ -37,7 +37,7 @@ RUN set -eu; \
 
 # Pin Deno: the bundle cache key includes `deno --version`, so a new version
 # rebuilds every worker version's bundle on first boot.
-FROM denoland/deno:debian-2.9.8
+FROM denoland/deno:debian-2.9.10
 
 LABEL org.opencontainers.image.source="https://github.com/djalmajr/edger" \
       org.opencontainers.image.licenses="O'Saasy-1.0"

@@ -584,13 +584,13 @@ mod cold_spawn_race_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[ignore = "requires EDGER_SQLD_BIN (sqld 0.24.32) and EDGER_DENO_BIN (Deno 2.9.8)"]
+    #[ignore = "requires EDGER_SQLD_BIN (sqld 0.24.32) and EDGER_DENO_BIN (Deno 2.9.10)"]
     async fn cold_deno_rejects_binding_created_after_absent_gate() {
         real_cold_spawn_case(false).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[ignore = "requires EDGER_SQLD_BIN (sqld 0.24.32) and EDGER_DENO_BIN (Deno 2.9.8)"]
+    #[ignore = "requires EDGER_SQLD_BIN (sqld 0.24.32) and EDGER_DENO_BIN (Deno 2.9.10)"]
     async fn legacy_deno_does_not_receive_a_different_rbac_owners_managed_token() {
         real_cold_spawn_case(true).await;
     }

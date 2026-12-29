@@ -43,9 +43,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use argon2::password_hash::{
-    rand_core::OsRng, PasswordHash, PasswordHasher, PasswordVerifier, SaltString,
-};
+use argon2::password_hash::{phc::PasswordHash, PasswordHasher, PasswordVerifier};
 use argon2::Argon2;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -565,9 +563,8 @@ fn argon2() -> Argon2<'static> {
 }
 
 fn hash_password(password: &str) -> Result<String, CoreError> {
-    let salt = SaltString::generate(&mut OsRng);
     argon2()
-        .hash_password(password.as_bytes(), &salt)
+        .hash_password(password.as_bytes())
         .map(|hash| hash.to_string())
         .map_err(|err| store_err(err.to_string()))
 }
@@ -585,9 +582,8 @@ fn verify_password(password: &str, stored: &str) -> bool {
 fn dummy_verify(password: &str) {
     static DUMMY_HASH: OnceLock<String> = OnceLock::new();
     let dummy = DUMMY_HASH.get_or_init(|| {
-        let salt = SaltString::generate(&mut OsRng);
         argon2()
-            .hash_password(b"edger-dummy-password-verify", &salt)
+            .hash_password(b"edger-dummy-password-verify")
             .map(|hash| hash.to_string())
             .expect("dummy hash")
     });
@@ -2613,6 +2609,17 @@ mod tests {
             )
             .unwrap();
         assert!(service.authenticate_session(&target_token).is_none());
+    }
+
+    /// The hash is from another implementation of Argon2 (OpenSSL), with the
+    /// parameters of the passwords that are already in the database.
+    #[test]
+    fn a_password_stored_before_still_matches() {
+        let stored = "$argon2id$v=19$m=19456,t=2,p=1$ZWRnZXItc2FsdC0xNmJ5dA$TsfR9bDAxL7krEJGtMKSeAormWWw1yeObPnFKxCF7Vk";
+        assert!(verify_password("a password from before", stored));
+        assert!(!verify_password("a password from  before", stored));
+        let new = hash_password("another").unwrap();
+        assert!(new.starts_with("$argon2id$v=19$m=19456,t=2,p=1$"), "{new}");
     }
 
     #[test]
