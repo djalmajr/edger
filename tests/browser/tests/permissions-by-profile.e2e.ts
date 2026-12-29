@@ -264,6 +264,39 @@ test("permissions-by-profile: root, an operator and a key for one app see and do
   });
 });
 
+test("permissions-by-profile: without workers:read the console opens, and says what is missing", async ({
+  app,
+  browser,
+  edger,
+  screen,
+}) => {
+  const { body, status } = await edger.call("/api/admin/keys", {
+    body: { name: "reader", namespaces: ["*"], permissions: ["observability:read"], workers: ["*"] },
+    key: edger.rootKey,
+    method: "POST",
+  });
+  expect(status).toBe(201);
+  const asked: string[] = [];
+  await browser.route(/\/api\/admin\//, async (route) => {
+    asked.push(new URL(route.request.url).pathname);
+    await route.continue();
+  });
+
+  await test.step("15. The console opens, and only Overview says that workers:read is missing", async () => {
+    await signIn(app, screen, edger, body.rawKey);
+    const missing = screen.getByText(
+      "This account does not have the workers:read permission. An administrator can grant it.",
+    );
+    await expect(missing).toBeVisible();
+    await expect(section(screen, "Workers")).toHaveCount(0);
+    await section(screen, "Observability").tap();
+    await expect(screen.getByRole("group", "P95 latency")).toBeVisible();
+    await expect(missing).toHaveCount(0);
+    await expect(screen.getByRole("alert")).toHaveCount(0);
+    expect(asked.filter((path) => path.startsWith("/api/admin/workers"))).toEqual([]);
+  });
+});
+
 test("permissions-by-profile: API Keys, Users and Settings keep their data when a new read fails", async ({
   app,
   browser,

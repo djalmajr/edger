@@ -2314,6 +2314,7 @@ function Shell({
   const visibleNavigation = NAVIGATION.filter(
     (entry) =>
       (entry.id !== "keys" || canManageKeys(data.principal)) &&
+      (entry.id !== "workers" || can(data.principal, "workers:read")) &&
       (entry.id !== "observability" || can(data.principal, "observability:read")) &&
       (!["users", "sessions"].includes(entry.id) || isUserManager(data.principal)) &&
       (entry.id !== "settings" || data.principal.isRoot),
@@ -2367,7 +2368,10 @@ function Shell({
       ? "files:read"
       : ["observability", "logs"].includes(route.view) && !canObserve
         ? "observability:read"
-        : undefined;
+        : ["overview", "workers"].includes(route.view) &&
+            !can(data.principal, "workers:read")
+          ? "workers:read"
+          : undefined;
   const targetWorker = route.target
     ? data.workers.find(
         (worker) =>
@@ -2556,7 +2560,7 @@ function Shell({
                 </div>
               </div>
             )}
-            {route.view === "overview" && (
+            {route.view === "overview" && !missingPermission && (
               <Overview
                 apiKey={apiKey}
                 data={data}
@@ -2572,7 +2576,7 @@ function Shell({
                 staleSince={staleSince}
               />
             )}
-            {route.view === "workers" && (
+            {route.view === "workers" && !missingPermission && (
               <Workers
                 apiKey={apiKey}
                 data={data}
@@ -2621,18 +2625,20 @@ function Shell({
             {route.view === "logs" && !missingPermission && (
               <Logs apiKey={apiKey} target={route.target} />
             )}
-            {route.view === "files" && !missingPermission && route.target && targetWorker && (
+            {route.view === "files" && !missingPermission && route.target &&
+              // Without the list nothing says whether the app exists: the server does.
+              (targetWorker || !can(data.principal, "workers:read")) && (
               <Files
                 apiKey={apiKey}
                 // Its errors and choices are of one version.
                 key={`${route.target.name}@${route.target.version}`}
                 deletable={
                   can(data.principal, "files:delete") &&
-                  targetWorker.origin === "user"
+                  targetWorker?.origin === "user"
                 }
                 mutable={
                   can(data.principal, "files:write") &&
-                  targetWorker.origin === "user"
+                  targetWorker?.origin === "user"
                 }
                 path={route.path}
                 principal={data.principal}
