@@ -68,7 +68,7 @@ import {
   DataGridColumnHeader,
   DEFAULT_PAGE_SIZE,
 } from "./data-grid";
-import { ActionError, FailedRead } from "./live-state";
+import { ActionError, FailedRead, useForgetRefusal } from "./live-state";
 import { PermissionBadges } from "./permission-badges";
 
 // Story 26.04: additional password users over the `/api/admin/users`
@@ -408,7 +408,10 @@ function UsersPanel({
                       <Button
                         aria-label={t("users.enable")}
                         disabled={enableMutation.isPending}
-                        onClick={() => enableMutation.mutate(user)}
+                        onClick={() => {
+                          setNotice(null);
+                          enableMutation.mutate(user);
+                        }}
                         size="icon-sm"
                         variant="ghost"
                       />
@@ -424,7 +427,10 @@ function UsersPanel({
                     render={
                       <Button
                         aria-label={t("users.disable")}
-                        onClick={() => setDisableTarget(user)}
+                        onClick={() => {
+                          setNotice(null);
+                          setDisableTarget(user);
+                        }}
                         size="icon-sm"
                         variant="ghost"
                       />
@@ -455,7 +461,10 @@ function UsersPanel({
                   render={
                     <Button
                       aria-label={t("users.delete")}
-                      onClick={() => setDeleteTarget(user)}
+                      onClick={() => {
+                        setNotice(null);
+                        setDeleteTarget(user);
+                      }}
                       size="icon-sm"
                       variant="ghost"
                     />
@@ -521,7 +530,12 @@ function UsersPanel({
   const pageActions = (
     <>
       <ColumnVisibilityMenu columns={visibilityColumns} table={table} />
-      <Button onClick={() => setCreateOpen(true)}>
+      <Button
+        onClick={() => {
+          setNotice(null);
+          setCreateOpen(true);
+        }}
+      >
         <PlusIcon aria-hidden /> {t("users.new")}
       </Button>
     </>
@@ -676,6 +690,7 @@ function CreateUserDialog({
       onCreated();
     },
   });
+  useForgetRefusal(create, [username, password, permissions, namespaces, workers, role]);
   const { reset: forgetError } = create;
   const [attempted, setAttempted] = React.useState(false);
   const usernameRef = React.useRef<HTMLInputElement>(null);
@@ -928,6 +943,7 @@ function EditUserDialog({
       onSaved();
     },
   });
+  useForgetRefusal(save, [permissions, namespaces, workers, role]);
   const namespacesOk =
     principal.isRoot === true ||
     coversEntries(
@@ -1055,6 +1071,7 @@ function ResetPasswordDialog({
       onReset();
     },
   });
+  useForgetRefusal(reset, [password]);
   const passwordOk = passwordPolicyIssues(password).length === 0;
   const passwordError = !passwordOk && (password !== "" || attempted);
   const submit = () => {
@@ -1153,6 +1170,7 @@ export function ChangePasswordDialog({
       else onRequireLogin();
     },
   });
+  useForgetRefusal(change, [current, next]);
   const { reset: forgetError } = change;
   React.useEffect(() => {
     if (!open) {

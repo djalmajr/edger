@@ -16,7 +16,7 @@ import {
   type Principal,
   type UpdateKeyPermissionsRequest,
 } from "../lib/api";
-import { ActionError } from "./live-state";
+import { ActionError, useForgetRefusal } from "./live-state";
 import { useI18n } from "../lib/i18n";
 import * as React from "react";
 
@@ -51,6 +51,8 @@ export function EditKeyDialog({
       onClose();
     },
   });
+
+  useForgetRefusal(save, [permissions]);
 
   React.useEffect(() => {
     setPermissions([...keyInfo.permissions]);

@@ -561,6 +561,11 @@ describe("ApiKeys permission editing", () => {
     );
     expect(screen.getByRole("dialog")).toBeTruthy();
     expect(screen.queryByText(/egk_SECRET_SHOULD_NOT_APPEAR/)).toBeNull();
+    // The refusal spoke of what was sent: another choice takes it away.
+    await user.click(
+      within(screen.getByRole("dialog")).getAllByRole("checkbox")[0]!,
+    );
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 
   it("announces a key that was not created, and keeps the form", async () => {
@@ -580,6 +585,8 @@ describe("ApiKeys permission editing", () => {
 
     expect((await screen.findByRole("alert")).textContent).toMatch(/creat/i);
     expect(screen.getByLabelText<HTMLInputElement>("Name").value).toBe("deployer");
+    await user.type(screen.getByLabelText("Name"), "2");
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 });
 

@@ -36,7 +36,13 @@ test("publish-an-app: a valid package answers at its address and a refused one c
       name: "notes.zip",
     });
     await expect(dialog.getByText(/package has no entrypoint/)).toBeVisible();
+    await expect(dialog.getByText("notes.zip")).toBeVisible();
     await expect(deploy).toBeDisabled();
+    // A browser says nothing about the choice of the file that the field already has.
+    const field = await browser.evaluate(
+      () => (document.querySelector('[role="dialog"] input[type="file"]') as HTMLInputElement).value,
+    );
+    expect(field).toBe("");
   });
 
   await test.step("3. A package that EdgeR refuses shows the reason and creates no app", async () => {

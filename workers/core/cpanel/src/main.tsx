@@ -1955,17 +1955,18 @@ function DeployDialog({
     if (file.size > 64 * 1024 * 1024) {
       setStage({
         error: new Error(t("deploy.error.tooLarge")),
+        file,
       });
       return;
     }
     // Nothing to deploy while the new file is read: the accepted one is gone.
-    setStage({ inspecting: true });
+    setStage({ file, inspecting: true });
     let zip: Uint8Array;
     try {
       zip = new Uint8Array(await file.arrayBuffer());
     } catch {
       if (generation.current !== current) return;
-      setStage({ error: new Error(t("deploy.error.unreadable")) });
+      setStage({ error: new Error(t("deploy.error.unreadable")), file });
       return;
     }
     if (generation.current !== current) return;
@@ -2063,7 +2064,7 @@ function DeployDialog({
             if (!file.name.toLowerCase().endsWith(".zip")) {
               generation.current += 1;
               inspectController.current?.abort();
-              setStage({ error: new Error(t("deploy.error.onlyZip")) });
+              setStage({ error: new Error(t("deploy.error.onlyZip")), file });
               return;
             }
             void stageFile(file);
@@ -2079,6 +2080,9 @@ function DeployDialog({
             <small className="text-muted-foreground">
               {t("deploy.limit")}
             </small>
+            {stage.file && (
+              <span className="mt-2 block text-sm break-all">{stage.file.name}</span>
+            )}
           </span>
           <Input
             accept=".zip"
@@ -2087,6 +2091,8 @@ function DeployDialog({
             type="file"
             onChange={(event) => {
               const file = event.currentTarget.files?.[0];
+              // The same file, corrected, can be chosen again.
+              event.currentTarget.value = "";
               if (file) void stageFile(file);
             }}
           />
