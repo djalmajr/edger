@@ -277,6 +277,7 @@ mod tests {
             hosts: None,
             is_root: false,
             expires_at: None,
+            rate_limit: None,
         }
     }
 

@@ -74,15 +74,12 @@ pub fn build_pipeline(state: OrchestratorState) -> Router {
         index.is_worker_enabled(&worker.name, &worker.version)
     });
     let metrics_state = state.server.clone();
-    let inner = Router::new()
-        .route("/", get(root_redirect))
-        .route("/health", get(health_handler))
-        .route("/healthz", get(health_handler))
-        .route("/livez", get(live_handler))
+    // What takes a credential of the control plane. (EDG-63) The limit of a key
+    // is outside these routes, and not in `admin_api::router`, which MCP calls
+    // again for each tool.
+    let control = Router::new()
         .route("/metrics", get(metrics_handler))
         .route("/metrics/stats", get(metrics_stats_handler))
-        .route("/ready", get(ready_handler))
-        .route("/readyz", get(ready_handler))
         // MCP por HTTP: o corpo carrega zipBase64 de deploy (64 MiB de ZIP
         // viram ~86 MiB de base64 + envelope JSON).
         .route(
@@ -91,6 +88,18 @@ pub fn build_pipeline(state: OrchestratorState) -> Router {
                 .layer(axum::extract::DefaultBodyLimit::max(96 * 1024 * 1024)),
         )
         .merge(admin_api::router(state.clone()))
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::key_rate_limit::limit_key_use,
+        ));
+    let inner = Router::new()
+        .route("/", get(root_redirect))
+        .route("/health", get(health_handler))
+        .route("/healthz", get(health_handler))
+        .route("/livez", get(live_handler))
+        .route("/ready", get(ready_handler))
+        .route("/readyz", get(ready_handler))
+        .merge(control)
         .fallback(any(pipeline_handler))
         // Domínio com dono é inteiro do app (D6): aplicada depois do fallback
         // para que, num Host com dono, toda a requisição vá para o worker
@@ -203,6 +212,9 @@ async fn metrics_handler(
     body.push_str(&tenant_routing_metrics_prometheus(
         &state.server.tenant_routing_metrics(),
     ));
+    if let Some(keys) = state.auth.key_service() {
+        body.push_str(&keys.rate_limiter().metrics_prometheus());
+    }
     if let Some(stats) = state.server.stream_detach_stats() {
         body.push_str(&crate::metrics::stream_detach_metrics_prometheus(&stats));
     }

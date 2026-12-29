@@ -59,6 +59,7 @@ A troca por `[redacted]` acontece antes de guardar e antes de cortar no tamanho 
 
 - Quem registra uma linha só a deixa em uma fila; uma thread própria escreve na saída padrão (EDG-123). Se quem lê a saída para de ler, só essa thread espera: visitas, API do console, cron e passagem de líder seguem. Vale com e sem a feature `otel`.
 - A fila tem no máximo 8.192 linhas e 8 MiB, o que vier primeiro, contando a linha em escrita. São constantes, sem variável. A linha que não cabe é descartada, e uma linha maior que 8 MiB nunca cabe.
+- `edger_api_key_rate_limited_total{key_id}` (counter) em `/metrics` conta as requisições recusadas pelo limite de uso de cada key (EDG-63). A primeira recusa de cada minuto grava o evento `key.rate_limited` (`warn`), com o id da key e nunca o nome ou o segredo.
 - `edger_log_dropped_lines_total` (counter, sem labels) em `/metrics` conta as linhas que não chegaram inteiras à saída: as que não couberam na fila e as que a saída recusou, por exemplo com o pipe fechado. O valor é do processo e zera quando ele reinicia. Um aumento diz que o log tem uma lacuna; os eventos do cPanel não passam por essa fila.
 - Quando a escrita volta, sai uma linha `warn` com `dropped_lines`, o número de linhas descartadas desde o aviso anterior, depois das linhas anteriores à lacuna. Ela vai direto para a saída, seja qual for o filtro de log.
 - Toda saída normal do processo (SIGTERM, SIGINT, erro na partida) escreve o que está na fila e espera no máximo 1 s por isso. `SIGKILL` perde o que ainda está na fila.

@@ -267,6 +267,7 @@ impl OidcValidator {
             hosts: None,
             is_root,
             expires_at: None,
+            rate_limit: None,
         })
     }
 

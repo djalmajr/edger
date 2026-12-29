@@ -528,6 +528,7 @@ fn user_principal(record: &UserRecord, root_username: &str) -> ApiKeyPrincipal {
         hosts: None,
         is_root: false,
         expires_at: None,
+        rate_limit: None,
     }
 }
 
@@ -1512,6 +1513,7 @@ impl SqliteConsoleStore {
                 workers: parse_scopes(&workers)?,
                 hosts: None,
                 expires_at: None,
+                rate_limit: None,
             };
             let own = caller_token_hash.is_some_and(|caller| caller == token_hash);
             let revocable = !own
