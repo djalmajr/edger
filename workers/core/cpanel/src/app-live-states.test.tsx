@@ -827,6 +827,48 @@ describe("screens that read the API every 5 s", () => {
     expect(sessionStorage.getItem(SESSION_KEY)).toBeNull();
   });
 
+  it("the p95 is the one of the window, the same in Overview and Observability", async () => {
+    await signIn();
+    const points = [
+      { durationP95Ms: 90, errorCount: 0, requestCount: 4, startMs: 0 },
+      { durationP95Ms: 0, errorCount: 0, requestCount: 1, startMs: 15_000 },
+    ];
+    api[SERIES] = json({ durationP95Ms: 38, points });
+    await SCREENS.Overview();
+    await pass(6000);
+    expect(text()).toContain("38 ms p95");
+    // An app without visits has no latency, and 0 ms would be one.
+    const row = screen.getAllByRole("row").find((line) => line.textContent?.includes("shop@1.0.0"));
+    expect(within(row!).queryByText("0 ms")).toBeNull();
+    await SCREENS.Observability();
+    await pass(6000);
+    const card = screen.getByRole("group", { name: "P95 latency" });
+    expect(card.textContent).toContain("38 ms");
+    expect(card.textContent).toContain("Five-minute local window");
+  });
+
+  it("the logs without a duration go last, whatever the order", async () => {
+    await signIn();
+    const event = (id: number, kind: string, durationMs: number | null) => ({
+      atMs: id, durationMs, id, kind, level: "info",
+    });
+    api[EVENTS] = json({
+      events: [event(1, "fast", 5), event(2, "none", null), event(3, "slow", 90), event(4, "zero", 0)],
+    });
+    await SCREENS.Logs();
+    await pass(6000);
+    const order = () =>
+      screen
+        .getAllByRole("row")
+        .map((line) => /fast|none|slow|zero/.exec(line.textContent ?? "")?.[0])
+        .filter(Boolean);
+    const header = () => screen.getByRole("button", { name: "Duration" });
+    await click(header());
+    expect(order()).toEqual(["zero", "fast", "slow", "none"]);
+    await click(header());
+    expect(order()).toEqual(["slow", "fast", "zero", "none"]);
+  });
+
   it("Files has a button that reads again after an error", async () => {
     await signIn();
     api[FILES] = broken;

@@ -1013,6 +1013,7 @@ function Observability({
     queryFn: () =>
       apiJson<{
         bucketMs: number;
+        durationP95Ms: number | null;
         partialWindow?: boolean;
         points: Array<{
           durationP95Ms: number | null;
@@ -1032,6 +1033,7 @@ function Observability({
     seriesQuery.data ? value : seriesQuery.error ? t("observability.noData") : undefined;
   const chartData = points.map((point) => ({
     at: new Date(point.startMs).toLocaleTimeString(locale, {
+      hour: "2-digit",
       minute: "2-digit",
       second: "2-digit",
     }),
@@ -1055,13 +1057,11 @@ function Observability({
   );
   const requests = points.reduce((sum, point) => sum + point.requestCount, 0);
   const errors = points.reduce((sum, point) => sum + point.errorCount, 0);
-  const p95 =
-    [...points].reverse().find((point) => point.durationP95Ms)?.durationP95Ms ??
-    0;
+  const p95 = seriesQuery.data?.durationP95Ms;
   const config = {
     requests: { color: "var(--chart-2)", label: t("observability.requests.label") },
     errors: { color: "var(--chart-5)", label: t("observability.errors.label") },
-    latency: { color: "var(--chart-4)", label: t("observability.latency.label") },
+    latency: { color: "var(--chart-4)", label: t("observability.latency.unit") },
   } satisfies ChartConfig;
   return (
     <div className="grid gap-4">
@@ -1094,7 +1094,7 @@ function Observability({
           description={t("observability.latency.description")}
           icon={ActivityIcon}
           label={t("observability.latency.label")}
-          value={measured(p95 ? `${formatCount(locale, p95)} ms` : t("observability.noData"))}
+          value={measured(p95 == null ? t("observability.noData") : `${formatCount(locale, p95)} ms`)}
         />
         <MetricCard
           description={t("observability.errors.description")}
@@ -1269,7 +1269,9 @@ function Logs({ apiKey, target }: { apiKey: string; target?: Target }) {
         id: "outcome",
       },
       {
-        accessorFn: (event) => event.durationMs,
+        // Without a duration the event goes last, in both orders.
+        accessorFn: (event) => event.durationMs ?? undefined,
+        sortUndefined: "last",
         header: ({ column }) => (
           <DataGridColumnHeader column={column} label={t("logs.table.duration")} />
         ),

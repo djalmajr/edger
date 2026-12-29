@@ -1,9 +1,9 @@
 import type { RuntimeData, RuntimeWorker } from "./api";
 
-export type OverviewSeriesPoint = {
+export type OverviewSeries = {
+  /** Of every visit of the window. The ones of the points do not add up to it. */
   durationP95Ms: number | null;
-  errorCount: number;
-  requestCount: number;
+  points?: { errorCount: number; requestCount: number }[];
 };
 
 export type AttentionItem = {
@@ -22,8 +22,9 @@ export type OverviewSummary = ReturnType<typeof buildOverviewSummary>;
 
 export function buildOverviewSummary(
   data: RuntimeData,
-  points: OverviewSeriesPoint[],
+  series?: OverviewSeries,
 ) {
+  const points = series?.points ?? [];
   const runtimeWorkers = data.metricsStats?.workers ?? [];
   const health = {
     degraded: 0,
@@ -116,9 +117,6 @@ export function buildOverviewSummary(
     0,
   );
   const errors5m = points.reduce((sum, point) => sum + point.errorCount, 0);
-  const p95Ms = [...points]
-    .reverse()
-    .find((point) => point.durationP95Ms != null)?.durationP95Ms;
   const pool = data.metricsStats?.pool;
   const hits = pool?.cacheHits ?? 0;
   const misses = pool?.cacheMisses ?? 0;
@@ -164,7 +162,7 @@ export function buildOverviewSummary(
     cacheHitRate,
     errors5m,
     health,
-    p95Ms: p95Ms ?? null,
+    p95Ms: series?.durationP95Ms ?? null,
     processes,
     requests5m,
     routable: data.workers.filter((worker) => worker.status !== "disabled")

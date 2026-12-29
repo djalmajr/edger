@@ -23,7 +23,7 @@ Definir uma fronteira local-first para métricas, eventos, erros, console logs e
 | Console JS | stdout/stderr drenados para o store operacional | Bounded por linha, taxa, canal, identidade e capacidade global |
 | Explorador local | `/cpanel/observability/logs` e workspace por versão | filtros/deep links, detalhe e páginas de 100 eventos |
 | Live tail | SSE root-only | cursor, gap explícito, broadcast 256 e UI pausada por padrão |
-| Séries curtas | `/api/admin/observability/series` | 30 s–15 min, buckets de 5–60 s, reset/eviction explícitos |
+| Séries curtas | `/api/admin/observability/series` | 30 s–15 min, buckets de 5–60 s, `durationP95Ms` da janela inteira (o dos buckets não se soma), reset/eviction explícitos |
 | Health check | manifesto `healthCheck`, Admin API e cPanel | manual ou on-deploy; sem polling |
 | OTEL | traces e logs OTLP gRPC ou HTTP/protobuf | feature/config opt-in; fila e timeout bounded |
 
