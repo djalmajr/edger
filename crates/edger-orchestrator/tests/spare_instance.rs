@@ -65,16 +65,23 @@ fn visit(stream: &mut TcpStream) -> std::io::Result<()> {
 }
 
 /// One client: a connection for each visit, or one for as long as it lasts.
+///
+/// A visit counts from its connection. The kernel makes that one alone while the
+/// port is open, whoever accepts it later, and a closed port is a refusal. What it
+/// can lose is the packet that asks for it, when the table of the firewall is full,
+/// and then it asks again only after a whole second (EDG-173).
 fn visit_until(stop: &AtomicBool, port: u16, keep: bool, visits: &Mutex<Visits>) {
     let mut kept: Option<(TcpStream, Instant)> = None;
     while !stop.load(Ordering::Relaxed) {
-        let started = Instant::now();
         let (mut stream, connected) = match kept.take() {
             Some(kept) => kept,
             None => {
+                // Each connection stays in that table for two minutes.
+                std::thread::sleep(Duration::from_millis(10));
+                let asked = Instant::now();
                 let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
                 match TcpStream::connect(address) {
-                    Ok(stream) => (stream, started),
+                    Ok(stream) => (stream, asked),
                     Err(_) => {
                         visits.lock().unwrap().refused += 1;
                         continue;
@@ -85,6 +92,7 @@ fn visit_until(stop: &AtomicBool, port: u16, keep: bool, visits: &Mutex<Visits>)
         stream
             .set_read_timeout(Some(Duration::from_secs(20)))
             .unwrap();
+        let started = Instant::now();
         let done = visit(&mut stream);
         let mut visits = visits.lock().unwrap();
         match done {
