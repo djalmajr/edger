@@ -255,6 +255,46 @@ fn a_truncated_tail_of_a_six_kib_value_is_redacted() {
     );
 }
 
+/// The answer is the one of comparing the end of the text with each beginning of
+/// each form, over texts that share most of their bytes.
+#[test]
+fn a_truncated_tail_is_looked_up_as_if_every_form_was_compared() {
+    let values = [
+        "aaaaaaaaaaaaaaaaaaaa",
+        "aaaaaaaaab\"aaaaaaaaaaa",
+        "abababababababab\nbaaaaaaaaaaaaaaaaaab",
+        "\u{e9}abababab\u{e9}abab",
+        "bbbbbbbbb",
+    ];
+    let known = with(&values);
+    let forms: Vec<Vec<u8>> = values.iter().flat_map(|it| super::patterns(it)).collect();
+    let starts = |tail: &str| {
+        forms
+            .iter()
+            .any(|form| form.len() > tail.len() && form.starts_with(tail.as_bytes()))
+    };
+    let mut replaced = 0;
+    for seed in 0..4096_u32 {
+        let text: String = (0..12)
+            .map(|at| if seed >> at & 1 == 1 { 'b' } else { 'a' })
+            .collect();
+        for text in [
+            text.clone(),
+            format!("\u{e9}{text}"),
+            format!("{text}\\\"a"),
+        ] {
+            let longest = text
+                .char_indices()
+                .map(|(at, _)| at)
+                .find(|at| text.len() - at >= super::MIN_SECRET_LEN && starts(&text[*at..]));
+            let expected = longest.map_or(text.clone(), |at| format!("{}[redacted]", &text[..at]));
+            assert_eq!(known.redact_truncated_tail(&text), expected, "{text}");
+            replaced += u32::from(longest.is_some());
+        }
+    }
+    assert!(replaced > 100, "{replaced}");
+}
+
 #[test]
 fn a_duplicate_registration_does_not_rebuild() {
     let known = with(&["dup-canary-00000", "dup-canary-00999"]);
