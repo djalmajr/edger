@@ -37,6 +37,7 @@ kubectl -n edger exec deploy/edger -- edger admin state export > estado.zip
 | `workers recycle <app> <version>` | `POST /api/admin/workers/{app}/recycle?version=<v>` |
 | `workers health <app> <version>` | `POST /api/admin/workers/{app}/health-check?version=<v>` |
 | `workers delete <app> (--version <v> \| --all-versions) --yes` | `DELETE /api/admin/workers/{app}` |
+| `workers inspect <file.zip\|-> [--staged]` | `POST /api/admin/workers/inspect` (confere e não instala) |
 | `workers install <file.zip\|-> [--force --expected-revision <rev>] [--staged]` | `POST /api/admin/workers/install` |
 | `workers rescan [--dry-run]` | `POST /api/admin/workers/rescan` (sem `--dry-run`: `dryRun: false`) |
 | `secrets list <app>` | `GET /api/admin/workers/{app}/secrets` |
@@ -67,7 +68,7 @@ nunca muda a rota.
 - `secrets set`: o valor vem só da entrada padrão; um único `\n` final sai;
   vazio é erro de uso, antes de qualquer pedido. Um valor passado como
   argumento é erro de uso, e a mensagem não o repete.
-- `workers install <arquivo.zip|->`: `-` lê o zip da entrada padrão.
+- `workers inspect` e `workers install <arquivo.zip|->`: `-` lê o zip da entrada padrão.
 - `state export` escreve na saída padrão ou em `--output <arquivo>` (que
   não pode existir); com a saída padrão num terminal, recusa e diz como
   redirecionar. Um download cortado termina com erro e, com `--output`,

@@ -1961,6 +1961,24 @@ impl ManifestIndex {
             .and_then(|state| state.default_versions.get(name).cloned())
     }
 
+    /// Whether the unversioned route would serve `worker` right after its
+    /// install, not staged (EDG-71).
+    pub(crate) fn would_be_public_default(&self, worker: &WorkerRef) -> bool {
+        worker.config.enabled
+            && worker.config.visibility == WorkerVisibility::Public
+            && self.inner.read().is_ok_and(|state| {
+                // An install of `cpanel` turns every other version off, the
+                // promoted one too, or stays inactive below a newer one.
+                if worker.name == "cpanel" {
+                    return !state.entries.get("cpanel").is_some_and(|entries| {
+                        has_newer_enabled_non_staged_version(entries, &worker.version)
+                    });
+                }
+                public_default_with(&state, &worker.name, Some(&worker.version))
+                    .is_ok_and(|version| version == worker.version)
+            })
+    }
+
     pub fn clear_default_versions(&self) {
         if let Ok(mut state) = self.inner.write() {
             state.default_versions.clear();
@@ -2696,6 +2714,16 @@ fn served_version_locked(state: &ManifestIndexState, name: &str) -> Option<Strin
 /// otherwise the highest semver. An internal draft never counts, whatever
 /// its semver. `resolve_public_worker` and the retention (EDG-98) share it.
 fn public_default_locked(state: &ManifestIndexState, name: &str) -> Result<String, CoreError> {
+    public_default_with(state, name, None)
+}
+
+/// [`public_default_locked`] as if the version `added`, enabled and public,
+/// were in the index too (EDG-71).
+fn public_default_with(
+    state: &ManifestIndexState,
+    name: &str,
+    added: Option<&str>,
+) -> Result<String, CoreError> {
     #[cfg(test)]
     tests::DEFAULT_LOOKUPS.set(tests::DEFAULT_LOOKUPS.get() + 1);
     let versions: Vec<&str> = state
@@ -2709,6 +2737,7 @@ fn public_default_locked(state: &ManifestIndexState, name: &str) -> Result<Strin
                 && entry.worker.config.visibility == WorkerVisibility::Public
         })
         .map(|entry| entry.worker.version.as_str())
+        .chain(added)
         .collect();
     let promoted = state
         .default_versions

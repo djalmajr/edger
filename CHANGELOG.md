@@ -4,6 +4,8 @@ All notable changes to EdgeR will be documented here.
 
 ## [Unreleased]
 
+- A package can be checked before it is installed: `POST /api/admin/workers/inspect` runs the same checks as install, with no effect, the console shows the result before Deploy, and `edger admin workers inspect` prints it (EDG-71).
+
 - The Deno module cache can stay on the app volume instead of starting empty in `/tmp` on every Pod: chart `denoCache.persistent` (off by default) sets `EDGER_DENO_CACHE_ROOT` to `<workerDirs>/.edger/deno-cache`, so a new Pod reuses what the previous one built; the render fails without `userWorkers.persistence.enabled`. When an instance starts to lead, it removes the cache of versions that left the volume. The volume must be on local disk, because the cache uses SQLite in WAL mode (EDG-92).
 - `edger admin` operates the local instance from inside the pod (`kubectl exec deploy/edger -- edger admin workers list`): a client of the Admin API with named commands for workers, secrets, keys, database, workerd data, cron, events, stats and state export, plus `call` for any other route; exit codes 0/1/2 and the root credential never in output, errors or `cmdline` (EDG-102).
 - The `sinceMs` and `untilMs` filters of `GET /api/admin/observability/events` and of its stream work; every request with one of them answered 400 (EDG-102).

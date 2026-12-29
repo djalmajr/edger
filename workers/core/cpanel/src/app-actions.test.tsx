@@ -528,3 +528,125 @@ describe("a late answer to a session that ended", () => {
     expect(screen.getByRole("heading", { name: "Overview" })).toBeTruthy();
   });
 });
+
+describe("the deploy dialog checks the package first", () => {
+  const INSPECT = "POST /api/admin/workers/inspect";
+  const accepted = (name: string, warnings: unknown[] = []) =>
+    json({
+      adapter: null,
+      base: null,
+      currentDefault: null,
+      entrypoint: "index.ts",
+      expandedBytes: 10,
+      files: 2,
+      hosts: [],
+      kind: "FetchHandler",
+      name,
+      namespace: null,
+      version: "1.0.0",
+      visibility: "public",
+      warnings,
+    });
+  const choose = async (name: string) => {
+    const input = document.querySelector('input[type="file"]') as HTMLInputElement;
+    fireEvent.change(input, {
+      target: { files: [new File(["x"], name, { type: "application/zip" })] },
+    });
+    await pass(300);
+  };
+  const openDeploy = async () => {
+    await open("/cpanel/workers");
+    await click(button("Deploy app"));
+    expect(dialog()).not.toBeNull();
+    expect(screen.getByRole("button", { name: "Deploy" }).hasAttribute("disabled")).toBe(true);
+  };
+
+  it("keeps Deploy disabled while the check runs, then enables it", async () => {
+    await openDeploy();
+    const heldAnswer = held(accepted("heldy"));
+    api[INSPECT] = heldAnswer.answer;
+    await choose("heldy.zip");
+    expect(screen.getByText("Checking the package…")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Deploy" }).hasAttribute("disabled")).toBe(true);
+    heldAnswer.release();
+    await pass(300);
+    expect(text()).toContain("heldy@1.0.0");
+    expect(screen.getByRole("button", { name: "Deploy" }).hasAttribute("disabled")).toBe(false);
+  });
+
+  it("shows accepted warnings as plain text, with the names of missing secrets", async () => {
+    await openDeploy();
+    api[INSPECT] = accepted("warned", [
+      { code: "RUNS_RELEASE", message: "the package declares a release command" },
+      { code: "MISSING_SECRETS", message: "secrets not in the vault", names: ["API_TOKEN"] },
+    ]);
+    await choose("warned.zip");
+    expect(screen.getByText("The package declares a release command.")).toBeTruthy();
+    expect(screen.getByText("Declared secrets are missing from the vault.: API_TOKEN")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Deploy" }).hasAttribute("disabled")).toBe(false);
+  });
+
+  it("shows the server refusal and keeps Deploy disabled", async () => {
+    await openDeploy();
+    api[INSPECT] = json({ message: "package is missing the file declared in entrypoint" }, 400);
+    await choose("broken.zip");
+    expect(text()).toContain("package is missing the file declared in entrypoint");
+    expect(screen.getByRole("button", { name: "Deploy" }).hasAttribute("disabled")).toBe(true);
+  });
+
+  it("ignores a stale answer when the file changes", async () => {
+    await openDeploy();
+    let calls = 0;
+    const signals: AbortSignal[] = [];
+    const first = held(accepted("firsty"));
+    api[INSPECT] = (init) => {
+      calls += 1;
+      if (init?.signal) signals.push(init.signal);
+      return calls === 1 ? first.answer() : Promise.resolve(accepted("secondy")());
+    };
+    await choose("firsty.zip");
+    await choose("secondy.zip");
+    expect(signals[0]?.aborted).toBe(true);
+    expect(text()).toContain("secondy@1.0.0");
+    first.release();
+    await pass(300);
+    expect(text()).toContain("secondy@1.0.0");
+    expect(text()).not.toContain("firsty@1.0.0");
+  });
+
+  it("stops the check when the person leaves the page", async () => {
+    await openDeploy();
+    const answer = held(accepted("lefty"));
+    let signal: AbortSignal | null | undefined;
+    api[INSPECT] = (init) => {
+      signal = init?.signal;
+      return answer.answer();
+    };
+    await choose("lefty.zip");
+    expect(signal?.aborted).toBe(false);
+    await open("/cpanel/logs");
+    expect(signal?.aborted).toBe(true);
+    answer.release();
+    await pass(300);
+  });
+
+  it("does not deploy the accepted package while another file is read", async () => {
+    await openDeploy();
+    api[INSPECT] = accepted("firsty");
+    await choose("firsty.zip");
+    expect(screen.getByRole("button", { name: "Deploy" }).hasAttribute("disabled")).toBe(false);
+    const slow = new File(["x"], "slow.zip", { type: "application/zip" });
+    let read!: () => void;
+    slow.arrayBuffer = () => new Promise((done) => (read = () => done(new ArrayBuffer(1))));
+    const input = document.querySelector('input[type="file"]') as HTMLInputElement;
+    fireEvent.change(input, { target: { files: [slow] } });
+    await pass(100);
+    expect(text()).not.toContain("firsty@1.0.0");
+    expect(screen.getByRole("button", { name: "Deploy" }).hasAttribute("disabled")).toBe(true);
+    api[INSPECT] = accepted("slow");
+    read();
+    await pass(300);
+    expect(text()).toContain("slow@1.0.0");
+    expect(screen.getByRole("button", { name: "Deploy" }).hasAttribute("disabled")).toBe(false);
+  });
+});

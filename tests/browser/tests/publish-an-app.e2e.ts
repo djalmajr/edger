@@ -29,13 +29,13 @@ test("publish-an-app: a valid package answers at its address and a refused one c
     await expect(deploy).toBeDisabled();
   });
 
-  await test.step("2. A package without an entrypoint is refused before it is sent", async () => {
+  await test.step("2. A package without an entrypoint is refused by the check, with Deploy disabled", async () => {
     await choose.setInputFiles({
       buffer: zip({ "notes.txt": "no app here" }),
       mimeType: "application/zip",
       name: "notes.zip",
     });
-    await expect(dialog.getByText(/^No supported entrypoint found/)).toBeVisible();
+    await expect(dialog.getByText(/package has no entrypoint/)).toBeVisible();
     await expect(deploy).toBeDisabled();
   });
 
@@ -45,9 +45,8 @@ test("publish-an-app: a valid package answers at its address and a refused one c
       mimeType: "application/zip",
       name: "broken.zip",
     });
-    await expect(dialog.getByText("broken@1.0.0")).toBeVisible();
-    await deploy.tap();
     await expect(dialog.getByText(/unknown variant `sometimes`/)).toBeVisible();
+    await expect(deploy).toBeDisabled();
     expect(await names()).toEqual(["cpanel", "webide"]);
     expect((await edger.call("/broken")).status).toBe(404);
   });
@@ -94,12 +93,7 @@ test("publish-an-app: a package that declares a missing entrypoint file is refus
     mimeType: "application/zip",
     name: "hollow.zip",
   });
-  await dialog.getByText("hollow@1.0.0").waitFor();
-  const [{ status }] = await Promise.all([
-    browser.waitForResponse("**/api/admin/workers/install"),
-    dialog.getByRole("button", "Deploy").tap(),
-  ]);
-  expect(status).toBe(400);
   await expect(dialog.getByText(/package is missing the file declared in entrypoint: "missing\.ts"/)).toBeVisible();
+  await expect(dialog.getByRole("button", "Deploy")).toBeDisabled();
   expect((await edger.call("/hollow")).status).toBe(404);
 });
