@@ -2213,6 +2213,43 @@ mod tests {
         assert!(!names.contains(&"ghost-app".to_string()), "{names:?}");
     }
 
+    // EDG-92: the persistent Deno cache at `<root>/.edger/deno-cache` is
+    // never read as an app, even when a cache directory holds a file that
+    // looks like a manifest.
+    #[test]
+    fn deno_cache_under_edger_is_never_read_as_an_app() {
+        let root = tempfile::tempdir().unwrap();
+        let worker = root.path().join("real-app");
+        fs::create_dir_all(&worker).unwrap();
+        fs::write(
+            worker.join("manifest.yaml"),
+            "name: real-app\nversion: \"1.0.0\"\nentrypoint: index.ts\nkind: fetch\n",
+        )
+        .unwrap();
+        fs::write(
+            worker.join("index.ts"),
+            "Deno.serve(() => new Response('ok'));",
+        )
+        .unwrap();
+        let cache = root
+            .path()
+            .join(".edger/deno-cache/real-app-0123456789abcdef");
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(
+            cache.join("manifest.yaml"),
+            "name: ghost-app\nversion: \"1.0.0\"\nentrypoint: index.ts\nkind: fetch\n",
+        )
+        .unwrap();
+
+        let names: Vec<String> =
+            scan_worker_manifests(&[root.path().to_path_buf()], JsEngine::Deno)
+                .unwrap()
+                .into_iter()
+                .map(|(_, manifest)| manifest.name)
+                .collect();
+        assert_eq!(names, vec!["real-app".to_string()]);
+    }
+
     fn static_worker(root: &Path, directory: &str, name: &str, version: &str) {
         let worker = root.join(directory);
         fs::create_dir_all(&worker).unwrap();

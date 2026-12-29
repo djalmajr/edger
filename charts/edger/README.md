@@ -750,6 +750,23 @@ apps only.
 The simple way out is to deploy the server already bundled in a single file:
 EdgeR then runs it as it is, and these limits do not apply.
 
+## Deno cache
+
+By default each Pod starts with an empty Deno module cache in `/tmp`, and a
+new Pod downloads every `npm:` dependency again before it can serve. With
+`denoCache.persistent: true` the chart sets `EDGER_DENO_CACHE_ROOT` to
+`<first of workerDirs>/.edger/deno-cache`, on the app volume, and a new Pod reuses
+what the previous one built (measured: 4 to 37 MB per version in the
+examples, and the startup of a new Pod drops from cold to warm — see
+`planning/edger/docs/deployment-k8s.md`). It requires
+`userWorkers.persistence.enabled`; the render fails without it. The
+`workerd` engine does not use this cache. There is no size limit, and the
+cache of versions that left the volume is removed at the next start or
+takeover, by the leader only. The volume must be on local disk: the Deno cache uses
+SQLite in WAL mode, which a network volume may not accept — on such a
+volume either keep `denoCache.persistent: false`, or move the apps to a
+local-disk volume.
+
 ## App memory limits
 
 An app that uses too much memory falls alone, on Linux:

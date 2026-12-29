@@ -647,6 +647,11 @@ async fn run(instance: Option<InstanceLink>, setting: SpareSetting) -> anyhow::R
         if role.has_the_lock() {
             edger_orchestrator::interrupted_swaps::clean_interrupted_swaps(&roots);
             edger_orchestrator::interrupted_uploads::clean_interrupted_uploads(&roots);
+            // After them, which can put a version back (EDG-92).
+            roots.push(core_worker_dir.clone());
+            if let Some(first_root) = worker_dirs.first() {
+                edger_orchestrator::deno_cache_cleanup::clean_stale_deno_cache(first_root, &roots);
+            }
         } else {
             edger_orchestrator::interrupted_swaps::report_interrupted_swaps(&roots);
             edger_orchestrator::interrupted_uploads::report_interrupted_uploads(&roots);

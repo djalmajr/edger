@@ -533,6 +533,84 @@ fn interrupted_upload_waits_for_the_leader() {
     assert!(second.get("/api/admin/workers").body.contains("loja"));
 }
 
+/// (EDG-92) The Deno cache of a version that left goes with an instance that
+/// starts as the leader and with one that takes over, never on standby, and the
+/// one of an app of the image stays.
+#[test]
+fn deno_cache_waits_for_the_leader() {
+    let volume = Volume::new();
+    let cache_root = volume.apps().join(".edger/deno-cache");
+    let cache = cache_root.to_str().unwrap().to_string();
+    let env = [("EDGER_DENO_CACHE_ROOT", cache.as_str())];
+    let left = cache_root.join("left-0123456789abcdef");
+    fs::create_dir_all(left.join("npm")).unwrap();
+    let first = Edger::start_with(&volume, &env);
+    wait_until(
+        "the old cache goes at the start",
+        || fs::read_dir(&cache_root).unwrap().next().is_none(),
+        || first.log(),
+    );
+    let app = volume.write_app(
+        "loja",
+        &[
+            (
+                "manifest.yaml",
+                "name: loja\nversion: \"1.0.0\"\nkind: static\nentrypoint: index.html\n",
+            ),
+            ("index.html", "page"),
+        ],
+    );
+    let core_app = volume.path("core").join("img-app@1.0.0");
+    fs::create_dir_all(&core_app).unwrap();
+    fs::write(
+        core_app.join("manifest.yaml"),
+        "name: img-app\nversion: \"1.0.0\"\nkind: static\nentrypoint: index.html\n",
+    )
+    .unwrap();
+    fs::write(core_app.join("index.html"), "image page").unwrap();
+    fs::create_dir_all(&cache_root).unwrap();
+    for dir in [&app, &core_app] {
+        let entry = cache_root.join(edger_isolation::worker_cache_key(
+            &fs::canonicalize(dir).unwrap(),
+        ));
+        fs::create_dir_all(&entry).unwrap();
+        fs::write(entry.join("marker"), "cache").unwrap();
+    }
+    let stale = cache_root.join("stale-0123456789abcdef");
+    fs::create_dir_all(&stale).unwrap();
+    fs::write(stale.join("marker"), "cache").unwrap();
+    let second = Edger::start_with(&volume, &env);
+    assert!(!second.is_leader());
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(stale.is_dir(), "standby must not rename the cache");
+    assert!(!cache_root.join("stale-0123456789abcdef.removed").exists());
+
+    first.signal("-TERM");
+    second.wait_leader();
+    wait_until("stale cache deleted", || !stale.exists(), || second.log());
+    wait_until(
+        "removed cache deleted",
+        || !cache_root.join("stale-0123456789abcdef.removed").exists(),
+        || second.log(),
+    );
+    assert!(
+        cache_root
+            .join(edger_isolation::worker_cache_key(
+                &fs::canonicalize(&app).unwrap()
+            ))
+            .is_dir(),
+        "the app on disk keeps its cache"
+    );
+    assert!(
+        cache_root
+            .join(edger_isolation::worker_cache_key(
+                &fs::canonicalize(&core_app).unwrap()
+            ))
+            .is_dir(),
+        "the bundled-core app keeps its cache"
+    );
+}
+
 /// [boundary] Two on standby: one leads, the other one goes on waiting and
 /// leads after it. A signal ends an instance on standby at once.
 #[test]

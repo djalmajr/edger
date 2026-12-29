@@ -25,6 +25,7 @@ runtime  edger-isolation/managed_database_process
 runtime  edger-orchestrator/boot_app_failure
 runtime  edger-orchestrator/bundle_cache_e2e
 runtime  edger-orchestrator/compression_e2e
+runtime  edger-orchestrator/deno_cache_persistent
 runtime  edger-orchestrator/conditional_e2e
 runtime  edger-orchestrator/egress_e2e
 runtime  edger-orchestrator/framework_compat
