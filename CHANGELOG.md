@@ -22,6 +22,7 @@ What changed since `v0.3.2`:
 - The chart has `spare.enabled` (off by default), which sets `EDGER_SPARE=on`: a second process, ready in the same pod, takes over when the active one dies or hangs. Look at the memory limit first: both share it (EDG-176).
 - After a deploy, the console shows what the server did: release, health check, activation, processes, default version, address and the versions that it disabled, with links to the logs, the files and the list. A step that is not configured is never shown as done (EDG-73).
 - Set as default says which older versions EdgeR disabled. Recent activity opens the event that was clicked, whose details have the method and the path. The list of logs always has the date. The deletion of a file says the version, and that the file is the manifest. A button that is off says why. Refresh is not offered where there is nothing to read again (EDG-200).
+- Rust 1.100, Bun 1.4.5 and Deno 2.9.10 in the image. `argon2` 0.6 and `password-hash` 0.6: the passwords that are already stored still work. `serde-saphyr` stays in version 1: since version 2 a list with no value in a manifest, such as `publicEnv:`, is refused (EDG-203).
 
 ## [0.3.2] - 2026-12-29
 

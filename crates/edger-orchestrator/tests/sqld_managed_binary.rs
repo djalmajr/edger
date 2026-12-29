@@ -2076,7 +2076,7 @@ fn real_deno() -> std::ffi::OsString {
 }
 
 #[test]
-#[ignore = "requires the real Deno 2.9.8 executable named by EDGER_DENO_BIN"]
+#[ignore = "requires the real Deno 2.9.10 executable named by EDGER_DENO_BIN"]
 fn configured_edger_prewarms_canary_without_a_worker_request() {
     let _tcp_fixture_guard = tcp_fixture_test_guard();
     let fx = Fixture::new();
@@ -2285,7 +2285,7 @@ fn hanging_prewarm_cleanup(fail: fn(&mut SubreaperTree, &ImportWitness), crash_f
 }
 
 #[test]
-#[ignore = "requires the real Deno 2.9.8 executable named by EDGER_DENO_BIN"]
+#[ignore = "requires the real Deno 2.9.10 executable named by EDGER_DENO_BIN"]
 fn timeout_before_the_pid_beacon_still_cleans_edger_and_deno() {
     let _tcp_fixture_guard = tcp_fixture_test_guard();
     hanging_prewarm_cleanup(
@@ -2299,21 +2299,21 @@ fn timeout_before_the_pid_beacon_still_cleans_edger_and_deno() {
 }
 
 #[test]
-#[ignore = "requires the real Deno 2.9.8 executable named by EDGER_DENO_BIN"]
+#[ignore = "requires the real Deno 2.9.10 executable named by EDGER_DENO_BIN"]
 fn panic_after_spawn_still_cleans_edger_and_deno() {
     let _tcp_fixture_guard = tcp_fixture_test_guard();
     hanging_prewarm_cleanup(|_, _| panic!("forced panic after the Deno spawn"), false);
 }
 
 #[test]
-#[ignore = "requires the real Deno 2.9.8 executable named by EDGER_DENO_BIN"]
+#[ignore = "requires the real Deno 2.9.10 executable named by EDGER_DENO_BIN"]
 fn edger_crash_leaves_an_adopted_deno_that_the_subreaper_still_cleans() {
     let _tcp_fixture_guard = tcp_fixture_test_guard();
     hanging_prewarm_cleanup(|_, _| panic!("forced failure after the EdgeR crash"), true);
 }
 
 #[test]
-#[ignore = "requires the real Deno 2.9.8 executable named by EDGER_DENO_BIN"]
+#[ignore = "requires the real Deno 2.9.10 executable named by EDGER_DENO_BIN"]
 fn invalid_boot_never_prewarms_or_imports_the_canary() {
     let _tcp_fixture_guard = tcp_fixture_test_guard();
     let fx = Fixture::new();

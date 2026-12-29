@@ -15,7 +15,7 @@
 //!   with its static `SQLD_*` error — the two are told apart by the code.
 //!   `Ready` here is made by the registry transitions (no SQLD).
 //! * `#[ignore]` real runtimes (they FAIL, never skip, when the runtime is
-//!   missing): Deno 2.9.8 + SQLD 0.24.32 (`EDGER_DENO_BIN`,
+//!   missing): Deno 2.9.10 + SQLD 0.24.32 (`EDGER_DENO_BIN`,
 //!   `EDGER_SQLD_BIN`) and the built Go artifact (`EDGER_GO_WASM_FIXTURE`,
 //!   checked by its provenance). `Ready` there comes ONLY from the service's `ensure`.
 //!
@@ -23,7 +23,7 @@
 //! CLI factory (not wired) and any HTTP mapping of the static errors.
 //!
 //! ```text
-//! EDGER_SQLD_BIN=…/sqld-0.24.32/bin/sqld EDGER_DENO_BIN=…/deno-2.9.8/bin/deno \
+//! EDGER_SQLD_BIN=…/sqld-0.24.32/bin/sqld EDGER_DENO_BIN=…/deno-2.9.10/bin/deno \
 //! EDGER_GO_WASM_FIXTURE=…/go-wasm-http.wasm \
 //!   cargo test -p edger-orchestrator --test managed_database_isolate \
 //!   -- --include-ignored --test-threads=1
@@ -1742,7 +1742,7 @@ fn pct(sql: &str) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires real sqld 0.24.32 (EDGER_SQLD_BIN) and real Deno 2.9.8 (EDGER_DENO_BIN)"]
+#[ignore = "requires real sqld 0.24.32 (EDGER_SQLD_BIN) and real Deno 2.9.10 (EDGER_DENO_BIN)"]
 async fn real_deno_gets_the_binding_only_after_an_explicit_terminate() {
     let exe = std::env::var("EDGER_DENO_BIN").unwrap_or_else(|_| "deno".into());
     let out = std::process::Command::new(&exe)

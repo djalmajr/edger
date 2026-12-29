@@ -22,7 +22,7 @@
 //! wired; the tests assemble the host component only.
 //!
 //! ```text
-//! EDGER_SQLD_BIN=…/sqld-0.24.32/bin/sqld EDGER_DENO_BIN=…/deno-2.9.8/bin/deno \
+//! EDGER_SQLD_BIN=…/sqld-0.24.32/bin/sqld EDGER_DENO_BIN=…/deno-2.9.10/bin/deno \
 //! EDGER_GO_WASM_FIXTURE=…/go-wasm-http.wasm \
 //!   cargo test -p edger-orchestrator --test managed_database_egress -- --include-ignored
 //! ```

@@ -2685,7 +2685,7 @@ fn scenario_with(budget: u64, proxied: bool, body: impl FnOnce(&mut Stack)) {
 // ───────────────────────────── scenarios ─────────────────────────────
 
 #[test]
-#[ignore = "requires the real edger binary, SQLD 0.24.32 (EDGER_SQLD_BIN) and Deno 2.9.8 (EDGER_DENO_BIN)"]
+#[ignore = "requires the real edger binary, SQLD 0.24.32 (EDGER_SQLD_BIN) and Deno 2.9.10 (EDGER_DENO_BIN)"]
 fn deno_app_database_works_end_to_end_and_survives_recycle_and_restart() {
     scenario(64 * MIB, |stack| {
         stack.install_deno("dapp", "[]", "");
@@ -2832,7 +2832,7 @@ fn go_wasm_app_database_works_end_to_end_and_survives_recycle_and_restart() {
 }
 
 #[test]
-#[ignore = "requires the real edger binary, SQLD 0.24.32 (EDGER_SQLD_BIN) and Deno 2.9.8 (EDGER_DENO_BIN)"]
+#[ignore = "requires the real edger binary, SQLD 0.24.32 (EDGER_SQLD_BIN) and Deno 2.9.10 (EDGER_DENO_BIN)"]
 fn apps_cannot_cross_namespaces_and_an_unregistered_homonym_gets_nothing() {
     scenario(64 * MIB, |stack| {
         let port = stack.user_port;
@@ -3030,7 +3030,7 @@ fn apps_cannot_cross_namespaces_and_an_unregistered_homonym_gets_nothing() {
 }
 
 #[test]
-#[ignore = "requires the real edger binary, SQLD 0.24.32 (EDGER_SQLD_BIN) and Deno 2.9.8 (EDGER_DENO_BIN)"]
+#[ignore = "requires the real edger binary, SQLD 0.24.32 (EDGER_SQLD_BIN) and Deno 2.9.10 (EDGER_DENO_BIN)"]
 fn a_full_quota_stops_only_its_app_and_conflicts_answer_409() {
     scenario(2 * QUOTA, |stack| {
         stack.install_deno("app-a", "[]", "");
@@ -3142,7 +3142,7 @@ fn a_full_quota_stops_only_its_app_and_conflicts_answer_409() {
 }
 
 #[test]
-#[ignore = "requires the real edger binary, SQLD 0.24.32 (EDGER_SQLD_BIN) and Deno 2.9.8 (EDGER_DENO_BIN)"]
+#[ignore = "requires the real edger binary, SQLD 0.24.32 (EDGER_SQLD_BIN) and Deno 2.9.10 (EDGER_DENO_BIN)"]
 fn backup_is_private_complete_and_restorable() {
     use sha2::{Digest, Sha256};
     let restore = |path: &std::path::Path| {
@@ -3650,19 +3650,19 @@ fn crash_recovery(at: CrashAt) {
 }
 
 #[test]
-#[ignore = "requires the real edger binary, SQLD 0.24.32 (EDGER_SQLD_BIN) and Deno 2.9.8 (EDGER_DENO_BIN)"]
+#[ignore = "requires the real edger binary, SQLD 0.24.32 (EDGER_SQLD_BIN) and Deno 2.9.10 (EDGER_DENO_BIN)"]
 fn crash_after_create_reached_sqld_before_its_answer_returns_recovers_to_ready() {
     crash_recovery(CrashAt::CreateAnswerNotDelivered);
 }
 
 #[test]
-#[ignore = "requires the real edger binary, SQLD 0.24.32 (EDGER_SQLD_BIN) and Deno 2.9.8 (EDGER_DENO_BIN)"]
+#[ignore = "requires the real edger binary, SQLD 0.24.32 (EDGER_SQLD_BIN) and Deno 2.9.10 (EDGER_DENO_BIN)"]
 fn crash_after_the_create_answer_before_the_proof_get_recovers_to_ready() {
     crash_recovery(CrashAt::BeforeTheProofGet);
 }
 
 #[test]
-#[ignore = "requires the real edger binary, SQLD 0.24.32 (EDGER_SQLD_BIN) and Deno 2.9.8 (EDGER_DENO_BIN)"]
+#[ignore = "requires the real edger binary, SQLD 0.24.32 (EDGER_SQLD_BIN) and Deno 2.9.10 (EDGER_DENO_BIN)"]
 fn crash_during_the_initial_backup_recovers_to_ready() {
     crash_recovery(CrashAt::DuringTheInitialBackup);
 }
@@ -3670,7 +3670,7 @@ fn crash_during_the_initial_backup_recovers_to_ready() {
 /// A crash in the middle of a repeated PUT of an app that is already Ready
 /// (real rows exist): nothing is lost and nothing is re-created.
 #[test]
-#[ignore = "requires the real edger binary, SQLD 0.24.32 (EDGER_SQLD_BIN) and Deno 2.9.8 (EDGER_DENO_BIN)"]
+#[ignore = "requires the real edger binary, SQLD 0.24.32 (EDGER_SQLD_BIN) and Deno 2.9.10 (EDGER_DENO_BIN)"]
 fn crash_during_a_repeated_put_of_a_ready_app_keeps_its_rows_and_key() {
     scenario_with(2 * QUOTA, true, |stack| {
         stack.install_deno("steady", "[]", "");
@@ -3738,7 +3738,7 @@ fn crash_during_a_repeated_put_of_a_ready_app_keeps_its_rows_and_key() {
 // ── concurrency between EdgeR processes ──
 
 #[test]
-#[ignore = "requires the real edger binary, SQLD 0.24.32 (EDGER_SQLD_BIN) and Deno 2.9.8 (EDGER_DENO_BIN)"]
+#[ignore = "requires the real edger binary, SQLD 0.24.32 (EDGER_SQLD_BIN) and Deno 2.9.10 (EDGER_DENO_BIN)"]
 fn two_edger_processes_race_to_provision_the_same_app() {
     scenario_with(64 * MIB, true, |stack| {
         stack.install_deno("shared", "[]", "");
@@ -3855,7 +3855,7 @@ fn two_edger_processes_race_to_provision_the_same_app() {
 }
 
 #[test]
-#[ignore = "requires the real edger binary, SQLD 0.24.32 (EDGER_SQLD_BIN) and Deno 2.9.8 (EDGER_DENO_BIN)"]
+#[ignore = "requires the real edger binary, SQLD 0.24.32 (EDGER_SQLD_BIN) and Deno 2.9.10 (EDGER_DENO_BIN)"]
 fn two_edger_processes_race_for_the_last_budget_slot() {
     scenario_with(QUOTA, true, |stack| {
         stack.install_deno("contender-x", "[]", "");
@@ -3930,7 +3930,7 @@ fn two_edger_processes_race_for_the_last_budget_slot() {
 /// EDG-115 F1: a database bound on the leader while the other instance stands by
 /// on the same roots. The process it already had started without the binding.
 #[test]
-#[ignore = "requires the real edger binary, SQLD 0.24.32 (EDGER_SQLD_BIN) and Deno 2.9.8 (EDGER_DENO_BIN)"]
+#[ignore = "requires the real edger binary, SQLD 0.24.32 (EDGER_SQLD_BIN) and Deno 2.9.10 (EDGER_DENO_BIN)"]
 fn a_database_bound_during_the_standby_reaches_the_new_leader() {
     scenario(64 * MIB, |stack| {
         for name in ["before", "during", "never"] {
@@ -3986,7 +3986,7 @@ fn a_database_bound_during_the_standby_reaches_the_new_leader() {
 // ── a namespace that is not the app's ──
 
 #[test]
-#[ignore = "requires the real edger binary, SQLD 0.24.32 (EDGER_SQLD_BIN) and Deno 2.9.8 (EDGER_DENO_BIN)"]
+#[ignore = "requires the real edger binary, SQLD 0.24.32 (EDGER_SQLD_BIN) and Deno 2.9.10 (EDGER_DENO_BIN)"]
 fn a_preexisting_foreign_namespace_is_a_conflict_that_changes_nothing() {
     use edger_orchestrator::sqld_signer::SqldSigningKey;
     scenario(64 * MIB, |stack| {
@@ -4097,7 +4097,7 @@ fn a_preexisting_foreign_namespace_is_a_conflict_that_changes_nothing() {
 /// for the right app but near expiry (or already expired) are written to the
 /// app's vault through the root secrets API. The next spawn must replace them.
 #[test]
-#[ignore = "requires the real edger binary, SQLD 0.24.32 (EDGER_SQLD_BIN) and Deno 2.9.8 (EDGER_DENO_BIN)"]
+#[ignore = "requires the real edger binary, SQLD 0.24.32 (EDGER_SQLD_BIN) and Deno 2.9.10 (EDGER_DENO_BIN)"]
 fn a_near_expiry_or_expired_own_token_is_renewed_on_the_next_spawn() {
     use edger_orchestrator::sqld_signer::SqldSigningKey;
     scenario(64 * MIB, |stack| {
