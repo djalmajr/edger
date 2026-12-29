@@ -1,7 +1,7 @@
 // Removes the generated keys, passwords and sessions from what a failed run
 // leaves on disk, before CI uploads it. Any error ends with a non-zero exit,
-// and then nothing is uploaded.
-import { readdirSync, readFileSync, writeFileSync } from "node:fs";
+// and then nothing is uploaded. Its arguments are the folders and files to look at.
+import { readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { extname, join, resolve } from "node:path";
 
 import { redact } from "./secrets.ts";
@@ -12,10 +12,16 @@ const IMAGES = new Set([".jpeg", ".jpg", ".png", ".webp"]);
 const root = resolve(import.meta.dirname, "..");
 let changed = 0;
 
-for (const directory of [".e2e", ".logs"]) {
-  for (const entry of readdirSync(join(root, directory), { recursive: true, withFileTypes: true })) {
-    if (!entry.isFile() || IMAGES.has(extname(entry.name))) continue;
-    const path = join(entry.parentPath, entry.name);
+function filesOf(path: string): string[] {
+  if (!statSync(path).isDirectory()) return [path];
+  const entries = readdirSync(path, { recursive: true, withFileTypes: true });
+  return entries.filter((entry) => entry.isFile()).map((entry) => join(entry.parentPath, entry.name));
+}
+
+const given = process.argv.slice(2);
+for (const place of given.length > 0 ? given : [".e2e", ".logs"]) {
+  for (const path of filesOf(resolve(root, place))) {
+    if (IMAGES.has(extname(path))) continue;
     const before = readFileSync(path, "latin1");
     const after = redact(before);
     if (after === before) continue;
