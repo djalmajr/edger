@@ -36,4 +36,4 @@ Publicar um pacote, vê-lo na lista e abrir o app; saber o motivo quando o pacot
 
 Só o pacote válido vira app, e ele responde no próprio endereço. O pacote recusado mostra o motivo.
 
-Com `EDGER_APPS_URL`, Open URL abre o app nesse endereço, e o console mostra esse endereço na linha da versão.
+Com `EDGER_APPS_URL`, Open URL abre o app nesse endereço, e o console mostra esse endereço na linha da versão. Um app que só responde no próprio host abre nesse host; a versão a que nenhum endereço leva mostra `—` e o Open URL fica desativado, com o motivo (EDG-204).

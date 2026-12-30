@@ -1,11 +1,12 @@
 import { CheckIcon, CircleAlertIcon } from "@edger/ui/icons/lucide";
 
-import { runtimeUrl } from "../lib/api";
+import { type AppAddress, workerUrl } from "../lib/api";
 import { fill, type TranslationKey, useI18n } from "../lib/i18n";
 
 /** What the server says that it did with an accepted package. */
 export type InstalledWorker = {
   activation: string;
+  address?: AppAddress | null;
   defaultVersion: string;
   health: string;
   name: string;
@@ -15,24 +16,8 @@ export type InstalledWorker = {
   retired?: string[];
   retireError?: string;
   staged: boolean;
-  url: string;
   version: string;
 };
-
-/** The address that this version answers at: without a version only when it is the default. */
-export function installedAddress(
-  installed: InstalledWorker,
-  appsUrl?: string | null,
-): string {
-  const app = installed.url.replace(/^\/+/, "");
-  const path =
-    installed.defaultVersion === installed.version
-      ? app
-      : `${app}@${installed.version}`;
-  return appsUrl && installed.origin === "user"
-    ? `${appsUrl}/${path}`
-    : runtimeUrl(path);
-}
 
 const ANSWERS: Record<string, TranslationKey> = {
   active: "deploy.result.active",
@@ -53,7 +38,7 @@ export function DeployResult({
   installed: InstalledWorker;
 }) {
   const { t } = useI18n();
-  const address = installedAddress(installed, appsUrl);
+  const address = workerUrl(installed, appsUrl);
   const steps: [TranslationKey, string][] = [
     ["deploy.result.release", installed.release],
     ["deploy.result.health", installed.health],
@@ -85,7 +70,7 @@ export function DeployResult({
         </div>
         <div className="grid gap-1">
           <dt className="text-muted-foreground">{t("deploy.result.address")}</dt>
-          <dd className="font-mono text-xs break-all">{address}</dd>
+          <dd className="font-mono text-xs break-all">{address ?? "—"}</dd>
         </div>
       </dl>
       {installed.staged && <p>{t("deploy.result.staged")}</p>}

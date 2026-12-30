@@ -143,7 +143,11 @@ export type UpdateKeyRequest = {
 };
 
 export type CreatedKey = { key: ApiKey; rawKey: string };
+/** Where a visit reaches one version of an app (EDG-204). */
+export type AppAddress = { host: string } | { path: string };
 export type Worker = {
+  /** Absent when no visit reaches this version. */
+  address?: AppAddress | null;
   defaultVersion?: string | null;
   healthCheck?: {
     method?: string;
@@ -547,20 +551,23 @@ export function kindLabel(kind: unknown) {
   return String(kind);
 }
 
+/** The URL of a version, or `null` when no visit reaches it. */
 export function workerUrl(
-  worker: Worker,
-  latest = false,
+  worker: Pick<Worker, "address" | "origin">,
   appsUrl?: string | null,
-) {
-  const scoped = worker.namespace
-    ? `@${worker.namespace}/${worker.name}`
-    : worker.name;
-  const path = latest ? scoped : `${scoped}@${worker.version}`;
+): string | null {
+  const { address } = worker;
+  if (!address) return null;
+  if ("host" in address) {
+    // Whoever is in front of EdgeR has the same scheme and port for every host.
+    const { port, protocol } = new URL(runtimeUrl(""));
+    return `${protocol}//${address.host}${port && `:${port}`}/`;
+  }
   // The core apps stay with the console.
-  if (appsUrl && worker.origin === "user") return `${appsUrl}/${path}`;
+  if (appsUrl && worker.origin === "user") return `${appsUrl}${address.path}`;
   // Workers live at the runtime root — which behind a stripping proxy is
   // the base's parent, not "/".
-  return runtimeUrl(path);
+  return runtimeUrl(address.path);
 }
 
 export function routingPolicyPath(name: string): string {

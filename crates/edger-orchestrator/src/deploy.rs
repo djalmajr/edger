@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use edger_core::{
     create_worker_ref, ignored_manifest_values, principal_can_access_optional_namespace,
-    ApiKeyPrincipal, CoreError, ExecutionKind, WorkerConfig, WorkerManifest, WorkerOrigin,
-    WorkerRef, WorkerVisibility,
+    ApiKeyPrincipal, AppAddress, CoreError, ExecutionKind, WorkerConfig, WorkerManifest,
+    WorkerOrigin, WorkerRef, WorkerVisibility,
 };
 pub(crate) use edger_isolation::shortened;
 use edger_worker::{WorkerError, WorkerPool};
@@ -484,7 +484,11 @@ pub struct InstalledWorker {
     pub name: String,
     pub version: String,
     pub visibility: WorkerVisibility,
+    /// The app, as `/<name>`, or as `//<host>/` when it answers only at its own
+    /// host. `address` is where this version answers.
     pub url: String,
+    /// (EDG-204) As in the list of workers.
+    pub address: Option<AppAddress>,
     pub kind: String,
     pub source: String,
     pub origin: WorkerOrigin,
@@ -1159,6 +1163,7 @@ fn install_worker_from_zip_inner(
     Ok(InstallTransaction {
         installed: InstalledWorker {
             url: format!("/{}", worker.name),
+            address: None,
             kind: kind_label(&worker.kind),
             visibility: worker.config.visibility,
             name: worker.name,

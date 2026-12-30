@@ -17,7 +17,7 @@ use edger_core::{
     principal_can_access_worker, principal_has_permission, require_same_origin, root_principal,
     validate_app_secret_name, AdminApiKeysResponse, AdminCatalogItem, AdminCatalogResponse,
     AdminErrorResponse, AdminSessionResponse, AdminWorkerInfo, AdminWorkersResponse,
-    ApiKeyPrincipal, CoreError, CreateApiKeyRequest, SerializedRequest, WorkerManifest,
+    ApiKeyPrincipal, AppAddress, CoreError, CreateApiKeyRequest, SerializedRequest, WorkerManifest,
     WorkerOrigin, WorkerVisibility,
 };
 use edger_isolation::workerd::{
@@ -1730,6 +1730,12 @@ async fn install_worker(
             .resolve_public_worker(&transaction.installed.name, None)
             .map(|worker| worker.version)
             .unwrap_or_default();
+        transaction.installed.address = state
+            .index
+            .address(&transaction.installed.name, &transaction.installed.version);
+        if let Some(AppAddress::Host(host)) = &transaction.installed.address {
+            transaction.installed.url = format!("//{host}/");
+        }
         // (EDG-12) prewarm the min-processes floor in the background after
         // the version is active and the replaced old processes are recycled
         // — the response never waits for it.

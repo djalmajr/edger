@@ -5,6 +5,7 @@ All notable changes to EdgeR will be documented here.
 ## [Unreleased]
 
 - `edger --version` (or `-V`) and `edger --help` (or `-h`) write their text and end. An argument that EdgeR does not know ends with code 2 and a message. Before, all of them started a server, which inside the container of a running EdgeR was a second one on the same volume (EDG-206).
+- The address of an app that answers only at its own host is that host, in the list of workers and in the result of a deploy of the console. Before, both showed `/<name>`, which answers 404. A version that no address leads to says so, and its Open URL is off. `GET /api/admin/workers` and the answer of an install have the new field `address`: `{"path": "/<name>"}`, `{"host": "<host>"}` or null; the `url` of an install is `//<host>/` for such an app (EDG-204).
 
 ## [0.4.0] - 2026-12-29
 

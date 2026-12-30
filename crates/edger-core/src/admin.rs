@@ -62,6 +62,17 @@ pub enum WorkerOrigin {
     User,
 }
 
+/// Where a visit reaches one version of an app (EDG-204): `{"path": "/shop"}` or
+/// `{"host": "shop.example.com"}`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum AppAddress {
+    /// The name route, at the address of the apps (`appsUrl`) or of the console.
+    Path(String),
+    /// The own host of the app, at `/`.
+    Host(String),
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct AdminWorkerInfo {
@@ -83,6 +94,11 @@ pub struct AdminWorkerInfo {
     /// pública). É o que permite ao control plane de quem consome (Studio)
     /// detectar drift de default sem depender da resposta de uma mutação.
     pub default_version: Option<String>,
+    /// `None` when no visit reaches this version: it is internal, or it answers
+    /// only at the hosts of the app and another version is there. Like
+    /// `default_version`, only the list of workers has it.
+    #[serde(default)]
+    pub address: Option<AppAddress>,
     pub health_check: Option<AdminWorkerHealthCheckInfo>,
 }
 

@@ -42,6 +42,31 @@ separated("apps-address: Open URL opens an app at the address of the apps, and e
   await expect(screen.getByText(/worker not found: cpanel/)).toBeVisible();
 });
 
+separated("apps-address: Open URL opens an app with a host of its own at that host", async ({
+  app,
+  browser,
+  edger,
+  screen,
+}) => {
+  // The older version declares the host too, and only the default one is there.
+  await install(edger, "shop", "1.0.0", ["shop.localhost"]);
+  await install(edger, "shop", "1.1.0", ["shop.localhost"]);
+  await signIn(app, screen, edger, edger.rootKey);
+  await openApp(screen, "shop");
+  await expect(versionRow(screen, "1.0.0")).toContainText("—");
+  await expect(versionRow(screen, "1.0.0").getByRole("button", "Open URL")).toHaveAttribute(
+    "aria-disabled",
+    "true",
+  );
+  const own = `http://shop.localhost:${new URL(edger.url).port}/`;
+  await expect(versionRow(screen, "1.1.0")).toContainText(own);
+  await browser.waitForPopup(() =>
+    versionRow(screen, "1.1.0").getByRole("button", "Open URL").tap(),
+  );
+  await expect(browser).toHaveURL(own);
+  await expect(screen.getByText('{"app":"shop","version":"1.1.0"}')).toBeVisible();
+});
+
 separated("apps-address: the Preview and its tab work at the address of the apps", async ({
   app,
   browser,
