@@ -828,6 +828,7 @@ impl ManifestIndex {
         if let Some(enabled) = crate::deploy::read_enabled_override(&worker.dir)? {
             worker.config.enabled = enabled;
         }
+        crate::app_env::apply(&mut worker.config, &worker.dir)?;
         self.js_engine().complete(&mut worker, &manifest);
         validate_origin_identity(&worker.name, origin)?;
         let key = worker.name.clone();
@@ -938,6 +939,7 @@ impl ManifestIndex {
         if let Some(enabled) = crate::deploy::read_enabled_override(&worker.dir)? {
             worker.config.enabled = enabled;
         }
+        crate::app_env::apply(&mut worker.config, &worker.dir)?;
         self.js_engine().complete(&mut worker, &manifest);
         validate_origin_identity(&worker.name, origin)?;
         let key = worker.name.clone();
@@ -1455,6 +1457,20 @@ impl ManifestIndex {
                     .any(|entry| entry.worker.version == version && entry.worker.config.enabled)
             })
         })
+    }
+
+    /// (EDG-60) The next process of the version starts with these variables.
+    pub(crate) fn set_env(
+        &self,
+        name: &str,
+        version: &str,
+        settings: edger_core::env_vars::EnvSettings,
+    ) -> Result<(), CoreError> {
+        let mut state = self.inner.write().map_err(|_| lock_err())?;
+        if let Some(entry) = version_entry(&mut state, name, version) {
+            entry.worker.config.set_env(settings);
+        }
+        Ok(())
     }
 
     /// (EDG-66) The versions of a secret that `secretVersions` of some version of

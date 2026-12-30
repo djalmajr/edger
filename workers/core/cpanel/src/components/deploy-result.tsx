@@ -3,11 +3,19 @@ import { CheckIcon, CircleAlertIcon } from "@edger/ui/icons/lucide";
 import { type AppAddress, workerUrl } from "../lib/api";
 import { fill, type TranslationKey, useI18n } from "../lib/i18n";
 
+/** What the server did with the `.env` of a package or of an upload. */
+export type ImportedEnv = {
+  ignored: string[];
+  imported: string[];
+  kept: string[];
+};
+
 /** What the server says that it did with an accepted package. */
 export type InstalledWorker = {
   activation: string;
   address?: AppAddress | null;
   defaultVersion: string;
+  env?: ImportedEnv;
   health: string;
   name: string;
   origin: string;
@@ -81,10 +89,28 @@ export function DeployResult({
           })}
         </p>
       )}
+      <EnvFileResult env={installed.env} />
       <RetiredVersions
         retired={installed.retired}
         retireError={installed.retireError}
       />
+    </div>
+  );
+}
+
+export function EnvFileResult({ env }: { env?: ImportedEnv }) {
+  const { t } = useI18n();
+  if (!env) return null;
+  return (
+    <div className="grid gap-1 text-sm break-words">
+      {(["imported", "kept", "ignored"] as const).map(
+        (what) =>
+          env[what].length > 0 && (
+            <p key={what}>
+              {fill(t(`env.${what}`), { names: env[what].join(", ") })}
+            </p>
+          ),
+      )}
     </div>
   );
 }

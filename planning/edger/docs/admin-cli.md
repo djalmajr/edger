@@ -44,6 +44,10 @@ kubectl -n edger exec deploy/edger -- edger admin state export > estado.zip
 | `workers inspect <file.zip\|-> [--staged]` | `POST /api/admin/workers/inspect` (confere e não instala) |
 | `workers install <file.zip\|-> [--force --expected-revision <rev>] [--staged]` | `POST /api/admin/workers/install` |
 | `workers rescan [--dry-run]` | `POST /api/admin/workers/rescan` (sem `--dry-run`: `dryRun: false`) |
+| `env list <app> <version>` | `GET /api/admin/workers/{app}/env?version=<v>` |
+| `env set <app> <version> <name> [--recycle]` | `PUT /api/admin/workers/{app}/env/{name}?version=<v>` (valor só na entrada padrão) |
+| `env delete <app> <version> <name> [--recycle] --yes` | `DELETE /api/admin/workers/{app}/env/{name}?version=<v>` |
+| `env restore <app> <version> <name> [--recycle]` | `POST /api/admin/workers/{app}/env/{name}/restore?version=<v>` (volta ao valor do pacote) |
 | `secrets list <app>` | `GET /api/admin/workers/{app}/secrets` |
 | `secrets set <app> <name> [--recycle]` | `PUT /api/admin/workers/{app}/secrets/{name}` (valor só na entrada padrão) |
 | `secrets restore <app> <name> <version> [--recycle]` | `POST /api/admin/workers/{app}/secrets/{name}/restore?version=<n>` (o valor antigo volta como versão nova) |
@@ -73,13 +77,14 @@ nunca muda a rota.
 
 - `secrets set`: o valor vem só da entrada padrão; um único `\n` final sai;
   vazio é erro de uso, antes de qualquer pedido. Um valor passado como
-  argumento é erro de uso, e a mensagem não o repete.
+  argumento é erro de uso, e a mensagem não o repete. `env set` lê do mesmo jeito,
+  mas aceita um valor vazio.
 - `workers inspect` e `workers install <arquivo.zip|->`: `-` lê o zip da entrada padrão.
 - `state export` escreve na saída padrão ou em `--output <arquivo>` (que
   não pode existir); com a saída padrão num terminal, recusa e diz como
   redirecionar. Um download cortado termina com erro e, com `--output`,
   sem o arquivo.
-- O que apaga (`workers delete`, `secrets delete`, `keys delete`,
+- O que apaga (`workers delete`, `env delete`, `secrets delete`, `keys delete`,
   `keys revoke`, `data delete`) e o que troca um segredo (`keys rotate`)
   exigem `--yes`; sem ela, erro de uso que diz o que seria atingido, sem pedido nenhum. `workers delete` pede ainda a
   versão ou `--all-versions`.

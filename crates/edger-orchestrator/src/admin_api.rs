@@ -134,6 +134,17 @@ pub fn router(state: OrchestratorState) -> Router<OrchestratorState> {
             "/api/admin/workers/{name}/secrets/{secret}/restore",
             post(restore_app_secret),
         )
+        // (EDG-60) As variáveis de uma versão, com o valor: quem as lê já lê o
+        // manifesto dela.
+        .route("/api/admin/workers/{name}/env", get(list_app_env))
+        .route(
+            "/api/admin/workers/{name}/env/{variable}",
+            put(write_app_env).delete(remove_app_env),
+        )
+        .route(
+            "/api/admin/workers/{name}/env/{variable}/restore",
+            post(restore_app_env),
+        )
         // (EDG-54) Banco SQLD gerenciado: só root real, `no-store` em tudo.
         .route(
             "/api/admin/workers/{name}/database",
@@ -2062,6 +2073,243 @@ fn secret_operational_event(
         method: None,
         path: None,
         content_type: None,
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct AppEnvQuery {
+    version: Option<String>,
+    /// Start the processes of the version again, with the new variables.
+    #[serde(default)]
+    recycle: bool,
+}
+
+#[derive(Deserialize)]
+struct WriteAppEnvPayload {
+    value: String,
+}
+
+async fn list_app_env(
+    State(state): State<OrchestratorState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Query(query): Query<AppEnvQuery>,
+) -> Response {
+    let result = async {
+        let principal = authenticate(&state, &headers).await?;
+        require_permission(&principal, "files:read")?;
+        let version = query
+            .version
+            .as_deref()
+            .ok_or_else(|| CoreError::validation("version", "version is required"))?;
+        require_visible_worker(&state, &principal, &name, Some(version))?;
+        let worker = worker_version(&state, &name, version)?;
+        let mut variables = worker.config.env_sources.list();
+        // Not given to the app, so not one of its variables.
+        variables.retain(|variable| !worker.config.secrets.contains(&variable.name));
+        Ok(json!({ "name": name, "version": version, "variables": variables }))
+    }
+    .await;
+    match result {
+        Ok(result) => Json(result).into_response(),
+        Err(err) => admin_error(map_error_status(&err), &err, &headers),
+    }
+}
+
+/// What a route does to one variable of a version.
+enum EnvChange {
+    Write(String),
+    Remove,
+    /// Forget the choice of the operator: the value of the package, if it has one.
+    Restore,
+}
+
+/// (EDG-60) The three writes. The running processes keep the variables that they
+/// started with; the next ones get the new, and `recycle=true` starts them now.
+async fn change_app_env(
+    state: &OrchestratorState,
+    headers: &HeaderMap,
+    principal: &ApiKeyPrincipal,
+    (name, variable): (&str, &str),
+    query: &AppEnvQuery,
+    change: EnvChange,
+) -> Result<Value, CoreError> {
+    let version = query
+        .version
+        .as_deref()
+        .ok_or_else(|| CoreError::validation("version", "version is required"))?;
+    let (base, info) = resolve_worker_dir(state, principal, name, Some(version))?;
+    if info.origin != WorkerOrigin::User {
+        return Err(CoreError::new(
+            "FORBIDDEN",
+            "the variables of a core app cannot be changed; publish a new core overlay version instead",
+        ));
+    }
+    edger_core::env_vars::validate_env_name(variable)?;
+    let kind = match &change {
+        EnvChange::Write(_) => "env.written",
+        EnvChange::Remove => "env.removed",
+        EnvChange::Restore => "env.restored",
+    };
+    {
+        let root = base
+            .parent()
+            .ok_or_else(|| CoreError::new("DEPLOY_INTERNAL", "worker directory has no parent"))?;
+        let _slot = crate::deploy::claim_worker_mutation_slot(root, name, version)?;
+        refuse_change_before_release(&state.index, principal, name, version)?;
+        // With the slot held: nobody installs over it from here on.
+        let mut config = worker_version(state, name, version)?.config;
+        if config.secrets.iter().any(|secret| secret == variable) {
+            return Err(CoreError::validation(
+                "name",
+                format!("the app declares {variable} as a secret; write it there"),
+            ));
+        }
+        let mut settings = crate::app_env::read_settings(&base)?;
+        config.set_env(settings.clone());
+        let has = config.env.contains_key(variable);
+        let in_package = config.env_sources.of_the_package().contains_key(variable);
+        let known = match change {
+            EnvChange::Write(value) => {
+                settings.operator.insert(variable.into(), Some(value));
+                true
+            }
+            EnvChange::Remove if in_package => {
+                settings.operator.insert(variable.into(), None);
+                has
+            }
+            EnvChange::Remove => settings.operator.remove(variable).is_some() && has,
+            EnvChange::Restore => settings.operator.remove(variable).is_some(),
+        };
+        if !known {
+            return Err(CoreError::new(
+                "NOT_FOUND",
+                format!("{name}@{version} has no such change or variable: {variable}"),
+            ));
+        }
+        crate::app_env::write_settings(&base, &settings)?;
+        state.index.set_env(name, version, settings)?;
+    }
+    let mut event = secret_operational_event(
+        kind,
+        request_id_from_headers(headers),
+        principal,
+        name,
+        variable,
+    );
+    event.version = Some(version.to_string());
+    state.server.operational_events().record(event);
+    let mut answer = json!({
+        "name": name,
+        "version": version,
+        "variable": variable,
+        "status": kind.trim_start_matches("env."),
+    });
+    if query.recycle {
+        let recycled = state.pool.recycle_worker(name, Some(version)).await;
+        answer["recycled"] = json!(recycled);
+        answer["prewarm"] = json!(schedule_min_process_prewarm(state, name, version));
+    }
+    Ok(answer)
+}
+
+/// The credential, before the body is read.
+async fn authorize_env_change(
+    state: &OrchestratorState,
+    headers: &HeaderMap,
+    method: &str,
+    query: &AppEnvQuery,
+) -> Result<ApiKeyPrincipal, CoreError> {
+    let principal = authenticate(state, headers).await?;
+    require_permission(&principal, "files:write")?;
+    if query.recycle {
+        require_permission(&principal, "workers:toggle")?;
+    }
+    validate_admin_mutation_security(method, headers, &principal)?;
+    Ok(principal)
+}
+
+async fn write_app_env(
+    State(state): State<OrchestratorState>,
+    headers: HeaderMap,
+    Path((name, variable)): Path<(String, String)>,
+    Query(query): Query<AppEnvQuery>,
+    body: Bytes,
+) -> Response {
+    let result = async {
+        let principal = authorize_env_change(&state, &headers, "PUT", &query).await?;
+        // The message never repeats the body.
+        let payload: WriteAppEnvPayload = serde_json::from_slice(&body).map_err(|_| {
+            CoreError::new("VALIDATION_ERROR", "body must be {\"value\": \"<string>\"}")
+        })?;
+        edger_core::env_vars::validate_env_value(&payload.value)?;
+        let change = EnvChange::Write(payload.value);
+        change_app_env(
+            &state,
+            &headers,
+            &principal,
+            (&name, &variable),
+            &query,
+            change,
+        )
+        .await
+    }
+    .await;
+    match result {
+        Ok(result) => Json(result).into_response(),
+        Err(err) => admin_error(map_error_status(&err), &err, &headers),
+    }
+}
+
+async fn remove_app_env(
+    State(state): State<OrchestratorState>,
+    headers: HeaderMap,
+    Path((name, variable)): Path<(String, String)>,
+    Query(query): Query<AppEnvQuery>,
+) -> Response {
+    let result = async {
+        let principal = authorize_env_change(&state, &headers, "DELETE", &query).await?;
+        let change = EnvChange::Remove;
+        change_app_env(
+            &state,
+            &headers,
+            &principal,
+            (&name, &variable),
+            &query,
+            change,
+        )
+        .await
+    }
+    .await;
+    match result {
+        Ok(result) => Json(result).into_response(),
+        Err(err) => admin_error(map_error_status(&err), &err, &headers),
+    }
+}
+
+async fn restore_app_env(
+    State(state): State<OrchestratorState>,
+    headers: HeaderMap,
+    Path((name, variable)): Path<(String, String)>,
+    Query(query): Query<AppEnvQuery>,
+) -> Response {
+    let result = async {
+        let principal = authorize_env_change(&state, &headers, "POST", &query).await?;
+        let change = EnvChange::Restore;
+        change_app_env(
+            &state,
+            &headers,
+            &principal,
+            (&name, &variable),
+            &query,
+            change,
+        )
+        .await
+    }
+    .await;
+    match result {
+        Ok(result) => Json(result).into_response(),
+        Err(err) => admin_error(map_error_status(&err), &err, &headers),
     }
 }
 
@@ -4278,7 +4526,7 @@ fn write_worker_files(
     // EDG-39 fase 1: tudo é extraído e validado num staging irmão da versão
     // (mesmo filesystem, para o rename); uma recusa aqui só apaga o staging.
     let staging = upload_staging_dir(mutation_root)?;
-    let (entries, _) = extract_zip_entries(
+    let (mut entries, _) = extract_zip_entries(
         zip_bytes,
         staging.path(),
         at_version_root,
@@ -4296,6 +4544,20 @@ fn write_worker_files(
             &manifests,
         )?;
     }
+    // EDG-60: a `.env` in the root of the version becomes variables. The file of
+    // EdgeR is one more file of the upload, so it is undone with the others.
+    let env = if at_version_root {
+        import_uploaded_env(
+            state,
+            &worker,
+            &base,
+            staging.path(),
+            &manifests,
+            &mut entries,
+        )?
+    } else {
+        None
+    };
     // Fase 2: as entradas vão para a versão na ordem do zip, com rollback.
     let backup = upload_backup_dir(mutation_root)?;
     // EDG-195: the plan, before the first effect and before the
@@ -4333,6 +4595,9 @@ fn write_worker_files(
         state
             .index
             .settle_workerd_data(&worker.name, &worker.version);
+        if env.is_some() {
+            settle_env(&state.index, &worker.name, &worker.version, &base);
+        }
     };
     let backup = match applied {
         Ok(backup) => backup,
@@ -4351,8 +4616,71 @@ fn write_worker_files(
     let mut payload = list_worker_files(state, principal, name, version, sub_path)?;
     if let Some(object) = payload.as_object_mut() {
         object.insert("revision".into(), serde_json::Value::String(revision));
+        if let Some(env) = env {
+            object.insert("env".into(), json!(env));
+        }
     }
     Ok(payload)
+}
+
+/// (EDG-60) The `.env` that the upload has in its root leaves `entries`, and the
+/// file of EdgeR with its variables takes its place.
+fn import_uploaded_env(
+    state: &OrchestratorState,
+    worker: &AdminWorkerInfo,
+    base: &std::path::Path,
+    staging: &std::path::Path,
+    manifests: &[edger_core::WorkerManifest],
+    entries: &mut Vec<crate::deploy::ExtractedEntry>,
+) -> Result<Option<crate::app_env::ImportedEnv>, CoreError> {
+    let is_dotenv = |entry: &crate::deploy::ExtractedEntry| {
+        !entry.is_dir && entry.relative == std::path::Path::new(".env")
+    };
+    if !entries.iter().any(is_dotenv) {
+        return Ok(None);
+    }
+    let mut config = worker_version(state, &worker.name, &worker.version)?.config;
+    // The names that the new manifest declares count too.
+    for manifest in manifests {
+        config
+            .secrets
+            .extend(manifest.secrets.iter().flatten().cloned());
+        let env = manifest.env.iter().flatten();
+        let env = env.map(|(name, value)| (name.clone(), value.clone()));
+        config.env_sources.manifest.extend(env);
+    }
+    let settings = crate::app_env::read_settings(base)?;
+    let env = crate::app_env::import_into(staging, &config, settings)?;
+    entries.retain(|entry| !is_dotenv(entry));
+    let file = std::path::PathBuf::from(crate::app_env::ENV_FILE);
+    // Without a variable to keep there is no file.
+    if staging.join(&file).is_file() {
+        entries.push(crate::deploy::ExtractedEntry {
+            relative: file,
+            is_dir: false,
+        });
+    }
+    Ok(env)
+}
+
+/// What is on the disk is what the next process gets, an undone upload included.
+fn settle_env(index: &crate::ManifestIndex, name: &str, version: &str, base: &std::path::Path) {
+    let settled = crate::app_env::read_settings(base)
+        .and_then(|settings| index.set_env(name, version, settings));
+    if let Err(error) = settled {
+        tracing::warn!(worker = %name, version = %version, error = %error, "the variables of the version were not read again");
+    }
+}
+
+fn worker_version(
+    state: &OrchestratorState,
+    name: &str,
+    version: &str,
+) -> Result<edger_core::WorkerRef, CoreError> {
+    let mut workers = state.index.worker_refs().into_iter();
+    workers
+        .find(|worker| worker.name == name && worker.version == version)
+        .ok_or_else(|| CoreError::new("NOT_FOUND", format!("worker {name}@{version} not found")))
 }
 
 // EDG-39: staging and backup dirs of a files upload. Siblings of the version
@@ -5315,15 +5643,11 @@ fn resolve_delete_target(
     // numa caixa diferente (`.EDGER-RELEASE`, sem distinção de caixa pela
     // G2) o alvo pode nem existir no filesystem case-sensitive (Linux) e a
     // reserva ainda tem que valer; em APFS/Windows é o próprio marcador.
-    if parent == *base && crate::deploy::is_enabled_marker_name(name) {
+    if parent == *base && crate::deploy::is_marker_name(name) {
         return Err(CoreError::new("FORBIDDEN", "reserved file"));
     }
-    // EDG-24: o marcador de release é estado do EdgeR (a command de release
-    // da versão já rodou) — apagar pela API de arquivos faria o rescan/boot
-    // rodar a command de novo; vale para todos, inclusive root, só na raiz.
-    if parent == *base && crate::deploy::is_release_marker_name(name) {
-        return Err(CoreError::new("FORBIDDEN", "reserved file"));
-    }
+    // EDG-24: apagar o de release faria o rescan/boot rodar a command de novo;
+    // vale para todos, inclusive root, só na raiz.
     Ok(parent.join(name))
 }
 

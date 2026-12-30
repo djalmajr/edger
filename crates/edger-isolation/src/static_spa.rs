@@ -381,10 +381,31 @@ fn resolve_static_request_path(
                 "static path must stay inside SPA directory",
             ));
         }
+        if is_private_file(root, &canonical) {
+            return Ok(entrypoint.to_path_buf());
+        }
         Ok(canonical)
     } else {
         Ok(entrypoint.to_path_buf())
     }
+}
+
+/// (EDG-60) What is in the directory of a version for EdgeR and not for a visit:
+/// its own files, any `.env` and the manifest. When the page of the app is at the
+/// root, they are next to it, and they can have the variables of the app. A visit
+/// gets what it would without the file.
+fn is_private_file(root: &Path, file: &Path) -> bool {
+    let relative = file.strip_prefix(root).unwrap_or(file);
+    if ["manifest.yaml", "manifest.yml"]
+        .iter()
+        .any(|manifest| relative.as_os_str().eq_ignore_ascii_case(manifest))
+    {
+        return true;
+    }
+    relative.components().any(|component| {
+        let name = component.as_os_str().to_string_lossy().to_ascii_lowercase();
+        name == ".env" || name.starts_with(".env.") || name.starts_with(".edger-")
+    })
 }
 
 pub(crate) fn content_type_for(path: &Path) -> &'static str {
@@ -742,6 +763,55 @@ mod tests {
         let html = serve_static_spa("/", None, &config).unwrap();
 
         assert_eq!(html.body.unwrap().as_ref(), original.as_bytes());
+    }
+
+    #[test]
+    fn static_spa_answers_for_a_private_file_as_if_it_was_not_there() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("sub/.well-known")).unwrap();
+        std::fs::write(dir.path().join("index.html"), "<head></head>page").unwrap();
+        for file in [
+            ".env",
+            ".env.production",
+            ".edger-env",
+            ".edger-enabled",
+            "manifest.yaml",
+            "sub/.env",
+            "sub/manifest.yaml",
+            "sub/.well-known/a.txt",
+            "environment",
+        ] {
+            std::fs::write(dir.path().join(file), "contents").unwrap();
+        }
+        std::os::unix::fs::symlink(".env", dir.path().join("link")).unwrap();
+        let mut config = spa_config(dir.path());
+        config.entrypoint = Some("index.html".into());
+        let body = |path: &str| {
+            let served = serve_static_spa(path, None, &config).unwrap();
+            String::from_utf8(served.body.unwrap().to_vec()).unwrap()
+        };
+        for private in [
+            "/.env",
+            "/.env.production",
+            "/.edger-env",
+            "/.edger-enabled",
+            "/manifest.yaml",
+            "/sub/.env",
+            "/sub/../.env",
+            "/link",
+        ] {
+            let answer = serve_static_spa(private, None, &config);
+            let shown = answer.is_ok_and(|it| it.body.as_deref() == Some(b"contents"));
+            assert!(!shown, "{private}");
+        }
+        assert!(body("/.env").contains("page"));
+        for public in [
+            "/sub/manifest.yaml",
+            "/sub/.well-known/a.txt",
+            "/environment",
+        ] {
+            assert_eq!(body(public), "contents", "{public}");
+        }
     }
 
     #[test]

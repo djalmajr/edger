@@ -22,7 +22,7 @@ const EVERY = [
   ...server("admin_api.rs", "api_keys.rs", "auth.rs", "console_auth.rs", "leadership.rs", "manifest_index_stub.rs", "oidc.rs", "operational_log.rs", "pipeline.rs", "security.rs", "server.rs", "sqlite_store.rs", "workerd_data.rs"),
 ]
 // Which apps and versions there are, and which one answers.
-const VERSIONS = ["edger-isolation/src/version_dir.rs", ...server("apps_origin.rs", "deploy.rs", "js_engine.rs", "manifest_loader.rs", "router.rs", "routing_policy.rs")]
+const VERSIONS = ["edger-isolation/src/version_dir.rs", ...server("app_env.rs", "apps_origin.rs", "deploy.rs", "js_engine.rs", "manifest_loader.rs", "router.rs", "routing_policy.rs")]
 // The process of an app: its start, its stop and the visit to it.
 const PROCESSES = ["edger-isolation/src/", "edger-worker/src/", ...server("bin/", "egress_database.rs", "egress_guard.rs", "egress_wasm_bridge.rs", "managed_database_config.rs", "managed_database_egress.rs", "managed_database_isolate.rs", "observability.rs", "sqld_provision.rs", "sqld_registry.rs")]
 const SECRETS = server("app_secret_versions.rs", "app_secrets.rs", "app_secrets_file.rs", "state_file.rs")
@@ -46,6 +46,7 @@ export const AREAS = [
   [/^\/workers\/\{name\}\/secrets(?:\/\{secret\}(?:\/restore)?)?$/, [...VERSIONS, ...PROCESSES, ...SECRETS]],
   [/^\/workers\/\{name\}\/database(?:\/backup)?$/, [...SECRETS, ...server("managed_database_config.rs", "sqld_admin.rs", "sqld_backup.rs", "sqld_managed_config.rs", "sqld_provision.rs", "sqld_registry.rs", "sqld_signer.rs")]],
   [/^\/workers\/\{name\}\/data(?:\/backup)?$/, [...WORKERD_DATA, ...server("observability.rs")]],
+  [/^\/workers\/\{name\}\/env(?:\/\{variable\}(?:\/restore)?)?$/, [...VERSIONS, ...PROCESSES]],
   [/^\/workers\/\{name\}\/files(?:\/(?:delete|download))?$/, [...VERSIONS, ...PROCESSES]],
   [/^\/observability\/(?:events(?:\/stream)?|series)$/, server("observability.rs")],
   [/^\/observability\/output$/, server("observability.rs", "saved_output.rs")],

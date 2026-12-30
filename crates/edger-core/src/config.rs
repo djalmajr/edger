@@ -1,5 +1,6 @@
 //! Normalized worker configuration and parsers.
 
+use crate::env_vars::{EnvSettings, EnvSources};
 use crate::execution::{
     normalize_fullstack_adapter, ExecutionKind, ACCEPTED_KINDS, WASM_FULLSTACK_ADAPTER,
 };
@@ -32,7 +33,10 @@ pub struct WorkerConfig {
     /// Opt-in warmup of prewarmed/replenished processes (EDG-15): one
     /// synthetic `GET` right after the spawn, before the process goes Idle.
     pub warmup: Option<WorkerWarmupConfig>,
+    /// What the processes get, from [`Self::env_sources`].
     pub env: std::collections::HashMap<String, String>,
+    /// (EDG-60) Where each value of `env` comes from.
+    pub env_sources: EnvSources,
     pub env_prefix: Vec<String>,
     pub public_env: Vec<String>,
     pub allow_net: Option<Vec<String>>,
@@ -101,6 +105,14 @@ pub struct WorkerConfig {
     pub cron: Vec<crate::manifest::CronJob>,
     pub kind: Option<ExecutionKind>,
     pub fullstack: Option<FullstackConfig>,
+}
+
+impl WorkerConfig {
+    /// (EDG-60) `settings` is what EdgeR keeps next to the files of the version.
+    pub fn set_env(&mut self, settings: EnvSettings) {
+        self.env_sources.settings = settings;
+        self.env = self.env_sources.effective(&self.secrets);
+    }
 }
 
 /// (EDG-153) Why a version on workerd needs the data folder of its app.
@@ -926,6 +938,15 @@ pub fn parse_worker_config(manifest: &WorkerManifest) -> WorkerConfig {
                 .unwrap_or(DEFAULT_WARMUP_TIMEOUT_MS),
         }),
         env: manifest.env.clone().unwrap_or_default(),
+        env_sources: EnvSources {
+            manifest: manifest
+                .env
+                .clone()
+                .unwrap_or_default()
+                .into_iter()
+                .collect(),
+            settings: EnvSettings::default(),
+        },
         env_prefix: manifest.env_prefix.clone(),
         public_env: manifest.public_env.clone(),
         allow_net: manifest

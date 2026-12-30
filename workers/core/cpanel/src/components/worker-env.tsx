@@ -1,0 +1,329 @@
+import { useQueryClient } from "@tanstack/react-query";
+import {
+  type ColumnDef,
+  getCoreRowModel,
+  getPaginationRowModel,
+  getSortedRowModel,
+  type SortingState,
+  useReactTable,
+} from "@tanstack/react-table";
+import { Badge } from "@edger/ui/components/ui/badge";
+import { Button } from "@edger/ui/components/ui/button";
+import { Input } from "@edger/ui/components/ui/input";
+import {
+  PencilIcon,
+  PlusIcon,
+  RotateCcwIcon,
+  Trash2Icon,
+} from "@edger/ui/icons/lucide";
+import * as React from "react";
+
+import { apiJson } from "../lib/api";
+import { fill, type TranslationKey, useI18n } from "../lib/i18n";
+import { useLiveQuery } from "../lib/live-query";
+import type { Target } from "../lib/route";
+import { ConfirmDialog } from "./confirm-dialog";
+import {
+  DataGrid,
+  DataGridColumnHeader,
+  DEFAULT_PAGE_SIZE,
+} from "./data-grid";
+import { FailedRead } from "./live-state";
+import { ValueDialog } from "./value-dialog";
+
+export type EnvVariable = {
+  inPackage: boolean;
+  name: string;
+  source: "file" | "manifest" | "operator";
+  /** `null` for one of the package that somebody took away. */
+  value: string | null;
+};
+type Changed = { recycled?: number; variable: string };
+
+const SOURCES: Record<EnvVariable["source"], TranslationKey> = {
+  file: "env.source.file",
+  manifest: "env.source.manifest",
+  operator: "env.source.operator",
+};
+
+/** The rule of the server (`validate_env_name`), which has the last word. */
+export function isEnvName(name: string): boolean {
+  return (
+    /^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(name) &&
+    !/^(edger_.*|deno_dir)$/i.test(name)
+  );
+}
+
+/** The variables of one version of an app. */
+export function WorkerEnv({
+  apiKey,
+  canRecycle,
+  mutable,
+  target,
+}: {
+  apiKey: string;
+  canRecycle: boolean;
+  mutable: boolean;
+  target: Target;
+}) {
+  const { t } = useI18n();
+  const queryClient = useQueryClient();
+  const base = `/api/admin/workers/${encodeURIComponent(target.name)}/env`;
+  const queryKey = ["cpanel", "env", apiKey, target];
+  const query = useLiveQuery({
+    queryFn: () =>
+      apiJson<{ variables: EnvVariable[] }>(
+        apiKey,
+        `${base}?${new URLSearchParams({ version: target.version })}`,
+      ),
+    queryKey,
+  });
+  const variables = query.data?.variables ?? [];
+  const [search, setSearch] = React.useState("");
+  const [sorting, setSorting] = React.useState<SortingState>([]);
+  const [editing, setEditing] = React.useState<EnvVariable | "new">();
+  const [asking, setAsking] = React.useState<{
+    action: "remove" | "restore";
+    variable: EnvVariable;
+  }>();
+  const [notice, setNotice] = React.useState("");
+
+  function changed(result: Changed) {
+    setNotice(
+      fill(
+        t(result.recycled === undefined ? "env.changed" : "env.changedNow"),
+        { name: result.variable },
+      ),
+    );
+    void queryClient.invalidateQueries({ queryKey });
+  }
+  function change(method: string, name: string, more: string, init?: RequestInit) {
+    const query = new URLSearchParams({ version: target.version });
+    if (more) query.set("recycle", more);
+    return apiJson<Changed>(
+      apiKey,
+      `${base}/${encodeURIComponent(name)}${method === "POST" ? "/restore" : ""}?${query}`,
+      { ...init, method },
+    );
+  }
+
+  const columns = React.useMemo<ColumnDef<EnvVariable>[]>(
+    () => [
+      {
+        accessorKey: "name",
+        header: ({ column }) => (
+          <DataGridColumnHeader column={column} label={t("values.name")} />
+        ),
+        cell: ({ row }) => (
+          <span
+            className="block truncate font-mono text-xs"
+            title={row.original.name}
+          >
+            {row.original.name}
+          </span>
+        ),
+        size: 220,
+      },
+      {
+        accessorKey: "value",
+        enableSorting: false,
+        header: () => t("values.value"),
+        cell: ({ row: { original } }) =>
+          original.value ? (
+            <span
+              className="block truncate font-mono text-xs"
+              title={original.value}
+            >
+              {original.value}
+            </span>
+          ) : (
+            <span className="text-sm text-muted-foreground">
+              {t(original.value === null ? "env.removed" : "env.empty")}
+            </span>
+          ),
+        size: 220,
+      },
+      {
+        accessorKey: "source",
+        header: ({ column }) => (
+          <DataGridColumnHeader column={column} label={t("env.source")} />
+        ),
+        cell: ({ row }) => (
+          <Badge variant="secondary">{t(SOURCES[row.original.source])}</Badge>
+        ),
+        size: 130,
+      },
+      {
+        id: "actions",
+        enableSorting: false,
+        header: () => (
+          <span className="block text-right">{t("values.actions")}</span>
+        ),
+        cell: ({ row: { original } }) => {
+          const label = (key: TranslationKey) =>
+            fill(t(key), { name: original.name });
+          return (
+            <div className="flex justify-end gap-1">
+              {original.source === "operator" && original.inPackage && (
+                <Button
+                  aria-label={label("env.restore.accessible")}
+                  onClick={() =>
+                    setAsking({ action: "restore", variable: original })
+                  }
+                  size="icon-sm"
+                  title={label("env.restore.accessible")}
+                  variant="ghost"
+                >
+                  <RotateCcwIcon />
+                </Button>
+              )}
+              <Button
+                aria-label={label("values.edit.accessible")}
+                onClick={() => setEditing(original)}
+                size="icon-sm"
+                title={label("values.edit.accessible")}
+                variant="ghost"
+              >
+                <PencilIcon />
+              </Button>
+              {original.value !== null && (
+                <Button
+                  aria-label={label("values.delete.accessible")}
+                  onClick={() =>
+                    setAsking({ action: "remove", variable: original })
+                  }
+                  size="icon-sm"
+                  title={label("values.delete.accessible")}
+                  variant="ghost"
+                >
+                  <Trash2Icon />
+                </Button>
+              )}
+            </div>
+          );
+        },
+        size: 120,
+      },
+    ],
+    [t],
+  );
+  const filtered = React.useMemo(() => {
+    const term = search.trim().toLowerCase();
+    return variables.filter(({ name }) => name.toLowerCase().includes(term));
+  }, [search, query.data]);
+  const table = useReactTable({
+    columns,
+    data: filtered,
+    getCoreRowModel: getCoreRowModel(),
+    getPaginationRowModel: getPaginationRowModel(),
+    getSortedRowModel: getSortedRowModel(),
+    initialState: { pagination: { pageIndex: 0, pageSize: DEFAULT_PAGE_SIZE } },
+    onSortingChange: setSorting,
+    state: { columnVisibility: { actions: mutable }, sorting },
+  });
+  const edited = editing === "new" ? undefined : editing;
+  return (
+    <div className="space-y-4">
+      <p className="max-w-3xl text-sm text-muted-foreground">{t("env.lead")}</p>
+      <div className="flex flex-wrap items-center gap-2">
+        <Input
+          aria-label={t("values.search")}
+          className="max-w-xs"
+          onChange={(event) => {
+            setSearch(event.target.value);
+            table.setPageIndex(0);
+          }}
+          placeholder={t("values.search")}
+          value={search}
+        />
+        {mutable && (
+          <Button className="ml-auto" onClick={() => setEditing("new")}>
+            <PlusIcon />
+            {t("env.new")}
+          </Button>
+        )}
+      </div>
+      <p className="text-sm empty:hidden" role="status">
+        {query.loading ? t("env.loading") : notice}
+      </p>
+      <FailedRead
+        message={(error) =>
+          fill(t("env.loadError"), { reason: error.message })
+        }
+        query={query}
+      />
+      {query.data && (
+        <DataGrid
+          elasticColumnIds={["name", "value"]}
+          emptyText={t(search.trim() ? "values.noResults" : "env.none")}
+          fixedLayout
+          table={table}
+        />
+      )}
+      {editing && (
+        <ValueDialog<Changed>
+          canRecycle={canRecycle}
+          description={t("env.dialog.description")}
+          initialValue={edited?.value ?? ""}
+          key={edited?.name ?? ""}
+          name={edited?.name}
+          nameProblem={(name) =>
+            !isEnvName(name)
+              ? t("env.name.invalid")
+              : variables.some((it) => it.name === name)
+                ? t("values.name.taken")
+                : undefined
+          }
+          onClose={() => setEditing(undefined)}
+          onSaved={(result) => {
+            setEditing(undefined);
+            changed(result);
+          }}
+          recycleLabel={t("env.recycle")}
+          save={(name, value, recycle) =>
+            change("PUT", name, recycle ? "true" : "", {
+              body: JSON.stringify({ value }),
+              headers: { "content-type": "application/json" },
+            })
+          }
+          title={
+            edited ? fill(t("env.edit.title"), { name: edited.name }) : t("env.new")
+          }
+        />
+      )}
+      {asking && (
+        <ConfirmDialog
+          action={() =>
+            change(
+              asking.action === "remove" ? "DELETE" : "POST",
+              asking.variable.name,
+              "",
+            )
+          }
+          cancelLabel={t("values.cancel")}
+          confirmLabel={t(
+            asking.action === "remove" ? "values.delete" : "env.restore",
+          )}
+          description={t(
+            asking.action === "restore"
+              ? "env.restore.description"
+              : asking.variable.inPackage
+                ? "env.delete.fromPackage"
+                : "env.delete.description",
+          )}
+          key={`${asking.action} ${asking.variable.name}`}
+          onClose={() => setAsking(undefined)}
+          onDone={changed}
+          title={fill(
+            t(
+              asking.action === "remove"
+                ? "values.delete.accessible"
+                : "env.restore.accessible",
+            ),
+            { name: asking.variable.name },
+          )}
+        />
+      )}
+    </div>
+  );
+}

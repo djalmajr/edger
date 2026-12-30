@@ -149,6 +149,12 @@ const YES: Arg = Arg {
     required: false,
     bindings: &[],
 };
+const VARIABLE: Arg = Arg {
+    name: "name",
+    takes_value: false,
+    required: true,
+    bindings: &[Binding::Path("variable")],
+};
 const RECYCLE: Arg = Arg {
     name: "--recycle",
     takes_value: false,
@@ -353,6 +359,77 @@ pub const COMMANDS: &[Spec] = &[
         }],
         destructive: false,
         body: BodyKind::Json,
+        output: OutputKind::Fields,
+        columns: &[],
+        list_key: None,
+    },
+    Spec {
+        group: "env",
+        name: "list",
+        usage: "env list <app> <version> [--json]",
+        method: "GET",
+        path: "/api/admin/workers/{name}/env",
+        args: &[
+            APP,
+            VERSION,
+        ],
+        destructive: false,
+        body: BodyKind::None,
+        output: OutputKind::Table,
+        columns: &["name", "value", "source"],
+        list_key: Some("variables"),
+    },
+    Spec {
+        group: "env",
+        name: "set",
+        usage: "env set <app> <version> <name> [--recycle] [--json]  (value on standard input)",
+        method: "PUT",
+        path: "/api/admin/workers/{name}/env/{variable}",
+        args: &[
+            APP,
+            VERSION,
+            VARIABLE,
+            RECYCLE,
+        ],
+        destructive: false,
+        body: BodyKind::Secret,
+        output: OutputKind::Fields,
+        columns: &[],
+        list_key: None,
+    },
+    Spec {
+        group: "env",
+        name: "delete",
+        usage: "env delete <app> <version> <name> [--recycle] --yes [--json]",
+        method: "DELETE",
+        path: "/api/admin/workers/{name}/env/{variable}",
+        args: &[
+            APP,
+            VERSION,
+            VARIABLE,
+            RECYCLE,
+            YES,
+        ],
+        destructive: true,
+        body: BodyKind::None,
+        output: OutputKind::Fields,
+        columns: &[],
+        list_key: None,
+    },
+    Spec {
+        group: "env",
+        name: "restore",
+        usage: "env restore <app> <version> <name> [--recycle] [--json]",
+        method: "POST",
+        path: "/api/admin/workers/{name}/env/{variable}/restore",
+        args: &[
+            APP,
+            VERSION,
+            VARIABLE,
+            RECYCLE,
+        ],
+        destructive: false,
+        body: BodyKind::None,
         output: OutputKind::Fields,
         columns: &[],
         list_key: None,
@@ -1043,11 +1120,12 @@ async fn build_body(
                 .await
                 .map_err(|_| "cannot read standard input".to_string())?;
             let mut value = String::from_utf8(raw)
-                .map_err(|_| "secrets set needs a UTF-8 value on standard input".to_string())?;
+                .map_err(|_| format!("{} set needs a UTF-8 value on standard input", spec.group))?;
             if value.ends_with('\n') {
                 value.pop();
             }
-            if value.is_empty() {
+            // A variable can be empty.
+            if value.is_empty() && spec.group == "secrets" {
                 return Err("secrets set needs a non-empty value on standard input".to_string());
             }
             Ok(Some((
@@ -1386,6 +1464,12 @@ fn describe_destructive(spec: &Spec, parsed: &Parsed) -> String {
             }
         }
         ("secrets", "delete") => format!("the secret {} of the worker {}", value(1), value(0)),
+        ("env", "delete") => format!(
+            "the variable {} of the worker {} version {}",
+            value(2),
+            value(0),
+            value(1)
+        ),
         ("keys", "delete" | "revoke") => format!("the API key {}", value(0)),
         ("keys", "rotate") => format!("the secret of the API key {}", value(0)),
         ("data", "delete") => format!("the workerd data of the worker {}", value(0)),
