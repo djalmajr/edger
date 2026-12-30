@@ -25,6 +25,9 @@ pub mod deno_cache_cleanup;
 #[cfg(test)]
 mod deno_cache_cleanup_tests;
 pub mod deploy;
+#[cfg(test)]
+#[path = "../tests/support/edger_port.rs"]
+mod edger_port;
 pub mod egress_database;
 pub mod egress_guard;
 pub mod egress_wasm_bridge;

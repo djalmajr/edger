@@ -4,7 +4,10 @@
 
 #[path = "support/clean_env.rs"]
 mod clean_env;
+#[path = "support/edger_port.rs"]
+mod edger_port;
 use clean_env::CleanEnv;
+use edger_port::Port;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1179,20 +1182,6 @@ struct RealObserved {
     stop: String,
 }
 
-#[cfg(unix)]
-/// Two DISTINCT ephemeral loopback ports for one process. Both probe
-/// listeners stay open until both ports are known and only then are released:
-/// two calls to a one-port helper could get the same port back from the
-/// kernel, because the first probe is already closed when the second binds.
-async fn real_ephemeral_port_pair() -> (u16, u16) {
-    let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let second = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    (
-        first.local_addr().unwrap().port(),
-        second.local_addr().unwrap().port(),
-    )
-}
-
 /// Sobe uma instância LOCAL própria com `server_key`, observa e SEMPRE mata,
 /// espera e confirma o pid ausente antes de devolver (inclusive em erro).
 #[cfg(unix)]
@@ -1206,8 +1195,8 @@ async fn real_observe(
     let pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).map_err(|e| e.to_string())?;
     let pub_path = dir.path().join("ed25519-global.pub");
     std::fs::write(&pub_path, pair.public_key_pem()).map_err(|e| e.to_string())?;
-    let (user_port, admin_port) = real_ephemeral_port_pair().await;
-    assert_ne!(user_port, admin_port, "the two fixture ports are distinct");
+    let ports = [Port::free(), Port::free()];
+    let [user_port, admin_port] = ports.each_ref().map(Port::number);
     let mut child = tokio::process::Command::new(bin)
         .arg("--db-path")
         .arg(dir.path().join("data.sqld"))
@@ -1248,7 +1237,10 @@ async fn real_observe(
         let deadline = Instant::now() + Duration::from_secs(30);
         let anonymous = loop {
             if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
-                return Err(format!("sqld exited during startup: {status:?}"));
+                return Err(format!(
+                    "sqld exited during startup: {status:?}\n{}",
+                    edger_port::text_of(&dir.path().join("sqld-stderr.log"))
+                ));
             }
             match http.get(&url).send().await {
                 Ok(resp) => break resp.status().as_u16(),

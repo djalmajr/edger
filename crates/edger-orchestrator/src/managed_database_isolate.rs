@@ -524,6 +524,7 @@ impl Isolate for ManagedDatabaseIsolate {
 mod cold_spawn_race_tests {
     use super::*;
     use crate::app_secrets::AppSecretVault;
+    use crate::edger_port::{self, Port};
     use crate::egress_guard::EgressGuardConfig;
     use crate::sqld_admin::SqldAdminClient;
     use crate::sqld_backup::SqldBackupStore;
@@ -565,15 +566,6 @@ mod cold_spawn_race_tests {
             .expect("fixture operation exceeded 30 seconds")
     }
 
-    async fn port() -> u16 {
-        tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("fixture port")
-            .local_addr()
-            .expect("fixture address")
-            .port()
-    }
-
     fn required_file(name: &str) -> String {
         let value = std::env::var(name).unwrap_or_else(|_| panic!("{name} is required"));
         assert!(
@@ -610,8 +602,9 @@ mod cold_spawn_race_tests {
         let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).expect("fixture key");
         let public_key = root.path().join("global.pub");
         std::fs::write(&public_key, key.public_key_pem()).expect("fixture public key");
-        let user_port = port().await;
-        let admin_port = port().await;
+        let ports = [Port::free(), Port::free()];
+        let [user_port, admin_port] = ports.each_ref().map(Port::number);
+        let stderr = root.path().join("sqld-stderr.log");
         let user_base = format!("http://127.0.0.1:{user_port}");
         let admin_base = format!("http://127.0.0.1:{admin_port}");
         let mut child = tokio::process::Command::new(sqld_bin)
@@ -632,7 +625,7 @@ mod cold_spawn_race_tests {
             .env("HOME", root.path())
             .env("RUST_LOG", "error")
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
+            .stderr(std::fs::File::create(&stderr).expect("fixture sqld log"))
             .kill_on_drop(true)
             .spawn()
             .expect("start fixture sqld");
@@ -646,10 +639,9 @@ mod cold_spawn_race_tests {
                 .expect("fixture client");
             bounded(async {
                 loop {
-                    assert!(
-                        child.try_wait().expect("sqld status").is_none(),
-                        "sqld exited"
-                    );
+                    if let Some(status) = child.try_wait().expect("sqld status") {
+                        panic!("sqld exited: {status}\n{}", edger_port::text_of(&stderr));
+                    }
                     if let Ok(response) = client
                         .get(format!("{admin_base}/v1/namespaces/edger_probe/config"))
                         .header("authorization", format!("Basic {ADMIN_KEY}"))

@@ -153,10 +153,13 @@
 
 #[path = "support/clean_env.rs"]
 mod clean_env;
+#[path = "support/edger_port.rs"]
+mod edger_port;
 use clean_env::CleanEnv;
+use edger_port::Port;
 use std::future::Future;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use base64::engine::Engine;
@@ -899,23 +902,6 @@ fn assert_select_row(value: &Value, expected: &str, label: &str) {
     );
 }
 
-/// Two DISTINCT ephemeral loopback ports for one process. Both probe
-/// listeners stay open until both ports are known and only then are released:
-/// two calls to a one-port helper could get the same port back from the
-/// kernel, because the first probe is already closed when the second binds.
-async fn ephemeral_port_pair() -> (u16, u16) {
-    let first = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("binds the first loopback port probe");
-    let second = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("binds the second loopback port probe");
-    (
-        first.local_addr().unwrap().port(),
-        second.local_addr().unwrap().port(),
-    )
-}
-
 /// The REAL `sqld` child of the fixture. `kill_on_drop(true)` is the
 /// RAII fallback for panics (the drop kills the process); every normal
 /// path calls `shutdown` (explicit kill + wait). stdout/stderr go to
@@ -929,6 +915,7 @@ struct SqldRuntime {
     child: Option<tokio::process::Child>,
     user_port: u16,
     admin_port: u16,
+    stderr: PathBuf,
 }
 
 impl SqldRuntime {
@@ -967,6 +954,7 @@ impl SqldRuntime {
             child: Some(child),
             user_port,
             admin_port,
+            stderr: temp.join("sqld-stderr.log"),
         }
     }
 
@@ -982,7 +970,8 @@ impl SqldRuntime {
             if let Some(child) = self.child.as_mut() {
                 match child.try_wait() {
                     Ok(Some(status)) => panic!(
-                        "the sqld child exited during startup: {status:?} (logs under the fixture tempdir)"
+                        "the sqld child exited during startup: {status:?}\n{}",
+                        edger_port::text_of(&self.stderr)
                     ),
                     Ok(None) => {}
                     Err(e) => panic!("cannot poll the sqld child exit status: {e}"),
@@ -1513,8 +1502,8 @@ async fn real_go_vault_sqld_namespaces_and_denials() {
 
     // Two DISTINCT ephemeral loopback ports (never production ports,
     // never the admin 9090 the grant shape refuses).
-    let (user_port, admin_port) = ephemeral_port_pair().await;
-    assert_ne!(user_port, admin_port, "the two fixture ports are distinct");
+    let ports = [Port::free(), Port::free()];
+    let [user_port, admin_port] = ports.each_ref().map(Port::number);
     assert_ne!(
         user_port, 9090,
         "the grant shape refuses the known admin port"
@@ -2412,8 +2401,8 @@ async fn real_go_through_pipeline_and_pool_with_sqld() {
     let token_a = sign_scoped_token(&keys, NS_A, exp);
     let token_b = sign_scoped_token(&keys, NS_B, exp);
 
-    let (user_port, admin_port) = ephemeral_port_pair().await;
-    assert_ne!(user_port, admin_port);
+    let ports = [Port::free(), Port::free()];
+    let [user_port, admin_port] = ports.each_ref().map(Port::number);
 
     let dir = tempfile::tempdir().expect("the fixture tempdir opens");
     let mut rt =

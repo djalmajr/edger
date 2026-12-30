@@ -31,7 +31,10 @@
 
 #[path = "support/clean_env.rs"]
 mod clean_env;
+#[path = "support/edger_port.rs"]
+mod edger_port;
 use clean_env::CleanEnv;
+use edger_port::Port;
 use std::future::Future;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -62,7 +65,6 @@ use edger_orchestrator::sqld_registry::{
 use edger_orchestrator::{EgressGuard, EgressGuardConfig};
 use futures_util::StreamExt;
 use serde_json::Value;
-use tokio::net::TcpListener;
 use zeroize::Zeroizing;
 
 #[path = "support/provenance.rs"]
@@ -1520,6 +1522,8 @@ struct Sqld {
     pid: u32,
     user_base: String,
     admin_base: String,
+    /// Nobody else gets the ports of this sqld while it lives.
+    _ports: [Port; 2],
 }
 
 fn require_env_file(var: &str) -> String {
@@ -1527,19 +1531,6 @@ fn require_env_file(var: &str) -> String {
         .unwrap_or_else(|_| panic!("{var} must name the real runtime; this test never skips"));
     assert!(Path::new(&value).is_file(), "{var} does not name a file");
     value
-}
-
-/// Two DISTINCT ephemeral loopback ports for one process. Both probe
-/// listeners stay open until both ports are known and only then are released:
-/// two calls to a one-port helper could get the same port back from the
-/// kernel, because the first probe is already closed when the second binds.
-async fn ephemeral_port_pair() -> (u16, u16) {
-    let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let second = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    (
-        first.local_addr().unwrap().port(),
-        second.local_addr().unwrap().port(),
-    )
 }
 
 fn direct_client() -> reqwest::Client {
@@ -1558,8 +1549,8 @@ impl Sqld {
         let pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).expect("ed25519 pair");
         let pub_path = dir.join("global.pub");
         std::fs::write(&pub_path, pair.public_key_pem()).unwrap();
-        let (user_port, admin_port) = ephemeral_port_pair().await;
-        assert_ne!(user_port, admin_port, "the two fixture ports are distinct");
+        let ports = [Port::free(), Port::free()];
+        let [user_port, admin_port] = ports.each_ref().map(Port::number);
         let child = tokio::process::Command::new(bin)
             .arg("--db-path")
             .arg(dir.join("data.sqld"))
@@ -1588,13 +1579,17 @@ impl Sqld {
             pid,
             user_base: format!("http://127.0.0.1:{user_port}"),
             admin_base: format!("http://127.0.0.1:{admin_port}"),
+            _ports: ports,
         };
         let client = direct_client();
         let url = format!("{}/v1/namespaces/edger_probe/config", sqld.admin_base);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         loop {
             if let Some(Ok(Some(status))) = sqld.child.as_mut().map(|c| c.try_wait()) {
-                panic!("sqld exited during startup: {status:?}");
+                panic!(
+                    "sqld exited during startup: {status:?}\n{}",
+                    edger_port::text_of(&dir.join("sqld.err"))
+                );
             }
             match client
                 .get(&url)
