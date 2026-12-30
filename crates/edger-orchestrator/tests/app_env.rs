@@ -437,3 +437,63 @@ async fn a_release_command_does_not_get_what_the_operator_set() {
     let expected = env(&[("T_A", "operator"), ("T_FILE", "file")]);
     assert_eq!(lab.visit("/app/").await.0, expected);
 }
+
+/// (EDG-208) With `LD_PRELOAD` the loader of the system runs a file of the app before
+/// Deno, and so outside its sandbox.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_name_that_the_process_reads_for_itself_never_reaches_it() {
+    let mut lab = Lab::new();
+    for more in [
+        "env: { LD_PRELOAD: ./x.so }\n",
+        "env: { DENO_V8_FLAGS: --x }\n",
+        "secrets: [LD_AUDIT]\n",
+    ] {
+        let manifest = manifest("1.0.0", more);
+        let files = [("manifest.yaml", manifest.as_str()), ("index.ts", APP)];
+        let (status, answer) = lab.install(&files).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+        assert_eq!(answer["code"], "DEPLOY_INVALID_PACKAGE");
+    }
+    // One that is on the disk already loads, without them.
+    let folder = lab.dir.path().join("workers/app");
+    std::fs::create_dir(&folder).unwrap();
+    let more = "env: { LD_PRELOAD: /absent.so, DENO_V8_FLAGS: --x, DENO_ENV: test, T_A: one }\n";
+    std::fs::write(folder.join("manifest.yaml"), manifest("1.0.0", more)).unwrap();
+    let app = "export default () => Response.json({ pid: Deno.pid, env: Object.fromEntries(\
+        [\"LD_PRELOAD\", \"DENO_V8_FLAGS\", \"DENO_ENV\", \"T_A\"]\
+        .flatMap((name) => Deno.env.has(name) ? [[name, Deno.env.get(name)]] : [])) });";
+    std::fs::write(folder.join("index.ts"), app).unwrap();
+    lab.app = Lab::start(&lab.dir);
+    let expected = env(&[("DENO_ENV", "test"), ("T_A", "one")]);
+    assert_eq!(lab.visit("/app/").await.0, expected);
+
+    let (status, _) = lab.put("LD_PRELOAD?version=1.0.0", "x").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let upload = "/api/admin/workers/app/files?version=1.0.0";
+    let files = zip(&[(".env", "LD_PRELOAD=x\nT_B=two\n")]);
+    let (status, answer) = lab.call("POST", upload, ROOT, files).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["env"]["ignored"], json!(["LD_PRELOAD"]));
+}
+
+/// Without what the operator chose the app could write to another database.
+#[tokio::test]
+async fn a_version_whose_variables_cannot_be_read_does_not_load() {
+    let lab = Lab::new();
+    lab.installed("1.0.0", "", None).await;
+    let (status, _) = lab.put("T_A?version=1.0.0", "a-value").await;
+    assert_eq!(status, StatusCode::OK);
+    let load = || load_manifests_from_dirs(&[lab.dir.path().join("workers")]).map(|_| ());
+    load().unwrap();
+    let file = lab.folder("1.0.0").join(".edger-env");
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, &text[..text.len() - 1]).unwrap();
+    let error = load().unwrap_err();
+    assert!(error.message.contains(".edger-env is not valid"), "{error}");
+    assert!(!error.message.contains("a-value"), "{error}");
+    std::fs::remove_file(&file).unwrap();
+    let elsewhere = lab.dir.path().join("elsewhere");
+    std::fs::write(&elsewhere, &text).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &file).unwrap();
+    load().unwrap_err();
+}

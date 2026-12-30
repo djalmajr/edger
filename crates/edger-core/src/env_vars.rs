@@ -14,10 +14,31 @@ pub const MAX_ENV_VALUE_BYTES: usize = 16 * 1024;
 pub const MAX_ENV_TOTAL_BYTES: usize = 128 * 1024;
 const MAX_ENV_NAME_BYTES: usize = 128;
 
-/// Not a variable of the app: EdgeR gives these to its process.
-pub fn is_reserved_env_name(name: &str) -> bool {
+/// The names of Deno that only the code of an app reads.
+const DENO_NAMES_OF_AN_APP: [&str; 5] = [
+    "DENO_AUTH_TOKENS",
+    "DENO_DEPLOYMENT_ID",
+    "DENO_ENV",
+    "DENO_KV_ACCESS_TOKEN",
+    "DENO_REGION",
+];
+
+/// What the system or Deno reads for itself when the process of an app starts, or
+/// outside its sandbox (EDG-208). An app never gives these to its process, whatever
+/// they come from: they would decide what the sandbox is. A new name of Deno is one
+/// of them until somebody looks at it.
+pub fn is_process_env_name(name: &str) -> bool {
     let name = name.to_ascii_uppercase();
-    name.starts_with("EDGER_") || name == "DENO_DIR"
+    let of_deno = name.starts_with("DENO_") && !DENO_NAMES_OF_AN_APP.contains(&name.as_str());
+    of_deno
+        || name.starts_with("LD_")
+        || name.starts_with("DYLD_")
+        || ["GCONV_PATH", "GLIBC_TUNABLES", "NODE_V8_COVERAGE"].contains(&name.as_str())
+}
+
+/// Not a variable of the app: EdgeR or the process itself uses these.
+pub fn is_reserved_env_name(name: &str) -> bool {
+    is_process_env_name(name) || name.to_ascii_uppercase().starts_with("EDGER_")
 }
 
 fn is_env_name(name: &str) -> bool {
@@ -39,7 +60,7 @@ pub fn validate_env_name(name: &str) -> Result<(), CoreError> {
     if is_reserved_env_name(name) {
         return Err(CoreError::validation(
             "name",
-            "DENO_DIR and the names that start with EDGER_ are reserved",
+            "the names of EdgeR (EDGER_) and the ones that the system or Deno reads (LD_, DENO_) are reserved",
         ));
     }
     Ok(())
@@ -150,7 +171,8 @@ impl EnvSources {
             .collect()
     }
 
-    /// What a process gets. A declared secret is never a variable.
+    /// What a process gets. A declared secret is never a variable, nor is a name
+    /// that is of the process itself: a version already on disk can have one.
     pub fn effective(&self, secrets: &[String]) -> HashMap<String, String> {
         let mut env = self.of_the_package();
         for (name, value) in &self.settings.operator {
@@ -159,7 +181,7 @@ impl EnvSources {
                 None => env.remove(name),
             };
         }
-        env.retain(|name, _| !secrets.contains(name));
+        env.retain(|name, _| !secrets.contains(name) && !is_process_env_name(name));
         env
     }
 
@@ -187,7 +209,10 @@ impl EnvSources {
         }
         // What was taken away and the package does not have (any more) is nothing.
         let mut variables: Vec<_> = variables.into_values().collect();
-        variables.retain(|variable| variable.value.is_some() || variable.in_package);
+        variables.retain(|variable| {
+            (variable.value.is_some() || variable.in_package)
+                && !is_process_env_name(&variable.name)
+        });
         variables
     }
 }
@@ -292,6 +317,7 @@ fn quoted(text: &str, quote: char) -> Option<(String, &str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
 
     fn parsed(text: &str) -> Vec<(String, String)> {
         parse_dotenv(text).unwrap().into_iter().collect()
@@ -419,9 +445,55 @@ mod tests {
         }
         let long = "A".repeat(129);
         for name in [
-            "", "1A", "A-B", "A B", "É", "EDGER_X", "edger_x", "deno_dir", &long,
+            "",
+            "1A",
+            "A-B",
+            "A B",
+            "É",
+            "EDGER_X",
+            "edger_x",
+            "deno_dir",
+            "LD_PRELOAD",
+            &long,
         ] {
             validate_env_name(name).unwrap_err();
         }
+    }
+
+    #[test]
+    fn a_name_that_the_process_reads_for_itself_is_never_a_variable() {
+        let of_the_process = [
+            "LD_PRELOAD",
+            "ld_library_path",
+            "DYLD_INSERT_LIBRARIES",
+            "GLIBC_TUNABLES",
+            "GCONV_PATH",
+            "DENO_DIR",
+            "DENO_V8_FLAGS",
+            "DENO_A_NEW_ONE",
+            "NODE_V8_COVERAGE",
+        ];
+        let of_the_app = [
+            "DENO_ENV",
+            "DENO",
+            "NODE_ENV",
+            "OLD_X",
+            "HOME",
+            "MY_LD_PRELOAD",
+        ];
+        let manifest = of_the_process.iter().chain(&of_the_app);
+        let sources = EnvSources {
+            manifest: manifest
+                .map(|name| (name.to_string(), "x".to_string()))
+                .collect(),
+            ..Default::default()
+        };
+        let expected = BTreeSet::from(of_the_app.map(str::to_string));
+        assert_eq!(
+            sources.effective(&[]).into_keys().collect::<BTreeSet<_>>(),
+            expected
+        );
+        let listed: BTreeSet<_> = sources.list().into_iter().map(|it| it.name).collect();
+        assert_eq!(listed, expected);
     }
 }

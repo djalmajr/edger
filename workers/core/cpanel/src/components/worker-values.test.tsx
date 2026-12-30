@@ -283,10 +283,10 @@ describe("the secrets of an app", () => {
 });
 
 it("the names follow the rules of the server", () => {
-  for (const name of ["A", "_a1", "Path", "A".repeat(128)]) {
+  for (const name of ["A", "_a1", "Path", "DENO_ENV", "DENO", "OLD_X", "A".repeat(128)]) {
     expect(isEnvName(name), name).toBe(true);
   }
-  for (const name of ["", "1A", "A-B", "É", "edger_x", "deno_dir", "A".repeat(129)]) {
+  for (const name of ["", "1A", "A-B", "É", "edger_x", "deno_dir", "DENO_V8_FLAGS", "LD_PRELOAD", "GCONV_PATH", "A".repeat(129)]) {
     expect(isEnvName(name), name).toBe(false);
   }
   for (const name of ["A", "_1", "A".repeat(64)]) {
