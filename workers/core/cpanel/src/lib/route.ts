@@ -8,6 +8,8 @@ export type View =
   | "observability"
   | "logs"
   | "files"
+  | "env"
+  | "secrets"
   | "keys"
   | "users"
   | "sessions"
@@ -46,7 +48,7 @@ export function readRoute(pathname: string, basePath: string): RouteState {
   if (parts.length === 1) return { path: "", view: "workers" };
   if (
     parts.length < 4 ||
-    !["files", "logs", "observability"].includes(parts[3]) ||
+    !["files", "logs", "observability", "env", "secrets"].includes(parts[3]) ||
     (parts[3] !== "files" && parts.length !== 4)
   ) {
     return { path: "", view: "missing" };

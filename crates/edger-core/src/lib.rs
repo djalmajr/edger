@@ -13,6 +13,7 @@ pub mod api_key_store;
 pub mod auth;
 pub mod config;
 pub mod egress;
+pub mod env_vars;
 pub mod error;
 pub mod execution;
 pub mod hosts;

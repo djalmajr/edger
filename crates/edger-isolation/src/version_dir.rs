@@ -245,9 +245,18 @@ pub fn names(dir: &OwnedFd) -> std::io::Result<Vec<OsString>> {
 /// rename, `fsync` of the directory. A crash leaves the old file or the new
 /// one. A link at `name` is replaced, never written through.
 pub fn publish_file(dir: &OwnedFd, name: &str, contents: &str) -> std::io::Result<()> {
+    publish_with_mode(dir, name, contents, 0o666)
+}
+
+/// [`publish_file`] for a file that only its owner reads.
+pub fn publish_private_file(dir: &OwnedFd, name: &str, contents: &str) -> std::io::Result<()> {
+    publish_with_mode(dir, name, contents, 0o600)
+}
+
+fn publish_with_mode(dir: &OwnedFd, name: &str, contents: &str, mode: u32) -> std::io::Result<()> {
     let temporary = format!("{name}-{}.tmp", uuid::Uuid::new_v4());
     let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let mode = Mode::from_raw_mode(0o666);
+    let mode = Mode::from_raw_mode(mode);
     let mut file = File::from(rustix::fs::openat(dir, &temporary, flags, mode)?);
     let published = file
         .write_all(contents.as_bytes())

@@ -1,0 +1,298 @@
+import { ensureConsoleUsersDom } from "./console-users.dom";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import type { EnvVariable } from "./worker-env";
+import type { AppSecret } from "./worker-secrets";
+
+const { cleanup, render, screen, waitFor, within } = await import(
+  "@testing-library/react"
+);
+const { default: userEvent } = await import("@testing-library/user-event");
+const { QueryClient, QueryClientProvider } = await import("@tanstack/react-query");
+const { TooltipProvider } = await import("@edger/ui/components/ui/tooltip");
+const { I18nProvider } = await import("../lib/i18n");
+const { isEnvName, WorkerEnv } = await import("./worker-env");
+const { isSecretName, WorkerSecrets } = await import("./worker-secrets");
+
+const originalFetch = globalThis.fetch;
+/** `METHOD path?query body` of each request, but the reads. */
+let writes: string[] = [];
+let reads = 0;
+
+/** The answers of the server; a number is a refusal with that status. */
+function serve(list: unknown, write: unknown = {}) {
+  globalThis.fetch = vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+    const method = init?.method ?? "GET";
+    const path = String(url).replace(/^.*\/api\/admin\/workers\//, "");
+    if (method === "GET") reads += 1;
+    else writes.push(`${method} ${path} ${init?.body ?? ""}`.trim());
+    const answer = method === "GET" ? list : write;
+    return typeof answer === "number"
+      ? Response.json({ message: `refused with ${answer}` }, { status: answer })
+      : Response.json(answer);
+  }) as typeof fetch;
+}
+
+function show(element: React.ReactNode) {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(
+    <QueryClientProvider client={client}>
+      <I18nProvider>
+        <TooltipProvider>{element}</TooltipProvider>
+      </I18nProvider>
+    </QueryClientProvider>,
+  );
+}
+
+function showEnv(props: Partial<React.ComponentProps<typeof WorkerEnv>> = {}) {
+  show(
+    <WorkerEnv
+      apiKey="k"
+      canRecycle
+      mutable
+      target={{ name: "@acme/shop", version: "1.0.0" }}
+      {...props}
+    />,
+  );
+}
+
+function showSecrets(
+  props: Partial<React.ComponentProps<typeof WorkerSecrets>> = {},
+) {
+  show(<WorkerSecrets apiKey="k" app="shop" canRecycle mutable {...props} />);
+}
+
+const variable = (
+  name: string,
+  value: string | null,
+  source: EnvVariable["source"] = "operator",
+  inPackage = source !== "operator",
+): EnvVariable => ({ inPackage, name, source, value });
+
+const secret = (name: string, ...versions: number[]): AppSecret => ({
+  createdAt: 1_700_000_000,
+  name,
+  updatedAt: 1_700_000_000 + versions[0],
+  version: versions[0],
+  versions: versions.map((version) => ({
+    createdAt: 1_700_000_000 + version,
+    version,
+  })),
+});
+
+const button = (name: string | RegExp) => screen.getByRole("button", { name });
+
+beforeAll(() => {
+  ensureConsoleUsersDom();
+  localStorage.setItem("edger.cpanel.locale", "en-US");
+});
+afterEach(() => {
+  cleanup();
+  writes = [];
+  reads = 0;
+});
+afterAll(() => {
+  globalThis.fetch = originalFetch;
+});
+
+describe("the variables of a version", () => {
+  const list = {
+    variables: [
+      variable("API_URL", "https://a.example", "manifest"),
+      variable("EMPTY", "", "file"),
+      variable("GONE", null, "operator", true),
+      variable("MINE", "one"),
+    ],
+  };
+
+  it("says the value and the source of each one, and what can be done", async () => {
+    serve(list);
+    showEnv();
+    const row = async (name: string) =>
+      within((await screen.findByText(name)).closest("tr") as HTMLElement);
+    expect((await row("API_URL")).getByText("https://a.example")).toBeTruthy();
+    expect((await row("API_URL")).getByText("Manifest")).toBeTruthy();
+    expect((await row("EMPTY")).getByText("empty")).toBeTruthy();
+    expect((await row("GONE")).getByText("removed")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Remove GONE" })).toBeNull();
+    button("Go back to the value of the package for GONE");
+    expect(
+      screen.queryByRole("button", { name: /value of the package for MINE/ }),
+    ).toBeNull();
+  });
+
+  it("writes a new one, and only with a name that the server takes", async () => {
+    serve(list, { variable: "NEW_ONE" });
+    showEnv();
+    await screen.findByText("MINE");
+    await userEvent.click(button("New variable"));
+    const name = screen.getByLabelText("Name");
+    const save = button("Save") as HTMLButtonElement;
+    expect(save.disabled).toBe(true);
+    for (const [refused, reason] of [
+      ["1A", /do not start with a digit/],
+      ["EDGER_X", /are reserved/],
+      ["MINE", /already there/],
+    ] as const) {
+      await userEvent.clear(name);
+      await userEvent.type(name, refused);
+      expect(screen.getByText(reason)).toBeTruthy();
+      expect(save.disabled).toBe(true);
+    }
+    await userEvent.clear(name);
+    await userEvent.type(name, "NEW_ONE");
+    await userEvent.type(screen.getByLabelText("Value"), "a b");
+    await userEvent.click(save);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(writes).toEqual([
+      'PUT %40acme%2Fshop/env/NEW_ONE?version=1.0.0 {"value":"a b"}',
+    ]);
+    expect(screen.getByRole("status").textContent).toContain("start again");
+    await waitFor(() => expect(reads).toBe(2));
+  });
+
+  it("changes a value now when asked, and an empty value is a value", async () => {
+    serve(list, { recycled: 1, variable: "MINE" });
+    showEnv();
+    await screen.findByText("MINE");
+    await userEvent.click(button("Change MINE"));
+    const value = screen.getByLabelText("Value") as HTMLTextAreaElement;
+    expect(value.value).toBe("one");
+    expect((screen.getByLabelText("Name") as HTMLInputElement).readOnly).toBe(true);
+    // The name cannot change, so the person starts at the value.
+    await waitFor(() => expect(document.activeElement).toBe(value));
+    await userEvent.clear(value);
+    await userEvent.click(screen.getByLabelText(/^Apply now/));
+    await userEvent.click(button("Save"));
+    await waitFor(() => expect(writes).toHaveLength(1));
+    expect(writes[0]).toBe(
+      'PUT %40acme%2Fshop/env/MINE?version=1.0.0&recycle=true {"value":""}',
+    );
+    await screen.findByText(/takes effect from the next visits/);
+  });
+
+  it("asks before it takes one away or forgets a choice", async () => {
+    serve(list, { variable: "x" });
+    showEnv();
+    await screen.findByText("MINE");
+    await userEvent.click(button("Remove API_URL"));
+    expect(screen.getByText(/The package brings this variable/)).toBeTruthy();
+    expect(writes).toEqual([]);
+    await userEvent.click(button("Remove"));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await userEvent.click(button(/value of the package for GONE/));
+    await userEvent.click(button("Use the value of the package"));
+    await waitFor(() =>
+      expect(writes).toEqual([
+        "DELETE %40acme%2Fshop/env/API_URL?version=1.0.0",
+        "POST %40acme%2Fshop/env/GONE/restore?version=1.0.0",
+      ]),
+    );
+  });
+
+  it("keeps the dialog and what was written when the server refuses", async () => {
+    serve(list, 409);
+    showEnv({ canRecycle: false });
+    await screen.findByText("MINE");
+    await userEvent.click(button("Change MINE"));
+    expect(screen.queryByLabelText(/^Apply now/)).toBeNull();
+    await userEvent.type(screen.getByLabelText("Value"), "!");
+    await userEvent.click(button("Save"));
+    await screen.findByText("refused with 409");
+    const value = screen.getByLabelText("Value") as HTMLTextAreaElement;
+    expect(value.value).toBe("one!");
+  });
+
+  it("shows no action to who only reads, and tells an error from an empty list", async () => {
+    serve(list);
+    showEnv({ mutable: false });
+    await screen.findByText("MINE");
+    expect(screen.queryByRole("button", { name: /Change|Remove|New/ })).toBeNull();
+    cleanup();
+    serve({ variables: [] });
+    showEnv();
+    await screen.findByText("This version has no variables.");
+    cleanup();
+    serve(500);
+    showEnv();
+    await screen.findByText(/could not be read: refused with 500/);
+    expect(screen.queryByText("This version has no variables.")).toBeNull();
+  });
+});
+
+describe("the secrets of an app", () => {
+  const list = [secret("API_KEY", 3, 2, 1), secret("TOKEN", 1)];
+
+  it("writes a value that the screen hides, and says which versions started again", async () => {
+    serve(list, {
+      recycled: [{ version: "1.0.0" }, { version: "2.0.0" }],
+      secret: "API_KEY",
+      version: 4,
+    });
+    showSecrets();
+    await screen.findByText("API_KEY");
+    await userEvent.click(button("Change API_KEY"));
+    const value = screen.getByLabelText("Value") as HTMLTextAreaElement;
+    expect(value.value).toBe("");
+    expect(value.className).toContain("text-security:disc");
+    expect((button("Save") as HTMLButtonElement).disabled).toBe(true);
+    await userEvent.type(value, "line one{enter}two");
+    await userEvent.click(screen.getByLabelText(/^Apply now/));
+    await userEvent.click(button("Save"));
+    await screen.findByText(
+      "API_KEY is at version 4. Versions of the app started again: 1.0.0, 2.0.0.",
+    );
+    expect(writes).toEqual([
+      'PUT shop/secrets/API_KEY?recycle=true {"value":"line one\\ntwo"}',
+    ]);
+    expect(document.body.textContent).not.toContain("line one");
+  });
+
+  it("goes back to an earlier version that the person chooses", async () => {
+    serve(list, { secret: "API_KEY", version: 4 });
+    showSecrets();
+    await screen.findByText("API_KEY");
+    expect(screen.queryByRole("button", { name: /earlier version of TOKEN/ })).toBeNull();
+    await userEvent.click(button("Go back to an earlier version of API_KEY"));
+    const dialog = within(screen.getByRole("dialog"));
+    expect(dialog.getAllByRole("radio")).toHaveLength(2);
+    await userEvent.click(dialog.getByLabelText(/^1/));
+    await userEvent.click(dialog.getByRole("button", { name: "Use this version" }));
+    await waitFor(() =>
+      expect(writes).toEqual(["POST shop/secrets/API_KEY/restore?version=1"]),
+    );
+  });
+
+  it("asks before it deletes, and says why a secret in use stays", async () => {
+    serve(list, 409);
+    showSecrets();
+    await screen.findByText("TOKEN");
+    await userEvent.click(button("Remove TOKEN"));
+    expect(screen.getByText(/cannot be undone/)).toBeTruthy();
+    await userEvent.click(button("Remove"));
+    await screen.findByText("refused with 409");
+    expect(writes).toEqual(["DELETE shop/secrets/TOKEN"]);
+  });
+
+  it("does not offer a new secret while the vault cannot be read", async () => {
+    serve(503);
+    showSecrets();
+    await screen.findByText(/could not be read: refused with 503/);
+    expect(screen.queryByRole("button", { name: "New secret" })).toBeNull();
+    expect(screen.queryByText("This app has no secrets.")).toBeNull();
+  });
+});
+
+it("the names follow the rules of the server", () => {
+  for (const name of ["A", "_a1", "Path", "A".repeat(128)]) {
+    expect(isEnvName(name), name).toBe(true);
+  }
+  for (const name of ["", "1A", "A-B", "É", "edger_x", "deno_dir", "A".repeat(129)]) {
+    expect(isEnvName(name), name).toBe(false);
+  }
+  for (const name of ["A", "_1", "A".repeat(64)]) {
+    expect(isSecretName(name), name).toBe(true);
+  }
+  for (const name of ["", "a", "1A", "EDGER_X", "A".repeat(65)]) {
+    expect(isSecretName(name), name).toBe(false);
+  }
+});

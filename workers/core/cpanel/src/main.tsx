@@ -153,6 +153,8 @@ import { ThemeProvider } from "@edger/ui/lib/theme";
 import "./app.css";
 import {
   DeployResult,
+  EnvFileResult,
+  type ImportedEnv,
   type InstalledWorker,
   RetiredVersions,
 } from "./components/deploy-result";
@@ -170,6 +172,8 @@ import { ApiKeys } from "./components/api-keys";
 import { PageTitleHelp } from "./components/page-title-help";
 import { PasswordChangeScreen } from "./components/password-change";
 import { Overview } from "./components/overview";
+import { WorkerEnv } from "./components/worker-env";
+import { WorkerSecrets } from "./components/worker-secrets";
 import { RoutingPolicyPanel } from "./components/routing-policy";
 import { ConfirmDialog } from "./components/confirm-dialog";
 import { FirstLoadError } from "./components/first-load-error";
@@ -425,7 +429,10 @@ function Workers({
 }: {
   apiKey: string;
   data: RuntimeData;
-  onOpen(worker: Target, view: "files" | "logs" | "observability"): void;
+  onOpen(
+    worker: Target,
+    view: "files" | "logs" | "observability" | "secrets",
+  ): void;
   onRefresh(): Promise<void>;
   staleSince?: number;
 }) {
@@ -451,6 +458,7 @@ function Workers({
     data.weightedRoutingEnabled === true;
   const canDeploy = can(principal, "workers:install");
   const canBrowseFiles = can(principal, "files:read");
+  const canReadSecrets = can(principal, "secrets:read");
   const canObserve = can(principal, "observability:read");
   const canPromote = can(principal, "workers:promote");
   const canDeleteVersion = can(principal, "workers:delete");
@@ -728,6 +736,7 @@ function Workers({
                         const showDelete = canDeleteVersion && actions.canDelete;
                         const showActionsMenu =
                           showObservability ||
+                          canReadSecrets ||
                           showSetDefault ||
                           showToggle ||
                           showDelete;
@@ -843,7 +852,17 @@ function Workers({
                                           </DropdownMenuItem>
                                         </>
                                       )}
-                                      {showObservability &&
+                                      {canReadSecrets && (
+                                        <DropdownMenuItem
+                                          onClick={() =>
+                                            onOpen(worker, "secrets")
+                                          }
+                                        >
+                                          <KeyRoundIcon />
+                                          {t("secrets.tab")}
+                                        </DropdownMenuItem>
+                                      )}
+                                      {(showObservability || canReadSecrets) &&
                                         (showSetDefault ||
                                           showToggle ||
                                           showDelete) && (
@@ -1609,7 +1628,7 @@ function Files({
         map[file.webkitRelativePath || file.name] = new Uint8Array(
           await file.arrayBuffer(),
         );
-      return apiJson(
+      return apiJson<{ env?: ImportedEnv }>(
         apiKey,
         `/api/admin/workers/${encodeURIComponent(target.name)}/files?${new URLSearchParams({ path, version: target.version })}`,
         {
@@ -1757,6 +1776,9 @@ function Files({
               ))}
             </div>
           )}
+          <div className="mb-3 empty:hidden" role="status">
+            <EnvFileResult env={upload.data?.env} />
+          </div>
           <ActionError className="mb-3" error={upload.error}>
             {upload.error?.message}
           </ActionError>
@@ -2001,10 +2023,12 @@ interface InspectedPackage {
 }
 
 const INSPECT_WARNING_KEYS: Record<string, string> = {
+  ENV_FILE: "deploy.inspect.env_file",
   MISSING_SECRETS: "deploy.inspect.missing_secrets",
   NAME_FROM_FILE: "deploy.inspect.name_from_file",
   REPLACES_DEFAULT: "deploy.inspect.replaces_default",
   RUNS_RELEASE: "deploy.inspect.runs_release",
+  SECRET_VERSION_MISSING: "deploy.inspect.secret_version_missing",
   VERSION_LATEST: "deploy.inspect.version_latest",
 };
 
@@ -2504,14 +2528,17 @@ function Shell({
   };
   const canObserve = can(data.principal, "observability:read");
   const canReadFiles = can(data.principal, "files:read");
+  const canReadSecrets = can(data.principal, "secrets:read");
   const hasTabs = route.target
-    ? canReadFiles || canObserve
+    ? canReadFiles || canObserve || canReadSecrets
     : canObserve && ["observability", "logs"].includes(route.view);
   // The permission that the open screen needs and the credential lacks. The
   // screen is then not mounted, so it asks the API for nothing.
   const missingPermission =
-    route.view === "files" && !canReadFiles
+    ["files", "env"].includes(route.view) && !canReadFiles
       ? "files:read"
+      : route.view === "secrets" && !canReadSecrets
+        ? "secrets:read"
       : ["observability", "logs"].includes(route.view) && !canObserve
         ? "observability:read"
         : ["overview", "workers"].includes(route.view) &&
@@ -2538,9 +2565,13 @@ function Shell({
           view:
             route.view === "files"
               ? t("files.tab")
-              : route.view === "logs"
-                ? t("logs.tab")
-                : t("observability.tab"),
+              : route.view === "env"
+                ? t("env.tab")
+                : route.view === "secrets"
+                  ? t("secrets.tab")
+                  : route.view === "logs"
+                    ? t("logs.tab")
+                    : t("observability.tab"),
         })
       : t(active.descriptionKey);
   return (
@@ -2639,6 +2670,7 @@ function Shell({
             >
               {route.target && hasTabs && (
                 <Tabs
+                  className="max-w-full overflow-x-auto"
                   value={route.view}
                   onValueChange={(value) =>
                     navigate({
@@ -2659,6 +2691,14 @@ function Shell({
                         </TabsTrigger>
                         <TabsTrigger value="logs">{t("logs.tab")}</TabsTrigger>
                       </>
+                    )}
+                    {canReadFiles && (
+                      <TabsTrigger value="env">{t("env.tab")}</TabsTrigger>
+                    )}
+                    {canReadSecrets && (
+                      <TabsTrigger value="secrets">
+                        {t("secrets.tab")}
+                      </TabsTrigger>
                     )}
                   </TabsList>
                 </Tabs>
@@ -2802,6 +2842,31 @@ function Shell({
                   target={route.target}
                 />
               ))}
+            {route.view === "env" && !missingPermission && route.target && (
+              <WorkerEnv
+                apiKey={apiKey}
+                canRecycle={can(data.principal, "workers:toggle")}
+                key={`${route.target.name}@${route.target.version}`}
+                mutable={
+                  can(data.principal, "files:write") &&
+                  targetWorker?.origin === "user"
+                }
+                target={route.target}
+              />
+            )}
+            {route.view === "secrets" && !missingPermission && route.target && (
+              <WorkerSecrets
+                apiKey={apiKey}
+                app={route.target.name}
+                canRecycle={can(data.principal, "workers:toggle")}
+                key={route.target.name}
+                mutable={canChangeApp(
+                  data.principal,
+                  "secrets:write",
+                  route.target.name,
+                )}
+              />
+            )}
             {route.view === "files" && !missingPermission && route.target &&
               // Without the list nothing says whether the app exists: the server does.
               (targetWorker || !can(data.principal, "workers:read")) && (

@@ -957,8 +957,9 @@ describe("screens that read the API every 5 s", () => {
   });
 
   it.each([
-    [["files:read", "observability:read"], ["Files", "Observability", "Logs"]],
-    [["files:read"], ["Files"]],
+    [["files:read", "observability:read"], ["Files", "Observability", "Logs", "Environment"]],
+    [["files:read"], ["Files", "Environment"]],
+    [["secrets:read"], ["Secrets"]],
     [["observability:read"], ["Observability", "Logs"]],
     [[], []],
   ])("missing permission: with %j an app has the tabs %j", async (permissions, names) => {

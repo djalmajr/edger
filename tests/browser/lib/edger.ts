@@ -1,5 +1,6 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { randomBytes } from "node:crypto";
 import { mkdir, open, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -193,6 +194,9 @@ export async function startEdger(options: EdgerOptions): Promise<Edger> {
     }
     for (const name of MEASUREMENT) if (process.env[name]) env[name] = process.env[name];
     if (process.env.EDGER_DENO_BIN) env.EDGER_DENO_BIN = process.env.EDGER_DENO_BIN;
+    // The vault of the app secrets, with a key of its own.
+    env.EDGER_SECRETS_KEY_FILE = join(paths.state, "secrets-key");
+    await writeFile(env.EDGER_SECRETS_KEY_FILE, randomBytes(32), { mode: 0o600 });
     if (options.rootPassword !== undefined) {
       const file = join(paths.state, "root-password");
       await writeFile(file, options.rootPassword, { mode: 0o600 });

@@ -9,6 +9,7 @@ use std::process::Stdio;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
+use edger_core::env_vars::EnvSettings;
 use edger_core::{
     create_worker_ref, ignored_manifest_values, principal_can_access_optional_namespace,
     ApiKeyPrincipal, AppAddress, CoreError, ExecutionKind, WorkerConfig, WorkerManifest,
@@ -19,6 +20,7 @@ use edger_worker::{WorkerError, WorkerPool};
 use serde::Serialize;
 use tokio::sync::watch;
 
+use crate::app_env::ImportedEnv;
 use crate::interrupted_swaps::{confirm_swaps, rename_as, SwapIntent};
 use crate::js_engine::JsEngine;
 use crate::manifest_index_stub::{
@@ -251,6 +253,14 @@ pub(crate) fn is_enabled_marker_name(file_name: &str) -> bool {
     folded == ENABLED_FILE || (folded.starts_with(".edger-enabled-") && folded.ends_with(".tmp"))
 }
 
+/// A file of EdgeR in the root of a version, which nobody writes or removes as a file
+/// of the app.
+pub(crate) fn is_marker_name(file_name: &str) -> bool {
+    is_enabled_marker_name(file_name)
+        || is_release_marker_name(file_name)
+        || crate::app_env::is_env_file_name(file_name)
+}
+
 /// EDG-24: the release marker is operator state (EdgeR ran the version's
 /// `release` command), never package content or user file content: a name
 /// reserved for the marker (the file itself or a temp name from a
@@ -276,7 +286,7 @@ pub(crate) fn purge_enabled_marker(dir: &Path) -> Result<(), CoreError> {
 /// marker, and on a case-sensitive filesystem it is a distinct file that would
 /// otherwise survive and act as the marker there. A temp name must be a file: a
 /// directory under it is an error and the install rolls back.
-fn purge_marker(
+pub(crate) fn purge_marker(
     dir: &Path,
     marker: &str,
     is_marker_name: fn(&str) -> bool,
@@ -509,6 +519,9 @@ pub struct InstalledWorker {
     /// (EDG-98) Error code when that retention failed (the install stands).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retire_error: Option<String>,
+    /// (EDG-60) What happened to the `.env` of the package, when it has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub env: Option<ImportedEnv>,
 }
 
 #[derive(Debug)]
@@ -630,6 +643,7 @@ pub struct InspectedPackage {
 }
 
 struct StagedInspection {
+    env: Option<ImportedEnv>,
     manifest: WorkerManifest,
     worker: WorkerRef,
     package_dir: PathBuf,
@@ -715,7 +729,10 @@ fn inspect_staged(
             || package_declares_name(&package_dir)?,
         index.js_engine(),
     )?;
+    // EDG-60: a `.env` that cannot be read is refused before any write.
+    let env = crate::app_env::import(&package_dir, &worker.config, &mut EnvSettings::default())?;
     Ok(StagedInspection {
+        env,
         files: entries.iter().filter(|entry| !entry.is_dir).count(),
         expanded_bytes,
         manifest,
@@ -864,6 +881,13 @@ fn inspect_package_inner(
             names: None,
         });
     }
+    if let Some(env) = &staged.env {
+        warnings.push(InspectionWarning {
+            code: "ENV_FILE".into(),
+            message: "the package has a .env: the names that have no value yet become variables of this version, and the file is not kept".into(),
+            names: Some(env.imported.clone()),
+        });
+    }
     if !staged_flag && index.would_be_public_default(&staged.worker) {
         warnings.push(InspectionWarning {
             code: "REPLACES_DEFAULT".into(),
@@ -943,6 +967,21 @@ fn install_worker_from_zip_inner(
         version: &worker.version,
         advice: "declare name in manifest.yaml or package.json",
     };
+
+    // EDG-60: before the assets are looked at, so that nothing is made of the
+    // `.env`. An app keeps the choices of its operator in the next version: the
+    // replaced one, or the one that answers its address.
+    crate::app_env::purge(&package_dir)?;
+    let previous = index.worker_refs().into_iter();
+    let previous = previous
+        .filter(|other| force && other.name == worker.name)
+        .find(|other| other.version == worker.version)
+        .or_else(|| index.resolve_public_worker(&worker.name, None).ok());
+    let settings = match previous {
+        Some(previous) => crate::app_env::inherited(&previous.dir, &worker.config)?,
+        None => EnvSettings::default(),
+    };
+    let env = crate::app_env::import_into(&package_dir, &worker.config, settings)?;
 
     // EDG-4: fingerprinted assets are immutable per version — generate their
     // .br/.gz variants here, inside staging, so they travel with the atomic
@@ -1183,6 +1222,7 @@ fn install_worker_from_zip_inner(
             staged,
             retired: Vec::new(),
             retire_error: None,
+            env,
         },
         replacement,
         _slot: slot,
@@ -2340,7 +2380,7 @@ fn record_release_event(
 /// and runs as a trusted subprocess of the EdgeR process in `dir`, OUTSIDE
 /// the Deno sandbox: it starts from an empty environment (EDG-24) with only
 /// `PATH`, `HOME`, `TMPDIR`, `LANG` and `LC_ALL` passed through from the
-/// orchestrator process, and the worker's manifest env (`config.env`) on top
+/// orchestrator process, and the env of the package (manifest and `.env`) on top
 /// (DATABASE_URL etc. — delivered since server workers receive all declared
 /// env). It never sees `ROOT_API_KEY`, `EDGER_ROOT_KEY_FILE` or any other
 /// inherited credential. Returns whether it actually ran. A non-zero exit
@@ -2389,7 +2429,9 @@ async fn run_release(
         }
     }
     cmd.kill_on_drop(boot_deadline.is_some());
-    cmd.envs(&config.env) // manifest env on top of the clean inherited env
+    // The env of the package on top of the clean inherited one. Not what an
+    // operator set (EDG-60): who may do that may not run a command out here.
+    cmd.envs(config.env_sources.of_the_package())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -2545,7 +2587,7 @@ fn is_root_marker(relative: &Path) -> bool {
         && relative
             .file_name()
             .and_then(|name| name.to_str())
-            .is_some_and(|name| is_enabled_marker_name(name) || is_release_marker_name(name))
+            .is_some_and(is_marker_name)
 }
 
 /// One entry `extract_zip_entries` wrote, relative to the destination.
@@ -3112,7 +3154,7 @@ fn kind_label(kind: &edger_core::ExecutionKind) -> String {
     .to_string()
 }
 
-fn deploy_io(message: String) -> CoreError {
+pub(crate) fn deploy_io(message: String) -> CoreError {
     CoreError::new("DEPLOY_IO", message)
 }
 

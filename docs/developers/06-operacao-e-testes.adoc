@@ -578,6 +578,27 @@ gestão de keys.
   (`{"paths":[...]}`); falhas parciais voltam no corpo `200` por item.
   Permission `files:delete`.
 
+| `GET`
+| `/api/admin/workers/{name}/env?version=V`
+| Lista as variáveis da versão, com o valor e a origem (`operator`, `manifest` ou
+  `file`, o `.env` do pacote). Permission `files:read`.
+
+| `PUT`
+| `/api/admin/workers/{name}/env/{variable}?version=V`
+| Mutação protegida. Define uma variável (`{"value": "..."}`). Permission
+  `files:write`; com `recycle=true`, também `workers:toggle`, e os processos da
+  versão reiniciam.
+
+| `DELETE`
+| `/api/admin/workers/{name}/env/{variable}?version=V`
+| Mutação protegida. O app deixa de receber a variável, mesmo que o pacote a traga.
+  Aceita `recycle=true`.
+
+| `POST`
+| `/api/admin/workers/{name}/env/{variable}/restore?version=V`
+| Mutação protegida. Esquece o que o operador definiu: volta o valor do pacote.
+  Aceita `recycle=true`.
+
 | `POST`
 | `/api/admin/extensions/{name}/enable`
 | Mutação protegida. Recoloca extensão ativa e persiste status quando o status
@@ -1426,6 +1447,32 @@ Resposta esperada:
 ----
 {"status":"ok"}
 ----
+
+[[variaveis-app]]
+==== Variáveis de ambiente de um app
+
+As variáveis são de cada versão do app. O valor vem do primeiro lugar que o tiver:
+
+. o que o operador definiu, no console (aba *Variáveis*), na API ou com
+  `edger admin env`;
+. o `env` do manifesto;
+. o `.env` que veio na raiz do pacote ou de um envio de arquivos.
+
+O EdgeR guarda o primeiro e o terceiro em `.edger-env`, na pasta da versão, com modo
+`0600`. O manifesto nunca é reescrito. Uma versão nova começa com o que o operador
+definiu na versão que responde no endereço sem versão; dali em diante, mudar uma não
+muda a outra.
+
+O `.env` é lido como dado: nada é executado e `$NOME` fica como está escrito. Ele só
+preenche nomes que ainda não têm valor, e um nome que o app declara em `secrets` ou
+que é reservado (`DENO_DIR`, `EDGER_*`) é ignorado. A resposta diz os nomes em cada
+caso. Depois da leitura, o arquivo não é guardado: um app que abria o `.env` por conta
+própria passa a ler do ambiente. Um `.env` com erro recusa o pacote antes de gravar, e
+a mensagem diz só a linha.
+
+Uma variável não é segredo: quem tem `files:read` vê o valor. Senhas e chaves vão no
+cofre (<<versoes-segredo>>). O comando `release` recebe as variáveis do pacote e não
+as do operador, porque roda fora do sandbox.
 
 [[versoes-segredo]]
 ==== Trocar um segredo e voltar atrás
