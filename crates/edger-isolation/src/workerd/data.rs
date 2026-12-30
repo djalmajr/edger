@@ -550,6 +550,22 @@ mod tests {
         assert!(DataFolder::open(&root.path().join("absent"), "app").is_err());
     }
 
+    /// A child that another test is starting at this moment has a copy of every
+    /// descriptor until its `exec`, so the lock is free a moment later (EdgeR
+    /// itself tries again too).
+    fn is_soon_free(folder: &DataFolder) -> bool {
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if folder.try_lock().unwrap().is_some() {
+                return true;
+            }
+            if std::time::Instant::now() >= limit {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
     #[test]
     fn the_lock_has_one_owner_at_a_time() {
         let root = tempfile::tempdir().unwrap();
@@ -557,7 +573,7 @@ mod tests {
         let first = folder.try_lock().unwrap().unwrap();
         assert!(folder.try_lock().unwrap().is_none());
         drop(first);
-        assert!(folder.try_lock().unwrap().is_some());
+        assert!(is_soon_free(&folder));
     }
 
     /// The lock is the one of the process, and of no other child of EdgeR.
@@ -592,7 +608,7 @@ mod tests {
         }
         process.kill().await.unwrap();
         // The other child still runs, and has no copy of it.
-        let free = folder.try_lock().unwrap().is_some();
+        let free = is_soon_free(&folder);
         stranger.kill().unwrap();
         stranger.wait().unwrap();
         assert!(free);
