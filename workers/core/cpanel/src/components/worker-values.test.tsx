@@ -262,6 +262,19 @@ describe("the secrets of an app", () => {
     );
   });
 
+  it("says where a value of the external vault is", async () => {
+    const bound = secret("BOUND_KEY", 2, 1);
+    bound.reference = { field: "password", key: "stripe/live", version: 7 };
+    serve([bound, secret("PLAIN_KEY", 1)], {});
+    showSecrets();
+    const row = (await screen.findByText("BOUND_KEY")).closest("tr")!;
+    expect(row.textContent).toContain(
+      "In the external vault: stripe/live, field password, version 7",
+    );
+    const plain = screen.getByText("PLAIN_KEY").closest("tr")!;
+    expect(plain.textContent).not.toContain("external vault");
+  });
+
   it("asks before it deletes, and says why a secret in use stays", async () => {
     serve(list, 409);
     showSecrets();

@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Runs the `#[ignore]` tests of the workspace: the ones that need a real Deno, a
-# real sqld, a real workerd or the Go modules of scripts/build-wasm-fixtures.sh.
+# real sqld, a real workerd, a real OpenBao or the Go modules of scripts/build-wasm-fixtures.sh.
 #
 #   scripts/real-tests.sh [--check] [group...]     no group = all of them
 #
 # --check only compares the lists below with the tests that exist.
 #
-# Variables: EDGER_SQLD_BIN, EDGER_WORKERD_BIN and the four EDGER_GO_WASM_* that
+# Variables: EDGER_BAO_BIN, EDGER_SQLD_BIN, EDGER_WORKERD_BIN and the four EDGER_GO_WASM_* that
 # build-wasm-fixtures.sh prints, each one only for the groups that use it (TOOLS);
 # EDGER_DENO_BIN (default: the deno on PATH);
 # REAL_TESTS_OUT, the directory of the logs (default: target/real-tests);
@@ -28,6 +28,7 @@ runtime  edger-orchestrator/compression_e2e
 runtime  edger-orchestrator/deno_cache_persistent
 runtime  edger-orchestrator/conditional_e2e
 runtime  edger-orchestrator/egress_e2e
+runtime  edger-orchestrator/external_secrets
 runtime  edger-orchestrator/framework_compat
 runtime  edger-orchestrator/known_secrets
 runtime  edger-orchestrator/leadership_handover
@@ -65,6 +66,7 @@ workerd  edger-orchestrator/spare_workerd_e2e
 
 # <group> <variable that names a file>. EDGER_DENO_BIN is of every group.
 TOOLS='
+runtime  EDGER_BAO_BIN
 sqld     EDGER_SQLD_BIN
 sqld     EDGER_GO_WASM_FIXTURE
 sqld     EDGER_GO_WASM_CRUD_FIXTURE

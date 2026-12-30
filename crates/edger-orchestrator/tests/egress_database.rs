@@ -470,11 +470,20 @@ impl VaultScript {
 
 #[async_trait]
 impl AppSecretResolver for VaultScript {
-    async fn resolve_secret_version(&self, _: &str, _: &str, _: u32) -> Option<String> {
-        None
+    async fn resolve_secret_version(
+        &self,
+        _: &str,
+        _: &str,
+        _: u32,
+    ) -> Result<Option<String>, edger_core::SecretProviderError> {
+        Ok(None)
     }
 
-    async fn resolve_secret(&self, worker: &str, name: &str) -> Option<String> {
+    async fn resolve_secret(
+        &self,
+        worker: &str,
+        name: &str,
+    ) -> Result<Option<String>, edger_core::SecretProviderError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.args
             .lock()
@@ -483,7 +492,7 @@ impl AppSecretResolver for VaultScript {
         if self.delay > Duration::ZERO {
             tokio::time::sleep(self.delay).await;
         }
-        self.values.lock().unwrap().pop_front()
+        Ok(self.values.lock().unwrap().pop_front())
     }
 }
 

@@ -64,7 +64,9 @@ pub use principal::{
 };
 pub use scopes::{validate_scope_entries, ScopeKind};
 pub use secrets::{
-    is_valid_secret_name, resolve_declared_secret, validate_app_secret_name, AppSecretResolver,
+    is_valid_secret_name, resolve_declared_secret, validate_app_secret_name,
+    validate_reference_field, validate_reference_key, AppSecretResolver, SecretProvider,
+    SecretProviderError, SecretReference,
 };
 pub use security::{
     is_mutating_method, is_sensitive_env_key, principal_can_access_optional_namespace,

@@ -7,8 +7,8 @@ use rusqlite::{params, Connection};
 use zeroize::Zeroizing;
 
 use crate::app_secret_versions::MAX_SECRET_VERSIONS;
-use crate::app_secrets::{encrypt, AppSecretVault, KEY_LEN};
-use edger_core::AppSecretResolver;
+use crate::app_secrets::{decrypt, encrypt, AppSecretVault, KEY_LEN};
+use edger_core::{AppSecretResolver, SecretProvider, SecretProviderError, SecretReference};
 
 struct Fixture {
     dir: tempfile::TempDir,
@@ -51,7 +51,10 @@ impl Fixture {
 }
 
 async fn value(vault: &AppSecretVault, version: u32) -> Option<String> {
-    vault.resolve_secret_version("app", "KEY", version).await
+    vault
+        .resolve_secret_version("app", "KEY", version)
+        .await
+        .unwrap()
 }
 
 /// The version in use, and the ones that can be asked for.
@@ -241,4 +244,154 @@ async fn a_compared_write_has_a_number_too() {
         .unwrap());
     assert_eq!(numbers(&vault), (2, vec![2, 1]));
     assert_eq!(value(&vault, 1).await.as_deref(), Some("one"));
+}
+
+/// An external vault with the versions 1 and 2 of the key `db`, for `app` only, and
+/// how many times it was asked.
+#[derive(Default)]
+struct External {
+    asked: std::sync::atomic::AtomicUsize,
+    away: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl SecretProvider for External {
+    async fn read(
+        &self,
+        worker: &str,
+        reference: &SecretReference,
+    ) -> Result<String, SecretProviderError> {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.asked.fetch_add(1, SeqCst);
+        if self.away.load(SeqCst) {
+            return Err(SecretProviderError::Unavailable);
+        }
+        match (worker, reference.key.as_str(), reference.version) {
+            ("app", "db", version @ 1..=2) => Ok(format!("external-value-{version}")),
+            _ => Err(SecretProviderError::Missing),
+        }
+    }
+
+    async fn newest(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+    ) -> Result<SecretReference, SecretProviderError> {
+        unreachable!("only the routes ask it")
+    }
+}
+
+fn reference(version: u32) -> SecretReference {
+    SecretReference {
+        key: "db".to_owned(),
+        field: "password".to_owned(),
+        version,
+    }
+}
+
+#[tokio::test]
+async fn a_version_may_be_a_reference_and_the_rest_works_as_for_a_value() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let fixture = Fixture::new();
+    let vault = fixture.vault();
+    let external = std::sync::Arc::new(External::default());
+    vault.set_provider(external.clone());
+    let none = BTreeSet::new();
+    vault.write("app", "KEY", "kept here", &none).unwrap();
+    let bind =
+        |version, instead_of| vault.bind("app", "KEY", &reference(version), instead_of, &none);
+    assert_eq!(bind(1, None).unwrap(), (2, true));
+    // The same one again is no change.
+    assert_eq!(bind(1, None).unwrap(), (2, false));
+    assert_eq!(bind(2, Some(2)).unwrap(), (3, true));
+    let in_use = || async { vault.resolve_secret("app", "KEY").await };
+    assert_eq!(in_use().await.unwrap().unwrap(), "external-value-2");
+    assert_eq!(value(&vault, 2).await.unwrap(), "external-value-1");
+    let asked = external.asked.load(SeqCst);
+    assert_eq!(value(&vault, 1).await.unwrap(), "kept here");
+    assert_eq!(
+        external.asked.load(SeqCst),
+        asked,
+        "a value kept here asks nobody"
+    );
+    // Who does not ask the external vault has no value, and never the reference.
+    assert!(vault.get("app", "KEY").is_none());
+
+    // The list says where, for each version.
+    let listed = vault.list("app").unwrap().remove(0);
+    assert_eq!(listed.reference, Some(reference(2)));
+    let of_each: Vec<_> = listed.versions.into_iter().map(|it| it.reference).collect();
+    assert_eq!(of_each, [Some(reference(2)), Some(reference(1)), None]);
+
+    // Somebody wrote in between.
+    let refused = bind(1, Some(2)).unwrap_err();
+    assert_eq!(refused.code, "SECRET_CHANGED");
+    assert_eq!(numbers(&vault), (3, vec![3, 2, 1]));
+
+    // Back to a reference, and to a value.
+    assert_eq!(vault.restore("app", "KEY", 2, &none).unwrap(), Some(4));
+    assert_eq!(in_use().await.unwrap().unwrap(), "external-value-1");
+    assert_eq!(vault.restore("app", "KEY", 1, &none).unwrap(), Some(5));
+    assert_eq!(in_use().await.unwrap().unwrap(), "kept here");
+    assert_eq!(vault.list("app").unwrap()[0].reference, None);
+}
+
+#[tokio::test]
+async fn a_reference_without_its_value_is_an_error_and_never_an_absent_secret() {
+    let fixture = Fixture::new();
+    let vault = fixture.vault();
+    let none = BTreeSet::new();
+    vault
+        .bind("app", "KEY", &reference(1), None, &none)
+        .unwrap();
+    let in_use = || async { vault.resolve_secret("app", "KEY").await };
+    // Nobody configured the external vault in this start.
+    assert_eq!(in_use().await, Err(SecretProviderError::Unavailable));
+    let external = std::sync::Arc::new(External::default());
+    vault.set_provider(external.clone());
+    assert!(in_use().await.is_ok());
+    external
+        .away
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(in_use().await, Err(SecretProviderError::Unavailable));
+    external
+        .away
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    vault
+        .bind("app", "KEY", &reference(9), None, &none)
+        .unwrap();
+    assert_eq!(in_use().await, Err(SecretProviderError::Missing));
+    // The folder is the one of the app that asks.
+    vault
+        .bind("app2", "KEY", &reference(1), None, &none)
+        .unwrap();
+    let other = vault.resolve_secret("app2", "KEY").await;
+    assert_eq!(other, Err(SecretProviderError::Missing));
+}
+
+/// The previous release decrypts with the name alone: it must fail, and not give the
+/// text of the reference to the app.
+#[test]
+fn an_older_edger_does_not_take_a_reference_for_a_value() {
+    let fixture = Fixture::new();
+    let vault = fixture.vault();
+    vault
+        .bind("app", "KEY", &reference(1), None, &BTreeSet::new())
+        .unwrap();
+    let rows = |sql: &str| -> (Vec<u8>, Vec<u8>) {
+        let row = |row: &rusqlite::Row<'_>| Ok((row.get(0)?, row.get(1)?));
+        fixture.sql().query_row(sql, [], row).unwrap()
+    };
+    let (nonce, sealed) = rows("SELECT nonce, ciphertext FROM app_secrets");
+    assert!(decrypt(&key(1), "app", "KEY", &nonce, &sealed).is_err());
+    let (nonce, sealed) = rows("SELECT nonce, ciphertext FROM app_secret_versions");
+    assert!(decrypt(&key(1), "app", "KEY\u{0}1", &nonce, &sealed).is_err());
+    // And that release goes on writing over it.
+    fixture.old_write("KEY", "of the older one");
+    assert_eq!(
+        vault.get("app", "KEY").unwrap().as_str(),
+        "of the older one"
+    );
+    assert_eq!(numbers(&vault), (2, vec![2, 1]));
 }

@@ -97,6 +97,36 @@ appSecrets:
     # Chave do Secret que contém a chave mestra (32 bytes, base64 ou raw).
     key: "master-key"
 
+# External secrets vault (EDG-69): an OpenBao or a HashiCorp Vault with the KV v2
+# engine, where the value of a secret of an app may be. EdgeR only reads, below
+# <mount>/<prefix>/<app>/, and keeps in its own vault only where each value is, so
+# appSecrets.enabled=true is required. Guide: planning/edger/docs/external-secrets.md.
+externalSecrets:
+  enabled: false
+  # https://host[:port], without a path.
+  url: ""
+  # Empty values keep the defaults of the binary: secret, edger and 5000.
+  mount: ""
+  prefix: ""
+  timeoutMs: ""
+  # X-Vault-Namespace, for the vaults that have it.
+  namespace: ""
+  # The login, exactly one of the two: a role for the token of the service account,
+  # which the kubelet renews, or an existing Secret with a token of the vault.
+  kubernetes:
+    role: ""
+    # The path of the auth method; empty is kubernetes.
+    authPath: ""
+    # The audience of the token; empty is the one of the API server.
+    audience: ""
+  tokenSecret:
+    name: ""
+    key: "token"
+  # An existing ConfigMap with the CA of the vault, for a certificate that is not public.
+  caConfigMap:
+    name: ""
+    key: "ca.crt"
+
 # Guarda de saída (EDG-38): workers com `egress.enabled` no manifest alcançam
 # hosts HTTPS escolhidos pelo usuário só pelo guarda do EdgeR, que recusa IPs
 # internos. O IP do nó vem sozinho do downward API (EDGER_NODE_IP) e também é

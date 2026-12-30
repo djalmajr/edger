@@ -11,7 +11,7 @@ A layer that the change does not touch is `n/a`, with the reason.
 ## When each thing runs
 
 - **While you work:** the tests by name of what changed, with at least one through what a person uses (the route, the binary or the screen). The report says what did not run.
-- **A pull request to `release/X.Y.Z`:** what its files reach (`scripts/ci-plan.mjs`), which is what lets it in, with the review closed. A file that reaches more than its own tests, or that no rule knows, runs everything. A change of the server runs all of its tests, and one of the engines, of the queue of the processes, or of what the server does with sqld, WASM, the egress or SSE also runs the ones marked `#[ignore]`.
+- **A pull request to `release/X.Y.Z`:** what its files reach (`scripts/ci-plan.mjs`), which is what lets it in, with the review closed. A file that reaches more than its own tests, or that no rule knows, runs everything. A change of the server runs all of its tests, and one of the engines, of the queue of the processes, or of what the server does with sqld, WASM, the egress, SSE or the secrets also runs the ones marked `#[ignore]`.
 - **The end of a release:** everything, once, with all of it inside. The sign is the pull request of the release to `main` leaving the draft; in the draft nothing slow runs. Only that run lets the release into `main`. Nothing is published or installed from the branch before it.
 - **A pull request straight to `main`:** everything, once.
 - **`main`:** CI compares the tree of Git with the ones that passed (`scripts/tested-tree.mjs`) and does not repeat the tests of the same files. It repeats them when the files are others, when it cannot tell, and when a `Cargo.toml`, a `Cargo.lock` or the version of Rust changed for more than a release, because the pull requests start from the cache of `main`.
@@ -38,7 +38,7 @@ The ones that start the real `edger`, with its ports, locks and signals, and the
 
 - The version of Rust of `rust-toolchain@` in `.github/workflows/ci.yml`: `rustc --version`. An older or newer one may give other warnings.
 - `deno --version`, for `unit` and `integration`: some tests of the workspace start a real Deno.
-- For `integration`, the programs that `scripts/real-tests.sh` names in its first lines (sqld, workerd and the Go modules), in the versions of the CI.
+- For `integration`, the programs that `scripts/real-tests.sh` names in its first lines (sqld, workerd, OpenBao and the Go modules), in the versions of the CI.
 - For `contract`: Helm 4 (`helm version`), Bun, ripgrep, and `bun install --frozen-lockfile` in `workers/`.
 - For `e2e`: what `tests/browser/README.md` asks for.
 

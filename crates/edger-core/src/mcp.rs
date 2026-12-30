@@ -173,6 +173,28 @@ fn control_plane_tool_descriptors(install_schema: Value) -> Vec<ToolDescriptor> 
             input_schema: observability_events_schema(),
             permission: Some("observability:read"),
         },
+        ToolDescriptor {
+            name: "edger.list_secrets",
+            description: "List the secrets of one app: names, versions, dates and, for the ones \
+                in the external vault, where they are. Never a value.",
+            input_schema: object_schema(vec![required_string("name")]),
+            permission: Some("secrets:read"),
+        },
+        ToolDescriptor {
+            name: "edger.bind_secret",
+            description: "Make a secret of one app the value of a key in the folder of that app \
+                in the external vault. It takes and returns no value. Without version, the newest \
+                one of now; the app keeps that version until it is rotated.",
+            input_schema: bind_secret_schema(),
+            permission: Some("secrets:bind"),
+        },
+        ToolDescriptor {
+            name: "edger.rotate_secret",
+            description: "Move a bound secret to the newest version of the external vault. It \
+                returns no value.",
+            input_schema: rotate_secret_schema(),
+            permission: Some("secrets:rotate"),
+        },
     ]
 }
 
@@ -246,6 +268,12 @@ pub fn capability_descriptors() -> Vec<CapabilityDescriptor> {
             status: "functional",
             owner: "edger-mcp",
             description: "Queries control-plane operational events with worker filters.",
+        },
+        CapabilityDescriptor {
+            id: "secrets.references",
+            status: "functional",
+            owner: "edger-orchestrator",
+            description: "Lists, binds and rotates references to an external vault, never values.",
         },
         CapabilityDescriptor {
             id: "keys.management",
@@ -644,6 +672,45 @@ fn create_api_key_schema() -> Value {
                 "minimum": 0,
                 "description": "Unix epoch seconds; omitted = never expires."
             }),
+        ),
+    ])
+}
+
+const RECYCLE_HELP: &str = "Restart now the processes that use the secret (also needs \
+    workers:toggle). Without it they get the value at their next start.";
+
+fn bind_secret_schema() -> Value {
+    object_schema(vec![
+        required_string("name"),
+        required_string("secret"),
+        (
+            "key",
+            json!({
+                "type": "string",
+                "maxLength": 128,
+                "description": "Relative to the folder of the app, for example database or stripe/live.",
+                "x-required": true
+            }),
+        ),
+        (
+            "field",
+            json!({ "type": "string", "maxLength": 128, "x-required": true }),
+        ),
+        ("version", json!({ "type": "integer", "minimum": 1 })),
+        (
+            "recycle",
+            json!({ "type": "boolean", "description": RECYCLE_HELP }),
+        ),
+    ])
+}
+
+fn rotate_secret_schema() -> Value {
+    object_schema(vec![
+        required_string("name"),
+        required_string("secret"),
+        (
+            "recycle",
+            json!({ "type": "boolean", "description": RECYCLE_HELP }),
         ),
     ])
 }

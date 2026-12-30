@@ -25,7 +25,7 @@ const EVERY = [
 const VERSIONS = ["edger-isolation/src/version_dir.rs", ...server("app_env.rs", "apps_origin.rs", "deploy.rs", "js_engine.rs", "manifest_loader.rs", "router.rs", "routing_policy.rs")]
 // The process of an app: its start, its stop and the visit to it.
 const PROCESSES = ["edger-isolation/src/", "edger-worker/src/", ...server("bin/", "egress_database.rs", "egress_guard.rs", "egress_wasm_bridge.rs", "managed_database_config.rs", "managed_database_egress.rs", "managed_database_isolate.rs", "observability.rs", "sqld_provision.rs", "sqld_registry.rs")]
-const SECRETS = server("app_secret_versions.rs", "app_secrets.rs", "app_secrets_file.rs", "state_file.rs")
+const SECRETS = ["edger-secrets-kv/src/", ...server("app_secret_versions.rs", "app_secrets.rs", "app_secrets_file.rs", "external_secrets.rs", "state_file.rs")]
 const WORKERD_DATA = ["edger-isolation/src/workerd/", "edger-worker/src/", ...server("workerd_backup.rs", "workerd_backup/check.rs")]
 // The whole path of a request to an app.
 const VISIT = server("compression.rs", "conditional.rs", "isolated_origin.rs", "metrics.rs", "rate_limit.rs", "request_host.rs", "service_worker.rs", "shared_origin.rs", "sse_broker.rs", "sse_directive.rs", "tenant_identity.rs", "wire.rs")
@@ -43,7 +43,7 @@ export const AREAS = [
   [/^\/workers\/(?:error-summary|\{name\}\/errors)$/, [...VERSIONS, ...server("worker_errors.rs")]],
   [/^\/workers\/\{name\}\/(?:invoke(?:\/\{\*path\})?|health-check)$/, [...VERSIONS, ...PROCESSES, ...SECRETS, ...VISIT]],
   // A write can start the versions that use the secret again.
-  [/^\/workers\/\{name\}\/secrets(?:\/\{secret\}(?:\/restore)?)?$/, [...VERSIONS, ...PROCESSES, ...SECRETS]],
+  [/^\/workers\/\{name\}\/secrets(?:\/\{secret\}(?:\/(?:reference|restore|rotate))?)?$/, [...VERSIONS, ...PROCESSES, ...SECRETS]],
   [/^\/workers\/\{name\}\/database(?:\/backup)?$/, [...SECRETS, ...server("managed_database_config.rs", "sqld_admin.rs", "sqld_backup.rs", "sqld_managed_config.rs", "sqld_provision.rs", "sqld_registry.rs", "sqld_signer.rs")]],
   [/^\/workers\/\{name\}\/data(?:\/backup)?$/, [...WORKERD_DATA, ...server("observability.rs")]],
   [/^\/workers\/\{name\}\/env(?:\/\{variable\}(?:\/restore)?)?$/, [...VERSIONS, ...PROCESSES]],

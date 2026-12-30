@@ -11,15 +11,20 @@
 //! a version is of an older EdgeR: it has the number after the last one, which
 //! [`adopt`] gives to it before the next write.
 //!
+//! A version has a value or, since EDG-69, a [`SecretReference`]: where the value is
+//! in an external vault. Both are sealed, each under a name of its own, so that an
+//! older EdgeR does not take a reference for a value: it finds a secret that it cannot
+//! decrypt, and leaves the variable out.
+//!
 //! The functions run inside an operation of the vault: a change, or a read.
 
 use std::collections::BTreeSet;
 
-use edger_core::CoreError;
+use edger_core::{CoreError, SecretReference};
 use rusqlite::{params, Connection, OptionalExtension};
 use zeroize::Zeroizing;
 
-use crate::app_secrets::{db_err, decrypt, encrypt, KEY_LEN};
+use crate::app_secrets::{db_err, decrypt, encrypt, KEY_LEN, NONCE_LEN};
 
 type Key = Zeroizing<[u8; KEY_LEN]>;
 
@@ -33,6 +38,68 @@ pub struct AppSecretVersion {
     pub version: u32,
     /// Unix seconds.
     pub created_at: i64,
+    /// (EDG-69) Where the value is, for a version of an external vault.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reference: Option<SecretReference>,
+}
+
+/// What a version has.
+pub(crate) enum Stored {
+    Value(Zeroizing<String>),
+    Reference(SecretReference),
+}
+
+/// The authenticated name of a reference. The name of a version ends in digits.
+fn as_reference(name: &str) -> String {
+    format!("{name}\0reference")
+}
+
+impl Stored {
+    pub(crate) fn seal(
+        &self,
+        key: &Key,
+        worker: &str,
+        name: &str,
+    ) -> Result<([u8; NONCE_LEN], Vec<u8>), CoreError> {
+        match self {
+            Self::Value(value) => encrypt(key, worker, name, value),
+            Self::Reference(reference) => {
+                let text = serde_json::to_string(reference).map_err(|_| {
+                    CoreError::new("STORE_ERROR", "the reference cannot be written")
+                })?;
+                encrypt(key, worker, &as_reference(name), &text)
+            }
+        }
+    }
+
+    /// The error of a value when it is neither.
+    pub(crate) fn open(
+        key: &Key,
+        worker: &str,
+        name: &str,
+        nonce: &[u8],
+        ciphertext: &[u8],
+    ) -> Result<Self, CoreError> {
+        match decrypt(key, worker, name, nonce, ciphertext) {
+            Ok(value) => Ok(Self::Value(value)),
+            Err(error) => open_reference(key, worker, name, nonce, ciphertext)
+                .map(Self::Reference)
+                .ok_or(error),
+        }
+    }
+}
+
+/// The reference, for a list: a value is never decrypted for it.
+pub(crate) fn open_reference(
+    key: &Key,
+    worker: &str,
+    name: &str,
+    nonce: &[u8],
+    ciphertext: &[u8],
+) -> Option<SecretReference> {
+    let text = decrypt(key, worker, &as_reference(name), nonce, ciphertext).ok()?;
+    let reference: SecretReference = serde_json::from_str(&text).ok()?;
+    reference.validate().is_ok().then_some(reference)
 }
 
 /// Also for a file that took the place of the vault, which may be older.
@@ -139,8 +206,8 @@ pub(crate) fn adopt(
         return Ok(());
     }
     let version = last(conn, worker, name)? + 1;
-    let value = match decrypt(key, worker, name, &row.nonce, &row.ciphertext) {
-        Ok(value) => Some(encrypt(key, worker, &numbered(name, version), &value)?),
+    let value = match Stored::open(key, worker, name, &row.nonce, &row.ciphertext) {
+        Ok(stored) => Some(stored.seal(key, worker, &numbered(name, version))?),
         // Another master key: nobody could read it, and the write replaces it.
         Err(error) => {
             tracing::warn!(
@@ -165,7 +232,7 @@ pub(crate) fn adopt(
     )
 }
 
-/// After the write of the row with the nonce `mark`: `value` is the next version.
+/// After the write of the row with the nonce `mark`: `stored` is the next version.
 /// The oldest ones above [`MAX_SECRET_VERSIONS`] leave, but the ones in `keep`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn record(
@@ -173,13 +240,13 @@ pub(crate) fn record(
     key: &Key,
     worker: &str,
     name: &str,
-    value: &str,
+    stored: &Stored,
     mark: &[u8],
     now: i64,
     keep: &BTreeSet<u32>,
 ) -> Result<u32, CoreError> {
     let version = last(conn, worker, name)? + 1;
-    let (nonce, ciphertext) = encrypt(key, worker, &numbered(name, version), value)?;
+    let (nonce, ciphertext) = stored.seal(key, worker, &numbered(name, version))?;
     insert(
         conn,
         worker,
@@ -189,7 +256,10 @@ pub(crate) fn record(
         Some((&nonce, &ciphertext)),
         now,
     )?;
-    for old in kept(conn, worker, name)?.iter().skip(MAX_SECRET_VERSIONS) {
+    for old in kept(conn, None, worker, name)?
+        .iter()
+        .skip(MAX_SECRET_VERSIONS)
+    {
         if !keep.contains(&old.version) {
             conn.execute(
                 "DELETE FROM app_secret_versions \
@@ -202,19 +272,30 @@ pub(crate) fn record(
     Ok(version)
 }
 
-/// The versions that still have a value, the newest first.
-fn kept(conn: &Connection, worker: &str, name: &str) -> Result<Vec<AppSecretVersion>, CoreError> {
+/// The versions that still have a value, the newest first. With the key, the ones of
+/// an external vault say where it is.
+fn kept(
+    conn: &Connection,
+    key: Option<&Key>,
+    worker: &str,
+    name: &str,
+) -> Result<Vec<AppSecretVersion>, CoreError> {
     let mut statement = conn
         .prepare(
-            "SELECT version, created_at FROM app_secret_versions \
+            "SELECT version, created_at, nonce, ciphertext FROM app_secret_versions \
              WHERE worker = ?1 AND name = ?2 AND nonce IS NOT NULL ORDER BY version DESC",
         )
         .map_err(db_err)?;
     let rows = statement
         .query_map(params![worker, name], |row| {
+            let version = row.get(0)?;
+            let (nonce, ciphertext): (Vec<u8>, Vec<u8>) = (row.get(2)?, row.get(3)?);
             Ok(AppSecretVersion {
-                version: row.get(0)?,
+                version,
                 created_at: row.get(1)?,
+                reference: key.and_then(|key| {
+                    open_reference(key, worker, &numbered(name, version), &nonce, &ciphertext)
+                }),
             })
         })
         .map_err(db_err)?;
@@ -225,23 +306,25 @@ fn kept(conn: &Connection, worker: &str, name: &str) -> Result<Vec<AppSecretVers
 /// newest first. `None` for a secret that is not there.
 pub(crate) fn numbers(
     conn: &Connection,
+    key: &Key,
     worker: &str,
     name: &str,
 ) -> Result<Option<(u32, Vec<AppSecretVersion>)>, CoreError> {
     let Some(row) = in_use(conn, worker, name)? else {
         return Ok(None);
     };
-    let mut versions = kept(conn, worker, name)?;
+    let mut versions = kept(conn, Some(key), worker, name)?;
     let version = match row.version {
         Some(version) => version,
         None => {
             let version = last(conn, worker, name)? + 1;
-            let created_at = row.updated_at;
+            let reference = open_reference(key, worker, name, &row.nonce, &row.ciphertext);
             versions.insert(
                 0,
                 AppSecretVersion {
                     version,
-                    created_at,
+                    created_at: row.updated_at,
+                    reference,
                 },
             );
             version
@@ -250,19 +333,19 @@ pub(crate) fn numbers(
     Ok(Some((version, versions)))
 }
 
-/// The value of one version. A removed secret has none.
+/// What one version has. A removed secret has none.
 pub(crate) fn read(
     conn: &Connection,
     key: &Key,
     worker: &str,
     name: &str,
     version: u32,
-) -> Result<Option<Zeroizing<String>>, CoreError> {
+) -> Result<Option<Stored>, CoreError> {
     let Some(row) = in_use(conn, worker, name)? else {
         return Ok(None);
     };
     if row.version.is_none() && version == last(conn, worker, name)? + 1 {
-        return decrypt(key, worker, name, &row.nonce, &row.ciphertext).map(Some);
+        return Stored::open(key, worker, name, &row.nonce, &row.ciphertext).map(Some);
     }
     let stored: Option<(Vec<u8>, Vec<u8>)> = conn
         .query_row(
@@ -275,7 +358,7 @@ pub(crate) fn read(
         .map_err(db_err)?;
     stored
         .map(|(nonce, ciphertext)| {
-            decrypt(key, worker, &numbered(name, version), &nonce, &ciphertext)
+            Stored::open(key, worker, &numbered(name, version), &nonce, &ciphertext)
         })
         .transpose()
 }

@@ -181,7 +181,7 @@ impl EgressDatabaseGrant {
         };
         // Always the OWNER's worker and the credential name — never the
         // caller's version, process id, origin or URL.
-        let Some(value) = resolver
+        let Ok(Some(value)) = resolver
             .resolve_secret(&self.owner_worker, &self.credential_name)
             .await
         else {
@@ -377,17 +377,26 @@ mod tests {
 
     #[async_trait::async_trait]
     impl AppSecretResolver for CountingResolver {
-        async fn resolve_secret_version(&self, _: &str, _: &str, _: u32) -> Option<String> {
-            None
+        async fn resolve_secret_version(
+            &self,
+            _: &str,
+            _: &str,
+            _: u32,
+        ) -> Result<Option<String>, edger_core::SecretProviderError> {
+            Ok(None)
         }
 
-        async fn resolve_secret(&self, worker: &str, name: &str) -> Option<String> {
+        async fn resolve_secret(
+            &self,
+            worker: &str,
+            name: &str,
+        ) -> Result<Option<String>, edger_core::SecretProviderError> {
             let n = self.calls.fetch_add(1, Ordering::SeqCst);
             self.args
                 .lock()
                 .unwrap()
                 .push((worker.to_owned(), name.to_owned()));
-            self.values.lock().unwrap().get(n).cloned()
+            Ok(self.values.lock().unwrap().get(n).cloned())
         }
     }
 

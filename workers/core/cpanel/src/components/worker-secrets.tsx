@@ -41,6 +41,8 @@ import { RecycleChoice, ValueDialog } from "./value-dialog";
 export type AppSecret = {
   createdAt: number;
   name: string;
+  /** Where the value is, when it is in the external vault. */
+  reference?: { field: string; key: string; version: number };
   updatedAt: number;
   /** The one in use. */
   version: number;
@@ -115,12 +117,19 @@ export function WorkerSecrets({
           <DataGridColumnHeader column={column} label={t("values.name")} />
         ),
         cell: ({ row }) => (
-          <span
-            className="block truncate font-mono text-xs"
-            title={row.original.name}
-          >
-            {row.original.name}
-          </span>
+          <>
+            <span
+              className="block truncate font-mono text-xs"
+              title={row.original.name}
+            >
+              {row.original.name}
+            </span>
+            {row.original.reference && (
+              <span className="block text-xs text-muted-foreground wrap-anywhere">
+                {fill(t("secrets.reference"), row.original.reference)}
+              </span>
+            )}
+          </>
         ),
         size: 240,
       },

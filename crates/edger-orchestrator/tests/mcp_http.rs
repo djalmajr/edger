@@ -841,6 +841,11 @@ fn probe_arguments(name: &str) -> Value {
         "edger.invoke_worker" => json!({"name": "missing", "path": "/", "method": "GET"}),
         "edger.list_observability_events" => json!({}),
         "edger.list_api_keys" => json!({}),
+        "edger.list_secrets" => json!({"name": "missing"}),
+        "edger.bind_secret" => {
+            json!({"name": "missing", "secret": "KEY", "key": "db", "field": "password"})
+        }
+        "edger.rotate_secret" => json!({"name": "missing", "secret": "KEY"}),
         "edger.create_api_key" => json!({"name": "probe", "permissions": ["keys:manage"]}),
         "edger.revoke_api_key" | "edger.rotate_api_key" => json!({"id": 999_999}),
         other => panic!("no probe for {other}"),

@@ -42,7 +42,7 @@ const RULES = [
   // What only the tests marked `#[ignore]` see: the engines, the queue of their processes,
   // and the parts of the server that talk to another program.
   [
-    /^crates\/((edger-isolation|edger-worker)\/src\/|edger-orchestrator\/src\/.*(workerd|sqld|wasm|egress|sse|database))/,
+    /^crates\/((edger-isolation|edger-worker)\/src\/|edger-orchestrator\/src\/.*(workerd|sqld|wasm|egress|sse|database|secret))/,
     () => ({ browser: true, real: true, rust: [WORKSPACE, PROPERTIES] }),
   ],
   [/^crates\/edger-orchestrator\/src\//, () => ({ browser: true, rust: SERVER })],
