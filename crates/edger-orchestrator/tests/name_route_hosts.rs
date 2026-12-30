@@ -160,7 +160,7 @@ fn worker_zip_with_visibility(
         (
             "manifest.yaml",
             &format!(
-                "name: {name}\nversion: \"{version}\"\nvisibility: {visibility}\nentrypoint: index.ts\nkind: fetch\n{manifest_extra}"
+                "name: \"{name}\"\nversion: \"{version}\"\nvisibility: {visibility}\nentrypoint: index.ts\nkind: fetch\n{manifest_extra}"
             ),
         ),
         ("index.ts", "export default () => new Response('ok');"),
@@ -2124,5 +2124,91 @@ async fn second_hidden_base_matching_the_path_is_excluded_on_the_next_iteration(
             "zero dispatch nas duas apps escondidas ({label}): {:?}",
             log.0.lock().unwrap()
         );
+    }
+}
+
+/// Follows the address that the control plane gives, from the origin of the
+/// console or from the host that it names.
+async fn follow(app: &Router, address: &serde_json::Value) -> (StatusCode, String) {
+    match (address["path"].as_str(), address["host"].as_str()) {
+        (Some(path), None) => get(app, &format!("{path}/probe"), Some("other.example")).await,
+        (None, Some(host)) => get(app, "/probe", Some(host)).await,
+        _ => panic!("not an address: {address}"),
+    }
+}
+
+// (EDG-204) Each version of the list answers at the address that the list gives,
+// and one without an address answers nowhere.
+#[tokio::test]
+async fn the_address_of_each_version_is_where_that_version_answers() {
+    let root = tempfile::tempdir().unwrap();
+    let app = build_pipeline(state_with_marker_factory(root.path().to_path_buf()));
+    let own = "hosts:\n  - Own.Example:8443\n  - two.example\n";
+    let both = "hosts:\n  - both.example\nnameRoute: true\n";
+    // `/path`, `//host` or nothing, as the control plane writes it.
+    let address = |text: &str| match text.strip_prefix("//") {
+        Some(host) => serde_json::json!({ "host": host }),
+        None if text.is_empty() => serde_json::Value::Null,
+        None => serde_json::json!({ "path": text }),
+    };
+    // The version, its manifest, whether it is staged, its address in the answer
+    // of the install and then in the list, after all of them.
+    let versions = [
+        ("own@1.0.0", own, false, "//own.example", ""),
+        ("own@2.0.0", own, false, "//own.example", "//own.example"),
+        ("own@3.0.0", own, true, "", ""),
+        ("both@1.0.0", both, false, "/both", "/both@1.0.0"),
+        ("both@2.0.0", both, false, "/both", "/both"),
+        ("@a/plain@1.0.0", "", false, "/@a/plain", "/@a/plain@1.0.0"),
+        ("@a/plain@2.0.0", "", false, "/@a/plain", "/@a/plain"),
+        (
+            "@a/plain@3.0.0",
+            "",
+            true,
+            "/@a/plain@3.0.0",
+            "/@a/plain@3.0.0",
+        ),
+        ("hidden@1.0.0", "", false, "", ""),
+    ];
+    for (label, manifest, staged, installed_at, _) in versions {
+        let (name, version) = label.rsplit_once('@').unwrap();
+        let visibility = if name == "hidden" {
+            "internal"
+        } else {
+            "public"
+        };
+        let zip = worker_zip_with_visibility(name, version, label, visibility, manifest);
+        let (status, installed, text) = install(&app, zip, staged).await;
+        assert_eq!(status, StatusCode::CREATED, "{text}");
+        assert_eq!(installed["address"], address(installed_at), "{label}");
+        let url = match installed_at.strip_prefix("//") {
+            Some(host) => format!("//{host}/"),
+            None => format!("/{name}"),
+        };
+        assert_eq!(installed["url"], url, "{label}");
+    }
+    let root_key = [("authorization", "Bearer test-root")];
+    let (status, body) = send(&app, "GET", "/api/admin/workers", &root_key, Vec::new()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let list: serde_json::Value = serde_json::from_str(&body).unwrap();
+    for (label, _, _, _, listed_at) in versions {
+        let (name, version) = label.rsplit_once('@').unwrap();
+        let listed = list["workers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|worker| worker["name"] == name && worker["version"] == version)
+            .unwrap_or_else(|| panic!("{label} is not in the list"));
+        assert_eq!(listed["address"], address(listed_at), "{label}");
+        if listed_at.is_empty() {
+            for pin in [format!("/{name}/probe"), format!("/{label}/probe")] {
+                let (status, _) = get(&app, &pin, Some("other.example")).await;
+                assert_eq!(status, StatusCode::NOT_FOUND, "{pin}");
+            }
+        } else {
+            let (status, body) = follow(&app, &listed["address"]).await;
+            assert_eq!(status, StatusCode::OK, "{label}: {body}");
+            assert_eq!(marker(&body), label);
+        }
     }
 }

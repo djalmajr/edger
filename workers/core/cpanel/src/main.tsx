@@ -731,12 +731,15 @@ function Workers({
                           showSetDefault ||
                           showToggle ||
                           showDelete;
+                        const url = workerUrl(worker, data.appsUrl);
                         const noUrl =
                           worker.name === "cpanel"
                             ? t("workers.action.openUrl.console")
                             : worker.status === "disabled"
                               ? t("workers.action.openUrl.disabled")
-                              : undefined;
+                              : url === null
+                                ? t("workers.action.openUrl.none")
+                                : undefined;
                         return (
                           <TableRow key={`${worker.name}@${worker.version}`}>
                             <TableCell>
@@ -747,7 +750,7 @@ function Workers({
                               </Badge>
                             </TableCell>
                             <TableCell className="font-mono text-xs">
-                              {workerUrl(worker, latest, data.appsUrl)}
+                              {url ?? "—"}
                             </TableCell>
                             <TableCell>
                               {worker.status === "disabled" ? (
@@ -793,8 +796,9 @@ function Workers({
                                   label={t("workers.action.openUrl")}
                                   reason={noUrl}
                                   onClick={() =>
+                                    url &&
                                     window.open(
-                                      workerUrl(worker, latest, data.appsUrl),
+                                      url,
                                       "_blank",
                                       "noopener,noreferrer",
                                     )

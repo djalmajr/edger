@@ -1604,8 +1604,13 @@ Resposta (`201`):
 
 [source,json]
 ----
-{"name":"meu-app","version":"1.0.0","url":"/meu-app","kind":"FetchHandler","source":"/app/workers/meu-app","origin":"user","release":"not_configured","health":"not_configured","activation":"active","defaultVersion":"1.0.0","staged":false}
+{"name":"meu-app","version":"1.0.0","url":"/meu-app","address":{"path":"/meu-app"},"kind":"FetchHandler","source":"/app/workers/meu-app","origin":"user","release":"not_configured","health":"not_configured","activation":"active","defaultVersion":"1.0.0","staged":false}
 ----
+
+`address` é onde esta versão responde: `{"path": "/meu-app"}` pela rota por
+nome (com `@versão` quando ela não é a padrão), `{"host": "app.exemplo.com"}`
+quando o app só responde no próprio host, ou `null` quando nenhum endereço
+leva a ela. `GET /api/admin/workers` traz o mesmo campo em cada versão.
 
 Regras:
 

@@ -31,44 +31,39 @@ import {
   runtimeUrl,
   updateUser,
   workerUrl,
-  type Worker,
 } from "./api";
 
-const worker: Worker = {
-  kind: "fetch",
-  name: "hello",
-  namespace: "acme",
-  status: "enabled",
-  version: "1.2.3",
-};
-
 describe("cPanel API helpers", () => {
-  it("formats versioned and latest worker paths from the runtime root", () => {
+  it("puts the path of a worker at the runtime root", () => {
     // Resolved against the base href's parent — behind a stripping proxy
     // that is the proxied prefix, never a bare "/". In this DOM-less test
     // env the base falls back to http://localhost/.
-    expect(workerUrl(worker)).toBe("http://localhost/@acme/hello@1.2.3");
-    expect(workerUrl(worker, true)).toBe("http://localhost/@acme/hello");
+    const address = { path: "/@acme/hello@1.2.3" };
+    expect(workerUrl({ address, origin: "user" })).toBe(
+      "http://localhost/@acme/hello@1.2.3",
+    );
   });
 
   it("puts the user apps, and not the core ones, at the address of the apps", () => {
     const appsUrl = "https://apps.example.com";
-    const user = { ...worker, origin: "user" as const };
-    expect(workerUrl(user, false, appsUrl)).toBe(
-      "https://apps.example.com/@acme/hello@1.2.3",
-    );
-    expect(workerUrl(user, true, appsUrl)).toBe(
+    const user = { address: { path: "/@acme/hello" }, origin: "user" };
+    expect(workerUrl(user, appsUrl)).toBe(
       "https://apps.example.com/@acme/hello",
     );
-    expect(workerUrl(user, true, null)).toBe("http://localhost/@acme/hello");
-    for (const origin of ["core_bundled", "core_overlay"] as const)
+    expect(workerUrl(user, null)).toBe("http://localhost/@acme/hello");
+    for (const origin of ["core_bundled", "core_overlay"])
       expect(
-        workerUrl(
-          { ...worker, name: "webide", namespace: undefined, origin },
-          true,
-          appsUrl,
-        ),
+        workerUrl({ address: { path: "/webide" }, origin }, appsUrl),
       ).toBe("http://localhost/webide");
+  });
+
+  it("opens an app at its own host, and says when no address leads to a version", () => {
+    const appsUrl = "https://apps.example.com";
+    const own = { address: { host: "shop.example.com" }, origin: "user" };
+    expect(workerUrl(own, null)).toBe("http://shop.example.com/");
+    expect(workerUrl(own, appsUrl)).toBe("http://shop.example.com/");
+    expect(workerUrl({ address: null, origin: "user" }, appsUrl)).toBeNull();
+    expect(workerUrl({ origin: "user" }, appsUrl)).toBeNull();
   });
 
   it("removes the service workers of the origin only when the apps have an address", async () => {
