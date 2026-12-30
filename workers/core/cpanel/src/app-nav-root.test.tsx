@@ -96,6 +96,7 @@ app.workersByToken["ses-restored"] = [
     visibility: "internal",
   },
   ...[false, true].map((staged) => ({
+    address: { path: staged ? "/webide@2.0.0" : "/webide" },
     kind: "fetch",
     name: "webide",
     origin: "core_overlay",

@@ -53,14 +53,14 @@ const good: Record<string, Answer> = {
   [SUMMARY]: json({ summary: { shop: { count: 7, latest: { code: "UPSTREAM_503" } } } }),
   [WORKERS]: json({
     workers: [
-      { kind: "fetch", name: "shop", origin: "user", status: "enabled", version: "1.0.0" },
+      { address: { path: "/shop" }, kind: "fetch", name: "shop", origin: "user", status: "enabled", version: "1.0.0" },
     ],
   }),
 };
 const shopAndDisabledBlog = json({
   workers: [
-    { kind: "fetch", name: "shop", origin: "user", status: "enabled", version: "1.0.0" },
-    { kind: "fetch", name: "blog", origin: "user", status: "disabled", version: "2.0.0" },
+    { address: { path: "/shop" }, kind: "fetch", name: "shop", origin: "user", status: "enabled", version: "1.0.0" },
+    { address: { path: "/blog@2.0.0" }, kind: "fetch", name: "blog", origin: "user", status: "disabled", version: "2.0.0" },
   ],
 });
 let api = { ...good };

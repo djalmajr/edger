@@ -97,6 +97,7 @@ app.sessionByToken["ses-restored"] = {
 };
 app.workersByToken["ses-restored"] = [
   {
+    address: { path: "/hello" },
     kind: "fetch",
     name: "hello",
     origin: "user",
@@ -107,6 +108,7 @@ app.workersByToken["ses-restored"] = [
   },
   // Enabled, and never answers at the address of the app.
   {
+    address: { path: "/hello@2.0.0" },
     kind: "fetch",
     name: "hello",
     origin: "user",
@@ -116,7 +118,19 @@ app.workersByToken["ses-restored"] = [
     version: "2.0.0",
     visibility: "public",
   },
+  // Answers only at its own host, where the default version is.
   ...["1.0.0", "2.0.0"].map((version) => ({
+    address: version === "2.0.0" ? { host: "shop.example.com" } : null,
+    kind: "fetch",
+    name: "shop",
+    origin: "user",
+    source: "user",
+    status: "enabled",
+    version,
+    visibility: "public",
+  })),
+  ...["1.0.0", "2.0.0"].map((version) => ({
+    address: { path: version === "2.0.0" ? "/webide" : "/webide@1.0.0" },
     kind: "fetch",
     name: "webide",
     origin: "core_overlay",
@@ -181,6 +195,35 @@ describe("Workers list — core apps for a session that is not root", () => {
           "noopener,noreferrer",
         );
       }
+    } finally {
+      open.mockRestore();
+    }
+  }, 30000);
+
+  it("opens an app at its own host, and never a version that no address leads to", async () => {
+    const user = userEvent.setup();
+    const open = vi.spyOn(window, "open").mockReturnValue(null);
+    try {
+      const header = screen.getByRole("button", { name: /shop.*Fetch/i });
+      await user.click(header);
+      const card = header.closest<HTMLElement>('[data-slot="card"]');
+      if (!card) throw new Error("no card for shop");
+      const { port, protocol } = new URL(document.baseURI);
+      const url = `${protocol}//shop.example.com${port && `:${port}`}/`;
+      const button = (text: string) => {
+        const row = within(card).getByText(text).closest("tr");
+        if (!row) throw new Error(`no row for ${text}`);
+        return within(row).getByRole("button", { name: /Open URL/ });
+      };
+      expect(button("1.0.0").closest("tr")?.textContent).toContain("—");
+      await user.click(button("1.0.0"));
+      expect(open).not.toHaveBeenCalled();
+      const reason = button("1.0.0").getAttribute("aria-describedby");
+      expect(document.getElementById(reason ?? "")?.textContent).toBe(
+        "No public address leads to this version.",
+      );
+      await user.click(button(url));
+      expect(open).toHaveBeenCalledWith(url, "_blank", "noopener,noreferrer");
     } finally {
       open.mockRestore();
     }

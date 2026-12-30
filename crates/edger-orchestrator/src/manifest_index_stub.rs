@@ -10,7 +10,8 @@ use edger_core::{
     create_worker_ref, ignored_manifest_values, is_dns_name, normalize_host_alias,
     parse_namespaced_name, principal_can_access_optional_namespace, principal_can_access_worker,
     principal_can_claim_host, AdminWorkerHealthCheckInfo, AdminWorkerInfo, ApiKeyPrincipal,
-    CoreError, WorkerHealthCheckMode, WorkerManifest, WorkerOrigin, WorkerRef, WorkerVisibility,
+    AppAddress, CoreError, WorkerHealthCheckMode, WorkerManifest, WorkerOrigin, WorkerRef,
+    WorkerVisibility,
 };
 
 use crate::apps_origin::{AppsUrl, HostSurface};
@@ -1346,6 +1347,12 @@ impl ManifestIndex {
         state.host_routes.get(&normalized).cloned()
     }
 
+    /// Where a visit reaches one version (EDG-204).
+    pub(crate) fn address(&self, name: &str, version: &str) -> Option<AppAddress> {
+        let state = self.inner.read().ok()?;
+        address_locked(&state, indexed_entry(&state, name, version)?)
+    }
+
     pub fn worker_for_host(&self, host: &str) -> Option<WorkerRef> {
         let normalized = normalize_host_alias(host).ok()??;
         let state = self.inner.read().ok()?;
@@ -1374,7 +1381,12 @@ impl ManifestIndex {
         let mut workers = state
             .entries
             .values()
-            .flat_map(|entries| entries.iter().map(admin_worker_info))
+            .flat_map(|entries| {
+                entries.iter().map(|entry| AdminWorkerInfo {
+                    address: address_locked(&state, entry),
+                    ..admin_worker_info(entry)
+                })
+            })
             .collect::<Vec<_>>();
         // O ponteiro de promoção é por NAME e vive fora das entries; anexado
         // aqui para o list carregar o default explícito corrente.
@@ -2247,6 +2259,28 @@ fn served_entry<'a>(state: &'a ManifestIndexState, name: &str) -> Option<&'a Man
         .find(|entry| entry.worker.version == resolved_version)
 }
 
+/// (EDG-204) Where a visit reaches this version, by the same rules as the routes:
+/// the name when the public origin admits it, else the own host, which answers
+/// only the version that the name serves.
+fn address_locked(state: &ManifestIndexState, entry: &ManifestEntry) -> Option<AppAddress> {
+    let worker = &entry.worker;
+    if worker.config.visibility != WorkerVisibility::Public {
+        return None;
+    }
+    let served = served_entry(state, &worker.name)
+        .is_some_and(|served| served.worker.version == worker.version);
+    if admitted_on_public_origin(worker) {
+        return Some(AppAddress::Path(if served {
+            format!("/{}", worker.name)
+        } else {
+            format!("/{}@{}", worker.name, worker.version)
+        }));
+    }
+    let owned = |host: &&String| state.host_routes.get(*host) == Some(&worker.name);
+    let host = served.then(|| entry.hosts.iter().find(owned))??;
+    Some(AppAddress::Host(host.clone()))
+}
+
 /// Register the `base` of a version. `/` is not a prefix: `root_worker` reads
 /// it from the entries.
 fn register_plugin(
@@ -2325,8 +2359,9 @@ fn admin_worker_info(entry: &ManifestEntry) -> AdminWorkerInfo {
         visibility: entry.worker.config.visibility,
         revision: crate::deploy::worker_revision(&entry.worker.dir),
         staged: entry.staged,
-        // Preenchido pelo admin_workers(), que enxerga o mapa de promoções.
+        // Preenchidos pelo admin_workers(), que enxerga o índice inteiro.
         default_version: None,
+        address: None,
         health_check: entry.worker.config.health_check.as_ref().map(|check| {
             AdminWorkerHealthCheckInfo {
                 path: check.path.clone(),

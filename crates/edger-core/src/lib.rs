@@ -31,8 +31,9 @@ pub mod worker_ref;
 pub use admin::{
     AdminApiKeyCreatedResponse, AdminApiKeyInfo, AdminApiKeysResponse, AdminCatalogItem,
     AdminCatalogResponse, AdminErrorResponse, AdminMutationResponse, AdminSessionResponse,
-    AdminWorkerHealthCheckInfo, AdminWorkerInfo, AdminWorkersResponse, CreateApiKeyRequest,
-    RotateApiKeyRequest, WorkerOrigin, DEFAULT_ROTATION_GRACE_SECS, MAX_ROTATION_GRACE_SECS,
+    AdminWorkerHealthCheckInfo, AdminWorkerInfo, AdminWorkersResponse, AppAddress,
+    CreateApiKeyRequest, RotateApiKeyRequest, WorkerOrigin, DEFAULT_ROTATION_GRACE_SECS,
+    MAX_ROTATION_GRACE_SECS,
 };
 pub use api_key_store::{ApiKeyChange, ApiKeyStore, NewApiKey};
 pub use auth::{extract_api_key_from_pairs, HeaderPairs};

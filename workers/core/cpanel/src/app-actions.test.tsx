@@ -43,7 +43,7 @@ const session = (id: string, username: string) => ({
   revocable: true, role: "operator", username,
 });
 const worker = (version: string, status = "enabled") => ({
-  kind: "fetch", name: "shop", origin: "user", source: "user", status, version,
+  address: { path: `/shop@${version}` }, kind: "fetch", name: "shop", origin: "user", source: "user", status, version,
 });
 const good: Record<string, Answer> = {
   "GET /api/admin/login-options": json({ passwordEnabled: true, rootSeeded: true }),
@@ -672,7 +672,8 @@ describe("the deploy dialog checks the package first", () => {
   const INSTALL = "POST /api/admin/workers/install";
   const installed = (extra: Record<string, unknown> = {}) =>
     json({
-      activation: "active", defaultVersion: "1.0.0", health: "not_configured", kind: "fetch",
+      activation: "active", address: { path: "/shop" }, defaultVersion: "1.0.0",
+      health: "not_configured", kind: "fetch",
       name: "shop", origin: "user", prewarm: "not_configured", release: "not_configured",
       retired: [], revision: "1", source: "/x", staged: false, url: "/shop", version: "1.0.0",
       visibility: "public", ...extra,
@@ -705,8 +706,8 @@ describe("the deploy dialog checks the package first", () => {
 
   it("says which version still answers, and which ones it disabled", async () => {
     await deployShop(installed({
-      activation: "inactive", defaultVersion: "2.0.0", health: "passed", prewarm: "scheduled",
-      release: "completed", retired: ["0.8.0", "0.9.0"],
+      activation: "inactive", address: { path: "/shop@1.0.0" }, defaultVersion: "2.0.0",
+      health: "passed", prewarm: "scheduled", release: "completed", retired: ["0.8.0", "0.9.0"],
     }));
     expect(answerOf("Release command")).toBe("Completed");
     expect(answerOf("Health check")).toBe("Passed");
@@ -718,6 +719,14 @@ describe("the deploy dialog checks the package first", () => {
     await click(inDialog("View logs"));
     expect(dialog()).toBeNull();
     expect(location.pathname).toBe("/cpanel/workers/shop/1.0.0/logs");
+  });
+
+  it("shows the own host of the app, or that no address leads to the version", async () => {
+    await deployShop(installed({ address: { host: "shop.example.com" } }));
+    expect(answerOf("Address")).toBe(`${location.protocol}//shop.example.com${location.port && `:${location.port}`}/`);
+    await click(inDialog("Show in the list"));
+    await deployShop(installed({ address: null, staged: true }));
+    expect(answerOf("Address")).toBe("—");
   });
 
   it("shows an answer that it does not know as it came, and a retention that failed", async () => {
