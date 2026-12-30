@@ -780,11 +780,12 @@ async fn routing_policy_of_a_core_app_is_refused_to_everyone_but_root() {
 // --- B1: MCP ----------------------------------------------------------------
 
 /// MCP tools that change no app.
-const TOOLS_WITHOUT_AN_APP_CHANGE: [&str; 8] = [
+const TOOLS_WITHOUT_AN_APP_CHANGE: [&str; 9] = [
     "edger.list_capabilities",
     "edger.list_deployed_workers",
     "edger.invoke_worker",
     "edger.list_observability_events",
+    "edger.list_secrets",
     "edger.list_api_keys",
     "edger.create_api_key",
     "edger.revoke_api_key",
@@ -814,15 +815,25 @@ async fn every_mcp_write_tool_refuses_a_core_app_to_everyone_but_root() {
     assert_eq!(
         tools,
         [
+            "edger.bind_secret",
             "edger.delete_worker",
             "edger.disable_worker",
             "edger.enable_worker",
             "edger.install_worker",
             "edger.promote_worker",
+            "edger.rotate_secret",
         ],
         "classify the new tool"
     );
     let request = |tool: &str| {
+        // The tools of the secrets refuse an argument that is not theirs.
+        let arguments = match tool {
+            "edger.bind_secret" => {
+                json!({"name": "cpanel", "secret": "KEY", "key": "db", "field": "password"})
+            }
+            "edger.rotate_secret" => json!({"name": "cpanel", "secret": "KEY"}),
+            _ => arguments.clone(),
+        };
         json!({
             "jsonrpc": "2.0",
             "id": 1,
