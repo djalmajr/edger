@@ -293,6 +293,10 @@ impl OutsideState {
                 // not the one in the process.
                 (name == SQLD_TOKEN_SECRET && database != Database::None)
                     || self.secret(worker, name) == now.secret(worker, name)
+                    // (EDG-66) A version has one value for ever; only the removal
+                    // of the secret takes it away.
+                    || (config.secret_versions.contains_key(name)
+                        && now.secret(worker, name).is_some())
             })
     }
 }
@@ -943,6 +947,26 @@ mod tests {
         .collect();
         names.sort();
         names
+    }
+
+    #[test]
+    fn an_app_that_asks_for_a_version_starts_again_only_when_the_secret_is_removed() {
+        let root = tempfile::tempdir().unwrap();
+        let vault = vault(&root);
+        for (name, more) in [("follows", ""), ("asks", "secretVersions: { TOKEN: 1 }\n")] {
+            write_app(root.path(), name, &format!("{PROCESS}{more}"));
+            vault.set(name, "TOKEN", "one").unwrap();
+        }
+        let then = outside(&vault, &[]);
+        for name in ["follows", "asks"] {
+            vault.set(name, "TOKEN", "two").unwrap();
+        }
+        let written = stale(root.path(), Some(then), &outside(&vault, &[]));
+        assert_eq!(written, ["follows"]);
+        let then = outside(&vault, &[]);
+        vault.delete("asks", "TOKEN").unwrap();
+        let removed = stale(root.path(), Some(then), &outside(&vault, &[]));
+        assert_eq!(removed, ["asks"]);
     }
 
     #[test]

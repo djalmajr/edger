@@ -365,6 +365,25 @@ pub fn validate_worker_manifest(manifest: &WorkerManifest) -> Result<(), crate::
         }
     }
 
+    for (name, version) in manifest.secret_versions.iter().flatten() {
+        let refused = |message: &str| {
+            Err(crate::error::CoreError::validation(
+                "manifest.secretVersions",
+                message,
+            ))
+        };
+        let declared = manifest.secrets.as_deref().unwrap_or_default();
+        if !declared.contains(name) {
+            return refused("each name of secretVersions must be in secrets");
+        }
+        if *version == 0 {
+            return refused("the versions of a secret start at 1");
+        }
+        if name == "SQLD_TOKEN" {
+            return refused("SQLD_TOKEN is renewed by EdgeR and cannot stay in one version");
+        }
+    }
+
     validate_wasm_backend_contract(manifest)?;
     validate_sse_contract(manifest)?;
 
@@ -1107,6 +1126,22 @@ mod tests {
             "the message states the range: {}",
             err.message
         );
+    }
+
+    #[test]
+    fn a_version_is_asked_only_of_a_declared_secret_that_edger_does_not_renew() {
+        let asking = |name: &str, version| WorkerManifest {
+            name: "app".into(),
+            entrypoint: Some("index.ts".into()),
+            secrets: Some(vec!["KEY".into(), "SQLD_TOKEN".into()]),
+            secret_versions: Some([(name.to_string(), version)].into()),
+            ..Default::default()
+        };
+        validate_worker_manifest(&asking("KEY", 1)).unwrap();
+        for (name, version) in [("KEY", 0), ("OTHER", 1), ("SQLD_TOKEN", 1)] {
+            let error = validate_worker_manifest(&asking(name, version)).unwrap_err();
+            assert!(error.message.contains("secretVersions"), "{name}: {error}");
+        }
     }
 
     /// (EDG-38) `secrets`: up to 32 names, each matching

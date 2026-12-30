@@ -1498,6 +1498,34 @@ async fn initial_backup_failure_keeps_proven_and_the_token_hidden_until_ready() 
 
 // ───────────────────────── tests: resolver and token lifecycle ─────────────────────────
 
+/// (EDG-66) An app with a managed database may ask for a version of a secret of its
+/// own; the token has none that it can ask for.
+#[tokio::test]
+async fn both_resolvers_pass_on_the_version_of_a_secret_but_not_of_the_token() {
+    let env = Env::new().await;
+    let o = app("a");
+    for (name, value) in [
+        ("KEY", "one"),
+        ("KEY", "two"),
+        (SQLD_TOKEN_SECRET, "manual"),
+    ] {
+        env.vault().set(o.worker(), name, value).unwrap();
+    }
+    let resolvers: [Arc<dyn AppSecretResolver>; 2] = [
+        env.svc().resolver_for(o.clone()),
+        env.svc().resolver_for_legacy_spawn(o.clone()),
+    ];
+    for resolver in resolvers {
+        let first = resolver.resolve_secret_version(o.worker(), "KEY", 1).await;
+        assert_eq!(first.as_deref(), Some("one"));
+        for (worker, name) in [("other", "KEY"), (o.worker(), SQLD_TOKEN_SECRET)] {
+            let refused = resolver.resolve_secret_version(worker, name, 1).await;
+            assert_eq!(refused, None, "{worker} {name}");
+        }
+    }
+    env.finish().await;
+}
+
 #[tokio::test]
 async fn resolver_serves_only_ready_owners_and_delegates_everything_else() {
     let env = Env::new().await;

@@ -507,6 +507,27 @@ gestão de keys.
 | Mutação protegida. Cria uma key escopada e devolve `201` com a raw key uma
   única vez.
 
+| `GET`
+| `/api/admin/workers/{name}/secrets`
+| Lista os segredos do app: nome, datas, a versão em uso (`version`) e as guardadas
+  (`versions`). Nunca o valor.
+
+| `PUT`
+| `/api/admin/workers/{name}/secrets/{secret}`
+| Mutação protegida. Grava um valor (`{"value": "..."}`) como versão nova. Com
+  `recycle=true`, que também pede `workers:toggle`, reinicia as versões do app que
+  usam o segredo.
+
+| `POST`
+| `/api/admin/workers/{name}/secrets/{secret}/restore?version=N`
+| Mutação protegida. Põe em uso o valor de uma versão anterior, como versão nova.
+  Aceita `recycle=true`.
+
+| `DELETE`
+| `/api/admin/workers/{name}/secrets/{secret}`
+| Mutação protegida. Apaga o segredo e todas as versões dele. Se uma versão
+  instalada do app pede um número, responde `409 SECRET_IN_USE`.
+
 | `POST`
 | `/api/admin/keys/{id}/rotate`
 | Mutação protegida. Troca o segredo; o anterior vale por `graceSeconds`
@@ -1405,6 +1426,27 @@ Resposta esperada:
 ----
 {"status":"ok"}
 ----
+
+[[versoes-segredo]]
+==== Trocar um segredo e voltar atrás
+
+Cada gravação cria uma versão, numerada a partir de 1. O EdgeR guarda as 10 mais
+novas e, além delas, as que alguma versão instalada do app pede em `secretVersions`.
+Um número nunca muda de valor nem é usado de novo, mesmo depois de o segredo ser
+apagado.
+
+. Grave o valor novo: `edger admin secrets set <app> <nome> --recycle`. Com
+  `--recycle`, as versões ligadas do app que declaram o segredo reiniciam uma por
+  vez, sem cortar o que estão atendendo. Sem a opção, o valor novo vale só para os
+  processos que iniciarem depois.
+. Se algo falhar, volte: `edger admin secrets restore <app> <nome> <versão> --recycle`.
+  Quem opera não precisa saber o valor.
+
+Uma versão do app com `secretVersions` não é afetada por nenhum dos dois passos. Use
+o campo quando a versão do app e o valor precisam andar juntos, como numa chave de
+criptografia. Numa senha que o outro sistema já trocou, não: a versão antiga do app
+voltaria com uma senha que não vale mais. Se a versão pedida não estiver no cofre, o
+app não inicia, e cada visita recebe um erro que diz a versão e o nome que faltam.
 
 [[restaurar-cofre-registro]]
 ==== Restaurar o cofre de segredos ou o registro do banco

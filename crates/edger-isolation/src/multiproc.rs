@@ -17,9 +17,9 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use edger_core::wire::StreamProductionState;
 use edger_core::{
-    AbandonedStream, CompletionSignal, DenoCacheMode, Isolate, IsolationError, SerializedRequest,
-    SerializedResponse, StreamCompletion, StreamedResponse, TerminationOutcome, TerminationReport,
-    WorkerConfig, WorkerResponse,
+    resolve_declared_secret, AbandonedStream, CompletionSignal, DenoCacheMode, Isolate,
+    IsolationError, SerializedRequest, SerializedResponse, StreamCompletion, StreamedResponse,
+    TerminationOutcome, TerminationReport, WorkerConfig, WorkerResponse,
 };
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
@@ -3349,12 +3349,21 @@ impl DenoProcessIsolate {
             // vault not wired in): one warn per name at every start, and the
             // worker starts normally without the variable.
             let mut secret_env: Option<std::collections::HashMap<String, String>> = None;
+            if self.app_secrets.is_none() {
+                // (EDG-66) Without a vault nobody has the version that is asked for.
+                for name in config.secret_versions.keys() {
+                    resolve_declared_secret(None, "", name, &config.secret_versions).await?;
+                }
+            }
             if !config.secrets.is_empty() {
                 match &self.app_secrets {
                     Some((worker, resolver)) => {
                         let mut env = config.env.clone();
                         for name in &config.secrets {
-                            match resolver.resolve_secret(worker, name).await {
+                            let versions = &config.secret_versions;
+                            match resolve_declared_secret(Some(&**resolver), worker, name, versions)
+                                .await?
+                            {
                                 Some(value) => {
                                     env.insert(name.clone(), value);
                                 }
@@ -5419,6 +5428,10 @@ mod stream_detach_tests {
 
     #[async_trait::async_trait]
     impl edger_core::AppSecretResolver for TraceResolver {
+        async fn resolve_secret_version(&self, _: &str, _: &str, _: u32) -> Option<String> {
+            None
+        }
+
         async fn resolve_secret(&self, _worker: &str, name: &str) -> Option<String> {
             self.events.lock().unwrap().push(name.to_owned());
             Some("fixture".to_owned())

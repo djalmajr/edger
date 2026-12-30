@@ -30,7 +30,7 @@ mod process;
 mod still;
 mod visit;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -39,9 +39,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use edger_core::{
-    AppSecretResolver, ExecutionKind, Isolate, IsolationError, SerializedRequest,
-    SerializedResponse, TerminationOutcome, TerminationReport, WorkerConfig, WorkerRef,
-    WorkerResponse,
+    resolve_declared_secret, AppSecretResolver, ExecutionKind, Isolate, IsolationError,
+    SerializedRequest, SerializedResponse, TerminationOutcome, TerminationReport, WorkerConfig,
+    WorkerRef, WorkerResponse,
 };
 
 pub use config::{
@@ -875,7 +875,7 @@ impl WorkerdIsolate {
             IsolationError::new(WORKERD_CONFIG_INVALID, "the version is not complete")
         })?;
         self.runtime.warn_ignored(&self.worker, &app);
-        let secrets = self.resolve_secrets(&app).await;
+        let secrets = self.resolve_secrets(&app, &config.secret_versions).await?;
         let crons = self.runtime.crons();
         let (data, waited) = if app.data_use().opens_folder(crons) {
             let (data, waited) = self
@@ -951,13 +951,15 @@ impl WorkerdIsolate {
         }
     }
 
-    async fn resolve_secrets(&self, app: &WorkerdApp) -> Vec<(String, String)> {
+    async fn resolve_secrets(
+        &self,
+        app: &WorkerdApp,
+        versions: &BTreeMap<String, u32>,
+    ) -> Result<Vec<(String, String)>, IsolationError> {
         let mut resolved = Vec::new();
         for name in &app.secrets {
-            let value = match &self.runtime.secrets {
-                Some(vault) => vault.resolve_secret(&self.worker.worker, name).await,
-                None => None,
-            };
+            let vault = self.runtime.secrets.as_deref();
+            let value = resolve_declared_secret(vault, &self.worker.worker, name, versions).await?;
             match value {
                 Some(value) => resolved.push((name.clone(), value)),
                 None => tracing::warn!(
@@ -967,7 +969,7 @@ impl WorkerdIsolate {
                 ),
             }
         }
-        resolved
+        Ok(resolved)
     }
 
     async fn stream(

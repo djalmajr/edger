@@ -109,6 +109,8 @@ impl VaultFile {
         conn.busy_timeout(busy_timeout).map_err(text)?;
         check_table(&conn)?;
         make_private(&real)?;
+        // (EDG-66) A copy from before the versions.
+        crate::app_secret_versions::create_table(&conn).map_err(text)?;
         if Self::before_open(&self.path) != Some(id) {
             return Err("the file was replaced again".into());
         }

@@ -377,6 +377,10 @@ mod tests {
 
     #[async_trait::async_trait]
     impl AppSecretResolver for CountingResolver {
+        async fn resolve_secret_version(&self, _: &str, _: &str, _: u32) -> Option<String> {
+            None
+        }
+
         async fn resolve_secret(&self, worker: &str, name: &str) -> Option<String> {
             let n = self.calls.fetch_add(1, Ordering::SeqCst);
             self.args

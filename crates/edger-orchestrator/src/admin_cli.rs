@@ -149,6 +149,12 @@ const YES: Arg = Arg {
     required: false,
     bindings: &[],
 };
+const RECYCLE: Arg = Arg {
+    name: "--recycle",
+    takes_value: false,
+    required: false,
+    bindings: &[Binding::QueryTrue("recycle")],
+};
 const ID: Arg = Arg {
     name: "id",
     takes_value: false,
@@ -361,13 +367,13 @@ pub const COMMANDS: &[Spec] = &[
         destructive: false,
         body: BodyKind::None,
         output: OutputKind::Table,
-        columns: &["name", "createdAt", "updatedAt"],
+        columns: &["name", "version", "createdAt", "updatedAt"],
         list_key: None,
     },
     Spec {
         group: "secrets",
         name: "set",
-        usage: "secrets set <app> <name> [--json]  (value on standard input)",
+        usage: "secrets set <app> <name> [--recycle] [--json]  (value on standard input)",
         method: "PUT",
         path: "/api/admin/workers/{name}/secrets/{secret}",
         args: &[
@@ -378,9 +384,33 @@ pub const COMMANDS: &[Spec] = &[
                 required: true,
                 bindings: &[Binding::Path("secret")],
             },
+            RECYCLE,
         ],
         destructive: false,
         body: BodyKind::Secret,
+        output: OutputKind::Fields,
+        columns: &[],
+        list_key: None,
+    },
+    Spec {
+        group: "secrets",
+        name: "restore",
+        usage: "secrets restore <app> <name> <version> [--recycle] [--json]",
+        method: "POST",
+        path: "/api/admin/workers/{name}/secrets/{secret}/restore",
+        args: &[
+            APP,
+            Arg {
+                name: "name",
+                takes_value: false,
+                required: true,
+                bindings: &[Binding::Path("secret")],
+            },
+            VERSION,
+            RECYCLE,
+        ],
+        destructive: false,
+        body: BodyKind::None,
         output: OutputKind::Fields,
         columns: &[],
         list_key: None,

@@ -62,7 +62,9 @@ pub use principal::{
     principal_can_access_namespace, principal_can_access_worker, root_principal, ApiKeyPrincipal,
 };
 pub use scopes::{validate_scope_entries, ScopeKind};
-pub use secrets::{is_valid_secret_name, validate_app_secret_name, AppSecretResolver};
+pub use secrets::{
+    is_valid_secret_name, resolve_declared_secret, validate_app_secret_name, AppSecretResolver,
+};
 pub use security::{
     is_mutating_method, is_sensitive_env_key, principal_can_access_optional_namespace,
     principal_has_permission, require_same_origin, validate_key_grant, INTERNAL_REQUEST_HEADER,

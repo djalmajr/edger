@@ -1185,6 +1185,19 @@ impl SqldTokenResolver {
 
 #[async_trait]
 impl AppSecretResolver for SqldTokenResolver {
+    async fn resolve_secret_version(
+        &self,
+        worker: &str,
+        name: &str,
+        version: u32,
+    ) -> Option<String> {
+        if worker != self.owner.worker() || name == SQLD_TOKEN_SECRET {
+            return None;
+        }
+        let vault = &self.service.inner.vault;
+        vault.resolve_secret_version(worker, name, version).await
+    }
+
     async fn resolve_secret(&self, worker: &str, name: &str) -> Option<String> {
         if worker != self.owner.worker() {
             return None;
@@ -1205,6 +1218,19 @@ struct SqldLegacySpawnResolver {
 
 #[async_trait]
 impl AppSecretResolver for SqldLegacySpawnResolver {
+    async fn resolve_secret_version(
+        &self,
+        worker: &str,
+        name: &str,
+        version: u32,
+    ) -> Option<String> {
+        if worker != self.owner.worker() || name == SQLD_TOKEN_SECRET {
+            return None;
+        }
+        let vault = &self.service.inner.vault;
+        vault.resolve_secret_version(worker, name, version).await
+    }
+
     async fn resolve_secret(&self, worker: &str, name: &str) -> Option<String> {
         let service = &self.service;
         let owner = &*self.owner;
