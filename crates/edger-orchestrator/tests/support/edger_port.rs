@@ -1,6 +1,9 @@
 //! The port of an `edger` binary that a test starts, and the wait until that
 //! process, and not another one, is the one that answers there.
 //!
+//! A test that starts an sqld takes its two ports from here too, and keeps them
+//! as long as that sqld lives (EDG-205).
+//!
 //! Included with `#[path]` by each test that starts the binary, so a single
 //! target does not use every item. The tests of this file live in
 //! `leadership_handover.rs`.
@@ -43,6 +46,14 @@ impl Port {
 
     pub fn number(&self) -> u16 {
         self.number
+    }
+}
+
+/// What a process that ended wrote, for the message of the test that fails.
+pub fn text_of(log: &Path) -> String {
+    match fs::read(log) {
+        Ok(text) => String::from_utf8_lossy(&text).into_owned(),
+        Err(error) => format!("{}: {error}", log.display()),
     }
 }
 
