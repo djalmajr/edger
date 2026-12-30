@@ -4,6 +4,8 @@ All notable changes to EdgeR will be documented here.
 
 ## [Unreleased]
 
+- `edger --version` (or `-V`) and `edger --help` (or `-h`) write their text and end. An argument that EdgeR does not know ends with code 2 and a message. Before, all of them started a server, which inside the container of a running EdgeR was a second one on the same volume (EDG-206).
+
 ## [0.4.0] - 2026-12-29
 
 Before you update from 0.3.2:

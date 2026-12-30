@@ -27,6 +27,7 @@
 - Do not publish extension crates to crates.io manually.
 
 ## Launch / Workers
+- Arguments of `edger` (EDG-206, `cli_args.rs`): only no argument and the ones of the guardian start a server; what is not known ends with 2 before anything is read or opened. A new argument goes there.
 - `edger admin` (EDG-102): local Admin API client inside the pod, first argument `admin` before `InstanceLink::from_args`; table in `crates/edger-orchestrator/src/admin_cli.rs`. Doc: `planning/edger/docs/admin-cli.md`.
 - edger entry: `ROOT_API_KEY=test-root EDGER_BIND=127.0.0.1 PORT=19080 RUNTIME_WORKER_DIRS=workers/examples EDGER_CORE_WORKER_DIR=workers/core EDGER_CORE_WORKER_OVERLAY_DIR=.edger/core-worker-overlays cargo run -p edger-orchestrator --bin edger`
 - Worker dir **must** have `index.{ts,js,mjs}` compatible with:
