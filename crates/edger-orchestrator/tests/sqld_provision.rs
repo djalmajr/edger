@@ -22,7 +22,10 @@
 
 #[path = "support/clean_env.rs"]
 mod clean_env;
+#[path = "support/edger_port.rs"]
+mod edger_port;
 use clean_env::CleanEnv;
+use edger_port::Port;
 use std::collections::{HashMap, VecDeque};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -2168,19 +2171,6 @@ fn generate_global_keys() -> GlobalKeys {
     }
 }
 
-/// Two DISTINCT ephemeral loopback ports for one process. Both probe
-/// listeners stay open until both ports are known and only then are released:
-/// two calls to a one-port helper could get the same port back from the
-/// kernel, because the first probe is already closed when the second binds.
-async fn ephemeral_port_pair() -> (u16, u16) {
-    let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let second = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    (
-        first.local_addr().unwrap().port(),
-        second.local_addr().unwrap().port(),
-    )
-}
-
 fn http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .no_proxy()
@@ -2197,6 +2187,7 @@ struct Sqld {
     pid: u32,
     user_port: u16,
     admin_port: u16,
+    stderr: PathBuf,
 }
 
 impl Sqld {
@@ -2233,6 +2224,7 @@ impl Sqld {
             pid,
             user_port,
             admin_port,
+            stderr: dir.join("sqld-stderr.log"),
         }
     }
 
@@ -2246,7 +2238,10 @@ impl Sqld {
             if let Some(child) = self.child.as_mut() {
                 match child.try_wait() {
                     Ok(Some(status)) => {
-                        return Err(format!("sqld exited during startup: {status:?}"))
+                        return Err(format!(
+                            "sqld exited during startup: {status:?}\n{}",
+                            edger_port::text_of(&self.stderr)
+                        ))
                     }
                     Ok(None) => {}
                     Err(e) => return Err(format!("cannot poll the child: {e}")),
@@ -2718,8 +2713,8 @@ async fn real_sqld_provisions_two_apps_end_to_end() {
     );
     let global = generate_global_keys();
     let dir = tempfile::tempdir().expect("fixture tempdir");
-    let (user_port, admin_port) = ephemeral_port_pair().await;
-    assert_ne!(user_port, admin_port);
+    let ports = [Port::free(), Port::free()];
+    let [user_port, admin_port] = ports.each_ref().map(Port::number);
     let mut sqld = Sqld::spawn(&bin, dir.path(), &global.pub_pem, user_port, admin_port);
     eprintln!("provision-evidence: sqld pid={}", sqld.pid);
     let client = http_client();
