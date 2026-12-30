@@ -23,6 +23,8 @@ pub const PERMISSION_CATALOG: &[&str] = &[
     "keys:manage",
     "secrets:read",
     "secrets:write",
+    "secrets:bind",
+    "secrets:rotate",
 ];
 
 /// Anti-escalada da criação/edição de keys: quem concede não dá o que não
@@ -356,11 +358,12 @@ mod tests {
     }
 
     #[test]
-    fn permission_catalog_has_thirteen_entries_in_stable_order() {
+    fn permission_catalog_has_fifteen_entries_in_stable_order() {
         // A ordem é contrato: a migração de keys no boot a usa para
         // reordenar, e o espelho do cPanel (api.ts) a repete na tela de keys.
-        // `secrets:read`/`secrets:write` (EDG-38) entram no fim: keys
-        // existentes não as ganham por migração.
+        // `secrets:read`/`secrets:write` (EDG-38) e `secrets:bind`/
+        // `secrets:rotate` (EDG-69) entram no fim: keys existentes não as
+        // ganham por migração.
         assert_eq!(
             PERMISSION_CATALOG,
             &[
@@ -377,6 +380,8 @@ mod tests {
                 "keys:manage",
                 "secrets:read",
                 "secrets:write",
+                "secrets:bind",
+                "secrets:rotate",
             ]
         );
     }

@@ -201,6 +201,19 @@ permanent replicas remain unsafe until worker distribution is coordinated.
 {{- fail "appSecrets.keySecret.key é obrigatório com appSecrets.enabled=true: informe a chave do Secret que contém a chave mestra" -}}
 {{- end -}}
 {{- end -}}
+{{- with .Values.externalSecrets -}}
+{{- if .enabled -}}
+{{- if not $.Values.appSecrets.enabled -}}
+{{- fail "externalSecrets requires appSecrets.enabled=true: the references are in the vault of EdgeR" -}}
+{{- end -}}
+{{- if not .url -}}
+{{- fail "externalSecrets.url is required when enabled" -}}
+{{- end -}}
+{{- if eq (empty .kubernetes.role) (empty .tokenSecret.name) -}}
+{{- fail "externalSecrets needs exactly one of kubernetes.role and tokenSecret.name" -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- if .Values.tenantRouting.enabled -}}
 {{- if not .Values.tenantRouting.tenancit.identifyUrl -}}
 {{- fail "tenantRouting.tenancit.identifyUrl é obrigatório com tenantRouting.enabled=true: informe a URL HTTPS exata do endpoint /v1/identify do Tenancit no cluster real" -}}

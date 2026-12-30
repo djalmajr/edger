@@ -26,6 +26,7 @@ path = "src/bin/edger.rs"
 [dependencies]
 edger-core = { path = "../edger-core" }
 edger-worker = { path = "../edger-worker" }
+edger-secrets-kv = { path = "../edger-secrets-kv" }
 edger-isolation = { path = "../edger-isolation", features = ["deno", "wasm", "multiproc"] }
 anyhow.workspace = true
 async-trait.workspace = true

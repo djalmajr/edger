@@ -532,6 +532,8 @@ fn body_for(path: &str) -> Vec<u8> {
     }
     let body = if path.ends_with("/files/delete") {
         json!({ "paths": ["index.ts"] })
+    } else if path.ends_with("/reference") {
+        json!({ "key": "db", "field": "password" })
     } else if path.contains("/secrets/") || path.contains("/env/") {
         json!({ "value": "v" })
     } else if path.contains("/data") && !path.contains("/database") {
@@ -573,9 +575,11 @@ fn every_declared_write_route_is_classified() {
         "POST {name}/promote",
         "POST {name}/recycle",
         "POST {name}/secrets/{secret}/restore",
+        "POST {name}/secrets/{secret}/rotate",
         "PUT {name}/database",
         "PUT {name}/env/{variable}",
         "PUT {name}/secrets/{secret}",
+        "PUT {name}/secrets/{secret}/reference",
     ];
     for route in known {
         assert!(
@@ -630,17 +634,18 @@ async fn the_rule_leaves_root_and_the_other_apps_alone() {
             let (status, body) =
                 call(&fixture.app, token, method, &uri, &[], body_for(&path)).await;
             assert_ne!(body["code"], "CORE_REQUIRES_ROOT", "{method} {uri}: {body}");
-            // Not wired in this fixture (sqld, workerd), or refused for a core app
+            // Not wired in this fixture (sqld, workerd, the external vault), or refused for a core app
             // whoever asks (files, delete); the others succeed.
             let core = CORE_APPS.contains(&name);
-            let database = path.contains("/data");
+            let not_wired =
+                path.contains("/data") || path.ends_with("/reference") || path.ends_with("/rotate");
             let read_only = core
                 && (path.contains("/files") || path.contains("/env") || path.ends_with("{name}"));
             let last_version = core && path.ends_with("/disable");
             // The secret or the variable was never written.
             let named = path.contains("/secrets/") || path.contains("/env/");
             let nothing_to_delete = named && (method == "DELETE" || path.ends_with("/restore"));
-            if !database && !read_only && !last_version && !nothing_to_delete {
+            if !not_wired && !read_only && !last_version && !nothing_to_delete {
                 assert_eq!(status, StatusCode::OK, "{method} {uri}: {body}");
             }
         }
@@ -775,11 +780,12 @@ async fn routing_policy_of_a_core_app_is_refused_to_everyone_but_root() {
 // --- B1: MCP ----------------------------------------------------------------
 
 /// MCP tools that change no app.
-const TOOLS_WITHOUT_AN_APP_CHANGE: [&str; 8] = [
+const TOOLS_WITHOUT_AN_APP_CHANGE: [&str; 9] = [
     "edger.list_capabilities",
     "edger.list_deployed_workers",
     "edger.invoke_worker",
     "edger.list_observability_events",
+    "edger.list_secrets",
     "edger.list_api_keys",
     "edger.create_api_key",
     "edger.revoke_api_key",
@@ -809,15 +815,25 @@ async fn every_mcp_write_tool_refuses_a_core_app_to_everyone_but_root() {
     assert_eq!(
         tools,
         [
+            "edger.bind_secret",
             "edger.delete_worker",
             "edger.disable_worker",
             "edger.enable_worker",
             "edger.install_worker",
             "edger.promote_worker",
+            "edger.rotate_secret",
         ],
         "classify the new tool"
     );
     let request = |tool: &str| {
+        // The tools of the secrets refuse an argument that is not theirs.
+        let arguments = match tool {
+            "edger.bind_secret" => {
+                json!({"name": "cpanel", "secret": "KEY", "key": "db", "field": "password"})
+            }
+            "edger.rotate_secret" => json!({"name": "cpanel", "secret": "KEY"}),
+            _ => arguments.clone(),
+        };
         json!({
             "jsonrpc": "2.0",
             "id": 1,

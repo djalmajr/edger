@@ -236,6 +236,9 @@ async fn dispatch_tool(
         "edger.promote_worker" => promote_worker(state, headers, arguments).await,
         "edger.invoke_worker" => invoke_worker(state, headers, arguments).await,
         "edger.list_observability_events" => observability_events(state, headers, arguments).await,
+        "edger.list_secrets" | "edger.bind_secret" | "edger.rotate_secret" => {
+            secret_call(state, headers, name, arguments).await
+        }
         "edger.list_api_keys" => {
             admin_json(state, headers, "GET", "/api/admin/keys", Vec::new(), None).await
         }
@@ -384,6 +387,68 @@ async fn worker_action(
         &format!("/api/admin/workers/{}/{action}", args.name),
         query,
         None,
+    )
+    .await
+}
+
+/// What is not listed is refused, so that a value sent by mistake is not ignored; the
+/// message never repeats what came.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SecretArgs {
+    name: String,
+    secret: Option<String>,
+    key: Option<String>,
+    field: Option<String>,
+    version: Option<u32>,
+    #[serde(default)]
+    recycle: bool,
+}
+
+/// (EDG-69) The routes of the Admin API have the permission, the scope and the rules.
+async fn secret_call(
+    state: &OrchestratorState,
+    headers: &HeaderMap,
+    tool: &str,
+    arguments: Value,
+) -> Result<Value, ToolError> {
+    let args: SecretArgs = serde_json::from_value(arguments)
+        .map_err(|_| ToolError::bad_request("the arguments do not match the schema of the tool"))?;
+    let base = format!("/api/admin/workers/{}/secrets", encode_query(&args.name));
+    if tool == "edger.list_secrets" {
+        return admin_json(state, headers, "GET", &base, Vec::new(), None).await;
+    }
+    let secret = args
+        .secret
+        .ok_or_else(|| ToolError::bad_request("secret is required"))?;
+    let base = format!("{base}/{}", encode_query(&secret));
+    let query = match args.recycle {
+        true => vec![("recycle".to_owned(), "true".to_owned())],
+        false => Vec::new(),
+    };
+    if tool == "edger.rotate_secret" {
+        return admin_json(
+            state,
+            headers,
+            "POST",
+            &format!("{base}/rotate"),
+            query,
+            None,
+        )
+        .await;
+    }
+    let mut body = json!({ "key": args.key, "field": args.field });
+    if let Some(version) = args.version {
+        body["version"] = json!(version);
+    }
+    let body = Some(Body::from(body.to_string()));
+    admin_json(
+        state,
+        headers,
+        "PUT",
+        &format!("{base}/reference"),
+        query,
+        body,
     )
     .await
 }

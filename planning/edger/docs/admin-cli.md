@@ -51,6 +51,8 @@ kubectl -n edger exec deploy/edger -- edger admin state export > estado.zip
 | `secrets list <app>` | `GET /api/admin/workers/{app}/secrets` |
 | `secrets set <app> <name> [--recycle]` | `PUT /api/admin/workers/{app}/secrets/{name}` (valor só na entrada padrão) |
 | `secrets restore <app> <name> <version> [--recycle]` | `POST /api/admin/workers/{app}/secrets/{name}/restore?version=<n>` (o valor antigo volta como versão nova) |
+| `secrets bind <app> <name> <key> <field> [--version <n>] [--recycle]` | `PUT /api/admin/workers/{app}/secrets/{name}/reference` ([cofre externo](external-secrets.md)) |
+| `secrets rotate <app> <name> [--recycle]` | `POST /api/admin/workers/{app}/secrets/{name}/rotate` |
 | `secrets delete <app> <name> --yes` | `DELETE /api/admin/workers/{app}/secrets/{name}` |
 | `keys list` | `GET /api/admin/keys` |
 | `keys create <name> --permissions <a,b> [...]` | `POST /api/admin/keys` |

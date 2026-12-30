@@ -2,6 +2,7 @@
 {{- $hasRootKey := or .Values.rootKey.value .Values.rootKey.existingSecret }}
 {{- $tenantEnabled := .Values.tenantRouting.enabled }}
 {{- $appSecretsEnabled := .Values.appSecrets.enabled }}
+{{- $external := .Values.externalSecrets | default dict }}
 {{- $rolling := include "edger.rollingUpdate" . }}
 {{- $extraEnv := .Values.extraEnv }}
 {{- if kindIs "string" $extraEnv }}
@@ -145,6 +146,22 @@ spec:
             - name: EDGER_SECRETS_KEY_FILE
               value: {{ include "edger.appSecretsKeyFilePath" . | quote }}
             {{- end }}
+            {{- if $external.enabled }}
+            # (EDG-69) Only paths of files here: the credential is never in the environment.
+            {{- $login := dict "EDGER_SECRETS_KV_TOKEN_FILE" "/var/run/secrets/edger-kv/token" }}
+            {{- if $external.kubernetes.role }}
+            {{- $login = dict "EDGER_SECRETS_KV_JWT_FILE" "/var/run/secrets/edger-kv/token" "EDGER_SECRETS_KV_ROLE" $external.kubernetes.role "EDGER_SECRETS_KV_AUTH_PATH" $external.kubernetes.authPath }}
+            {{- end }}
+            {{- if $external.caConfigMap.name }}
+            {{- $_ := set $login "EDGER_SECRETS_KV_CA_FILE" "/etc/edger-kv-ca/ca.crt" }}
+            {{- end }}
+            {{- range $name, $value := merge $login (dict "EDGER_SECRETS_KV_URL" $external.url "EDGER_SECRETS_KV_MOUNT" $external.mount "EDGER_SECRETS_KV_PREFIX" $external.prefix "EDGER_SECRETS_KV_NAMESPACE" $external.namespace "EDGER_SECRETS_KV_TIMEOUT_MS" $external.timeoutMs) }}
+            {{- if ne (toString $value) "" }}
+            - name: {{ $name }}
+              value: {{ include "edger.envValue" $value | quote }}
+            {{- end }}
+            {{- end }}
+            {{- end }}
             {{- range $name, $value := dict "EDGER_SSE_MAX_CONNECTIONS" .Values.sse.maxConnections "EDGER_SSE_MAX_CONNECTIONS_PER_APP" .Values.sse.maxConnectionsPerApp "EDGER_SSE_HEARTBEAT_MS" .Values.sse.heartbeatMs "EDGER_HTTP_DRAIN_MS" .Values.httpDrainMs "EDGER_BUNDLE_TIMEOUT_MS" .Values.bundle.timeoutMs "EDGER_BUNDLE_MEMORY_MB" .Values.bundle.memoryMb }}
             {{- if ne (toString $value) "" }}
             - name: {{ $name }}
@@ -206,6 +223,16 @@ spec:
             - name: app-secrets-key
               mountPath: {{ include "edger.appSecretsKeyMountPath" . }}
               readOnly: true
+            {{- end }}
+            {{- if $external.enabled }}
+            - name: external-secrets-login
+              mountPath: /var/run/secrets/edger-kv
+              readOnly: true
+            {{- if $external.caConfigMap.name }}
+            - name: external-secrets-ca
+              mountPath: /etc/edger-kv-ca
+              readOnly: true
+            {{- end }}
             {{- end }}
             {{- if .Values.managedDatabase.enabled }}
             - name: managed-database
@@ -291,6 +318,36 @@ spec:
                 path: {{ .Values.appSecrets.keySecret.key | quote }}
         {{- end }}
 
+        {{- if $external.enabled }}
+        # The kubelet replaces the file, and EdgeR reads it again at each login.
+        - name: external-secrets-login
+          {{- if $external.kubernetes.role }}
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 3600
+                  {{- with $external.kubernetes.audience }}
+                  audience: {{ . | quote }}
+                  {{- end }}
+          {{- else }}
+          secret:
+            secretName: {{ $external.tokenSecret.name | quote }}
+            defaultMode: 0440
+            items:
+              - key: {{ $external.tokenSecret.key | quote }}
+                path: token
+          {{- end }}
+        {{- if $external.caConfigMap.name }}
+        - name: external-secrets-ca
+          configMap:
+            name: {{ $external.caConfigMap.name | quote }}
+            items:
+              - key: {{ $external.caConfigMap.key | quote }}
+                path: ca.crt
+        {{- end }}
+        {{- end }}
         {{- if .Values.managedDatabase.enabled }}
         - name: managed-database
           persistentVolumeClaim:

@@ -126,6 +126,36 @@ if render -f "$tmp/managed.yaml" --set appSecrets.enabled=false >"$tmp/no-vault.
   echo 'FAIL: unavailable vault accepted' >&2; exit 1
 fi
 require 'managedDatabase requires appSecrets.enabled=true' "$tmp/no-vault.txt"
+# External secrets vault (EDG-69).
+if grep -F 'EDGER_SECRETS_KV' "$tmp/default.yaml"; then
+  echo 'FAIL: the external vault is configured by default' >&2; exit 1
+fi
+external() { render --set appSecrets.enabled=true --set appSecrets.keySecret.name=ci-vault --set externalSecrets.enabled=true "$@"; }
+external --set externalSecrets.url=https://vault.example --set externalSecrets.kubernetes.role=edger --set externalSecrets.kubernetes.audience=vault --set externalSecrets.timeoutMs=20000 --set externalSecrets.caConfigMap.name=ci-ca >"$tmp/kv-role.yaml"
+for name in URL ROLE JWT_FILE CA_FILE TIMEOUT_MS; do
+  require_env "EDGER_SECRETS_KV_$name" "$tmp/kv-role.yaml"
+done
+for text in 'value: "20000"' 'serviceAccountToken:' 'audience: "vault"' 'mountPath: /var/run/secrets/edger-kv' 'name: "ci-ca"' 'path: ca.crt'; do
+  require "$text" "$tmp/kv-role.yaml"
+done
+external --set externalSecrets.url=https://vault.example --set externalSecrets.tokenSecret.name=ci-token >"$tmp/kv-token.yaml"
+require_env EDGER_SECRETS_KV_TOKEN_FILE "$tmp/kv-token.yaml"
+require 'secretName: "ci-token"' "$tmp/kv-token.yaml"
+if grep -E 'EDGER_SECRETS_KV_(ROLE|JWT_FILE|AUTH_PATH|CA_FILE|MOUNT|TIMEOUT_MS)|serviceAccountToken' "$tmp/kv-token.yaml"; then
+  echo 'FAIL: the token file has settings of the other login or empty ones' >&2; exit 1
+fi
+refuse_external() {
+  message=$1
+  shift
+  if external "$@" >"$tmp/kv-refused.txt" 2>&1; then
+    echo "FAIL: accepted $*" >&2; exit 1
+  fi
+  require "$message" "$tmp/kv-refused.txt"
+}
+refuse_external 'externalSecrets.url is required' --set externalSecrets.kubernetes.role=edger
+refuse_external 'exactly one of kubernetes.role and tokenSecret.name' --set externalSecrets.url=https://vault.example
+refuse_external 'exactly one of kubernetes.role and tokenSecret.name' --set externalSecrets.url=https://vault.example --set externalSecrets.kubernetes.role=edger --set externalSecrets.tokenSecret.name=ci-token
+refuse_external 'externalSecrets requires appSecrets.enabled=true' --set appSecrets.enabled=false --set externalSecrets.url=https://vault.example --set externalSecrets.kubernetes.role=edger
 render --set sse.maxConnections=0 --set sse.maxConnectionsPerApp=128 --set sse.heartbeatMs=1000 --set httpDrainMs=0 --set terminationGracePeriodSeconds=60 >"$tmp/tuning.yaml"
 for name in EDGER_SSE_MAX_CONNECTIONS EDGER_SSE_MAX_CONNECTIONS_PER_APP EDGER_SSE_HEARTBEAT_MS EDGER_HTTP_DRAIN_MS; do
   require_env "$name" "$tmp/tuning.yaml"

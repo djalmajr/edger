@@ -870,6 +870,7 @@ dependencies = [
  "chacha20poly1305",
  "edger-core",
  "edger-isolation",
+ "edger-secrets-kv",
  "edger-worker",
  "flate2",
  "futures-util",
@@ -915,6 +916,23 @@ dependencies = [
  "webpki-roots",
  "zeroize",
  "zip",
+]
+
+[[package]]
+name = "edger-secrets-kv"
+version = "0.5.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "edger-core",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "url",
+ "zeroize",
 ]
 
 [[package]]

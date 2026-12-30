@@ -114,6 +114,7 @@
       ],
       "optional": true,
       "requires": [
+        "target/coverage-tools/EDGER_BAO_BIN",
         "target/coverage-tools/EDGER_DENO_BIN"
       ],
       "inputs": [

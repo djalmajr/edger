@@ -5431,13 +5431,22 @@ mod stream_detach_tests {
 
     #[async_trait::async_trait]
     impl edger_core::AppSecretResolver for TraceResolver {
-        async fn resolve_secret_version(&self, _: &str, _: &str, _: u32) -> Option<String> {
-            None
+        async fn resolve_secret_version(
+            &self,
+            _: &str,
+            _: &str,
+            _: u32,
+        ) -> Result<Option<String>, edger_core::SecretProviderError> {
+            Ok(None)
         }
 
-        async fn resolve_secret(&self, _worker: &str, name: &str) -> Option<String> {
+        async fn resolve_secret(
+            &self,
+            _worker: &str,
+            name: &str,
+        ) -> Result<Option<String>, edger_core::SecretProviderError> {
             self.events.lock().unwrap().push(name.to_owned());
-            Some("fixture".to_owned())
+            Ok(Some("fixture".to_owned()))
         }
     }
 

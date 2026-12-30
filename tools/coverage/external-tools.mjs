@@ -10,7 +10,7 @@ import { join } from "node:path"
 import { pathToFileURL } from "node:url"
 
 export const FOLDER = "target/coverage-tools"
-export const TOOLS = ["EDGER_DENO_BIN", "EDGER_SQLD_BIN", "EDGER_WORKERD_BIN", "EDGER_GO_WASM_FIXTURE", "EDGER_GO_WASM_SSE_FIXTURE", "EDGER_GO_WASM_CRUD_FIXTURE", "EDGER_GO_WASM_FULLSTACK_ZIP"]
+export const TOOLS = ["EDGER_DENO_BIN", "EDGER_BAO_BIN", "EDGER_SQLD_BIN", "EDGER_WORKERD_BIN", "EDGER_GO_WASM_FIXTURE", "EDGER_GO_WASM_SSE_FIXTURE", "EDGER_GO_WASM_CRUD_FIXTURE", "EDGER_GO_WASM_FULLSTACK_ZIP"]
 
 /** The variables of the links that exist, each one with the real file. */
 export function linkedTools(folder = FOLDER) {

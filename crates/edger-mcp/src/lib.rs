@@ -3,11 +3,12 @@ pub mod discovery;
 
 use anyhow::{anyhow, Result};
 use control_plane::{
-    create_api_key, delete_worker as delete_deployed_worker, disable_worker, enable_worker,
-    install_worker, invoke_worker, list_api_keys, list_deployed_workers, list_observability_events,
-    promote_worker, revoke_api_key, rotate_api_key, CreateApiKeyArgs, DeleteWorkerArgs,
-    InstallWorkerArgs, InvokeWorkerArgs, ListDeployedWorkersArgs, ObservabilityEventsArgs,
-    PromoteWorkerArgs, RevokeApiKeyArgs, RotateApiKeyArgs, WorkerActionArgs,
+    bind_secret, create_api_key, delete_worker as delete_deployed_worker, disable_worker,
+    enable_worker, install_worker, invoke_worker, list_api_keys, list_deployed_workers,
+    list_observability_events, list_secrets, promote_worker, revoke_api_key, rotate_api_key,
+    rotate_secret, CreateApiKeyArgs, DeleteWorkerArgs, InstallWorkerArgs, InvokeWorkerArgs,
+    ListDeployedWorkersArgs, ObservabilityEventsArgs, PromoteWorkerArgs, RevokeApiKeyArgs,
+    RotateApiKeyArgs, SecretArgs, WorkerActionArgs,
 };
 use discovery::{
     inspect_worker, list_workers, prepare_commit, validate_local, write_worker_file,
@@ -108,6 +109,15 @@ fn handle_tool_call(ctx: &McpContext, params: Option<Value>) -> Result<Value> {
         }
         "edger.list_observability_events" => parse_args::<ObservabilityEventsArgs>(call.arguments)
             .and_then(|args| list_observability_events(ctx, args)),
+        "edger.list_secrets" => {
+            parse_secret_args(call.arguments).and_then(|args| list_secrets(ctx, args))
+        }
+        "edger.bind_secret" => {
+            parse_secret_args(call.arguments).and_then(|args| bind_secret(ctx, args))
+        }
+        "edger.rotate_secret" => {
+            parse_secret_args(call.arguments).and_then(|args| rotate_secret(ctx, args))
+        }
         "edger.list_api_keys" => list_api_keys(ctx),
         "edger.create_api_key" => parse_args::<CreateApiKeyArgs>(call.arguments)
             .and_then(|args| create_api_key(ctx, args)),
@@ -121,6 +131,12 @@ fn handle_tool_call(ctx: &McpContext, params: Option<Value>) -> Result<Value> {
         Ok(value) => tool_result(value),
         Err(err) => tool_error_result(&err.to_string(), None),
     })
+}
+
+/// The error never repeats what came: it could be a value sent by mistake.
+fn parse_secret_args(value: Value) -> Result<SecretArgs> {
+    serde_json::from_value(value)
+        .map_err(|_| anyhow!("the arguments do not match the schema of the tool"))
 }
 
 fn parse_args<T>(value: Value) -> Result<T>

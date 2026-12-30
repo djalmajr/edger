@@ -4,6 +4,10 @@ All notable changes to EdgeR will be documented here.
 
 ## [Unreleased]
 
+To go back to 0.5.0: write in EdgeR the value of the secrets that you bound to an external vault, because that release does not read a reference and starts the app without the variable.
+
+- The value of an app secret can be in an external vault, OpenBao or HashiCorp Vault (KV v2), and EdgeR keeps only where it is: the key, the field and a fixed version. `PUT /api/admin/workers/{name}/secrets/{secret}/reference` binds, `POST .../rotate` moves to the newest version, and the MCP tools `edger.list_secrets`, `edger.bind_secret` and `edger.rotate_secret` do the same without ever seeing a value. Each app only reaches its own folder. When that vault does not answer, an app does not start without its secret. New permissions `secrets:bind` and `secrets:rotate`, which the existing keys do not have. Off by default: `EDGER_SECRETS_KV_URL`, chart `externalSecrets` (EDG-69).
+
 ## [0.5.0] - 2026-12-30
 
 Before you update from 0.4.0:

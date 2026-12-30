@@ -346,10 +346,15 @@ pub struct WorkerPool {
 /// this crate does not enable.
 fn is_not_about_the_app(err: &WorkerError) -> bool {
     matches!(err, WorkerError::Isolation(err)
-        if ["DENO_BUNDLE_BUSY", CONTAINER_MEMORY_CODE].contains(&err.code.as_str())
+        if ["DENO_BUNDLE_BUSY", CONTAINER_MEMORY_CODE, EXTERNAL_VAULT_CODE]
+                .contains(&err.code.as_str())
             || DATA_CODES.contains(&err.code.as_str())
             || is_bundle_pause(err))
 }
+
+/// (EDG-69) The external vault does not answer: it has a rest of its own, and the app
+/// starts as soon as it is back.
+const EXTERNAL_VAULT_CODE: &str = "SECRET_PROVIDER_UNAVAILABLE";
 
 /// (EDG-153) The data of an app on workerd are with another process, or for
 /// another version. As the code of the bundle above, these are of a backend that

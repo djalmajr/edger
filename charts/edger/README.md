@@ -559,6 +559,14 @@ WASM guests use the same vault (secrets are injected per execution) and the same
 egress guard (through the `edger_http_v1.fetch` import). These keys have no
 Rancher form fields.
 
+**External secrets vault** ([planning doc](../../planning/edger/docs/external-secrets.md)).
+`externalSecrets.enabled=true` with `url` lets the value of an app secret be in an
+OpenBao or HashiCorp Vault (KV v2); it needs `appSecrets.enabled=true`. Choose one
+login: `kubernetes.role`, with a token of the service account that the chart projects
+(`kubernetes.audience` optional), or `tokenSecret.name`/`.key`, an existing Secret with
+a token of the vault. `caConfigMap.name`/`.key` adds a private CA. The policy only needs
+`read` on `<mount>/data/<prefix>/*`. These keys have no Rancher form fields.
+
 **Managed SQLD database** ([planning doc](../../planning/edger/docs/sqld-managed.md)).
 EdgeR manages namespaces on an **external** `sqld`; it does not start one, and
 this chart does not deploy one. Set `managedDatabase.enabled=true` and configure

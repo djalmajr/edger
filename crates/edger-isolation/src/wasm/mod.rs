@@ -699,15 +699,20 @@ mod tests {
             worker: &str,
             name: &str,
             version: u32,
-        ) -> Option<String> {
+        ) -> Result<Option<String>, edger_core::SecretProviderError> {
             self.resolve_secret(worker, &format!("{name}@{version}"))
                 .await
         }
 
-        async fn resolve_secret(&self, worker: &str, name: &str) -> Option<String> {
-            self.secrets
+        async fn resolve_secret(
+            &self,
+            worker: &str,
+            name: &str,
+        ) -> Result<Option<String>, edger_core::SecretProviderError> {
+            Ok(self
+                .secrets
                 .get(&(worker.to_owned(), name.to_owned()))
-                .cloned()
+                .cloned())
         }
     }
 
@@ -743,18 +748,27 @@ mod tests {
 
     #[async_trait::async_trait]
     impl AppSecretResolver for StallingResolver {
-        async fn resolve_secret_version(&self, _: &str, _: &str, _: u32) -> Option<String> {
-            None
+        async fn resolve_secret_version(
+            &self,
+            _: &str,
+            _: &str,
+            _: u32,
+        ) -> Result<Option<String>, edger_core::SecretProviderError> {
+            Ok(None)
         }
 
-        async fn resolve_secret(&self, _worker: &str, _name: &str) -> Option<String> {
+        async fn resolve_secret(
+            &self,
+            _worker: &str,
+            _name: &str,
+        ) -> Result<Option<String>, edger_core::SecretProviderError> {
             self.started.store(true, Ordering::SeqCst);
             let _guard = GateGuard {
                 released: Arc::clone(&self.released),
             };
             // Never resolves: the shared deadline must cut this await.
             let _ = std::future::pending::<()>().await;
-            None
+            Ok(None)
         }
     }
 
@@ -1157,16 +1171,26 @@ mod tests {
 
     #[async_trait::async_trait]
     impl AppSecretResolver for MutableResolver {
-        async fn resolve_secret_version(&self, _: &str, _: &str, _: u32) -> Option<String> {
-            None
+        async fn resolve_secret_version(
+            &self,
+            _: &str,
+            _: &str,
+            _: u32,
+        ) -> Result<Option<String>, edger_core::SecretProviderError> {
+            Ok(None)
         }
 
-        async fn resolve_secret(&self, worker: &str, name: &str) -> Option<String> {
-            self.values
+        async fn resolve_secret(
+            &self,
+            worker: &str,
+            name: &str,
+        ) -> Result<Option<String>, edger_core::SecretProviderError> {
+            Ok(self
+                .values
                 .lock()
                 .unwrap()
                 .get(&(worker.to_owned(), name.to_owned()))
-                .cloned()
+                .cloned())
         }
     }
 
