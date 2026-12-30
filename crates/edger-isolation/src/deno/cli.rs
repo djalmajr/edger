@@ -326,7 +326,9 @@ fn inject_manifest_env(
     // bridge has no egress guard, so a manifest `env` can never make the
     // guard look present.
     for (key, value) in manifest_env {
-        if !crate::guard_env::is_reserved_guard_env(key) {
+        if !edger_core::env_vars::is_process_env_name(key)
+            && !crate::guard_env::is_reserved_guard_env(key)
+        {
             command.env(key, value);
         }
     }
@@ -847,6 +849,8 @@ mod tests {
                 "edger_egress_host".to_string(),
                 "forged.example".to_string(),
             ),
+            ("LD_PRELOAD".to_string(), "/tmp/x.so".to_string()),
+            ("DENO_V8_FLAGS".to_string(), "--x".to_string()),
             ("DATABASE_URL".to_string(), "postgres://db".to_string()),
         ]);
         let mut command = Command::new("true");
