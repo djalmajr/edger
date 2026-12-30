@@ -4,7 +4,11 @@
 nova na imagem: o mesmo binário, chamado com `admin` como primeiro
 argumento, fala HTTP com a instância que roda no pod. Nunca lê nem escreve
 os arquivos do EdgeR direto; valem as mesmas regras, travas e eventos da
-API. Sem `admin`, o binário faz exatamente o de sempre.
+API. Sem nenhum argumento, o binário é o servidor.
+
+`edger --version` (ou `-V`) e `edger --help` (ou `-h`) só escrevem um texto.
+Qualquer outro argumento é recusado com código 2, sem iniciar nada (EDG-206):
+um segundo EdgeR no mesmo pod dividiria o volume e a memória com o primeiro.
 
 ```sh
 kubectl -n edger exec deploy/edger -- edger admin workers list

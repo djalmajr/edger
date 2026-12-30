@@ -15,6 +15,7 @@ mod app_secrets_file;
 mod apps_origin;
 pub mod auth;
 pub mod boot_wait;
+pub mod cli_args;
 pub mod compression;
 mod conditional;
 pub mod console_auth;

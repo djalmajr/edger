@@ -247,6 +247,15 @@ impl InstanceLink {
             .transpose()
     }
 
+    /// Whether these are the arguments that the guardian gives to an instance.
+    pub(crate) fn is_asked_by(args: &[std::ffi::OsString]) -> bool {
+        let args: Option<Vec<_>> = args
+            .iter()
+            .map(|arg| arg.to_str().map(str::to_string))
+            .collect();
+        args.is_some_and(|args| Self::parse(&args).is_some())
+    }
+
     fn parse(args: &[String]) -> Option<(u32, Start)> {
         let [option, number, start] = args else {
             return None;

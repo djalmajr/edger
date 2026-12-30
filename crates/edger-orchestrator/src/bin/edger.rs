@@ -1,5 +1,8 @@
 //! edger main binary — HTTP listener with health/readiness + pipeline (story 05.01–06.02).
 //!
+//! Arguments: `admin`, `--version` and `--help`; without one it is the server, and
+//! any other is refused (`cli_args.rs`).
+//!
 //! Environment:
 //! - `PORT` — listen port (default `3000`)
 //! - `RUNTIME_WORKER_DIRS` — `:` separated user-worker roots (default `workers/examples`)
@@ -69,6 +72,7 @@
 //! Unless noted, invalid values log a warning and fall back to the default.
 
 use anyhow::Context;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -88,6 +92,7 @@ use edger_isolation::{
     MemoryGuard, StreamDetachBudget,
 };
 use edger_orchestrator::boot_wait::BootWait;
+use edger_orchestrator::cli_args::{self, Asked};
 use edger_orchestrator::compression::{CompressionConfig, MIN_COMPRESSIBLE_BYTES};
 use edger_orchestrator::deploy::{
     boot_release_ended, finish_boot, prewarm_at_standby_boot, release_and_prewarm_at_boot,
@@ -531,10 +536,21 @@ impl Drop for FinishLogOnExit {
 }
 
 fn main() -> ExitCode {
-    // `edger admin` is a client of the local Admin API: no tracing, no
-    // database, no volume, no leader lock, and never a guardian.
-    if std::env::args_os().nth(1).is_some_and(|arg| arg == "admin") {
-        return edger_orchestrator::admin_cli::run(std::env::args_os().skip(2));
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    match cli_args::asked(&args) {
+        Asked::Serve => {}
+        // `edger admin` is a client of the local Admin API: no tracing, no
+        // database, no volume, no leader lock, and never a guardian.
+        Asked::Admin => return edger_orchestrator::admin_cli::run(args.into_iter().skip(1)),
+        // A reader that went away is not an error of who asked.
+        Asked::Text(text) => {
+            let _ = std::io::stdout().write_all(text.as_bytes());
+            return ExitCode::SUCCESS;
+        }
+        Asked::Refused(text) => {
+            let _ = std::io::stderr().write_all(text.as_bytes());
+            return ExitCode::from(2);
+        }
     }
     // First, and before any other thread: see `instance.rs`.
     let instance = InstanceLink::from_args();
