@@ -25,7 +25,7 @@ use edger_isolation::workerd::{
 };
 use rustix::fs::FileType;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::io::{Read, Seek, Write};
@@ -129,6 +129,10 @@ pub fn router(state: OrchestratorState) -> Router<OrchestratorState> {
         .route(
             "/api/admin/workers/{name}/secrets/{secret}",
             put(write_app_secret).delete(delete_app_secret),
+        )
+        .route(
+            "/api/admin/workers/{name}/secrets/{secret}/restore",
+            post(restore_app_secret),
         )
         // (EDG-54) Banco SQLD gerenciado: só root real, `no-store` em tudo.
         .route(
@@ -1559,14 +1563,24 @@ async fn inspect_worker(
             if let Some(vault) = state.server.app_secrets() {
                 let name = inspected.name.clone();
                 if let Ok(secrets) = vault.in_turn(move |vault| vault.list(&name)).await {
-                    let present: std::collections::HashSet<&str> =
-                        secrets.iter().map(|secret| secret.name.as_str()).collect();
                     let missing: Vec<&str> = inspected
                         .declared_secrets
                         .iter()
                         .map(String::as_str)
-                        .filter(|secret| !present.contains(secret))
+                        .filter(|name| !secrets.iter().any(|secret| secret.name == **name))
                         .collect::<Vec<_>>();
+                    let versions = missing_secret_versions(&secrets, &inspected.secret_versions);
+                    if !versions.is_empty() {
+                        // The install refuses it.
+                        inspected.warnings.push(InspectionWarning {
+                            code: SECRET_VERSION_MISSING.into(),
+                            message: format!(
+                                "versions of secrets not in the vault: {}",
+                                versions.join(", ")
+                            ),
+                            names: Some(versions),
+                        });
+                    }
                     if !missing.is_empty() {
                         inspected.warnings.push(InspectionWarning {
                             code: "MISSING_SECRETS".into(),
@@ -1627,6 +1641,12 @@ async fn install_worker(
                     && worker.version == transaction.installed.version
             })
             .ok_or_else(|| CoreError::new("DEPLOY_INTERNAL", "installed worker was not indexed"))?;
+        // After the insertion in the index, so that a write of the secret at the
+        // same time already keeps the versions that this one asks for.
+        if let Err(error) = refuse_missing_secret_versions(&state, &candidate).await {
+            rollback_failed_install(&state, &transaction).await?;
+            return Err(error);
+        }
         if let Err(error) =
             run_worker_release_with_events(&candidate, &state.server.operational_events()).await
         {
@@ -2045,6 +2065,180 @@ fn secret_operational_event(
     }
 }
 
+/// An app version asks for a version of a secret that is not in the vault.
+const SECRET_VERSION_MISSING: &str = "SECRET_VERSION_MISSING";
+const SECRET_IN_USE: &str = "SECRET_IN_USE";
+
+/// `NAME (version N)` for each one that `asked` has and the vault does not.
+fn missing_secret_versions(
+    secrets: &[crate::app_secrets::AppSecretMeta],
+    asked: &std::collections::BTreeMap<String, u32>,
+) -> Vec<String> {
+    let there = |name: &String, version: &u32| {
+        let mut named = secrets.iter().filter(|secret| secret.name == *name);
+        named.any(|secret| secret.versions.iter().any(|it| it.version == *version))
+    };
+    asked
+        .iter()
+        .filter(|(name, version)| !there(name, version))
+        .map(|(name, version)| format!("{name} (version {version})"))
+        .collect()
+}
+
+/// (EDG-66) Such a version would never start.
+async fn refuse_missing_secret_versions(
+    state: &OrchestratorState,
+    worker: &edger_core::WorkerRef,
+) -> Result<(), CoreError> {
+    let asked = &worker.config.secret_versions;
+    if asked.is_empty() {
+        return Ok(());
+    }
+    let name = worker.name.clone();
+    let secrets = app_secrets_vault(state)?
+        .in_turn(move |vault| vault.list(&name))
+        .await?;
+    let missing = missing_secret_versions(&secrets, asked);
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(CoreError::new(
+        SECRET_VERSION_MISSING,
+        format!(
+            "secretVersions asks for what is not in the vault: {}",
+            missing.join(", ")
+        ),
+    ))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChangeAppSecretQuery {
+    /// (EDG-67) Give the new value now to the versions that follow the secret.
+    #[serde(default)]
+    recycle: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct RestoreAppSecretQuery {
+    version: Option<u32>,
+    #[serde(default)]
+    recycle: bool,
+}
+
+/// (EDG-67) The enabled versions of the app whose processes have the value in use
+/// of `secret` start again, one version after the other, each with the drain of a
+/// recycle. A version that asks for a number of the secret keeps its value and its
+/// processes, and a WASM app reads the value at each execution.
+async fn recycle_followers_of_secret(
+    state: &OrchestratorState,
+    name: &str,
+    secret: &str,
+) -> Vec<Value> {
+    let mut recycled = Vec::new();
+    for worker in state.index.worker_refs() {
+        let config = &worker.config;
+        let declares = config.secrets.iter().chain(&config.workerd_secrets);
+        if worker.name != name
+            || !config.enabled
+            || !worker.kind.uses_process_backend()
+            || config.secret_versions.contains_key(secret)
+            || !declares.into_iter().any(|declared| declared == secret)
+        {
+            continue;
+        }
+        let released = state
+            .pool
+            .recycle_worker(&worker.name, Some(&worker.version))
+            .await;
+        let prewarm = schedule_min_process_prewarm(state, &worker.name, &worker.version);
+        recycled.push(json!({
+            "version": worker.version,
+            "recycled": released,
+            "prewarm": prewarm,
+        }));
+    }
+    recycled
+}
+
+/// The end of every change of a value: the event, and the processes when asked for.
+async fn secret_changed(
+    state: &OrchestratorState,
+    headers: &HeaderMap,
+    principal: &ApiKeyPrincipal,
+    kind: &'static str,
+    (name, secret, version): (&str, &str, u32),
+    recycle: bool,
+) -> Value {
+    state
+        .server
+        .operational_events()
+        .record(secret_operational_event(
+            kind,
+            request_id_from_headers(headers),
+            principal,
+            name,
+            &format!("{secret} version {version}"),
+        ));
+    let mut answer = json!({
+        "worker": name,
+        "secret": secret,
+        "status": if kind == "secret.restored" { "restored" } else { "written" },
+        "version": version,
+    });
+    if recycle {
+        answer["recycled"] = json!(recycle_followers_of_secret(state, name, secret).await);
+    }
+    answer
+}
+
+/// (EDG-67) `POST …/secrets/{secret}/restore?version=N`: the value of an earlier
+/// version is in use again, without anybody knowing it.
+async fn restore_app_secret(
+    State(state): State<OrchestratorState>,
+    headers: HeaderMap,
+    Path((name, secret)): Path<(String, String)>,
+    Query(query): Query<RestoreAppSecretQuery>,
+) -> Response {
+    let result = async {
+        let principal = authenticate(&state, &headers).await?;
+        require_permission(&principal, "secrets:write")?;
+        if query.recycle {
+            require_permission(&principal, "workers:toggle")?;
+        }
+        validate_admin_mutation_security("POST", &headers, &principal)?;
+        validate_secret_route_worker_name(&name)?;
+        require_secret_worker_scope(&principal, &name)?;
+        let vault = app_secrets_vault(&state)?;
+        validate_app_secret_name(&secret)?;
+        let version = query
+            .version
+            .ok_or_else(|| CoreError::validation("version", "version is required"))?;
+        let (worker, key) = (name.clone(), secret.clone());
+        let index = state.index.clone();
+        let restored = vault
+            .in_turn(move |vault| {
+                let keep = index.asked_secret_versions(&worker, &key)?;
+                vault.restore(&worker, &key, version, &keep.into_keys().collect())
+            })
+            .await?
+            .ok_or_else(|| {
+                CoreError::new(
+                    "NOT_FOUND",
+                    format!("version {version} of the secret {secret} not found"),
+                )
+            })?;
+        let changed = (name.as_str(), secret.as_str(), restored);
+        let kind = "secret.restored";
+        Ok(secret_changed(&state, &headers, &principal, kind, changed, query.recycle).await)
+    }
+    .await;
+    match result {
+        Ok(result) => Json(result).into_response(),
+        Err(err) => admin_error(map_error_status(&err), &err, &headers),
+    }
+}
+
 #[derive(Deserialize)]
 struct WriteAppSecretPayload {
     value: String,
@@ -2064,6 +2258,7 @@ async fn write_app_secret(
     State(state): State<OrchestratorState>,
     headers: HeaderMap,
     Path((name, secret)): Path<(String, String)>,
+    Query(query): Query<ChangeAppSecretQuery>,
     body: Bytes,
 ) -> Response {
     let result = async {
@@ -2071,6 +2266,9 @@ async fn write_app_secret(
         // credencial recebe 401 antes de qualquer parse.
         let principal = authenticate(&state, &headers).await?;
         require_permission(&principal, "secrets:write")?;
+        if query.recycle {
+            require_permission(&principal, "workers:toggle")?;
+        }
         validate_admin_mutation_security("PUT", &headers, &principal)?;
         validate_secret_route_worker_name(&name)?;
         require_secret_worker_scope(&principal, &name)?;
@@ -2097,25 +2295,23 @@ async fn write_app_secret(
             ));
         }
         let (worker, key) = (name.clone(), secret.clone());
-        vault
-            .in_turn(move |vault| vault.set(&worker, &key, &payload.value))
+        let index = state.index.clone();
+        let version = vault
+            .in_turn(move |vault| {
+                // In the turn: an install that asks for a version is in the index
+                // before it waits for its own turn to look at the vault, so either
+                // this keeps the version or the install finds it missing.
+                let keep = index.asked_secret_versions(&worker, &key)?;
+                vault.write(&worker, &key, &payload.value, &keep.into_keys().collect())
+            })
             .await?;
-        let request_id = request_id_from_headers(&headers);
-        state
-            .server
-            .operational_events()
-            .record(secret_operational_event(
-                "secret.written",
-                request_id,
-                &principal,
-                &name,
-                &secret,
-            ));
-        // Rotação: o novo valor vale no PRÓXIMO spawn. Para aplicar no
-        // processo rodando agora, o operador usa `POST
+        // Rotação: o novo valor vale no PRÓXIMO spawn. Os processos que rodam
+        // agora só o recebem com `recycle=true` (EDG-67) ou com `POST
         // /api/admin/workers/{name}/recycle?version=<v>` (EDG-16) — a
         // escrita NUNCA recicla sozinha.
-        Ok(json!({ "worker": name, "secret": secret, "status": "written" }))
+        let changed = (name.as_str(), secret.as_str(), version);
+        let kind = "secret.written";
+        Ok(secret_changed(&state, &headers, &principal, kind, changed, query.recycle).await)
     }
     .await;
     match result {
@@ -2159,8 +2355,24 @@ async fn delete_app_secret(
         let vault = app_secrets_vault(&state)?;
         validate_app_secret_name(&secret)?;
         let (worker, key) = (name.clone(), secret.clone());
+        let index = state.index.clone();
         let removed = vault
-            .in_turn(move |vault| vault.delete(&worker, &key))
+            .in_turn(move |vault| {
+                // (EDG-66) Without its version, such a version of the app does not
+                // start.
+                let asked = index.asked_secret_versions(&worker, &key)?;
+                if !asked.is_empty() {
+                    let versions: Vec<String> = asked.into_values().flatten().collect();
+                    return Err(CoreError::new(
+                        SECRET_IN_USE,
+                        format!(
+                            "secretVersions of {worker} {} asks for this secret; delete that version of the app first",
+                            versions.join(", ")
+                        ),
+                    ));
+                }
+                vault.delete(&worker, &key)
+            })
             .await?;
         if !removed {
             return Err(CoreError::new(
@@ -5873,6 +6085,8 @@ pub(crate) fn map_error_status(err: &CoreError) -> StatusCode {
         | "KEY_EXPIRED"
         | "KEY_NOT_REVOKED"
         | "SQLD_CONFLICT"
+        | SECRET_IN_USE
+        | SECRET_VERSION_MISSING
         | "SECRETS_LIMIT" => StatusCode::CONFLICT,
         "SERVICE_WORKER_NOT_MODIFIED" => StatusCode::BAD_GATEWAY,
         _ => StatusCode::INTERNAL_SERVER_ERROR,

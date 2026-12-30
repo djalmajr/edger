@@ -279,6 +279,10 @@ pub struct WorkerManifest {
     /// in the manifest; the names are injected into the worker's `env` at
     /// spawn.
     pub secrets: Option<Vec<String>>,
+    /// (EDG-66) The version that this app version uses of some of its `secrets`,
+    /// by name; the others follow the value in use.
+    #[serde(default, alias = "secret_versions")]
+    pub secret_versions: Option<std::collections::BTreeMap<String, u32>>,
     pub ttl: Option<DurationValue>,
     pub stream_timeout: Option<DurationValue>,
     pub timeout: Option<String>,

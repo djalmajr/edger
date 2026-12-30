@@ -17,7 +17,7 @@
 //! O valor de um segredo nunca aparece em resposta, log ou evento
 //! operacional — apenas o nome e os metadados.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -30,12 +30,13 @@ use edger_core::{AppSecretResolver, CoreError};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use zeroize::Zeroizing;
 
+use crate::app_secret_versions::{self as versions, AppSecretVersion};
 use crate::app_secrets_file::VaultFile;
 use crate::boot_wait::set_wait;
 use crate::sqlite_store::{Limits, Queue, WAIT};
 
 /// Master key length in bytes (ChaCha20 key size).
-const KEY_LEN: usize = 32;
+pub(crate) const KEY_LEN: usize = 32;
 /// ChaCha20-Poly1305 nonce size in bytes.
 const NONCE_LEN: usize = 12;
 /// Maximum secret value in bytes (16 KiB), enforced by the Admin API.
@@ -99,12 +100,23 @@ pub struct AppSecretMeta {
     pub created_at: i64,
     /// Unix seconds.
     pub updated_at: i64,
+    /// (EDG-66) The number of the value in use.
+    pub version: u32,
+    /// The ones that a manifest can ask for with `secretVersions` and that can be
+    /// put in use again, the newest first; `version` is one of them.
+    pub versions: Vec<AppSecretVersion>,
 }
 
 /// Store SQLite dos segredos de app. Mantém os bytes cifrados (nonce +
 /// ciphertext); a cifra vive no [`AppSecretVault`].
 /// Ponto cifrado do banco: (nonce, ciphertext).
 type EncryptedSecret = (Vec<u8>, Vec<u8>);
+
+/// What a change puts in use.
+enum NewValue {
+    Write(Zeroizing<String>),
+    AlreadyInUse(u32),
+}
 
 /// See [`AppSecretsStore::write_marks`].
 pub(crate) type SecretMarks = HashMap<String, HashMap<String, Vec<u8>>>;
@@ -266,6 +278,7 @@ impl AppSecretsStore {
             );
             "#,
         )
+        .and_then(|()| versions::create_table(conn))
         .map_err(db_err)
     }
 
@@ -273,16 +286,25 @@ impl AppSecretsStore {
     /// `max` segredos (`SECRETS_LIMIT`); sobrescrever um existente nunca
     /// esbarra no teto. A verificação do count e a escrita acontecem no MESMO
     /// lock da conexão — sem janela TOCTOU.
+    ///
+    /// (EDG-66) O valor vem de `value`, lido na mesma transação: devolve o número
+    /// da versão gravada, ou o da atual quando não há o que gravar.
     fn upsert_capped(
         &self,
+        key: &Zeroizing<[u8; KEY_LEN]>,
         worker: &str,
         name: &str,
-        nonce: &[u8; NONCE_LEN],
-        ciphertext: &[u8],
-        now: i64,
+        value: impl FnOnce(&Connection) -> Result<NewValue, CoreError>,
+        keep: &BTreeSet<u32>,
         max: usize,
-    ) -> Result<(), CoreError> {
+    ) -> Result<u32, CoreError> {
         self.change(|conn| {
+            let value = match value(conn)? {
+                NewValue::Write(value) => value,
+                NewValue::AlreadyInUse(version) => return Ok(version),
+            };
+            let (nonce, ciphertext) = encrypt(key, worker, name, &value)?;
+            let now = now_unix_seconds();
             let count: i64 = conn
                 .query_row(
                     "SELECT COUNT(*) FROM app_secrets WHERE worker = ?1",
@@ -305,7 +327,9 @@ impl AppSecretsStore {
                     ),
                 ));
             }
-            Self::execute_upsert(conn, worker, name, nonce, ciphertext, now)
+            versions::adopt(conn, key, worker, name)?;
+            Self::execute_upsert(conn, worker, name, &nonce, &ciphertext, now)?;
+            versions::record(conn, key, worker, name, &value, &nonce, now, keep)
         })
     }
 
@@ -348,11 +372,11 @@ impl AppSecretsStore {
         worker: &str,
         name: &str,
         expected: Option<&str>,
-        nonce: &[u8; NONCE_LEN],
-        ciphertext: &[u8],
+        value: &str,
         now: i64,
         max: usize,
     ) -> Result<bool, CoreError> {
+        let (nonce, ciphertext) = encrypt(key, worker, name, value)?;
         self.write_with(|conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -393,7 +417,12 @@ impl AppSecretsStore {
             }
             #[cfg(test)]
             run_cas_window_hook();
-            Self::execute_upsert(&tx, worker, name, nonce, ciphertext, now)?;
+            versions::adopt(&tx, key, worker, name)?;
+            Self::execute_upsert(&tx, worker, name, &nonce, &ciphertext, now)?;
+            // The token of a managed database, which no manifest can ask for by
+            // number.
+            let keep = BTreeSet::new();
+            versions::record(&tx, key, worker, name, value, &nonce, now, &keep)?;
             tx.commit().map_err(db_err)?;
             Ok(true)
         })
@@ -413,8 +442,22 @@ impl AppSecretsStore {
         })
     }
 
+    fn read_version(
+        &self,
+        key: &Zeroizing<[u8; KEY_LEN]>,
+        worker: &str,
+        name: &str,
+        version: u32,
+    ) -> Result<Option<Zeroizing<String>>, CoreError> {
+        self.read_with(|conn| {
+            let tx = conn.transaction().map_err(db_err)?;
+            versions::read(&tx, key, worker, name, version)
+        })
+    }
+
     fn delete(&self, worker: &str, name: &str) -> Result<bool, CoreError> {
         self.change(|conn| {
+            versions::forget(conn, worker, name)?;
             let removed = conn
                 .execute(
                     "DELETE FROM app_secrets WHERE worker = ?1 AND name = ?2",
@@ -445,9 +488,10 @@ impl AppSecretsStore {
         })
     }
 
-    fn list(&self, worker: &str) -> Result<Vec<(String, i64, i64)>, CoreError> {
+    fn list(&self, worker: &str) -> Result<Vec<AppSecretMeta>, CoreError> {
         self.read_with(|conn| {
-            let mut stmt = conn
+            let tx = conn.transaction().map_err(db_err)?;
+            let mut stmt = tx
                 .prepare(
                     "SELECT name, created_at, updated_at FROM app_secrets \
                      WHERE worker = ?1 ORDER BY name",
@@ -460,8 +504,16 @@ impl AppSecretsStore {
                 .map_err(db_err)?;
             let mut out = Vec::new();
             for row in rows {
-                let (name, created_at, updated_at) = row.map_err(db_err)?;
-                out.push((name, created_at, updated_at));
+                let (name, created_at, updated_at): (String, _, _) = row.map_err(db_err)?;
+                if let Some((version, versions)) = versions::numbers(&tx, worker, &name)? {
+                    out.push(AppSecretMeta {
+                        name,
+                        created_at,
+                        updated_at,
+                        version,
+                        versions,
+                    });
+                }
             }
             Ok(out)
         })
@@ -514,28 +566,33 @@ impl AppSecretVaultInner {
     /// errada/trocada): o erro SEM o valor vai para o log. O valor devolvido
     /// vive em `Zeroizing` (F4): é zeroizado no drop, salvo a recuperação
     /// explícita na fronteira com o resolvedor (`mem::take`).
-    fn get(&self, worker: &str, name: &str) -> Option<Zeroizing<String>> {
+    ///
+    /// (EDG-66) `version` é a que o manifesto pede; sem ela, a que está em uso.
+    fn get(&self, worker: &str, name: &str, version: Option<u32>) -> Option<Zeroizing<String>> {
         let key = self.key.as_ref()?;
-        match self.store.read(worker, name) {
-            Ok(Some((nonce, ciphertext))) => {
-                match decrypt(key, worker, name, &nonce, &ciphertext) {
-                    Ok(value) => {
-                        // (EDG-64) Known before delivery: every caller of
-                        // this point hands the value to an app next.
-                        crate::known_secrets::register_known_secret(&value);
-                        Some(value)
-                    }
-                    Err(err) => {
-                        tracing::error!(
-                            worker = %worker,
-                            secret = %name,
-                            "app secret failed to decrypt (wrong or rotated master key?): {err} — failing closed"
-                        );
-                        None
-                    }
-                }
+        let found = match version {
+            Some(version) => self.store.read_version(key, worker, name, version),
+            None => self.store.read(worker, name).and_then(|row| {
+                row.map(|(nonce, ciphertext)| decrypt(key, worker, name, &nonce, &ciphertext))
+                    .transpose()
+            }),
+        };
+        match found {
+            Ok(Some(value)) => {
+                // (EDG-64) Known before delivery: every caller of this point
+                // hands the value to an app next.
+                crate::known_secrets::register_known_secret(&value);
+                Some(value)
             }
             Ok(None) => None,
+            Err(err) if err.code == "SECRETS_DECRYPT_FAILED" => {
+                tracing::error!(
+                    worker = %worker,
+                    secret = %name,
+                    "app secret failed to decrypt (wrong or rotated master key?): {err} — failing closed"
+                );
+                None
+            }
             Err(err) => {
                 tracing::error!(worker = %worker, secret = %name, "app secret read failed: {err}");
                 None
@@ -596,16 +653,54 @@ impl AppSecretVault {
     /// gravados falha com `SECRETS_LIMIT` (409 na API); sobrescrever um
     /// existente continua funcionando.
     pub fn set(&self, worker: &str, name: &str, value: &str) -> Result<(), CoreError> {
+        self.write(worker, name, value, &BTreeSet::new()).map(drop)
+    }
+
+    /// [`Self::set`] for the routes: gives the number of the new version (EDG-66).
+    /// The versions in `keep`, the ones that manifests ask for, never leave.
+    pub fn write(
+        &self,
+        worker: &str,
+        name: &str,
+        value: &str,
+        keep: &BTreeSet<u32>,
+    ) -> Result<u32, CoreError> {
         let key = self.inner.key.as_ref().ok_or_else(unavailable_err)?;
-        let (nonce, ciphertext) = encrypt(key, worker, name, value)?;
-        self.inner.store.upsert_capped(
-            worker,
-            name,
-            &nonce,
-            &ciphertext,
-            now_unix_seconds(),
-            MAX_SECRETS_PER_WORKER,
-        )
+        let value = |_: &Connection| Ok(NewValue::Write(Zeroizing::new(value.to_owned())));
+        self.inner
+            .store
+            .upsert_capped(key, worker, name, value, keep, MAX_SECRETS_PER_WORKER)
+    }
+
+    /// (EDG-67) Put the value of an earlier version in use again, as a new version:
+    /// a number never has two values. `None` when that version is not there; its
+    /// own number when it is the one in use.
+    pub fn restore(
+        &self,
+        worker: &str,
+        name: &str,
+        version: u32,
+        keep: &BTreeSet<u32>,
+    ) -> Result<Option<u32>, CoreError> {
+        let key = self.inner.key.as_ref().ok_or_else(unavailable_err)?;
+        const MISSING: &str = "SECRET_VERSION_MISSING";
+        let value = |conn: &Connection| {
+            let in_use = versions::numbers(conn, worker, name)?.map(|(number, _)| number);
+            if in_use == Some(version) {
+                return Ok(NewValue::AlreadyInUse(version));
+            }
+            versions::read(conn, key, worker, name, version)?
+                .map(NewValue::Write)
+                .ok_or_else(|| CoreError::new(MISSING, "the version is not in the vault"))
+        };
+        let restored =
+            self.inner
+                .store
+                .upsert_capped(key, worker, name, value, keep, MAX_SECRETS_PER_WORKER);
+        match restored {
+            Err(error) if error.code == MISSING => Ok(None),
+            restored => restored.map(Some),
+        }
     }
 
     /// Compare-and-set atômico (host interno, SÍNCRONO): grava `value` só se
@@ -634,14 +729,12 @@ impl AppSecretVault {
                 format!("secret value must have at most {MAX_SECRET_VALUE_BYTES} bytes (16 KiB)"),
             ));
         }
-        let (nonce, ciphertext) = encrypt(key, worker, name, value)?;
         self.inner.store.compare_and_set(
             key,
             worker,
             name,
             expected,
-            &nonce,
-            &ciphertext,
+            value,
             now_unix_seconds(),
             MAX_SECRETS_PER_WORKER,
         )
@@ -651,7 +744,7 @@ impl AppSecretVault {
     /// bloqueia a thread do chamador no mutex do store. O resolvedor
     /// assíncrono (`resolve_secret`) offloada a mesma operação.
     pub fn get(&self, worker: &str, name: &str) -> Option<Zeroizing<String>> {
-        self.inner.get(worker, name)
+        self.inner.get(worker, name, None)
     }
 
     /// Remove um segredo. `true` se existia.
@@ -667,17 +760,7 @@ impl AppSecretVault {
         if !self.is_available() {
             return Err(unavailable_err());
         }
-        Ok(self
-            .inner
-            .store
-            .list(worker)?
-            .into_iter()
-            .map(|(name, created_at, updated_at)| AppSecretMeta {
-                name,
-                created_at,
-                updated_at,
-            })
-            .collect())
+        self.inner.store.list(worker)
     }
 
     /// (EDG-160) Run `work` away from the threads of the runtime, for
@@ -723,6 +806,21 @@ fn run_cas_window_hook() {
 #[async_trait]
 impl AppSecretResolver for AppSecretVault {
     async fn resolve_secret(&self, worker: &str, name: &str) -> Option<String> {
+        self.look_up(worker, name, None).await
+    }
+
+    async fn resolve_secret_version(
+        &self,
+        worker: &str,
+        name: &str,
+        version: u32,
+    ) -> Option<String> {
+        self.look_up(worker, name, Some(version)).await
+    }
+}
+
+impl AppSecretVault {
+    async fn look_up(&self, worker: &str, name: &str, version: Option<u32>) -> Option<String> {
         // (EDG-52 06b) Offload: o lookup SQLite + a decifragem ChaCha20 nunca
         // rodam numa thread Tokio. Chave mestra ausente (cofre indisponível)
         // responde `None` SEM NENHUM I/O — antes da admissão.
@@ -760,7 +858,7 @@ impl AppSecretResolver for AppSecretVault {
                 panic!("forced app secret lookup job failure (test only)");
             }
             inner
-                .get(&worker, &name)
+                .get(&worker, &name, version)
                 .map(|mut value| std::mem::take(&mut *value))
         });
         match job.await {
@@ -807,7 +905,7 @@ fn new_cipher(key: &Zeroizing<[u8; KEY_LEN]>) -> ChaCha20Poly1305 {
 
 /// Cifra com nonce aleatório; devolve `(nonce, ciphertext)`.
 /// O valor em memória é zeroizado ao sair do escopo.
-fn encrypt(
+pub(crate) fn encrypt(
     key: &Zeroizing<[u8; KEY_LEN]>,
     worker: &str,
     name: &str,
@@ -837,7 +935,7 @@ fn encrypt(
 /// Decifra `ciphertext` (sem o prefixo de nonce). O valor decifrado vive em
 /// `Zeroizing` (zeroizado no fim do escopo, salvo a recuperação explícita na
 /// fronteira com o resolvedor).
-fn decrypt(
+pub(crate) fn decrypt(
     key: &Zeroizing<[u8; KEY_LEN]>,
     worker: &str,
     name: &str,
@@ -875,7 +973,7 @@ fn decrypt(
         })
 }
 
-fn db_err(err: rusqlite::Error) -> CoreError {
+pub(crate) fn db_err(err: rusqlite::Error) -> CoreError {
     CoreError::new("STORE_ERROR", err.to_string())
 }
 
@@ -986,24 +1084,21 @@ mod tests {
         let nonce: [u8; NONCE_LEN] = nonce.try_into().unwrap();
         let store = vault.store();
         store
-            .upsert_capped(
-                "pinar",
-                "SECRET_B",
-                &nonce,
-                &ciphertext,
-                123,
-                MAX_SECRETS_PER_WORKER,
-            )
+            .change(|conn| {
+                AppSecretsStore::execute_upsert(conn, "pinar", "SECRET_B", &nonce, &ciphertext, 123)
+            })
             .unwrap();
         store
-            .upsert_capped(
-                "other-worker",
-                "SECRET_A",
-                &nonce,
-                &ciphertext,
-                123,
-                MAX_SECRETS_PER_WORKER,
-            )
+            .change(|conn| {
+                AppSecretsStore::execute_upsert(
+                    conn,
+                    "other-worker",
+                    "SECRET_A",
+                    &nonce,
+                    &ciphertext,
+                    123,
+                )
+            })
             .unwrap();
 
         // Falha fechada: não decifra (AAD mismatch) — e o valor original de

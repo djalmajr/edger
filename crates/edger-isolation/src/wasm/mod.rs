@@ -22,8 +22,8 @@ use handler::{execution_deadline, WasmRuntimeLimits, WasmSecretEnv};
 use async_trait::async_trait;
 
 use edger_core::{
-    is_valid_secret_name, AppSecretResolver, Isolate, IsolationError, SerializedRequest,
-    SerializedResponse, WorkerConfig,
+    is_valid_secret_name, resolve_declared_secret, AppSecretResolver, Isolate, IsolationError,
+    SerializedRequest, SerializedResponse, WorkerConfig,
 };
 
 fn not_impl(method: &str) -> IsolationError {
@@ -187,7 +187,11 @@ impl WasmIsolate {
     ) -> Result<WasmSecretEnv, IsolationError> {
         let Some(binding) = &self.app_secrets else {
             // Embedding without a vault: no identity is invented from the
-            // request/config and nothing is read.
+            // request/config and nothing is read. (EDG-66) A version that is
+            // asked for is then missing.
+            for name in config.secret_versions.keys() {
+                resolve_declared_secret(None, "", name, &config.secret_versions).await?;
+            }
             return Ok(WasmSecretEnv::empty());
         };
         if config.secrets.is_empty() {
@@ -215,11 +219,16 @@ impl WasmIsolate {
             }
             let value = match tokio::time::timeout_at(
                 deadline.into(),
-                binding.resolver.resolve_secret(&binding.worker, name),
+                resolve_declared_secret(
+                    Some(&*binding.resolver),
+                    &binding.worker,
+                    name,
+                    &config.secret_versions,
+                ),
             )
             .await
             {
-                Ok(value) => value,
+                Ok(value) => value?,
                 Err(_) => return Err(secret_resolution_timeout()),
             };
             // tokio's `timeout_at` polls the value future first and accepts a
@@ -684,6 +693,17 @@ mod tests {
 
     #[async_trait::async_trait]
     impl AppSecretResolver for MapResolver {
+        /// The version 1 of `KEY` is the entry `KEY@1`.
+        async fn resolve_secret_version(
+            &self,
+            worker: &str,
+            name: &str,
+            version: u32,
+        ) -> Option<String> {
+            self.resolve_secret(worker, &format!("{name}@{version}"))
+                .await
+        }
+
         async fn resolve_secret(&self, worker: &str, name: &str) -> Option<String> {
             self.secrets
                 .get(&(worker.to_owned(), name.to_owned()))
@@ -723,6 +743,10 @@ mod tests {
 
     #[async_trait::async_trait]
     impl AppSecretResolver for StallingResolver {
+        async fn resolve_secret_version(&self, _: &str, _: &str, _: u32) -> Option<String> {
+            None
+        }
+
         async fn resolve_secret(&self, _worker: &str, _name: &str) -> Option<String> {
             self.started.store(true, Ordering::SeqCst);
             let _guard = GateGuard {
@@ -765,6 +789,34 @@ mod tests {
         assert_eq!(first_value(&env, "PUB_ONLY"), Some("public-value"));
         assert_eq!(occurrences(&env, "APP_SECRET"), 1);
     }
+
+    /// (EDG-66) Of the same isolate, each execution gets what its version asks for.
+    #[tokio::test]
+    async fn an_asked_version_of_a_secret_reaches_the_guest_or_nothing_runs() {
+        let _lock = super::handler::async_admission_test_lock().await;
+        let resolver: Arc<dyn AppSecretResolver> = Arc::new(MapResolver::new(&[
+            ("worker-a", "APP_SECRET", "in-use"),
+            ("worker-a", "APP_SECRET@1", "first"),
+        ]));
+        let mut config = secrets_config(&["APP_SECRET"], &[], 30_000);
+        let mut isolate = WasmIsolate::new(WasiConfig::from_worker_config(&config))
+            .with_app_secrets("worker-a".into(), resolver)
+            .with_wasm_bytes(wat::parse_str(ENV_DUMP_WAT).unwrap());
+        config.secret_versions.insert("APP_SECRET".into(), 1);
+        let answer = isolate
+            .execute_wasm(sample_secrets_request(), &config)
+            .await
+            .unwrap();
+        let env = parse_env_body(answer.body.unwrap().as_ref());
+        assert_eq!(first_value(&env, "APP_SECRET"), Some("first"));
+        config.secret_versions.insert("APP_SECRET".into(), 2);
+        let refused = isolate
+            .execute_wasm(sample_secrets_request(), &config)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, "SECRET_VERSION_MISSING");
+    }
+
     /// Inspection (getter) level: the host setter replaces ONLY the env
     /// selection (`env`, `allow_env`) with the rule of
     /// `WasiConfig::from_worker_config`; every other capability is kept.
@@ -1105,6 +1157,10 @@ mod tests {
 
     #[async_trait::async_trait]
     impl AppSecretResolver for MutableResolver {
+        async fn resolve_secret_version(&self, _: &str, _: &str, _: u32) -> Option<String> {
+            None
+        }
+
         async fn resolve_secret(&self, worker: &str, name: &str) -> Option<String> {
             self.values
                 .lock()

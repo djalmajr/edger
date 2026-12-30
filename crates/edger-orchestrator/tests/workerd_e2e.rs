@@ -443,6 +443,24 @@ async fn a_new_secret_and_a_recycle_reach_every_new_request() {
     assert_eq!(env["env"]["TOKEN"], "two");
 }
 
+/// (EDG-66) A version of the secret that is not there stops the start.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs workerd"]
+async fn an_app_gets_the_version_of_a_secret_that_it_asks_for_or_does_not_start() {
+    let volume = Volume::with_app("secrets: [TOKEN]\nsecretVersions: { TOKEN: 1 }\n");
+    let edger = Edger::start(&volume).await;
+    let (status, body) = edger.get("/w/env").await;
+    assert!(status >= 500, "{status} {body}");
+    assert!(edger.workerds().is_empty());
+    assert!(body.contains("version 1 of the secret TOKEN"), "{body}");
+    for value in ["one", "two"] {
+        let put = edger.admin(Method::PUT, "/workers/w/secrets/TOKEN");
+        edger.admin_ok(put.json(&json!({ "value": value }))).await;
+    }
+    let env: Value = serde_json::from_str(&edger.text("/w/env").await).unwrap();
+    assert_eq!(env["env"]["TOKEN"], "one");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs workerd"]
 async fn a_promote_and_a_disable_let_the_requests_in_progress_end() {

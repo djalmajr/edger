@@ -46,6 +46,8 @@ pub struct WorkerConfig {
     /// App secret names (EDG-38), from the manifest `secrets`; the values
     /// are injected from the EdgeR vault into the worker's `env` at spawn.
     pub secrets: Vec<String>,
+    /// (EDG-66) `secretVersions` of the manifest.
+    pub secret_versions: std::collections::BTreeMap<String, u32>,
     /// (EDG-152) The secrets that a version on workerd asks for, from the
     /// manifest or from its wrangler configuration; always empty for the other
     /// engines. Only to know what a process got: the start of one reads the
@@ -934,6 +936,7 @@ pub fn parse_worker_config(manifest: &WorkerManifest) -> WorkerConfig {
         egress: manifest.egress.as_ref().and_then(normalize_egress),
         sse: manifest.sse.as_ref().map(normalize_sse),
         secrets: manifest.secrets.clone().unwrap_or_default(),
+        secret_versions: manifest.secret_versions.clone().unwrap_or_default(),
         workerd_secrets: Vec::new(),
         wrangler_config: manifest.wrangler_config.clone(),
         workerd_data: WorkerdDataUse::default(),

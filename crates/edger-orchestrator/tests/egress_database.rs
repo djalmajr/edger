@@ -470,6 +470,10 @@ impl VaultScript {
 
 #[async_trait]
 impl AppSecretResolver for VaultScript {
+    async fn resolve_secret_version(&self, _: &str, _: &str, _: u32) -> Option<String> {
+        None
+    }
+
     async fn resolve_secret(&self, worker: &str, name: &str) -> Option<String> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.args

@@ -1013,6 +1013,10 @@ Deno.serve(async () => {{
 
     #[async_trait]
     impl AppSecretResolver for IntentDuringSecret {
+        async fn resolve_secret_version(&self, _: &str, _: &str, _: u32) -> Option<String> {
+            None
+        }
+
         async fn resolve_secret(&self, worker: &str, name: &str) -> Option<String> {
             let value = self.delegate.resolve_secret(worker, name).await;
             if name == "OTHER" {
