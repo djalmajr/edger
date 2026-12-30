@@ -4,6 +4,17 @@ All notable changes to EdgeR will be documented here.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-30
+
+Before you update from 0.4.0:
+
+- A package that declares in `env` or `secrets` a name that the system or Deno itself reads (`LD_*`, `DENO_*` but `DENO_ENV` and four others) is refused, and a version that is already installed loads without that variable. The log names it with a `warn`.
+- A `.env` in the root of a new package becomes variables of the app and the file is not kept. An app that opens the file by itself has to read its environment.
+
+To go back to 0.4.0: remove `secretVersions` from the manifests, because that release does not load them, and put in the manifest the variables that you set in the console, because that release does not read them.
+
+What changed since `v0.4.0`:
+
 - `edger --version` (or `-V`) and `edger --help` (or `-h`) write their text and end. An argument that EdgeR does not know ends with code 2 and a message. Before, all of them started a server, which inside the container of a running EdgeR was a second one on the same volume (EDG-206).
 - The address of an app that answers only at its own host is that host, in the list of workers and in the result of a deploy of the console. Before, both showed `/<name>`, which answers 404. A version that no address leads to says so, and its Open URL is off. `GET /api/admin/workers` and the answer of an install have the new field `address`: `{"path": "/<name>"}`, `{"host": "<host>"}` or null; the `url` of an install is `//<host>/` for such an app (EDG-204).
 - The variables of an app can be changed without a new package: tab Environment of the app in the console, `edger admin env` and `/api/admin/workers/{name}/env`. They belong to one version, come before the `env` of its manifest, which is never rewritten, and a new version starts with them. The value takes effect when the processes start again, at once with `recycle=true`. Whoever has `files:read` sees the values: passwords and keys belong in the vault (EDG-60).

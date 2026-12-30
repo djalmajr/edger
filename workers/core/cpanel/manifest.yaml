@@ -1,4 +1,4 @@
 name: cpanel
-version: "0.4.0"
+version: "0.5.0"
 entrypoint: dist/index.html
 injectBase: true
