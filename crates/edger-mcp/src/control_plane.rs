@@ -390,6 +390,63 @@ pub fn revoke_api_key(ctx: &McpContext, args: RevokeApiKeyArgs) -> Result<Value>
     admin.json(admin.request(Method::POST, url))
 }
 
+/// (EDG-69) What is not listed is refused: no argument is a value of a secret.
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SecretArgs {
+    pub name: String,
+    pub secret: Option<String>,
+    pub key: Option<String>,
+    pub field: Option<String>,
+    pub version: Option<u32>,
+    #[serde(default)]
+    pub recycle: bool,
+}
+
+pub fn list_secrets(ctx: &McpContext, args: SecretArgs) -> Result<Value> {
+    let admin = AdminClient::new(ctx)?;
+    let url = admin.endpoint(["api", "admin", "workers", &args.name, "secrets"])?;
+    admin.json(admin.request(Method::GET, url))
+}
+
+pub fn bind_secret(ctx: &McpContext, args: SecretArgs) -> Result<Value> {
+    let mut body = json!({ "key": args.key, "field": args.field });
+    if let Some(version) = args.version {
+        body["version"] = json!(version);
+    }
+    change_secret(ctx, &args, Method::PUT, "reference", Some(body))
+}
+
+pub fn rotate_secret(ctx: &McpContext, args: SecretArgs) -> Result<Value> {
+    change_secret(ctx, &args, Method::POST, "rotate", None)
+}
+
+fn change_secret(
+    ctx: &McpContext,
+    args: &SecretArgs,
+    method: Method,
+    action: &str,
+    body: Option<Value>,
+) -> Result<Value> {
+    let secret = args
+        .secret
+        .as_deref()
+        .ok_or_else(|| anyhow!("secret is required"))?;
+    let admin = AdminClient::new(ctx)?;
+    let app = [
+        "api", "admin", "workers", &args.name, "secrets", secret, action,
+    ];
+    let mut url = admin.endpoint(app)?;
+    append_optional_query(&mut url, "recycle", args.recycle.then_some("true"));
+    let mut request = admin.request(method, url);
+    if let Some(body) = body {
+        request = request
+            .header(CONTENT_TYPE, "application/json")
+            .body(body.to_string());
+    }
+    admin.json(request)
+}
+
 fn mutate_worker(
     ctx: &McpContext,
     args: WorkerActionArgs,

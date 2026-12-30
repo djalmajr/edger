@@ -35,6 +35,7 @@ mod edger_port;
 pub mod egress_database;
 pub mod egress_guard;
 pub mod egress_wasm_bridge;
+pub mod external_secrets;
 pub mod handover;
 pub mod instance;
 pub mod interrupted_swaps;

@@ -65,6 +65,11 @@
 //!   32 bytes em base64 ou crus. Sem ela o cofre fica INDISPONÍVEL: as rotas
 //!   de segredos respondem 503 `SECRETS_UNAVAILABLE`, nada é injetado e um
 //!   `warn` sai no boot
+//! - `EDGER_SECRETS_KV_URL` — an external vault with the KV v2 engine (OpenBao,
+//!   HashiCorp Vault), where the value of a secret may be (EDG-69; default:
+//!   none). The other `EDGER_SECRETS_KV_*` are in
+//!   `planning/edger/docs/external-secrets.md`; an invalid or incomplete
+//!   configuration aborts the boot
 //! - `EDGER_STREAM_MAX_DURATION_MS` — total response-stream duration limit in
 //!   milliseconds (default `300000`; `0` disables; manifest `streamTimeout`
 //!   overrides this value)
@@ -766,6 +771,18 @@ async fn run(instance: Option<InstanceLink>, setting: SpareSetting) -> anyhow::R
             }
         }
     };
+    // (EDG-69) Before any app starts: a secret may have its value there.
+    let external = edger_orchestrator::external_secrets::external_secrets(non_empty_env)?;
+    match (&app_secrets, external) {
+        (Some(vault), Some(external)) => {
+            vault.set_provider(external);
+            tracing::info!("external secrets vault configured");
+        }
+        (None, Some(_)) => tracing::warn!(
+            "the external secrets vault is not used: the references are in the app secrets vault, which is unavailable"
+        ),
+        _ => {}
+    }
     if let Some(vault) = &app_secrets {
         server.set_app_secrets(std::sync::Arc::clone(vault));
     }

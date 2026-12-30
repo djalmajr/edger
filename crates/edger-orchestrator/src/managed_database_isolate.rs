@@ -754,6 +754,7 @@ mod cold_spawn_race_tests {
                     let resolver = service.resolver_for(owner_a.clone());
                     let token = bounded(resolver.resolve_secret(&worker.name, SQLD_TOKEN_SECRET))
                         .await
+                        .expect("the resolver answers")
                         .expect("fixture owner A token");
                     let namespace = base64::engine::general_purpose::STANDARD_NO_PAD
                         .encode(&ensured.metadata.sql_namespace);
@@ -1013,11 +1014,20 @@ Deno.serve(async () => {{
 
     #[async_trait]
     impl AppSecretResolver for IntentDuringSecret {
-        async fn resolve_secret_version(&self, _: &str, _: &str, _: u32) -> Option<String> {
-            None
+        async fn resolve_secret_version(
+            &self,
+            _: &str,
+            _: &str,
+            _: u32,
+        ) -> Result<Option<String>, edger_core::SecretProviderError> {
+            Ok(None)
         }
 
-        async fn resolve_secret(&self, worker: &str, name: &str) -> Option<String> {
+        async fn resolve_secret(
+            &self,
+            worker: &str,
+            name: &str,
+        ) -> Result<Option<String>, edger_core::SecretProviderError> {
             let value = self.delegate.resolve_secret(worker, name).await;
             if name == "OTHER" {
                 let owner = crate::sqld_registry::SqldRegistryOwner {
@@ -1096,6 +1106,7 @@ Deno.serve(async () => {{
             resolver
                 .resolve_secret(&fixture.worker.name, SQLD_TOKEN_SECRET)
                 .await
+                .unwrap()
                 .as_deref(),
             Some("fixture-manual")
         );
@@ -1103,13 +1114,15 @@ Deno.serve(async () => {{
             resolver
                 .resolve_secret(&fixture.worker.name, "OTHER")
                 .await
+                .unwrap()
                 .as_deref(),
             Some("fixture-other")
         );
         assert_eq!(
             resolver
                 .resolve_secret("wrong-worker", SQLD_TOKEN_SECRET)
-                .await,
+                .await
+                .unwrap(),
             None
         );
         let invalid_owner = SqldOwner::new(fixture.worker.name.clone(), Some("bad\u{1}ns".into()));
@@ -1121,6 +1134,7 @@ Deno.serve(async () => {{
             invalid_resolver
                 .resolve_secret(&fixture.worker.name, SQLD_TOKEN_SECRET)
                 .await
+                .unwrap()
                 .as_deref(),
             Some("fixture-manual")
         );
@@ -1135,13 +1149,15 @@ Deno.serve(async () => {{
         assert_eq!(
             resolver
                 .resolve_secret(&fixture.worker.name, SQLD_TOKEN_SECRET)
-                .await,
+                .await
+                .unwrap(),
             None
         );
         assert_eq!(
             resolver
                 .resolve_secret(&fixture.worker.name, "OTHER")
                 .await
+                .unwrap()
                 .as_deref(),
             Some("fixture-other")
         );
@@ -1154,7 +1170,8 @@ Deno.serve(async () => {{
         assert_eq!(
             resolver
                 .resolve_secret(&fixture.worker.name, SQLD_TOKEN_SECRET)
-                .await,
+                .await
+                .unwrap(),
             None
         );
     }
@@ -1198,6 +1215,7 @@ Deno.serve(async () => {{
                 resolver
                     .resolve_secret(&fixture.worker.name, SQLD_TOKEN_SECRET)
                     .await
+                    .unwrap()
                     .as_deref(),
                 Some("fixture-manual")
             );
@@ -1256,7 +1274,8 @@ Deno.serve(async () => {{
             assert_eq!(
                 resolver
                     .resolve_secret(&fixture.worker.name, SQLD_TOKEN_SECRET)
-                    .await,
+                    .await
+                    .unwrap(),
                 None,
                 "{state}"
             );
@@ -1264,13 +1283,15 @@ Deno.serve(async () => {{
                 resolver
                     .resolve_secret(&fixture.worker.name, "OTHER")
                     .await
+                    .unwrap()
                     .as_deref(),
                 Some("fixture-other")
             );
             assert_eq!(
                 resolver
                     .resolve_secret("wrong-worker", SQLD_TOKEN_SECRET)
-                    .await,
+                    .await
+                    .unwrap(),
                 None
             );
         }
@@ -1292,6 +1313,7 @@ Deno.serve(async () => {{
             resolver
                 .resolve_secret(&fixture.worker.name, SQLD_TOKEN_SECRET)
                 .await
+                .unwrap()
                 .as_deref(),
             Some("fixture-manual")
         );
@@ -1308,7 +1330,8 @@ Deno.serve(async () => {{
         assert_eq!(
             resolver
                 .resolve_secret(&fixture.worker.name, SQLD_TOKEN_SECRET)
-                .await,
+                .await
+                .unwrap(),
             None
         );
     }

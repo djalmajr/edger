@@ -598,7 +598,7 @@ async fn operations_during_the_replacements_see_one_file_or_the_other() {
             let mut reads = 0;
             while !end.load(Ordering::SeqCst) {
                 // None: a second replacement during the first one.
-                if let Some(value) = vault.resolve_secret("app", "TOKEN").await {
+                if let Some(value) = vault.resolve_secret("app", "TOKEN").await.unwrap() {
                     assert!(value == "old" || value.starts_with("file-"), "{value}");
                     reads += 1;
                 }

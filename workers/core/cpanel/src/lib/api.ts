@@ -60,6 +60,8 @@ export const PERMISSION_CATALOG = [
   "keys:manage",
   "secrets:read",
   "secrets:write",
+  "secrets:bind",
+  "secrets:rotate",
 ] as const;
 
 // Mirror of the server's principal_has_permission: the root principal holds

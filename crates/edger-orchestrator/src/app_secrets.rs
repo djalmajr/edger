@@ -26,11 +26,13 @@ use async_trait::async_trait;
 use base64::Engine;
 use chacha20poly1305::aead::{Aead, Generate, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
-use edger_core::{AppSecretResolver, CoreError};
+use edger_core::{
+    AppSecretResolver, CoreError, SecretProvider, SecretProviderError, SecretReference,
+};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use zeroize::Zeroizing;
 
-use crate::app_secret_versions::{self as versions, AppSecretVersion};
+use crate::app_secret_versions::{self as versions, AppSecretVersion, Stored};
 use crate::app_secrets_file::VaultFile;
 use crate::boot_wait::set_wait;
 use crate::sqlite_store::{Limits, Queue, WAIT};
@@ -38,7 +40,7 @@ use crate::sqlite_store::{Limits, Queue, WAIT};
 /// Master key length in bytes (ChaCha20 key size).
 pub(crate) const KEY_LEN: usize = 32;
 /// ChaCha20-Poly1305 nonce size in bytes.
-const NONCE_LEN: usize = 12;
+pub(crate) const NONCE_LEN: usize = 12;
 /// Maximum secret value in bytes (16 KiB), enforced by the Admin API.
 pub const MAX_SECRET_VALUE_BYTES: usize = 16 * 1024;
 /// Per-worker storage cap (F5): a NEW secret name is rejected with
@@ -105,6 +107,9 @@ pub struct AppSecretMeta {
     /// The ones that a manifest can ask for with `secretVersions` and that can be
     /// put in use again, the newest first; `version` is one of them.
     pub versions: Vec<AppSecretVersion>,
+    /// (EDG-69) Where the value in use is, when it is in the external vault.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reference: Option<SecretReference>,
 }
 
 /// Store SQLite dos segredos de app. Mantém os bytes cifrados (nonce +
@@ -114,7 +119,7 @@ type EncryptedSecret = (Vec<u8>, Vec<u8>);
 
 /// What a change puts in use.
 enum NewValue {
-    Write(Zeroizing<String>),
+    Write(Stored),
     AlreadyInUse(u32),
 }
 
@@ -303,7 +308,7 @@ impl AppSecretsStore {
                 NewValue::Write(value) => value,
                 NewValue::AlreadyInUse(version) => return Ok(version),
             };
-            let (nonce, ciphertext) = encrypt(key, worker, name, &value)?;
+            let (nonce, ciphertext) = value.seal(key, worker, name)?;
             let now = now_unix_seconds();
             let count: i64 = conn
                 .query_row(
@@ -392,9 +397,9 @@ impl AppSecretsStore {
             match (&current, expected) {
                 (Some(_), None) | (None, Some(_)) => return Ok(false),
                 (Some((stored_nonce, stored_ct)), Some(want)) => {
-                    let plain = decrypt(key, worker, name, stored_nonce, stored_ct)?;
-                    if plain.as_str() != want {
-                        return Ok(false);
+                    match Stored::open(key, worker, name, stored_nonce, stored_ct)? {
+                        Stored::Value(plain) if plain.as_str() == want => {}
+                        _ => return Ok(false),
                     }
                 }
                 (None, None) => {
@@ -422,7 +427,8 @@ impl AppSecretsStore {
             // The token of a managed database, which no manifest can ask for by
             // number.
             let keep = BTreeSet::new();
-            versions::record(&tx, key, worker, name, value, &nonce, now, &keep)?;
+            let value = Stored::Value(Zeroizing::new(value.to_owned()));
+            versions::record(&tx, key, worker, name, &value, &nonce, now, &keep)?;
             tx.commit().map_err(db_err)?;
             Ok(true)
         })
@@ -448,7 +454,7 @@ impl AppSecretsStore {
         worker: &str,
         name: &str,
         version: u32,
-    ) -> Result<Option<Zeroizing<String>>, CoreError> {
+    ) -> Result<Option<Stored>, CoreError> {
         self.read_with(|conn| {
             let tx = conn.transaction().map_err(db_err)?;
             versions::read(&tx, key, worker, name, version)
@@ -488,7 +494,11 @@ impl AppSecretsStore {
         })
     }
 
-    fn list(&self, worker: &str) -> Result<Vec<AppSecretMeta>, CoreError> {
+    fn list(
+        &self,
+        key: &Zeroizing<[u8; KEY_LEN]>,
+        worker: &str,
+    ) -> Result<Vec<AppSecretMeta>, CoreError> {
         self.read_with(|conn| {
             let tx = conn.transaction().map_err(db_err)?;
             let mut stmt = tx
@@ -505,8 +515,10 @@ impl AppSecretsStore {
             let mut out = Vec::new();
             for row in rows {
                 let (name, created_at, updated_at): (String, _, _) = row.map_err(db_err)?;
-                if let Some((version, versions)) = versions::numbers(&tx, worker, &name)? {
+                if let Some((version, versions)) = versions::numbers(&tx, key, worker, &name)? {
+                    let in_use = versions.iter().find(|one| one.version == version);
                     out.push(AppSecretMeta {
+                        reference: in_use.and_then(|one| one.reference.clone()),
                         name,
                         created_at,
                         updated_at,
@@ -551,6 +563,8 @@ struct AppSecretVaultInner {
     lookup_slot: Arc<tokio::sync::Semaphore>,
     /// (EDG-160) The operations of the routes, one at a time.
     routes: Queue,
+    /// (EDG-69) Who reads the references. Set once, before the first app.
+    provider: std::sync::OnceLock<Arc<dyn SecretProvider>>,
     /// (EDG-52 06b) Só em teste: quantos jobs bloqueantes o `resolve_secret`
     /// DESTE cofre criou. Um contador do processo somaria os dos testes ao
     /// lado, que correm em threads paralelas.
@@ -568,21 +582,25 @@ impl AppSecretVaultInner {
     /// explícita na fronteira com o resolvedor (`mem::take`).
     ///
     /// (EDG-66) `version` é a que o manifesto pede; sem ela, a que está em uso.
-    fn get(&self, worker: &str, name: &str, version: Option<u32>) -> Option<Zeroizing<String>> {
+    ///
+    /// (EDG-69) Uma versão do cofre externo devolve a referência, sem o valor.
+    fn get(&self, worker: &str, name: &str, version: Option<u32>) -> Option<Stored> {
         let key = self.key.as_ref()?;
         let found = match version {
             Some(version) => self.store.read_version(key, worker, name, version),
             None => self.store.read(worker, name).and_then(|row| {
-                row.map(|(nonce, ciphertext)| decrypt(key, worker, name, &nonce, &ciphertext))
+                row.map(|(nonce, ciphertext)| Stored::open(key, worker, name, &nonce, &ciphertext))
                     .transpose()
             }),
         };
         match found {
-            Ok(Some(value)) => {
+            Ok(Some(stored)) => {
                 // (EDG-64) Known before delivery: every caller of this point
                 // hands the value to an app next.
-                crate::known_secrets::register_known_secret(&value);
-                Some(value)
+                if let Stored::Value(value) = &stored {
+                    crate::known_secrets::register_known_secret(value);
+                }
+                Some(stored)
             }
             Ok(None) => None,
             Err(err) if err.code == "SECRETS_DECRYPT_FAILED" => {
@@ -623,12 +641,23 @@ impl AppSecretVault {
                 key,
                 lookup_slot: Arc::new(tokio::sync::Semaphore::new(1)),
                 routes: Queue::new(),
+                provider: std::sync::OnceLock::new(),
                 #[cfg(test)]
                 jobs_spawned: Default::default(),
                 #[cfg(test)]
                 panic_next_job: Default::default(),
             }),
         }
+    }
+
+    /// (EDG-69) The external vault, before the first app starts. Without one, a
+    /// reference has no value and its app does not start.
+    pub fn set_provider(&self, provider: Arc<dyn SecretProvider>) {
+        let _ = self.inner.provider.set(provider);
+    }
+
+    pub fn provider(&self) -> Option<Arc<dyn SecretProvider>> {
+        self.inner.provider.get().cloned()
     }
 
     /// O cofre tem chave mestra (rotas respondem; injeção é possível).
@@ -666,10 +695,60 @@ impl AppSecretVault {
         keep: &BTreeSet<u32>,
     ) -> Result<u32, CoreError> {
         let key = self.inner.key.as_ref().ok_or_else(unavailable_err)?;
-        let value = |_: &Connection| Ok(NewValue::Write(Zeroizing::new(value.to_owned())));
+        let value = Stored::Value(Zeroizing::new(value.to_owned()));
+        let value = |_: &Connection| Ok(NewValue::Write(value));
         self.inner
             .store
             .upsert_capped(key, worker, name, value, keep, MAX_SECRETS_PER_WORKER)
+    }
+
+    /// (EDG-69) The value of `name` is, from now on, the one that `reference` names in
+    /// the external vault: a new version (`true`), or the one in use when it is the
+    /// same (`false`).
+    /// `instead_of` refuses (`SECRET_CHANGED`) when another write came in between.
+    pub fn bind(
+        &self,
+        worker: &str,
+        name: &str,
+        reference: &SecretReference,
+        instead_of: Option<u32>,
+        keep: &BTreeSet<u32>,
+    ) -> Result<(u32, bool), CoreError> {
+        reference.validate()?;
+        let key = self.inner.key.as_ref().ok_or_else(unavailable_err)?;
+        let mut is_new = true;
+        let value = |conn: &Connection| {
+            let in_use = versions::numbers(conn, key, worker, name)?;
+            let number = in_use.as_ref().map(|(number, _)| *number);
+            if instead_of.is_some() && instead_of != number {
+                return Err(CoreError::new(
+                    "SECRET_CHANGED",
+                    format!("the secret {name} was changed meanwhile; look at it and try again"),
+                ));
+            }
+            let same = in_use.and_then(|(number, versions)| {
+                let same = |one: &&AppSecretVersion| {
+                    one.version == number && one.reference.as_ref() == Some(reference)
+                };
+                versions.iter().find(same).map(|one| one.version)
+            });
+            Ok(match same {
+                Some(version) => {
+                    is_new = false;
+                    NewValue::AlreadyInUse(version)
+                }
+                None => NewValue::Write(Stored::Reference(reference.clone())),
+            })
+        };
+        let version = self.inner.store.upsert_capped(
+            key,
+            worker,
+            name,
+            value,
+            keep,
+            MAX_SECRETS_PER_WORKER,
+        )?;
+        Ok((version, is_new))
     }
 
     /// (EDG-67) Put the value of an earlier version in use again, as a new version:
@@ -685,7 +764,7 @@ impl AppSecretVault {
         let key = self.inner.key.as_ref().ok_or_else(unavailable_err)?;
         const MISSING: &str = "SECRET_VERSION_MISSING";
         let value = |conn: &Connection| {
-            let in_use = versions::numbers(conn, worker, name)?.map(|(number, _)| number);
+            let in_use = versions::numbers(conn, key, worker, name)?.map(|(number, _)| number);
             if in_use == Some(version) {
                 return Ok(NewValue::AlreadyInUse(version));
             }
@@ -744,7 +823,11 @@ impl AppSecretVault {
     /// bloqueia a thread do chamador no mutex do store. O resolvedor
     /// assíncrono (`resolve_secret`) offloada a mesma operação.
     pub fn get(&self, worker: &str, name: &str) -> Option<Zeroizing<String>> {
-        self.inner.get(worker, name, None)
+        match self.inner.get(worker, name, None)? {
+            Stored::Value(value) => Some(value),
+            // Only the asynchronous resolver asks the external vault.
+            Stored::Reference(_) => None,
+        }
     }
 
     /// Remove um segredo. `true` se existia.
@@ -757,10 +840,8 @@ impl AppSecretVault {
 
     /// Lista nomes + datas (nunca o valor).
     pub fn list(&self, worker: &str) -> Result<Vec<AppSecretMeta>, CoreError> {
-        if !self.is_available() {
-            return Err(unavailable_err());
-        }
-        self.inner.store.list(worker)
+        let key = self.inner.key.as_ref().ok_or_else(unavailable_err)?;
+        self.inner.store.list(key, worker)
     }
 
     /// (EDG-160) Run `work` away from the threads of the runtime, for
@@ -805,8 +886,12 @@ fn run_cas_window_hook() {
 /// spawn; no backend WASM, no Store fresco de cada execução.
 #[async_trait]
 impl AppSecretResolver for AppSecretVault {
-    async fn resolve_secret(&self, worker: &str, name: &str) -> Option<String> {
-        self.look_up(worker, name, None).await
+    async fn resolve_secret(
+        &self,
+        worker: &str,
+        name: &str,
+    ) -> Result<Option<String>, SecretProviderError> {
+        self.resolve(worker, name, None).await
     }
 
     async fn resolve_secret_version(
@@ -814,13 +899,43 @@ impl AppSecretResolver for AppSecretVault {
         worker: &str,
         name: &str,
         version: u32,
-    ) -> Option<String> {
-        self.look_up(worker, name, Some(version)).await
+    ) -> Result<Option<String>, SecretProviderError> {
+        self.resolve(worker, name, Some(version)).await
     }
 }
 
 impl AppSecretVault {
-    async fn look_up(&self, worker: &str, name: &str, version: Option<u32>) -> Option<String> {
+    /// (EDG-69) The external vault is asked after the lookup gave its turn back: a slow
+    /// answer holds no other app.
+    async fn resolve(
+        &self,
+        worker: &str,
+        name: &str,
+        version: Option<u32>,
+    ) -> Result<Option<String>, SecretProviderError> {
+        let reference = match self.look_up(worker, name, version).await {
+            None => return Ok(None),
+            Some(Stored::Value(mut value)) => return Ok(Some(std::mem::take(&mut *value))),
+            Some(Stored::Reference(reference)) => reference,
+        };
+        let read = match self.inner.provider.get() {
+            Some(provider) => provider.read(worker, &reference).await,
+            None => Err(SecretProviderError::Unavailable),
+        };
+        match &read {
+            Ok(value) => crate::known_secrets::register_known_secret(value),
+            Err(error) => tracing::warn!(
+                worker = %worker,
+                secret = %name,
+                code = error.code(),
+                "app secret without a value: {}",
+                error.reason()
+            ),
+        }
+        read.map(Some)
+    }
+
+    async fn look_up(&self, worker: &str, name: &str, version: Option<u32>) -> Option<Stored> {
         // (EDG-52 06b) Offload: o lookup SQLite + a decifragem ChaCha20 nunca
         // rodam numa thread Tokio. Chave mestra ausente (cofre indisponível)
         // responde `None` SEM NENHUM I/O — antes da admissão.
@@ -857,9 +972,7 @@ impl AppSecretVault {
             {
                 panic!("forced app secret lookup job failure (test only)");
             }
-            inner
-                .get(&worker, &name, version)
-                .map(|mut value| std::mem::take(&mut *value))
+            inner.get(&worker, &name, version)
         });
         match job.await {
             Ok(value) => value,
@@ -1658,7 +1771,7 @@ mod tests {
                             .expect("the lookup must answer once the fence releases")
                             .unwrap();
                         let during = ticks.load(Ordering::SeqCst) - baseline;
-                        assert_eq!(value.as_str(), "canary-value-1");
+                        assert_eq!(value.as_deref(), Some("canary-value-1"));
                         assert!(
                             during >= 2,
                             "the Tokio current_thread runtime must keep ticking while the lookup waits on the fenced connection (during={during})"
@@ -1673,7 +1786,7 @@ mod tests {
                             .expect("the lookup must finish once the fence releases")
                             .unwrap();
                         let during = ticks.load(Ordering::SeqCst) - baseline;
-                        assert_eq!(value.as_str(), "canary-value-1");
+                        assert_eq!(value.as_deref(), Some("canary-value-1"));
                         assert!(
                             during >= 2,
                             "the Tokio current_thread runtime must keep ticking while the lookup waits on the fenced connection (during={during})"
@@ -1799,7 +1912,7 @@ mod tests {
         .await
         .expect("the fresh lookup must be admitted and finish")
         .unwrap();
-        assert_eq!(value.as_str(), "canary-value-1");
+        assert_eq!(value.as_deref(), Some("canary-value-1"));
         assert_eq!(
             vault.inner.jobs_spawned.load(Ordering::SeqCst),
             2,
@@ -1821,7 +1934,7 @@ mod tests {
         )
         .await
         .expect("an unavailable vault must answer at once");
-        assert!(value.is_none(), "an unavailable vault fails closed to None");
+        assert_eq!(value, Ok(None), "an unavailable vault fails closed to None");
         assert_eq!(
             vault.inner.jobs_spawned.load(Ordering::SeqCst),
             0,
@@ -1853,8 +1966,9 @@ mod tests {
         )
         .await
         .expect("a panicked job must not hang the join");
-        assert!(
-            value.is_none(),
+        assert_eq!(
+            value,
+            Ok(None),
             "a panicked lookup must fail closed without the value"
         );
 
@@ -1867,7 +1981,7 @@ mod tests {
         .await
         .expect("the slot must be free after the panicked job")
         .unwrap();
-        assert_eq!(value.as_str(), "canary-value-1");
+        assert_eq!(value.as_deref(), Some("canary-value-1"));
         assert_eq!(
             vault.inner.jobs_spawned.load(Ordering::SeqCst),
             2,

@@ -191,8 +191,18 @@ fn list_capabilities_returns_versioned_contract_without_secret_terms() {
         .iter()
         .any(|tool| tool["name"] == "edger.write_worker_file"));
 
+    // The tools of EDG-69 have the word in the name; nothing else does.
+    let mut others = body.clone();
+    others["tools"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|tool| !tool["name"].as_str().unwrap().contains("_secret"));
+    others["capabilities"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|it| it["id"] != "secrets.references");
+    assert!(!others.to_string().to_lowercase().contains("secret"));
     let serialized = serde_json::to_string(body).unwrap().to_lowercase();
-    assert!(!serialized.contains("secret"));
     assert!(!serialized.contains("token"));
     assert!(!serialized.contains("baseurl"));
     assert!(!serialized.contains("apikey"));
@@ -445,7 +455,7 @@ fn prepare_commit_summarizes_local_git_changes_without_committing() {
 fn control_plane_tools_emit_admin_http_contracts() {
     let root = workspace();
     fs::write(root.path().join("package.zip"), b"zip-path").unwrap();
-    let (base_url, requests, server) = mock_admin(13);
+    let (base_url, requests, server) = mock_admin(16);
     let ctx = McpContext::with_control_plane(root.path(), base_url, "control-key").unwrap();
     let invalid_delete = tool_call(&ctx, "edger.delete_worker", json!({"name": "demo"}));
     assert_eq!(invalid_delete["result"]["isError"], true);
@@ -536,8 +546,22 @@ fn control_plane_tools_emit_admin_http_contracts() {
     );
     call_success("edger.rotate_api_key", json!({"id": 7, "graceSeconds": 60}));
     call_success("edger.revoke_api_key", json!({"id": 7}));
+    // (EDG-69) What is not an argument is refused, and not repeated.
+    let with_value = json!({"name": "demo", "secret": "KEY", "value": "sent-by-mistake"});
+    let refused = tool_call(&ctx, "edger.bind_secret", with_value);
+    assert_eq!(refused["result"]["isError"], true);
+    assert!(!refused.to_string().contains("sent-by-mistake"));
+    call_success("edger.list_secrets", json!({"name": "@team/demo"}));
+    call_success(
+        "edger.bind_secret",
+        json!({"name": "@team/demo", "secret": "KEY", "key": "a/b", "field": "f", "version": 3}),
+    );
+    call_success(
+        "edger.rotate_secret",
+        json!({"name": "demo", "secret": "KEY", "recycle": true}),
+    );
 
-    let requests = (0..13)
+    let requests = (0..16)
         .map(|_| requests.recv_timeout(Duration::from_secs(2)).unwrap())
         .collect::<Vec<_>>();
     server.join().unwrap();
@@ -576,4 +600,10 @@ fn control_plane_tools_emit_admin_http_contracts() {
     assert!(requests[11].starts_with("POST /api/admin/keys/7/rotate "));
     assert!(requests[11].ends_with("{\"graceSeconds\":60}"));
     assert!(requests[12].starts_with("POST /api/admin/keys/7/revoke "));
+    assert!(requests[13].starts_with("GET /api/admin/workers/@team%2Fdemo/secrets "));
+    assert!(requests[14].starts_with("PUT /api/admin/workers/@team%2Fdemo/secrets/KEY/reference "));
+    assert!(requests[14].ends_with("{\"field\":\"f\",\"key\":\"a/b\",\"version\":3}"));
+    assert!(
+        requests[15].starts_with("POST /api/admin/workers/demo/secrets/KEY/rotate?recycle=true ")
+    );
 }

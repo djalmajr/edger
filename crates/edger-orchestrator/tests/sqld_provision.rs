@@ -1372,7 +1372,10 @@ async fn ready_owner_whose_remote_key_changes_becomes_a_persistent_conflict() {
     assert!(env.token(&o).is_some());
     let resolver = env.svc().resolver_for(o.clone());
     assert_eq!(
-        resolver.resolve_secret(o.worker(), SQLD_TOKEN_SECRET).await,
+        resolver
+            .resolve_secret(o.worker(), SQLD_TOKEN_SECRET)
+            .await
+            .unwrap(),
         None
     );
     env.finish().await;
@@ -1481,7 +1484,10 @@ async fn initial_backup_failure_keeps_proven_and_the_token_hidden_until_ready() 
     // not Ready: the resolver never leaks the token
     let resolver = env.svc().resolver_for(o.clone());
     assert_eq!(
-        resolver.resolve_secret(o.worker(), SQLD_TOKEN_SECRET).await,
+        resolver
+            .resolve_secret(o.worker(), SQLD_TOKEN_SECRET)
+            .await
+            .unwrap(),
         None
     );
     // retry: backup succeeds, Ready, resolver now answers
@@ -1490,7 +1496,10 @@ async fn initial_backup_failure_keeps_proven_and_the_token_hidden_until_ready() 
     assert!(out.initial_backup.is_some());
     assert_eq!(env.fake.count("POST", "/create"), 1);
     assert_eq!(
-        resolver.resolve_secret(o.worker(), SQLD_TOKEN_SECRET).await,
+        resolver
+            .resolve_secret(o.worker(), SQLD_TOKEN_SECRET)
+            .await
+            .unwrap(),
         env.token(&o)
     );
     env.finish().await;
@@ -1516,10 +1525,16 @@ async fn both_resolvers_pass_on_the_version_of_a_secret_but_not_of_the_token() {
         env.svc().resolver_for_legacy_spawn(o.clone()),
     ];
     for resolver in resolvers {
-        let first = resolver.resolve_secret_version(o.worker(), "KEY", 1).await;
+        let first = resolver
+            .resolve_secret_version(o.worker(), "KEY", 1)
+            .await
+            .unwrap();
         assert_eq!(first.as_deref(), Some("one"));
         for (worker, name) in [("other", "KEY"), (o.worker(), SQLD_TOKEN_SECRET)] {
-            let refused = resolver.resolve_secret_version(worker, name, 1).await;
+            let refused = resolver
+                .resolve_secret_version(worker, name, 1)
+                .await
+                .unwrap();
             assert_eq!(refused, None, "{worker} {name}");
         }
     }
@@ -1533,7 +1548,10 @@ async fn resolver_serves_only_ready_owners_and_delegates_everything_else() {
     let resolver = env.svc().resolver_for(o.clone());
     // no registry record: legacy behaviour (manual token, even empty)
     assert_eq!(
-        resolver.resolve_secret(o.worker(), SQLD_TOKEN_SECRET).await,
+        resolver
+            .resolve_secret(o.worker(), SQLD_TOKEN_SECRET)
+            .await
+            .unwrap(),
         None
     );
     env.vault()
@@ -1543,6 +1561,7 @@ async fn resolver_serves_only_ready_owners_and_delegates_everything_else() {
         resolver
             .resolve_secret(o.worker(), SQLD_TOKEN_SECRET)
             .await
+            .unwrap()
             .as_deref(),
         Some("legacy")
     );
@@ -1551,6 +1570,7 @@ async fn resolver_serves_only_ready_owners_and_delegates_everything_else() {
         resolver
             .resolve_secret(o.worker(), SQLD_TOKEN_SECRET)
             .await
+            .unwrap()
             .as_deref(),
         Some("")
     );
@@ -1560,7 +1580,10 @@ async fn resolver_serves_only_ready_owners_and_delegates_everything_else() {
         .set(o.worker(), SQLD_TOKEN_SECRET, "legacy")
         .unwrap();
     assert_eq!(
-        resolver.resolve_secret(o.worker(), SQLD_TOKEN_SECRET).await,
+        resolver
+            .resolve_secret(o.worker(), SQLD_TOKEN_SECRET)
+            .await
+            .unwrap(),
         None
     );
     env.finish().await;
@@ -1570,7 +1593,10 @@ async fn resolver_serves_only_ready_owners_and_delegates_everything_else() {
     env.svc().ensure(&o, QUOTA).await.unwrap();
     let token = env.token(&o).unwrap();
     assert_eq!(
-        resolver.resolve_secret(o.worker(), SQLD_TOKEN_SECRET).await,
+        resolver
+            .resolve_secret(o.worker(), SQLD_TOKEN_SECRET)
+            .await
+            .unwrap(),
         Some(token)
     );
     // other secrets delegate to the vault; other worker strings are refused
@@ -1585,22 +1611,31 @@ async fn resolver_serves_only_ready_owners_and_delegates_everything_else() {
         resolver
             .resolve_secret(o.worker(), "OTHER_SECRET")
             .await
+            .unwrap()
             .as_deref(),
         Some("v1")
     );
     assert_eq!(
         resolver
             .resolve_secret("someone-else", SQLD_TOKEN_SECRET)
-            .await,
+            .await
+            .unwrap(),
         None
     );
     assert_eq!(
         resolver
             .resolve_secret("someone-else", "OTHER_SECRET")
-            .await,
+            .await
+            .unwrap(),
         None
     );
-    assert_eq!(resolver.resolve_secret(o.worker(), "MISSING").await, None);
+    assert_eq!(
+        resolver
+            .resolve_secret(o.worker(), "MISSING")
+            .await
+            .unwrap(),
+        None
+    );
     env.finish().await;
 }
 
@@ -1629,7 +1664,10 @@ async fn resolver_never_substitutes_or_recreates_and_only_ensure_reseeds() {
             .set(o.worker(), SQLD_TOKEN_SECRET, manual)
             .unwrap();
         assert_eq!(
-            resolver.resolve_secret(o.worker(), SQLD_TOKEN_SECRET).await,
+            resolver
+                .resolve_secret(o.worker(), SQLD_TOKEN_SECRET)
+                .await
+                .unwrap(),
             None,
             "{manual:.12}"
         );
@@ -1649,7 +1687,10 @@ async fn resolver_never_substitutes_or_recreates_and_only_ensure_reseeds() {
     assert!(env.vault().delete(o.worker(), SQLD_TOKEN_SECRET).unwrap());
     let calls = env.fake.total();
     assert_eq!(
-        resolver.resolve_secret(o.worker(), SQLD_TOKEN_SECRET).await,
+        resolver
+            .resolve_secret(o.worker(), SQLD_TOKEN_SECRET)
+            .await
+            .unwrap(),
         None
     );
     assert_eq!(
@@ -1676,7 +1717,10 @@ async fn resolver_never_substitutes_or_recreates_and_only_ensure_reseeds() {
     assert_eq!(reseeded, own);
     assert_eq!(claims_of(&reseeded)["exp"], json!(T0 + 12 * HOUR));
     assert_eq!(
-        resolver.resolve_secret(o.worker(), SQLD_TOKEN_SECRET).await,
+        resolver
+            .resolve_secret(o.worker(), SQLD_TOKEN_SECRET)
+            .await
+            .unwrap(),
         Some(reseeded)
     );
     env.finish().await;
@@ -1692,7 +1736,10 @@ async fn token_is_renewed_inside_the_last_hour_and_when_authenticated_but_expire
     // 1 second before the renewal window: unchanged
     env.clock.set(T0 + 11 * HOUR);
     assert_eq!(
-        resolver.resolve_secret(o.worker(), SQLD_TOKEN_SECRET).await,
+        resolver
+            .resolve_secret(o.worker(), SQLD_TOKEN_SECRET)
+            .await
+            .unwrap(),
         Some(t1.clone())
     );
     assert_eq!(env.token(&o).unwrap(), t1);
@@ -1701,6 +1748,7 @@ async fn token_is_renewed_inside_the_last_hour_and_when_authenticated_but_expire
     let t2 = resolver
         .resolve_secret(o.worker(), SQLD_TOKEN_SECRET)
         .await
+        .unwrap()
         .unwrap();
     // (EDG-64) Before anything reads it from the vault.
     assert_eq!(
@@ -1715,6 +1763,7 @@ async fn token_is_renewed_inside_the_last_hour_and_when_authenticated_but_expire
     let t3 = resolver
         .resolve_secret(o.worker(), SQLD_TOKEN_SECRET)
         .await
+        .unwrap()
         .unwrap();
     assert_ne!(t3, t2);
     assert_eq!(claims_of(&t3)["exp"], json!(T0 + 40 * HOUR + 12 * HOUR));
@@ -1746,7 +1795,10 @@ async fn concurrent_manual_put_inside_the_read_to_cas_window_wins_on_renewal() {
             .unwrap();
     });
     assert_eq!(
-        resolver.resolve_secret(o.worker(), SQLD_TOKEN_SECRET).await,
+        resolver
+            .resolve_secret(o.worker(), SQLD_TOKEN_SECRET)
+            .await
+            .unwrap(),
         None,
         "CAS lost: fail closed"
     );
@@ -1757,7 +1809,10 @@ async fn concurrent_manual_put_inside_the_read_to_cas_window_wins_on_renewal() {
     );
     // and nothing retried/looped: the next resolution still sees the manual value
     assert_eq!(
-        resolver.resolve_secret(o.worker(), SQLD_TOKEN_SECRET).await,
+        resolver
+            .resolve_secret(o.worker(), SQLD_TOKEN_SECRET)
+            .await
+            .unwrap(),
         None
     );
     assert_eq!(env.token(&o).as_deref(), Some("manual-put-wins"));
@@ -1786,6 +1841,7 @@ async fn a_renewal_by_another_instance_inside_the_window_is_used() {
     let served = resolver
         .resolve_secret(o.worker(), SQLD_TOKEN_SECRET)
         .await
+        .unwrap()
         .expect("the token of the other instance");
     assert_eq!(claims_of(&served)["exp"], json!(T0 + 32 * HOUR - 60));
     assert_eq!(env.token(&o), Some(served), "it was not overwritten");
@@ -1913,19 +1969,22 @@ async fn distinct_owners_have_distinct_namespaces_keys_and_tokens() {
     assert_eq!(
         resolver_a
             .resolve_secret(a.worker(), SQLD_TOKEN_SECRET)
-            .await,
+            .await
+            .unwrap(),
         Some(ta)
     );
     assert_eq!(
         resolver_a
             .resolve_secret(b.worker(), SQLD_TOKEN_SECRET)
-            .await,
+            .await
+            .unwrap(),
         None
     );
     assert_eq!(
         resolver_b
             .resolve_secret(b.worker(), SQLD_TOKEN_SECRET)
-            .await,
+            .await
+            .unwrap(),
         Some(tb)
     );
     // the PRAGMA of each used its own namespace header (8192 pages for B)
@@ -1964,6 +2023,7 @@ async fn a_long_backup_blocks_neither_other_apps_nor_the_token_renewal_of_its_ow
     )
     .await
     .expect("renewal of A is not blocked by A's long backup")
+    .unwrap()
     .expect("renewed");
     assert_eq!(claims_of(&renewed)["exp"], json!(T0 + 32 * HOUR));
     assert!(tokio::time::timeout(
@@ -1972,6 +2032,7 @@ async fn a_long_backup_blocks_neither_other_apps_nor_the_token_renewal_of_its_ow
     )
     .await
     .expect("B not blocked")
+    .unwrap()
     .is_some());
     assert!(
         tokio::time::timeout(Duration::from_secs(3), env.svc().metadata(&b))
@@ -2447,6 +2508,7 @@ async fn real_scenario(ctx: Ctx) {
         res_a
             .resolve_secret(a.worker(), SQLD_TOKEN_SECRET)
             .await
+            .unwrap()
             .as_deref(),
         Some(ta.as_str())
     );
@@ -2454,6 +2516,7 @@ async fn real_scenario(ctx: Ctx) {
         res_b
             .resolve_secret(b.worker(), SQLD_TOKEN_SECRET)
             .await
+            .unwrap()
             .as_deref(),
         Some(tb.as_str())
     );
@@ -2658,6 +2721,7 @@ async fn real_scenario(ctx: Ctx) {
     let fresh = resolver
         .resolve_secret(a.worker(), SQLD_TOKEN_SECRET)
         .await
+        .unwrap()
         .expect("renewed");
     assert_ne!(fresh, old);
     assert_eq!(tok(&a, &parts), fresh, "renewal persisted by CAS");

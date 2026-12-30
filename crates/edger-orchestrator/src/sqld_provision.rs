@@ -64,7 +64,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
-use edger_core::secrets::AppSecretResolver;
+use edger_core::secrets::{AppSecretResolver, SecretProviderError};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use reqwest::header::{HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use reqwest::{Client, StatusCode, Url};
@@ -1148,7 +1148,8 @@ impl SqldTokenResolver {
             return service
                 .resolver_for_legacy_spawn(owner.clone())
                 .resolve_secret(owner.worker(), SQLD_TOKEN_SECRET)
-                .await;
+                .await
+                .unwrap_or(None);
         };
         if record.state != SqldRegistryState::Ready {
             return None;
@@ -1190,22 +1191,26 @@ impl AppSecretResolver for SqldTokenResolver {
         worker: &str,
         name: &str,
         version: u32,
-    ) -> Option<String> {
+    ) -> Result<Option<String>, SecretProviderError> {
         if worker != self.owner.worker() || name == SQLD_TOKEN_SECRET {
-            return None;
+            return Ok(None);
         }
         let vault = &self.service.inner.vault;
         vault.resolve_secret_version(worker, name, version).await
     }
 
-    async fn resolve_secret(&self, worker: &str, name: &str) -> Option<String> {
+    async fn resolve_secret(
+        &self,
+        worker: &str,
+        name: &str,
+    ) -> Result<Option<String>, SecretProviderError> {
         if worker != self.owner.worker() {
-            return None;
+            return Ok(None);
         }
         if name != SQLD_TOKEN_SECRET {
             return self.service.inner.vault.resolve_secret(worker, name).await;
         }
-        self.resolve_token().await
+        Ok(self.resolve_token().await)
     }
 }
 
@@ -1223,19 +1228,23 @@ impl AppSecretResolver for SqldLegacySpawnResolver {
         worker: &str,
         name: &str,
         version: u32,
-    ) -> Option<String> {
+    ) -> Result<Option<String>, SecretProviderError> {
         if worker != self.owner.worker() || name == SQLD_TOKEN_SECRET {
-            return None;
+            return Ok(None);
         }
         let vault = &self.service.inner.vault;
         vault.resolve_secret_version(worker, name, version).await
     }
 
-    async fn resolve_secret(&self, worker: &str, name: &str) -> Option<String> {
+    async fn resolve_secret(
+        &self,
+        worker: &str,
+        name: &str,
+    ) -> Result<Option<String>, SecretProviderError> {
         let service = &self.service;
         let owner = &*self.owner;
         if worker != owner.worker() {
-            return None;
+            return Ok(None);
         }
         let value = service.inner.vault.resolve_secret(worker, name).await;
         if name != SQLD_TOKEN_SECRET {
@@ -1246,7 +1255,7 @@ impl AppSecretResolver for SqldLegacySpawnResolver {
         // leitura posterior encontra o nome em qualquer namespace/estado e nega o valor.
         match service.registry_has_worker_name(worker).await {
             Ok(false) => value,
-            Ok(true) | Err(_) => None,
+            Ok(true) | Err(_) => Ok(None),
         }
     }
 }

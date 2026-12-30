@@ -134,6 +134,15 @@ pub fn router(state: OrchestratorState) -> Router<OrchestratorState> {
             "/api/admin/workers/{name}/secrets/{secret}/restore",
             post(restore_app_secret),
         )
+        // (EDG-69) Where the value is, in the external vault: no route has the value.
+        .route(
+            "/api/admin/workers/{name}/secrets/{secret}/reference",
+            put(bind_app_secret),
+        )
+        .route(
+            "/api/admin/workers/{name}/secrets/{secret}/rotate",
+            post(rotate_app_secret),
+        )
         // (EDG-60) As variáveis de uma versão, com o valor: quem as lê já lê o
         // manifesto dela.
         .route("/api/admin/workers/{name}/env", get(list_app_env))
@@ -2409,6 +2418,9 @@ async fn recycle_followers_of_secret(
     recycled
 }
 
+/// The secret already had that version of the external vault: there is no event.
+const UNCHANGED: &str = "secret.unchanged";
+
 /// The end of every change of a value: the event, and the processes when asked for.
 async fn secret_changed(
     state: &OrchestratorState,
@@ -2418,20 +2430,22 @@ async fn secret_changed(
     (name, secret, version): (&str, &str, u32),
     recycle: bool,
 ) -> Value {
-    state
-        .server
-        .operational_events()
-        .record(secret_operational_event(
-            kind,
-            request_id_from_headers(headers),
-            principal,
-            name,
-            &format!("{secret} version {version}"),
-        ));
+    if kind != UNCHANGED {
+        state
+            .server
+            .operational_events()
+            .record(secret_operational_event(
+                kind,
+                request_id_from_headers(headers),
+                principal,
+                name,
+                &format!("{secret} version {version}"),
+            ));
+    }
     let mut answer = json!({
         "worker": name,
         "secret": secret,
-        "status": if kind == "secret.restored" { "restored" } else { "written" },
+        "status": kind.trim_start_matches("secret."),
         "version": version,
     });
     if recycle {
@@ -2560,6 +2574,168 @@ async fn write_app_secret(
         let changed = (name.as_str(), secret.as_str(), version);
         let kind = "secret.written";
         Ok(secret_changed(&state, &headers, &principal, kind, changed, query.recycle).await)
+    }
+    .await;
+    match result {
+        Ok(result) => Json(result).into_response(),
+        Err(err) => admin_error(map_error_status(&err), &err, &headers),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BindAppSecretPayload {
+    key: String,
+    field: String,
+    version: Option<u32>,
+}
+
+fn external_vault_error(error: edger_core::SecretProviderError) -> CoreError {
+    CoreError::new(error.code(), error.reason())
+}
+
+/// Who may change where a secret is, and the two vaults. The credential comes first,
+/// as in the write of a value.
+async fn external_secret_change(
+    state: &OrchestratorState,
+    headers: &HeaderMap,
+    (method, permission): (&str, &str),
+    (name, secret): (&str, &str),
+    recycle: bool,
+) -> Result<
+    (
+        ApiKeyPrincipal,
+        std::sync::Arc<crate::app_secrets::AppSecretVault>,
+        std::sync::Arc<dyn edger_core::SecretProvider>,
+    ),
+    CoreError,
+> {
+    let principal = authenticate(state, headers).await?;
+    require_permission(&principal, permission)?;
+    if recycle {
+        require_permission(&principal, "workers:toggle")?;
+    }
+    validate_admin_mutation_security(method, headers, &principal)?;
+    validate_secret_route_worker_name(name)?;
+    require_secret_worker_scope(&principal, name)?;
+    let vault = app_secrets_vault(state)?;
+    validate_app_secret_name(secret)?;
+    let provider = vault
+        .provider()
+        .ok_or_else(|| external_vault_error(edger_core::SecretProviderError::Unavailable))?;
+    Ok((principal, vault, provider))
+}
+
+/// The reference, which was just read in the external vault, is in use from now on.
+async fn put_reference(
+    state: &OrchestratorState,
+    vault: &std::sync::Arc<crate::app_secrets::AppSecretVault>,
+    (name, secret): (&str, &str),
+    reference: edger_core::SecretReference,
+    instead_of: Option<u32>,
+) -> Result<(u32, bool), CoreError> {
+    let (worker, key) = (name.to_owned(), secret.to_owned());
+    let index = state.index.clone();
+    vault
+        .in_turn(move |vault| {
+            let keep = index.asked_secret_versions(&worker, &key)?;
+            let keep = keep.into_keys().collect();
+            vault.bind(&worker, &key, &reference, instead_of, &keep)
+        })
+        .await
+}
+
+/// (EDG-69) `PUT …/secrets/{secret}/reference`: the value of the secret is, from now
+/// on, the one of a key in the folder of the app in the external vault. Without a
+/// version, the newest one of this moment, which then does not change by itself.
+async fn bind_app_secret(
+    State(state): State<OrchestratorState>,
+    headers: HeaderMap,
+    Path((name, secret)): Path<(String, String)>,
+    Query(query): Query<ChangeAppSecretQuery>,
+    body: Bytes,
+) -> Response {
+    let result = async {
+        let app = (name.as_str(), secret.as_str());
+        let access = ("PUT", "secrets:bind");
+        let (principal, vault, provider) =
+            external_secret_change(&state, &headers, access, app, query.recycle).await?;
+        // The message never repeats the body: it could be a value sent by mistake.
+        let payload: BindAppSecretPayload = serde_json::from_slice(&body).map_err(|_| {
+            CoreError::new(
+                "VALIDATION_ERROR",
+                "body must be {\"key\": \"<string>\", \"field\": \"<string>\", \"version\": <number, optional>}",
+            )
+        })?;
+        edger_core::validate_reference_key(&payload.key)?;
+        edger_core::validate_reference_field(&payload.field)?;
+        let reference = match payload.version {
+            Some(version) => {
+                let (key, field) = (payload.key, payload.field);
+                let reference = edger_core::SecretReference { key, field, version };
+                reference.validate()?;
+                // Only to know that it is there.
+                provider.read(&name, &reference).await.map(|_| reference)
+            }
+            None => provider.newest(&name, &payload.key, &payload.field).await,
+        }
+        .map_err(external_vault_error)?;
+        let stored = put_reference(&state, &vault, app, reference.clone(), None).await?;
+        let (version, is_new) = stored;
+        let kind = if is_new { "secret.bound" } else { UNCHANGED };
+        let changed = (name.as_str(), secret.as_str(), version);
+        let mut answer =
+            secret_changed(&state, &headers, &principal, kind, changed, query.recycle).await;
+        answer["reference"] = json!(reference);
+        Ok::<_, CoreError>(answer)
+    }
+    .await;
+    match result {
+        Ok(result) => Json(result).into_response(),
+        Err(err) => admin_error(map_error_status(&err), &err, &headers),
+    }
+}
+
+const SECRET_NOT_REFERENCE: &str = "SECRET_NOT_REFERENCE";
+const SECRET_CHANGED: &str = "SECRET_CHANGED";
+
+/// (EDG-69) `POST …/secrets/{secret}/rotate`: the same key and field, in the version
+/// that is now the newest one of the external vault.
+async fn rotate_app_secret(
+    State(state): State<OrchestratorState>,
+    headers: HeaderMap,
+    Path((name, secret)): Path<(String, String)>,
+    Query(query): Query<ChangeAppSecretQuery>,
+) -> Response {
+    let result = async {
+        let app = (name.as_str(), secret.as_str());
+        let access = ("POST", "secrets:rotate");
+        let (principal, vault, provider) =
+            external_secret_change(&state, &headers, access, app, query.recycle).await?;
+        let worker = name.clone();
+        let secrets = vault.in_turn(move |vault| vault.list(&worker)).await?;
+        let in_use = secrets.into_iter().find(|one| one.name == secret);
+        let in_use = in_use.ok_or_else(|| {
+            CoreError::new("NOT_FOUND", format!("secret not found: {secret}"))
+        })?;
+        let was = in_use.reference.ok_or_else(|| {
+            CoreError::new(
+                SECRET_NOT_REFERENCE,
+                format!("the value of {secret} is in EdgeR, not in the external vault; write the new value"),
+            )
+        })?;
+        let newest = provider.newest(&name, &was.key, &was.field).await;
+        let reference = newest.map_err(external_vault_error)?;
+        let instead_of = Some(in_use.version);
+        let stored = put_reference(&state, &vault, app, reference.clone(), instead_of).await?;
+        let (version, is_new) = stored;
+        let kind = if is_new { "secret.rotated" } else { UNCHANGED };
+        let changed = (name.as_str(), secret.as_str(), version);
+        // Also when nothing changed: the processes may be from before the last change.
+        let mut answer =
+            secret_changed(&state, &headers, &principal, kind, changed, query.recycle).await;
+        answer["reference"] = json!(reference);
+        Ok::<_, CoreError>(answer)
     }
     .await;
     match result {
@@ -6362,7 +6538,7 @@ pub(crate) fn map_error_status(err: &CoreError) -> StatusCode {
         | "PROMOTE_STAGED_MARKER_PRESENT"
         | "PROMOTE_INTERNAL_VERSION" => StatusCode::BAD_REQUEST,
         "UNAUTHORIZED" => StatusCode::UNAUTHORIZED,
-        "NOT_FOUND" => StatusCode::NOT_FOUND,
+        "NOT_FOUND" | "SECRET_REFERENCE_MISSING" => StatusCode::NOT_FOUND,
         "CSRF_DENIED"
         | "PASSWORD_CHANGE_REQUIRED"
         | "FORBIDDEN"
@@ -6381,6 +6557,7 @@ pub(crate) fn map_error_status(err: &CoreError) -> StatusCode {
         "CONSOLE_STORE_UNAVAILABLE"
         | "KEYS_STORE_UNAVAILABLE"
         | "SECRETS_UNAVAILABLE"
+        | "SECRET_PROVIDER_UNAVAILABLE"
         | "SQLD_UNAVAILABLE"
         | "STORE_ERROR"
         | "STATE_BUSY"
@@ -6411,6 +6588,8 @@ pub(crate) fn map_error_status(err: &CoreError) -> StatusCode {
         | "SQLD_CONFLICT"
         | SECRET_IN_USE
         | SECRET_VERSION_MISSING
+        | SECRET_NOT_REFERENCE
+        | SECRET_CHANGED
         | "SECRETS_LIMIT" => StatusCode::CONFLICT,
         "SERVICE_WORKER_NOT_MODIFIED" => StatusCode::BAD_GATEWAY,
         _ => StatusCode::INTERNAL_SERVER_ERROR,

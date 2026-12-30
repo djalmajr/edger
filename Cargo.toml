@@ -6,6 +6,7 @@ members = [
   "crates/edger-isolation",
   "crates/edger-orchestrator",
   "crates/edger-mcp",
+  "crates/edger-secrets-kv",
 ]
 
 [workspace.package]
