@@ -15,6 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use edger_core::env_vars::is_process_env_name;
 use edger_core::wire::StreamProductionState;
 use edger_core::{
     resolve_declared_secret, AbandonedStream, CompletionSignal, DenoCacheMode, Isolate,
@@ -3017,13 +3018,15 @@ fn inject_manifest_env(
     // Server workers are a trusted server-side context: inject ALL operator-declared
     // manifest env (DATABASE_URL, API keys, ...). Secrets never reach the browser —
     // that path is gated separately by the publicEnv allowlist (static_spa.rs).
-    // DENO_DIR is reserved for the runtime cache dir and set by inject_runtime_env.
+    // The names that the system or Deno reads for itself (`is_process_env_name`,
+    // DENO_DIR included, which inject_runtime_env sets) never pass, a secret with
+    // one of them included (EDG-208).
     // EDGER_EGRESS_SOCKET / EDGER_EGRESS_HOST are reserved (EDG-38, the
     // `guard_env` filter every Deno backend shares): the spawn alone sets
     // them, and only while the guard socket is live, so a manifest `env` or
     // a secret can never fake the guard's presence.
     for (key, value) in manifest_env {
-        if !key.eq_ignore_ascii_case("DENO_DIR") && !is_reserved_guard_env(key) {
+        if !is_process_env_name(key) && !is_reserved_guard_env(key) {
             command.env(key, value);
         }
     }

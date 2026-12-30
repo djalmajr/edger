@@ -1046,6 +1046,29 @@ mod tests {
         );
     }
 
+    /// (EDG-60) What the operator set on the instance that led is not in the manifest.
+    #[test]
+    fn an_app_whose_variables_changed_starts_again() {
+        use edger_core::env_vars::EnvSettings;
+        let root = tempfile::tempdir().unwrap();
+        for name in ["changed", "kept"] {
+            write_app(root.path(), name, PROCESS);
+        }
+        let vault = vault(&root);
+        let state = || outside(&vault, &[]);
+        let serving = load_manifests_from_dirs(&[root.path().to_path_buf()]).unwrap();
+        let settings = EnvSettings {
+            operator: [("DB".to_owned(), Some("other".to_owned()))].into(),
+            ..Default::default()
+        };
+        crate::app_env::write_settings(&root.path().join("changed"), &settings).unwrap();
+        let then = revisions(&serving);
+        assert_eq!(
+            stale_after(root.path(), &serving, then, Some(state()), &state()),
+            ["changed"]
+        );
+    }
+
     #[test]
     fn a_database_that_changed_starts_its_app_again() {
         use SqldRegistryState::{Conflict, Intent, Ready};

@@ -1465,10 +1465,18 @@ muda a outra.
 
 O `.env` é lido como dado: nada é executado e `$NOME` fica como está escrito. Ele só
 preenche nomes que ainda não têm valor, e um nome que o app declara em `secrets` ou
-que é reservado (`DENO_DIR`, `EDGER_*`) é ignorado. A resposta diz os nomes em cada
+que é reservado (`EDGER_*` e os do parágrafo seguinte) é ignorado. A resposta diz os nomes em cada
 caso. Depois da leitura, o arquivo não é guardado: um app que abria o `.env` por conta
 própria passa a ler do ambiente. Um `.env` com erro recusa o pacote antes de gravar, e
 a mensagem diz só a linha.
+
+Alguns nomes são lidos pelo sistema ou pelo próprio Deno quando o processo inicia, e
+decidiriam o que é o sandbox: `LD_*`, `DYLD_*`, `GLIBC_TUNABLES`, `GCONV_PATH`,
+`NODE_V8_COVERAGE` e `DENO_*`. Destes, só `DENO_ENV`, `DENO_AUTH_TOKENS`,
+`DENO_DEPLOYMENT_ID`, `DENO_KV_ACCESS_TOKEN` e `DENO_REGION` são do app. Os outros
+nunca chegam ao processo, venham de onde vierem. Um pacote que declara um deles em
+`env` ou em `secrets` é recusado na instalação; uma versão que já está no disco carrega
+sem ele, com um aviso no log.
 
 Uma variável não é segredo: quem tem `files:read` vê o valor. Senhas e chaves vão no
 cofre (<<versoes-segredo>>). O comando `release` recebe as variáveis do pacote e não

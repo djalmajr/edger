@@ -1,6 +1,6 @@
 //! Normalized worker configuration and parsers.
 
-use crate::env_vars::{EnvSettings, EnvSources};
+use crate::env_vars::{is_process_env_name, EnvSettings, EnvSources};
 use crate::execution::{
     normalize_fullstack_adapter, ExecutionKind, ACCEPTED_KINDS, WASM_FULLSTACK_ADAPTER,
 };
@@ -426,8 +426,8 @@ pub struct IgnoredValue {
     pub expected: String,
 }
 
-/// The `kind`, durations and sizes of `manifest` that `parse_worker_config`
-/// ignores. The ones that `validate_worker_manifest` refuses (`healthCheck`,
+/// The `kind`, durations, sizes and names of variables and secrets of `manifest`
+/// that `parse_worker_config` or the start of the process ignores. The ones that `validate_worker_manifest` refuses (`healthCheck`,
 /// `sse`, `egress`) and an absent or `null` field are not here. An install
 /// refuses these values; a version already on disk loads without them.
 pub fn ignored_manifest_values(manifest: &WorkerManifest) -> Vec<IgnoredValue> {
@@ -495,6 +495,20 @@ pub fn ignored_manifest_values(manifest: &WorkerManifest) -> Vec<IgnoredValue> {
             });
         }
     }
+    let env = manifest.env.iter().flat_map(|env| env.keys());
+    let secrets = manifest.secrets.iter().flatten();
+    let names = env.map(|name| ("env", name));
+    let names = names.chain(secrets.map(|name| ("secrets", name)));
+    let mut reserved: Vec<_> = names
+        .filter(|(_, name)| is_process_env_name(name))
+        .collect();
+    reserved.sort();
+    ignored.extend(reserved.into_iter().map(|(field, name)| IgnoredValue {
+        field,
+        value: name.clone(),
+        expected:
+            "only names that neither the system nor Deno reads for itself (LD_, DENO_)".into(),
+    }));
     ignored
 }
 
@@ -903,6 +917,13 @@ pub fn parse_worker_config(manifest: &WorkerManifest) -> WorkerConfig {
         .clone()
         .or_else(|| fullstack.as_ref().and_then(|f| f.ssr_entrypoint.clone()));
 
+    let env = manifest.env.iter().flatten();
+    let env_sources = EnvSources {
+        manifest: env
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect(),
+        settings: EnvSettings::default(),
+    };
     WorkerConfig {
         enabled: manifest.enabled.unwrap_or(true),
         visibility: manifest.visibility,
@@ -937,16 +958,8 @@ pub fn parse_worker_config(manifest: &WorkerManifest) -> WorkerConfig {
                 .and_then(parse_duration_string_to_ms)
                 .unwrap_or(DEFAULT_WARMUP_TIMEOUT_MS),
         }),
-        env: manifest.env.clone().unwrap_or_default(),
-        env_sources: EnvSources {
-            manifest: manifest
-                .env
-                .clone()
-                .unwrap_or_default()
-                .into_iter()
-                .collect(),
-            settings: EnvSettings::default(),
-        },
+        env: env_sources.effective(manifest.secrets.as_deref().unwrap_or_default()),
+        env_sources,
         env_prefix: manifest.env_prefix.clone(),
         public_env: manifest.public_env.clone(),
         allow_net: manifest
@@ -1052,6 +1065,29 @@ mod tests {
             assert_eq!(parse_duration_string_to_ms(text), None, "{text}");
             assert_eq!(parse_size_to_bytes(text), None, "{text}");
         }
+    }
+
+    #[test]
+    fn a_name_that_is_of_the_process_is_reported_and_the_app_does_not_get_it() {
+        let env = ["LD_PRELOAD", "DENO_V8_FLAGS", "DENO_ENV", "PORT_X"];
+        let manifest = WorkerManifest {
+            env: Some(env.map(|name| (name.into(), "x".into())).into()),
+            secrets: Some(vec!["LD_AUDIT".into(), "KEY".into()]),
+            ..Default::default()
+        };
+        let ignored = ignored_manifest_values(&manifest);
+        let ignored: Vec<_> = ignored.iter().map(|it| (it.field, &*it.value)).collect();
+        assert_eq!(
+            ignored,
+            [
+                ("env", "DENO_V8_FLAGS"),
+                ("env", "LD_PRELOAD"),
+                ("secrets", "LD_AUDIT")
+            ]
+        );
+        let mut env: Vec<_> = parse_worker_config(&manifest).env.into_keys().collect();
+        env.sort();
+        assert_eq!(env, ["DENO_ENV", "PORT_X"]);
     }
 
     #[test]

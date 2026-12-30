@@ -50,7 +50,9 @@ const SOURCES: Record<EnvVariable["source"], TranslationKey> = {
 export function isEnvName(name: string): boolean {
   return (
     /^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(name) &&
-    !/^(edger_.*|deno_dir)$/i.test(name)
+    !/^(edger_|ld_|dyld_)/i.test(name) &&
+    !/^(gconv_path|glibc_tunables|node_v8_coverage)$/i.test(name) &&
+    !/^deno_(?!(auth_tokens|deployment_id|env|kv_access_token|region)$)/i.test(name)
   );
 }
 
