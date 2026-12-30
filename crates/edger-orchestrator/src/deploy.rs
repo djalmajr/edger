@@ -1,6 +1,6 @@
 //! Worker deploy: zip install + disk/index rescan (Epic 14, stories 14.01/14.02).
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io::{Cursor, Read};
 use std::os::fd::OwnedFd;
@@ -624,6 +624,9 @@ pub struct InspectedPackage {
     pub warnings: Vec<InspectionWarning>,
     #[serde(skip)]
     pub declared_secrets: Vec<String>,
+    /// (EDG-66) `secretVersions` of the manifest.
+    #[serde(skip)]
+    pub secret_versions: BTreeMap<String, u32>,
 }
 
 struct StagedInspection {
@@ -888,6 +891,7 @@ fn inspect_package_inner(
         current_default,
         warnings,
         declared_secrets: staged.worker.config.secrets.clone(),
+        secret_versions: staged.worker.config.secret_versions.clone(),
     })
 }
 

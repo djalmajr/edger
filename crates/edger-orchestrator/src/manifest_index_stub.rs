@@ -2,7 +2,7 @@
 //!
 //! Full multi-dir loading lands in story 07.01.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError, RwLock};
 
@@ -691,6 +691,7 @@ impl ManifestIndex {
             entry.on_disk = declared;
             if let Some(config) = secrets {
                 entry.worker.config.secrets = config.secrets;
+                entry.worker.config.secret_versions = config.secret_versions;
                 entry.worker.config.workerd_secrets = config.workerd_secrets;
                 entry.worker.config.wrangler_config = config.wrangler_config;
             }
@@ -716,6 +717,7 @@ impl ManifestIndex {
             return None;
         }
         worker.config.secrets = manifest.secrets.clone().unwrap_or_default();
+        worker.config.secret_versions = manifest.secret_versions.clone().unwrap_or_default();
         worker.config.wrangler_config = manifest.wrangler_config.clone();
         engine.read_secrets(&mut worker);
         Some(worker.config)
@@ -1453,6 +1455,24 @@ impl ManifestIndex {
                     .any(|entry| entry.worker.version == version && entry.worker.config.enabled)
             })
         })
+    }
+
+    /// (EDG-66) The versions of a secret that `secretVersions` of some version of
+    /// the app asks for, each with the versions of the app that do.
+    pub(crate) fn asked_secret_versions(
+        &self,
+        name: &str,
+        secret: &str,
+    ) -> Result<BTreeMap<u32, Vec<String>>, CoreError> {
+        let state = self.inner.read().map_err(|_| lock_err())?;
+        let mut asked = BTreeMap::<u32, Vec<String>>::new();
+        for entry in state.entries.get(name).into_iter().flatten() {
+            if let Some(version) = entry.worker.config.secret_versions.get(secret) {
+                let apps = asked.entry(*version).or_default();
+                apps.push(entry.worker.version.clone());
+            }
+        }
+        Ok(asked)
     }
 
     pub fn worker_refs(&self) -> Vec<WorkerRef> {

@@ -1045,6 +1045,10 @@ async fn a_secret_named_like_a_guard_variable_is_dropped() {
     struct AnySecret;
     #[async_trait::async_trait]
     impl edger_core::AppSecretResolver for AnySecret {
+        async fn resolve_secret_version(&self, _: &str, _: &str, _: u32) -> Option<String> {
+            None
+        }
+
         async fn resolve_secret(&self, _worker: &str, name: &str) -> Option<String> {
             Some(format!("value-of-{name}"))
         }

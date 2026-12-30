@@ -45,7 +45,8 @@ kubectl -n edger exec deploy/edger -- edger admin state export > estado.zip
 | `workers install <file.zip\|-> [--force --expected-revision <rev>] [--staged]` | `POST /api/admin/workers/install` |
 | `workers rescan [--dry-run]` | `POST /api/admin/workers/rescan` (sem `--dry-run`: `dryRun: false`) |
 | `secrets list <app>` | `GET /api/admin/workers/{app}/secrets` |
-| `secrets set <app> <name>` | `PUT /api/admin/workers/{app}/secrets/{name}` (valor só na entrada padrão) |
+| `secrets set <app> <name> [--recycle]` | `PUT /api/admin/workers/{app}/secrets/{name}` (valor só na entrada padrão) |
+| `secrets restore <app> <name> <version> [--recycle]` | `POST /api/admin/workers/{app}/secrets/{name}/restore?version=<n>` (o valor antigo volta como versão nova) |
 | `secrets delete <app> <name> --yes` | `DELETE /api/admin/workers/{app}/secrets/{name}` |
 | `keys list` | `GET /api/admin/keys` |
 | `keys create <name> --permissions <a,b> [...]` | `POST /api/admin/keys` |

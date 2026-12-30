@@ -517,6 +517,9 @@ fn uri_for(path: &str, name: &str) -> String {
     if path.ends_with("/data") {
         return format!("{path}?confirm={name}");
     }
+    if path.ends_with("/restore") && path.contains("/secrets/") {
+        return format!("{path}?version=1");
+    }
     let versioned = !path.contains("/data") && !path.contains("/secrets");
     format!("{path}{}", if versioned { "?version=1.0.0" } else { "" })
 }
@@ -566,6 +569,7 @@ fn every_declared_write_route_is_classified() {
         "POST {name}/files/delete",
         "POST {name}/promote",
         "POST {name}/recycle",
+        "POST {name}/secrets/{secret}/restore",
         "PUT {name}/database",
         "PUT {name}/secrets/{secret}",
     ];
@@ -629,7 +633,8 @@ async fn the_rule_leaves_root_and_the_other_apps_alone() {
             let read_only = core && (path.contains("/files") || path.ends_with("{name}"));
             let last_version = core && path.ends_with("/disable");
             // The secret was never written.
-            let nothing_to_delete = method == "DELETE" && path.contains("/secrets/");
+            let nothing_to_delete =
+                path.contains("/secrets/") && (method == "DELETE" || path.ends_with("/restore"));
             if !database && !read_only && !last_version && !nothing_to_delete {
                 assert_eq!(status, StatusCode::OK, "{method} {uri}: {body}");
             }

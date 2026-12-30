@@ -73,6 +73,15 @@ entrypoints convencionais na ordem `index.html`, `index.ts`, `index.js`,
 | Ambiente do worker. O uso seguro ainda depende do backend de execução e do
   hardening da Fase 7.
 
+| `secrets`
+| Nomes dos segredos do app que o processo recebe como variáveis. O valor fica no
+  cofre do EdgeR, nunca no manifesto.
+
+| `secretVersions`
+| Versão fixa de alguns desses segredos, como `{ API_KEY: 3 }`. Sem ela, o processo
+  recebe o valor em uso quando inicia. Com ela, esta versão do app recebe sempre o
+  mesmo valor. O nome precisa estar em `secrets`, e `SQLD_TOKEN` não pode ser fixado.
+
 | `allowNet`
 | Allowlist de egress para workers no Deno (processo persistente e bridge). Quando presente,
   gera `--allow-net=host1,host2`; lista vazia nega rede. Quando ausente, o
