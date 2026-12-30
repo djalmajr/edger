@@ -1,0 +1,42 @@
+---
+id: variables-and-secrets
+name: Mudar as variáveis e os segredos de um app
+entry: "http://127.0.0.1:19080/cpanel"
+preconditions:
+  - EdgeR em execução no entry point, com o cofre de segredos ligado
+  - Sessão aberta com a chave root
+  - Um app publicado que declara o segredo API_KEY, com GREETING no manifesto e REGION no .env
+goal: "Mudar o que um app recebe no ambiente, sem publicar de novo."
+start: "Um app publicado que declara o segredo API_KEY, com GREETING no manifesto e REGION no .env."
+result: "O app responde com os valores novos, volta aos antigos quando se pede, e nenhum segredo aparece na tela."
+files:
+  - workers/core/cpanel/src/components/worker-env.tsx
+  - workers/core/cpanel/src/components/worker-secrets.tsx
+  - workers/core/cpanel/src/components/value-dialog.tsx
+surfaces:
+  - "operation:GET /api/admin/workers/{name}/env"
+  - "operation:PUT /api/admin/workers/{name}/env/{variable}"
+  - "operation:POST /api/admin/workers/{name}/env/{variable}/restore"
+  - "operation:GET /api/admin/workers/{name}/secrets"
+  - "operation:PUT /api/admin/workers/{name}/secrets/{secret}"
+  - "operation:POST /api/admin/workers/{name}/secrets/{secret}/restore"
+  - "operation:DELETE /api/admin/workers/{name}/secrets/{secret}"
+---
+
+## User goal
+
+Mudar o que um app recebe no ambiente, sem publicar de novo.
+
+## Steps (each step is a UI ACTION + the expected result)
+
+1. No entry point, **abra Workers, expanda o app e escolha Secrets nas ações da versão** → a aba Secrets diz que o app não tem segredos.
+2. **abra a aba Environment** → GREETING vem do manifesto e REGION do arquivo .env, com o valor de cada uma.
+3. **altere GREETING, marque Apply now e salve** → o aviso diz que já vale, a origem passa a "Set here" e o app responde com o valor novo.
+4. **volte GREETING ao valor do pacote** → a origem volta a ser o manifesto.
+5. **abra Secrets, crie API_KEY e marque Apply now** → a versão 1 está em uso, o aviso diz qual versão do app reiniciou, o app recebe o valor e a tela não o mostra.
+6. **troque o valor e depois volte à versão 1** → a versão em uso passa a 3 e o app recebe de novo o primeiro valor.
+7. **remova API_KEY e confirme** → a lista fica vazia.
+
+## Expected result
+
+O app responde com os valores novos, volta aos antigos quando se pede, e nenhum segredo aparece na tela.

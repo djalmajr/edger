@@ -70,8 +70,8 @@ entrypoints convencionais na ordem `index.html`, `index.ts`, `index.js`,
 | Base de plugin/micro-frontend, usada para precedência de roteamento.
 
 | `env`, `envPrefix`
-| Ambiente do worker. O uso seguro ainda depende do backend de execução e do
-  hardening da Fase 7.
+| Ambiente do worker. O operador pode mudar cada valor sem publicar de novo, e o
+  `.env` na raiz do pacote completa os nomes que faltam.
 
 | `secrets`
 | Nomes dos segredos do app que o processo recebe como variáveis. O valor fica no

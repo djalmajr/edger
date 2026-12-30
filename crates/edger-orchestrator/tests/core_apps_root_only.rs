@@ -512,7 +512,8 @@ fn app_write_routes() -> Vec<(&'static str, String)> {
 fn uri_for(path: &str, name: &str) -> String {
     let path = path
         .replace("{name}", name)
-        .replace("{secret}", "API_TOKEN");
+        .replace("{secret}", "API_TOKEN")
+        .replace("{variable}", "FLAG");
     assert!(!path.contains('{'), "unknown parameter in {path}");
     if path.ends_with("/data") {
         return format!("{path}?confirm={name}");
@@ -531,7 +532,7 @@ fn body_for(path: &str) -> Vec<u8> {
     }
     let body = if path.ends_with("/files/delete") {
         json!({ "paths": ["index.ts"] })
-    } else if path.contains("/secrets/") {
+    } else if path.contains("/secrets/") || path.contains("/env/") {
         json!({ "value": "v" })
     } else if path.contains("/data") && !path.contains("/database") {
         return Vec::new();
@@ -560,17 +561,20 @@ fn every_declared_write_route_is_classified() {
     let known = [
         "DELETE {name}",
         "DELETE {name}/data",
+        "DELETE {name}/env/{variable}",
         "DELETE {name}/secrets/{secret}",
         "POST {name}/data/backup",
         "POST {name}/database/backup",
         "POST {name}/disable",
         "POST {name}/enable",
+        "POST {name}/env/{variable}/restore",
         "POST {name}/files",
         "POST {name}/files/delete",
         "POST {name}/promote",
         "POST {name}/recycle",
         "POST {name}/secrets/{secret}/restore",
         "PUT {name}/database",
+        "PUT {name}/env/{variable}",
         "PUT {name}/secrets/{secret}",
     ];
     for route in known {
@@ -630,11 +634,12 @@ async fn the_rule_leaves_root_and_the_other_apps_alone() {
             // whoever asks (files, delete); the others succeed.
             let core = CORE_APPS.contains(&name);
             let database = path.contains("/data");
-            let read_only = core && (path.contains("/files") || path.ends_with("{name}"));
+            let read_only = core
+                && (path.contains("/files") || path.contains("/env") || path.ends_with("{name}"));
             let last_version = core && path.ends_with("/disable");
-            // The secret was never written.
-            let nothing_to_delete =
-                path.contains("/secrets/") && (method == "DELETE" || path.ends_with("/restore"));
+            // The secret or the variable was never written.
+            let named = path.contains("/secrets/") || path.contains("/env/");
+            let nothing_to_delete = named && (method == "DELETE" || path.ends_with("/restore"));
             if !database && !read_only && !last_version && !nothing_to_delete {
                 assert_eq!(status, StatusCode::OK, "{method} {uri}: {body}");
             }

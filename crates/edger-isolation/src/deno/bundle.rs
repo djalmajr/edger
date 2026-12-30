@@ -745,6 +745,8 @@ fn is_bundle_excluded_name(name: &str) -> bool {
     name == BUNDLE_CACHE_DIR
         || name.starts_with(LEGACY_BUNDLE_TMP_PREFIX)
         || name.starts_with(BRIDGE_SCRIPT_PREFIX)
+        // The variables of the version (EDG-60), which no bundle has.
+        || name.starts_with(".edger-env")
 }
 
 /// SHA-256 hex of every file under `worker_dir` (relative path + size +

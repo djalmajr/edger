@@ -10,6 +10,7 @@ pub mod admin_cli;
 #[cfg(test)]
 mod admin_cli_tests;
 pub mod api_keys;
+mod app_env;
 mod app_secret_versions;
 #[cfg(test)]
 mod app_secret_versions_tests;
