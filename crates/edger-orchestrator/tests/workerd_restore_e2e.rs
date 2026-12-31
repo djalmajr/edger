@@ -357,7 +357,16 @@ async fn a_visit_in_progress_ends_before_the_data_leave() {
     let slow = edger.later("/w/slow?v=3000");
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!slow.is_finished());
-    let (status, body) = restore(&edger, "w", &json!({ "backup": copy })).await;
+    // One that arrives meanwhile waits too, until the app has the copy.
+    let arrived = async {
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let query = edger.request(Method::POST, "/w/sql");
+        let query = query.body("SELECT what FROM lines").send().await.unwrap();
+        (query.status().as_u16(), query.text().await.unwrap())
+    };
+    let wanted = json!({ "backup": copy });
+    let ((status, body), arrived) = tokio::join!(restore(&edger, "w", &wanted), arrived);
+    assert_eq!(arrived, (200, "[[\"a-0\"]]".to_owned()));
     // It waited for the visit, and did not cut it.
     assert_eq!(status, 200, "{body}");
     assert!(body["stoppedMs"].as_u64().unwrap() > 2_000, "{body}");
@@ -674,6 +683,49 @@ async fn a_copy_of_an_older_version_gets_the_migrations_that_it_lacks() {
     // And it did not touch what the copy brought back.
     assert!(missing(&edger, &["a-0"]).await.is_empty());
     assert!(!missing(&edger, &["b-0"]).await.is_empty());
+}
+
+/// An app that cannot start waits longer after each failure. With other data, what
+/// it waited for is over.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs workerd"]
+async fn a_restore_brings_back_at_once_an_app_that_could_not_start() {
+    let volume = Volume::new();
+    add(&volume, "w", "1.0.0", &stores(), &[LINES]);
+    let edger = Edger::start(&volume).await;
+    edger.text("/w/put?v=a-0").await;
+    let copy = backup(&edger, "w").await;
+    // The next migration cannot be applied to this row.
+    edger.text("/w/put?v=a-0").await;
+    let unique = "CREATE UNIQUE INDEX one ON lines (what)";
+    let files = [LINES, ("migrations/0002.sql", unique)];
+    add(&volume, "w", "2.0.0", &stores(), &files);
+    let rescan = edger.admin(Method::POST, "/workers/rescan");
+    edger
+        .admin_ok(rescan.json(&json!({ "dryRun": false })))
+        .await;
+    let promote = edger.admin(Method::POST, "/workers/w/promote?version=2.0.0");
+    edger.admin_ok(promote).await;
+    // 1 s, 2 s, 4 s: the next try is 8 s away.
+    let failures = || {
+        let log = fs::read_to_string(volume.path("edger.log")).unwrap();
+        log.matches("0002.sql").count()
+    };
+    let deadline = Instant::now() + PATIENCE;
+    while failures() < 4 {
+        assert!(Instant::now() < deadline, "{} failures", failures());
+        assert_eq!(edger.get("/w/version").await.0, 503);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let (status, body) = restore(&edger, "w", &json!({ "backup": copy })).await;
+    assert_eq!(status, 200, "{body}");
+    let since = Instant::now();
+    while edger.get("/w/version").await != (200, "2.0.0".to_owned()) {
+        assert!(since.elapsed() < Duration::from_secs(4), "it still waits");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(missing(&edger, &["a-0"]).await.is_empty());
 }
 
 /// The visits that arrive in the exchange wait, and none of them starts a process
