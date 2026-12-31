@@ -230,17 +230,7 @@ impl WorkerdRuntime {
     /// Close the processes that have data of an app and may not have them any
     /// more: another version is the default one, or this EdgeR is ending.
     pub fn close_stale_data(&self) {
-        if self.data.is_some() {
-            self.close_data(|name, version, _| {
-                match self.access(name, version) {
-                    DataAccess::Open => false,
-                    // The restore itself closes the process that has them; one that
-                    // only waits for its turn goes on waiting.
-                    DataAccess::NotYet if self.replaced().contains(name) => false,
-                    _ => true,
-                }
-            });
-        }
+        self.close_data(|name, version, _| self.access(name, version) != DataAccess::Open);
     }
 
     /// Wait until no process of this EdgeR has data, because it ended and left

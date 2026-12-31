@@ -172,8 +172,7 @@ impl WorkerdRuntime {
         let _away = Away::keep(self, name);
         let since = Instant::now();
         loop {
-            // Not one that waits for the data: it goes on when they are free again.
-            self.close_data(|app, _, shared| app == name && shared.members().process.is_some());
+            self.close_data(|app, _, _| app == name);
             let (data, app) = (data.clone(), name.to_owned());
             let (namespace, ready) = (namespace.map(str::to_owned), ready.clone());
             let replaced = tokio::task::spawn_blocking(move || {

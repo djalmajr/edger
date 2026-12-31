@@ -76,6 +76,9 @@ const BUILD_ONLY_FIELDS: [&str; 17] = [
     "keep_vars",
 ];
 
+/// (EDG-166) The app has to reach them in another way: to remove the field is not enough.
+const CLOUDFLARE_SERVICES: [&str; 2] = ["ai", "send_email"];
+
 /// Fields that EdgeR means to support later.
 const NOT_YET_FIELDS: [&str; 1] = ["workflows"];
 
@@ -518,6 +521,10 @@ fn resolve(
     if let Some(field) = left_over(&declared) {
         return Err(if NOT_YET_FIELDS.contains(&field) {
             invalid(format!("{field} is not accepted yet by EdgeR"))
+        } else if CLOUDFLARE_SERVICES.contains(&field) {
+            invalid(format!(
+                "{field:?} is a service of Cloudflare, which EdgeR does not have: remove it from the configuration, and call the service over HTTP in the app, with its key in `secrets`"
+            ))
         } else {
             invalid(format!(
                 "{:?} is not accepted; remove it from the configuration",

@@ -685,6 +685,44 @@ async fn a_copy_of_an_older_version_gets_the_migrations_that_it_lacks() {
     assert!(!missing(&edger, &["b-0"]).await.is_empty());
 }
 
+/// The migration stops, and is applied again to what came back.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs workerd"]
+async fn a_restore_does_not_wait_for_a_migration_in_progress() {
+    let volume = Volume::new();
+    add(&volume, "w", "1.0.0", &stores(), &[LINES]);
+    let edger = Edger::start(&volume).await;
+    edger.text("/w/put?v=a-0").await;
+    let copy = json!({ "backup": backup(&edger, "w").await });
+    edger.text("/w/put?v=b-0").await;
+    let long = "CREATE TABLE extra (n);
+        WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 20000000)
+        INSERT INTO extra SELECT count(*) FROM c;";
+    let files = [LINES, ("migrations/0002.sql", long)];
+    add(&volume, "w", "2.0.0", &stores(), &files);
+    let rescan = edger.admin(Method::POST, "/workers/rescan");
+    edger
+        .admin_ok(rescan.json(&json!({ "dryRun": false })))
+        .await;
+    let promote = edger.admin(Method::POST, "/workers/w/promote?version=2.0.0");
+    edger.admin_ok(promote).await;
+    let since = Instant::now();
+    let visit = edger.later("/w/version");
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert!(!visit.is_finished());
+
+    let (status, body) = restore(&edger, "w", &copy).await;
+    assert_eq!(status, 200, "{body}");
+    let restored = since.elapsed();
+    let extra = "SELECT n FROM extra";
+    assert_eq!(rows(&edger, "/w/sql", extra).await, json!([[20_000_000]]));
+    let migrated = since.elapsed() - restored;
+    eprintln!("restored in {restored:?}, and then migrated in {migrated:?}");
+    // It did not wait for the first run, which takes as long as the second.
+    assert!(restored < Duration::from_millis(800) + migrated);
+    has_exactly(&edger, &["a-0".to_owned()], &["b-0".to_owned()]).await;
+}
+
 /// An app that cannot start waits longer after each failure. With other data, what
 /// it waited for is over.
 #[tokio::test(flavor = "multi_thread")]

@@ -175,37 +175,54 @@ Um `dist/server/wrangler.json` do build, encurtado:
 - **Mudar `wranglerConfig`,** ou o conteúdo do arquivo, pela rota `files` vale no processo
   seguinte. Faça um recycle para valer na hora.
 
-### O que tirar: `ai` e `send_email`
+### IA e e-mail: `ai` e `send_email`
 
-O EdgeR ainda não tem estes dois. Com conteúdo, o install responde 400
-`DEPLOY_INVALID_PACKAGE` com o nome do campo. Para tirá-los:
+Os dois são serviços da Cloudflare, e não do workerd. O EdgeR não os tem nem vai ter: o app
+os chama por HTTP. Com conteúdo, o install responde 400 `DEPLOY_INVALID_PACKAGE` com o nome do
+campo.
 
-1. No `wrangler.jsonc` do app, e não no arquivo do build, crie um ambiente sem eles. `ai`,
-   `send_email`, `vars` e os bindings não passam do topo para um ambiente: repita nele os que
-   o app usa.
+**No código,** use o binding quando ele existir e a API do serviço quando não. Assim o mesmo
+código roda na Cloudflare e no EdgeR:
 
-   ```jsonc
-   {
-     "ai": { "binding": "AI" },
-     "send_email": [{ "name": "EMAIL" }],
-     "env": {
-       "edger": {
-         "d1_databases": [{
-           "binding": "DB",
-           "database_id": "principal",
-           "migrations_dir": "migrations"
-         }],
-         "r2_buckets": [{ "binding": "ARQUIVOS", "bucket_name": "loja" }]
-       }
-     }
-   }
-   ```
+```js
+async function enviar(env, mensagem) {
+  if (env.EMAIL) return env.EMAIL.send(mensagem);
+  const resposta = await fetch(env.EMAIL_URL, {
+    method: "POST",
+    headers: { authorization: `Bearer ${env.EMAIL_TOKEN}`, "content-type": "application/json" },
+    body: JSON.stringify(mensagem),
+  });
+  if (!resposta.ok) throw new Error(`e-mail: ${resposta.status}`);
+}
+```
 
-2. Gere com `CLOUDFLARE_ENV=edger vite build`.
-3. No código, trate `env.AI` e `env.EMAIL` como ausentes: sem o campo, eles são
-   `undefined`. Chame o serviço por HTTP, ou desligue a função.
+A chave vem do cofre (`secrets:`), e o endereço, de `vars` ou do `env:` do manifesto. O corpo
+do pedido é o do serviço que você usa. Vale o mesmo para a IA, e para um bucket do R2 que
+fica na Cloudflare, pela API compatível com S3.
 
-Se o app só roda no EdgeR, basta apagar os dois campos e gerar de novo.
+**No pacote,** tire os dois campos. No `wrangler.jsonc` do app, e não no arquivo do build, crie
+um ambiente sem eles. `ai`, `send_email`, `vars` e os bindings não passam do topo para um
+ambiente: repita nele os que o app usa.
+
+```jsonc
+{
+  "ai": { "binding": "AI" },
+  "send_email": [{ "name": "EMAIL" }],
+  "env": {
+    "edger": {
+      "d1_databases": [{
+        "binding": "DB",
+        "database_id": "principal",
+        "migrations_dir": "migrations"
+      }],
+      "r2_buckets": [{ "binding": "ARQUIVOS", "bucket_name": "loja" }]
+    }
+  }
+}
+```
+
+Gere com `CLOUDFLARE_ENV=edger vite build`. Se o app só roda no EdgeR, basta apagar os dois
+campos e gerar de novo.
 
 ## Variáveis e segredos do app
 
@@ -571,6 +588,10 @@ crons também. O `cron[]` do manifesto não muda.
   esquema original está em `X-Forwarded-Proto`.
 - Não há saída de rede controlada: o app alcança qualquer endereço público. O
   próprio workerd recusa endereços privados e de loopback.
+- WebSocket ainda não passa: o app recebe o pedido sem `Upgrade` (EDG-216).
+- O caminho chega ao app sem a barra final: `/app/a/` vira `/a` (EDG-217). Num site com
+  subpastas, use `html_handling: "none"` nos `assets`.
+- Um app não chama outro por binding (`services`), e dois apps não dividem um banco.
 - Não há `workflows` nem banco gerenciado. Os limites dos dados estão em "O que não há".
 - O trabalho de `waitUntil` que ainda não terminou se perde quando o processo sai.
 - A Cache API não tem limite próprio. Ela grava na pasta do processo e se perde com
@@ -578,6 +599,6 @@ crons também. O `cron[]` do manifesto não muda.
 
 ## Testes
 
-`EDGER_WORKERD_BIN=<binário> cargo test -p edger-orchestrator --test workerd_e2e --test workerd_data_e2e --test workerd_ops_e2e -- --ignored`,
+`EDGER_WORKERD_BIN=<binário> cargo test -p edger-orchestrator --test workerd_e2e --test workerd_data_e2e --test workerd_ops_e2e --test workerd_restore_e2e -- --ignored`,
 ou `scripts/real-tests.sh workerd`. As recusas não precisam do binário:
 `edger-isolation/tests/workerd_config.rs` e `edger-orchestrator/tests/workerd_install.rs`.

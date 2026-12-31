@@ -542,10 +542,13 @@ async fn the_package_of_a_build_is_judged_the_same_wherever_it_comes_in() {
     let bad = [
         (fallback, "wranglerConfig"),
         (built("", &[("main", json!("../../../index.js"))]), "main"),
-        (built("", &[("ai", json!({ "binding": "AI" }))]), "\"ai\""),
+        (
+            built("", &[("ai", json!({ "binding": "AI" }))]),
+            "\"ai\" is a service of Cloudflare, which EdgeR does not have",
+        ),
         (
             built("", &[("send_email", json!([{ "name": "MAIL" }]))]),
-            "\"send_email\"",
+            "\"send_email\" is a service of Cloudflare, which EdgeR does not have",
         ),
         (
             built("", &[("workflows", json!([{ "name": "x" }]))]),
