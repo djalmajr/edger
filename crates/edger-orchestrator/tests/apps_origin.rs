@@ -492,15 +492,33 @@ async fn the_host_of_the_apps_answers_every_route_of_an_app() {
         assert_app(&fixture.get(APPS, path).await, label, path);
     }
     assert_app(&fixture.get(APPS, "/").await, "home@1.0.0", "/");
-    // An app with its own host still has no route by name.
-    let hidden = fixture.get(APPS, "/own/").await;
-    assert_absent(&hidden, "worker not found: own", "/own/");
+    // EDG-220: an app with its own host still has no route by name; with a
+    // root app the visitor sees the root app, never `own` (the app stays
+    // hidden on this origin, EDG-27, EDG-31). Without the root app the
+    // answer is the absence of today.
+    assert_app(&fixture.get(APPS, "/own/").await, "home@1.0.0", "/own/");
+    assert!(
+        !fixture
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(label, _)| label.starts_with("own@")),
+        "the app with its own host answered a name route: {:?}",
+        fixture.seen
+    );
 
     let without_home = boot(reserved(CONSOLE, APPS_URL), |root| {
         write_app(root, "demo", "1.0.0", "");
+        write_app(root, "own", "1.0.0", "hosts: [own.example.com]\n");
     });
     let root = without_home.get(APPS, "/").await;
     assert_absent(&root, "no homepage configured", "/");
+    assert_absent(
+        &without_home.get(APPS, "/own/").await,
+        "worker not found: own",
+        "/own/",
+    );
 }
 
 /// The path of every route the control plane declares.

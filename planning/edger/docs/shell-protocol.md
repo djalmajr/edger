@@ -49,6 +49,15 @@ versão padrão do app (a mesma de `/<nome>/`), e só se ela declarar `base: "/"
 versões `staged` e internas nunca respondem (EDG-101). A decisão v1 segue as
 mesmas intenções operacionais do Buntime:
 
+(EDG-220) Hoje a app de `base: "/"` responde também o que respondia "no such
+app" num host sem dono: nome de app sem dono neste host, app escondida, versão
+desconhecida e recusa de alias. Ela recebe o path como chegou e leva a ausência
+na rota, de forma que uma recusa dela responde exatamente a ausência; sem app
+de raiz, as respostas são as de sempre. Paths de EdgeR (`/api`, `/health`,
+`/ready`, `/metrics`, `/.well-known`, `cpanel`/`webide` em qualquer grafia
+EDG-103) nunca vão para ela. Prova:
+`crates/edger-orchestrator/tests/root_app.rs`.
+
 | Requisição | Resultado |
 |---|---|
 | `GET /todos-shell-demo` com `Sec-Fetch-Dest: document` | Serve o shell, salvo se `todos-shell-demo` estiver em `shellExcludes`. |
