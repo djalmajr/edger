@@ -425,7 +425,7 @@ também desliga.
   posta ali por uma pessoa, nunca é apagada. Conte com até 7 vezes o tamanho dos dados no
   volume, e mais as pastas `before-`.
 - **Uma falha** gera um `warn` e o evento `workerd.data_backup` com `outcome: failed`, e o
-  EdgeR tenta de novo em 5 min. Os outros apps são copiados normalmente.
+  EdgeR tenta de novo em 5 min, ou no intervalo, se ele for menor. Os outros apps são copiados normalmente.
 - **O alerta.** `edger_workerd_backup_timestamp_seconds{worker,namespace}` é a hora da cópia
   mais nova de cada app, de qualquer tipo, e `0` quando não há nenhuma. É lida do disco uma
   vez por minuto. Avise quando a idade passar de umas duas vezes o intervalo:
