@@ -533,6 +533,24 @@ test("permissions-by-profile: the rows per page of a list are chosen with the ke
   edger,
   screen,
 }) => {
+  // The footer of a table only lives while the result is bigger than the
+  // smallest size on offer (15): fill the list past that line through the
+  // API, so the choice is chosen on a table that really paginates
+  // (EDG-225, review F1).
+  for (let index = 1; index <= 16; index += 1) {
+    const { status } = await edger.call("/api/admin/users", {
+      body: {
+        namespaces: ["*"],
+        password: newSecret(),
+        permissions: ["workers:read"],
+        username: `filler-${String(index).padStart(2, "0")}`,
+        workers: ["*"],
+      },
+      key: edger.rootKey,
+      method: "POST",
+    });
+    expect(status).toBe(201);
+  }
   await signIn(app, screen, edger, edger.rootKey);
   await section(screen, "Users").tap();
   const size = screen.getByRole("combobox", "Rows per page");

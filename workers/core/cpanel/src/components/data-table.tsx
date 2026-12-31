@@ -12,10 +12,7 @@ import {
 } from "@edger/ui/components/data-table/labels";
 import { useDataTable } from "@edger/ui/hooks/use-data-table";
 import type { DataTableFeatures } from "@edger/ui/lib/data-table-features";
-import type {
-  DataTableColumnDef,
-  DataTableStatus,
-} from "@edger/ui/lib/data-table-types";
+import type { DataTableColumnDef } from "@edger/ui/lib/data-table-types";
 import {
   DEFAULT_PAGE_SIZE,
   DEFAULT_PAGE_SIZE_OPTIONS,
@@ -24,17 +21,15 @@ import type { ReactTable, RowData } from "@tanstack/react-table";
 import * as React from "react";
 
 import { fill, useI18n } from "../lib/i18n";
-import type { TranslationKey } from "../lib/i18n";
 
 export { useDataTable };
 export type { DataTableColumnDef };
 export { DataTableColumnHeader as DataGridColumnHeader };
 export { DEFAULT_PAGE_SIZE, DEFAULT_PAGE_SIZE_OPTIONS };
-export type DataTablePageSizes = typeof DEFAULT_PAGE_SIZE_OPTIONS;
 
 /** The table handle the screens pass back to `DataGrid`; v9's table object
  * with the console's feature bundle. */
-export type DataTableHandle<TData extends RowData> = ReactTable<
+type DataTableHandle<TData extends RowData> = ReactTable<
   DataTableFeatures,
   TData,
   unknown
@@ -121,6 +116,3 @@ function useDataTableLabels(): DataTableLabels {
     [locale],
   );
 }
-
-// Re-exported for the screens that fold the read status into their own text.
-export type { DataTableStatus, TranslationKey };

@@ -55,7 +55,6 @@ import Triangle from "~icons/lucide/triangle";
 import Upload from "~icons/lucide/upload";
 import Activity from "~icons/lucide/activity";
 import ArrowLeft from "~icons/lucide/arrow-left";
-import ArrowRight from "~icons/lucide/arrow-right";
 import Box from "~icons/lucide/box";
 import Cpu from "~icons/lucide/cpu";
 import EyeOff from "~icons/lucide/eye-off";
@@ -134,7 +133,6 @@ export {
   Upload as UploadIcon,
   Activity as ActivityIcon,
   ArrowLeft as ArrowLeftIcon,
-  ArrowRight as ArrowRightIcon,
   Box as BoxIcon,
   Cpu as CpuIcon,
   EyeOff as EyeOffIcon,

@@ -14,7 +14,10 @@
 //    without them the table lays out like a plain `<table>`, as the grids
 //    that used no `fixedLayout` did;
 //  - the pagination renders only when `paginated` is not turned off (the
-//    WebIDE dashboard shows the whole list without page controls).
+//    WebIDE dashboard shows the whole list without page controls);
+//  - the loading state says so in the open: the skeleton carries a visible
+//    caption (labels.loading), where the registry hid it from the screen —
+//    the grids this replaced always showed their loading text (EDG-225).
 import { contains } from "@base-ui/utils/shadowDom";
 import {
   type Cell,
@@ -34,6 +37,7 @@ import { Skeleton } from "../ui/skeleton";
 import {
   Table,
   TableBody,
+  TableCaption,
   TableCell,
   TableHead,
   TableHeader,
@@ -506,18 +510,26 @@ function DataTableSkeletonBody<TData extends RowData>({
   return (
     <table.Subscribe selector={selectSkeletonState}>
       {({ pageSize }) => (
-        <TableBody aria-hidden="true">
-          <caption className="sr-only">{labels.loading}</caption>
-          {Array.from({ length: pageSize }, (_, rowIndex) => (
-            <TableRow key={rowIndex}>
-              {table.getVisibleLeafColumns().map((column) => (
-                <TableCell key={column.id}>
-                  <Skeleton className="h-5 w-full" />
-                </TableCell>
-              ))}
-            </TableRow>
-          ))}
-        </TableBody>
+        <>
+          {/* The caption is the table saying what it is doing, visible and
+              not only spoken: the grids this table replaced showed their
+              loading text in the body (EDG-225, review F4). It sits OUT of
+              the aria-hidden skeleton so it stays in the tree. */}
+          <TableCaption className="caption-bottom px-2 py-2 text-center text-sm text-muted-foreground">
+            {labels.loading}
+          </TableCaption>
+          <TableBody aria-hidden="true">
+            {Array.from({ length: pageSize }, (_, rowIndex) => (
+              <TableRow key={rowIndex}>
+                {table.getVisibleLeafColumns().map((column) => (
+                  <TableCell key={column.id}>
+                    <Skeleton className="h-5 w-full" />
+                  </TableCell>
+                ))}
+              </TableRow>
+            ))}
+          </TableBody>
+        </>
       )}
     </table.Subscribe>
   );

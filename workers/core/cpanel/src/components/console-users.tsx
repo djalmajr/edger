@@ -309,7 +309,7 @@ function UsersPanel({
             </code>
           );
         },
-        size: 120,
+        size: 136,
       },
       {
         accessorFn: (user) => user.workers.join(", "),
@@ -472,12 +472,7 @@ function UsersPanel({
     [enableMutation, locale, t],
   );
 
-  const {
-    columnOrder,
-    columnState,
-    onColumnVisibilityChange,
-    setColumnOrder,
-  } = useColumnVisibility({
+  const { columnVisibility, onColumnVisibilityChange } = useColumnVisibility({
     columnIds: HIDEABLE_USER_COLUMNS,
     defaultVisibility: DEFAULT_USER_COLUMN_VISIBILITY,
     storageKey: columnVisibilityStorageKey("users"),
@@ -514,17 +509,12 @@ function UsersPanel({
     data: filteredUsers,
     initialState: { pagination: { pageIndex: 0, pageSize: DEFAULT_PAGE_SIZE } },
     onColumnVisibilityChange,
-    state: columnState,
+    state: { columnVisibility },
   });
 
   const pageActions = (
     <>
-      <ColumnVisibilityMenu
-        columnOrder={columnOrder}
-        columns={visibilityColumns}
-        onColumnOrderChange={setColumnOrder}
-        table={table}
-      />
+      <ColumnVisibilityMenu columns={visibilityColumns} table={table} />
       <Button
         onClick={() => {
           setNotice(null);

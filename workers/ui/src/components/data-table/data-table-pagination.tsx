@@ -3,9 +3,12 @@
 // Ported from the Dice UI `data-table` registry
 // (data-table-pagination.tsx). Deviations, each needed by an EdgeR rule:
 //  - every string comes from the labels context, not fixed English;
-//  - a table whose result fits one page shows no page controls (the old
-//    EdgeR grids only ever had them when there was more than one page), but
-//    the row-count live region of the table still announces the result;
+//  - a table whose whole result fits the SMALLEST page size on offer shows
+//    no page controls (the old EdgeR grids only ever had them when there was
+//    more than one page), while a one-page result that is larger than that
+//    size keeps them, so the size selector never disappears on the way back
+//    (EDG-225, review F1); the row-count live region of the table still
+//    announces the result either way;
 //  - the "N rows selected" status only appears when rows are actually
 //    selected: EdgeR's tables have no selection column today.
 //  - the icons are EdgeR's lucide barrel, not the registry's placeholder.
@@ -107,6 +110,17 @@ function DataTablePaginationContent<TData extends RowData>({
   const sizeOptions = pageSizeOptions.includes(pageSize)
     ? pageSizeOptions
     : [...pageSizeOptions, pageSize].sort((a, b) => a - b);
+  // Hiding the footer is decided by the row count against the SMALLEST size
+  // on offer, never by "one page now": with 20 rows and 30 chosen the table
+  // shows one page, and hiding the controls then would strand the person —
+  // the size selector is the only way back to 15 (EDG-225, review F1). The
+  // controls stay and the page buttons sit disabled until a smaller size
+  // makes the next page real again.
+  const smallestPageSize = sizeOptions.reduce(
+    (smallest, size) => Math.min(smallest, size),
+    Infinity,
+  );
+  const filteredRowCount = table.getFilteredRowModel().rows.length;
   const knownPageCount = table.getPageCount();
   const pageCount = Math.max(knownPageCount, 1);
   const isLoading = table.options.status === "loading";
@@ -118,13 +132,14 @@ function DataTablePaginationContent<TData extends RowData>({
   const canLastPage = canNextPage && knownPageCount >= 0;
   const dir = useDirection();
 
-  // One page is the whole result: the controls would only sit there. During
-  // the first load the page count is not known yet, so they stay.
+  // The whole result fits the smallest size on offer: the controls would
+  // only sit there. During the first load the rows are not there yet, so
+  // they stay.
   const status = table.options.status ?? "idle";
   if (
     !isLoading &&
     (status === "idle" || status === "error") &&
-    knownPageCount <= 1
+    filteredRowCount <= smallestPageSize
   ) {
     return null;
   }

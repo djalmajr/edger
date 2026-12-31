@@ -26,7 +26,6 @@ if ((process.versions as { bun?: string }).bun) {
   const icons = {
     ActivityIcon: icon,
     ArrowLeftIcon: icon,
-    ArrowRightIcon: icon,
     BoxIcon: icon,
     Check: icon,
     CheckIcon: icon,

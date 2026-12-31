@@ -64,7 +64,7 @@ export function getFilterVariant(
   return FILTER_VARIANTS.find((item) => item === variant) ?? "text";
 }
 
-export function getPlainFilterOperator(
+function getPlainFilterOperator(
   variant: FilterVariant,
   isList: boolean,
 ): FilterOperator {
@@ -75,7 +75,7 @@ export function getPlainFilterOperator(
   return variant === "text" ? "iLike" : "eq";
 }
 
-export function getIsValuelessOperator(operator: FilterOperator) {
+function getIsValuelessOperator(operator: FilterOperator) {
   return operator === "isEmpty" || operator === "isNotEmpty";
 }
 
@@ -87,7 +87,7 @@ export function stringifyFilterValue(value: unknown): string {
   return String(value as string | number | boolean | bigint);
 }
 
-export function getPlainFilterId(columnId: string) {
+function getPlainFilterId(columnId: string) {
   return `${columnId}-filter`;
 }
 
@@ -205,7 +205,7 @@ export function getIsActiveFilter(filter: ColumnFilterItem) {
   );
 }
 
-export function getActiveFilters<TFilterItem extends ColumnFilterItem>(
+function getActiveFilters<TFilterItem extends ColumnFilterItem>(
   filters: TFilterItem[],
 ): TFilterItem[] {
   return filters.filter(getIsActiveFilter);
@@ -245,7 +245,7 @@ export function parseFilterDate(value: unknown): Date | undefined {
   return getValidDate(new Date(Number.isNaN(numeric) ? text : numeric));
 }
 
-export function formatFilterDate(date: Date) {
+function formatFilterDate(date: Date) {
   const month = String(date.getMonth() + 1).padStart(2, "0");
   const day = String(date.getDate()).padStart(2, "0");
   return `${date.getFullYear()}-${month}-${day}`;
@@ -393,13 +393,6 @@ export function getColumnSizingStyle<TData extends RowData>(
   }
 
   return style;
-}
-
-// The size/offset custom properties `getColumnSizingStyle` sets on the table;
-// the header and cell renderers read them for their own width, so an elastic
-// column (whose property is `auto`) needs no special case at the cell.
-export function getColumnSizeVar(columnId: string) {
-  return getColumnVar(columnId, "size");
 }
 
 function getColumnVar(columnId: string, property: "size" | "offset") {

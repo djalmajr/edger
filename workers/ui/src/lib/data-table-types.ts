@@ -21,14 +21,14 @@ export type DataTableColumnDef<TData extends RowData> = ColumnDef<
   TData
 >;
 
-export interface ColumnSelectOption {
+interface ColumnSelectOption {
   label: string;
   value: string;
   count?: number;
   icon?: React.ComponentType<React.ComponentProps<"svg">>;
 }
 
-export interface ColumnNumberOptions {
+interface ColumnNumberOptions {
   min?: number;
   max?: number;
   unit?: string;

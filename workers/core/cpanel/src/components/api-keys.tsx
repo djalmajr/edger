@@ -443,12 +443,7 @@ export function ApiKeys({
     [locale, t],
   );
 
-  const {
-    columnOrder,
-    columnState,
-    onColumnVisibilityChange,
-    setColumnOrder,
-  } = useColumnVisibility({
+  const { columnVisibility, onColumnVisibilityChange } = useColumnVisibility({
     columnIds: HIDEABLE_KEY_COLUMNS,
     defaultVisibility: DEFAULT_KEY_COLUMN_VISIBILITY,
     storageKey: columnVisibilityStorageKey("keys"),
@@ -490,17 +485,12 @@ export function ApiKeys({
     data: filteredKeys,
     initialState: { pagination: { pageIndex: 0, pageSize: DEFAULT_PAGE_SIZE } },
     onColumnVisibilityChange,
-    state: columnState,
+    state: { columnVisibility },
   });
 
   const pageActions = (
     <>
-      <ColumnVisibilityMenu
-        columnOrder={columnOrder}
-        columns={visibilityColumns}
-        onColumnOrderChange={setColumnOrder}
-        table={table}
-      />
+      <ColumnVisibilityMenu columns={visibilityColumns} table={table} />
       <Button onClick={() => setCreateOpen(true)}>
         <PlusIcon /> {t("keys.new")}
       </Button>

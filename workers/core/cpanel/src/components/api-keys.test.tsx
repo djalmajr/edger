@@ -476,10 +476,7 @@ describe("ApiKeys permission editing", () => {
       expect(table.style.minWidth).toBe("1360px");
       expect(
         JSON.parse(localStorage.getItem("edger.cpanel.columns.keys")!),
-      ).toEqual({
-        visibility: { rateLimit: false, permissions: true },
-        order: [],
-      });
+      ).toEqual({ permissions: true });
     }
   });
 

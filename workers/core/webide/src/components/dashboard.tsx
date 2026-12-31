@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   DataTable,
 } from "@edger/ui/components/data-table/data-table";
+import { DataTableLabelsProvider } from "@edger/ui/components/data-table/labels";
 import { useDataTable } from "@edger/ui/hooks/use-data-table";
 import type { DataTableColumnDef } from "@edger/ui/lib/data-table-types";
 import * as React from "react";
@@ -491,17 +492,23 @@ export function Dashboard({ onOpenProject }: DashboardProps) {
                 Recent projects
               </h2>
             ) : null}
-            <DataTable
-              emptyText={
-                <span className="flex flex-col items-center gap-2">
-                  <ImportIcon className="size-6" />
-                  No projects yet. Create or import one to get started.
-                </span>
-              }
-              onRowClick={(project) => onOpenProject(project.id)}
-              paginated={section === "projects"}
-              table={projectTable}
-            />
+            {/* The table says what it is loading in its own words: the
+                dashboard's rows are projects, so that is the caption the
+                skeleton carries — the text the old grid's empty state
+                showed while the list loaded (EDG-225, review F4). */}
+            <DataTableLabelsProvider labels={{ loading: "Loading projects…" }}>
+              <DataTable
+                emptyText={
+                  <span className="flex flex-col items-center gap-2">
+                    <ImportIcon className="size-6" />
+                    No projects yet. Create or import one to get started.
+                  </span>
+                }
+                onRowClick={(project) => onOpenProject(project.id)}
+                paginated={section === "projects"}
+                table={projectTable}
+              />
+            </DataTableLabelsProvider>
           </section>
         </div>
       </ScrollArea>

@@ -6,9 +6,14 @@
 // the header itself — the contract every EdgeR screen test pins (click asc,
 // click desc), and one the DOM test runners cannot exercise through a
 // base-ui menu (recorded with the other happy-dom limits). The trigger keeps
-// the registry's classes, label handling and direction-aware chevron; hiding
-// a column, which the registry menu also offers, belongs to the console's
-// own columns menu here, so no menu is mounted at the header.
+// the registry's label handling and direction-aware chevron; hiding a column,
+// which the registry menu also offers, belongs to the console's own columns
+// menu here, so no menu is mounted at the header. The button's size and gap,
+// though, are the old `data-grid` header's (Button `size="sm"`: `gap-1`,
+// `px-2.5`, `text-[0.8rem]`, `size-3.5` icon, `-ml-2` pull): the registry's
+// own `gap-1.5`/`size-4` made the icon and the space around it wide enough to
+// cut "Namespaces" at 1280 px, and no header may be cut at the width of its
+// column (EDG-225).
 import {
   type Column,
   type RowData,
@@ -58,7 +63,7 @@ export function DataTableColumnHeader<TData extends RowData, TValue>({
       {({ sortDirection }) => (
         <button
           className={cn(
-            "-ms-1.5 flex h-8 max-w-[calc(100%+(--spacing(1.5)))] min-w-0 items-center gap-1.5 rounded-md px-2 py-1.5 hover:bg-accent focus:ring-1 focus:ring-ring focus:outline-none rtl:flex-row-reverse [&_svg]:size-4 [&_svg]:shrink-0 [&_svg]:text-muted-foreground",
+            "-ms-2 flex h-8 max-w-[calc(100%+(--spacing(2)))] min-w-0 items-center gap-1 rounded-md px-2.5 py-1.5 text-[0.8rem] hover:bg-accent focus:ring-1 focus:ring-ring focus:outline-none rtl:flex-row-reverse [&_svg]:size-3.5 [&_svg]:shrink-0 [&_svg]:text-muted-foreground",
             className,
           )}
           onClick={() => column.toggleSorting(sortDirection === "asc")}

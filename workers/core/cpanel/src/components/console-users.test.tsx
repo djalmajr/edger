@@ -974,7 +974,7 @@ describe("ConsoleUsers", () => {
       within(table).getByRole("columnheader", { name: "Username" }),
     ).toBeTruthy();
     expect(screen.getByRole("button", { name: "Edit" })).toBeTruthy();
-    expect(table.style.minWidth).toBe("834px");
+    expect(table.style.minWidth).toBe("850px");
     expect(
       screen.getByRole("button", { name: "Show and hide columns" }),
     ).toBeTruthy();
@@ -993,10 +993,10 @@ describe("ConsoleUsers", () => {
         within(table).getByRole("columnheader", { name: "Permissions" }),
       ).toBeTruthy();
       expect(screen.getByText("workers:read")).toBeTruthy();
-      expect(table.style.minWidth).toBe("1074px");
+      expect(table.style.minWidth).toBe("1090px");
       expect(
         JSON.parse(localStorage.getItem("edger.cpanel.columns.users")!),
-      ).toEqual({ visibility: { permissions: true }, order: [] });
+      ).toEqual({ permissions: true });
     }
   });
 
