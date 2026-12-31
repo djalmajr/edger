@@ -7,6 +7,7 @@ export type View =
   | "workers"
   | "observability"
   | "logs"
+  | "metrics"
   | "files"
   | "env"
   | "secrets"
@@ -16,17 +17,42 @@ export type View =
   | "settings"
   | "missing";
 export type Target = { name: string; version: string };
-export type RouteState = { path: string; target?: Target; view: View };
+/** The periods of the access statistics, as the API names them. */
+export type MetricsRange = "24h" | "7d" | "30d";
+export type RouteState = {
+  /** The app of the per-app Metrics screen; absent on the all-apps one. */
+  app?: string;
+  path: string;
+  /** The period kept in the address of a Metrics screen. */
+  range?: MetricsRange;
+  target?: Target;
+  view: View;
+};
 
 export function cpanelBasePath(workerBasePath: string): string {
   return workerBasePath || "/cpanel";
 }
 
+const METRICS_RANGES: MetricsRange[] = ["24h", "7d", "30d"];
+
+// The period lives in the query so the screen's address keeps it. A value
+// the API would refuse (400 there) is dropped here and the screen opens on
+// its default, as if the address had none.
+function metricsRange(search: string): MetricsRange | undefined {
+  const value = new URLSearchParams(search).get("range");
+  return METRICS_RANGES.find((range) => range === value);
+}
+
 // Parses `pathname` relative to `basePath` (no trailing slash, e.g.
 // "/apps/cpanel"). Paths equal to or under `basePath + "/"` are interpreted
 // with the SPA's view rules; anything else resolves to the overview. A path
-// under the base that no screen uses resolves to `missing`.
-export function readRoute(pathname: string, basePath: string): RouteState {
+// under the base that no screen uses resolves to `missing`. `search` is the
+// location's query string, read only for the Metrics views.
+export function readRoute(
+  pathname: string,
+  basePath: string,
+  search = "",
+): RouteState {
   const inside =
     pathname === basePath || pathname.startsWith(basePath + "/");
   if (!inside) return { path: "", view: "overview" };
@@ -44,8 +70,24 @@ export function readRoute(pathname: string, basePath: string): RouteState {
     }
     return { path: "", view: "missing" };
   }
+  const range = metricsRange(search);
+  if (parts[0] === "metrics") {
+    return parts.length === 1
+      ? { ...(range ? { range } : {}), path: "", view: "metrics" }
+      : { path: "", view: "missing" };
+  }
   if (parts[0] !== "workers") return { path: "", view: "missing" };
   if (parts.length === 1) return { path: "", view: "workers" };
+  // The Metrics screen of one app is per app, not per version: no version
+  // segment between the name and the view.
+  if (parts.length === 3 && parts[2] === "metrics") {
+    return {
+      ...(range ? { range } : {}),
+      app: decodeURIComponent(parts[1]),
+      path: "",
+      view: "metrics",
+    };
+  }
   if (
     parts.length < 4 ||
     !["files", "logs", "observability", "env", "secrets"].includes(parts[3]) ||
@@ -67,7 +109,9 @@ export function readRoute(pathname: string, basePath: string): RouteState {
 }
 
 // Builds the SPA URL for `route` under `basePath` (no trailing slash),
-// encoding worker name, version and file-path segments.
+// encoding worker name, version and file-path segments. The chosen period of
+// a Metrics screen rides in the query, so the address keeps the period the
+// screen shows.
 export function routePath(route: RouteState, basePath: string): string {
   if (route.view === "overview" || route.view === "missing")
     return `${basePath}/`;
@@ -80,6 +124,10 @@ export function routePath(route: RouteState, basePath: string): string {
     return `${basePath}/observability`;
   if (route.view === "logs" && !route.target)
     return `${basePath}/observability/logs`;
+  if (route.view === "metrics" && route.app)
+    return `${basePath}/workers/${encodeURIComponent(route.app)}/metrics${route.range ? `?range=${route.range}` : ""}`;
+  if (route.view === "metrics" && !route.target)
+    return `${basePath}/metrics${route.range ? `?range=${route.range}` : ""}`;
   if (!route.target) return `${basePath}/workers`;
   const suffix =
     route.view === "files" && route.path

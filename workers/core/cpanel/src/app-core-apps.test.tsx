@@ -157,12 +157,12 @@ describe("Workers list — core apps for a session that is not root", () => {
       ["hello", true],
       ["webide", false],
     ] as const) {
-      const header = await screen.findByRole("button", {
+      const link = await screen.findByRole("link", {
         name: new RegExp(`${name}.*Fetch`, "i"),
       });
-      await user.click(header);
-      const card = header.closest<HTMLElement>('[data-slot="card"]');
+      const card = link.closest<HTMLElement>('[data-slot="card"]');
       if (!card) throw new Error(`no card for ${name}`);
+      await user.click(within(card).getByRole("button", { expanded: false }));
       await user.click(
         within(card).getAllByRole("button", { name: "Worker actions" })[0],
       );
@@ -183,7 +183,7 @@ describe("Workers list — core apps for a session that is not root", () => {
         ["webide", new URL("/webide", document.baseURI).href],
       ] as const) {
         const card = screen
-          .getByRole("button", { name: new RegExp(`${name}.*Fetch`, "i") })
+          .getByRole("link", { name: new RegExp(`${name}.*Fetch`, "i") })
           .closest<HTMLElement>('[data-slot="card"]');
         if (!card) throw new Error(`no card for ${name}`);
         const row = within(card).getByText(url).closest("tr");
@@ -204,10 +204,10 @@ describe("Workers list — core apps for a session that is not root", () => {
     const user = userEvent.setup();
     const open = vi.spyOn(window, "open").mockReturnValue(null);
     try {
-      const header = screen.getByRole("button", { name: /shop.*Fetch/i });
-      await user.click(header);
-      const card = header.closest<HTMLElement>('[data-slot="card"]');
+      const link = screen.getByRole("link", { name: /shop.*Fetch/i });
+      const card = link.closest<HTMLElement>('[data-slot="card"]');
       if (!card) throw new Error("no card for shop");
+      await user.click(within(card).getByRole("button", { expanded: false }));
       const { port, protocol } = new URL(document.baseURI);
       const url = `${protocol}//shop.example.com${port && `:${port}`}/`;
       const button = (text: string) => {
@@ -232,7 +232,7 @@ describe("Workers list — core apps for a session that is not root", () => {
   it("shows the error of a refused version toggle", async () => {
     const user = userEvent.setup();
     const card = screen
-      .getByRole("button", { name: /hello.*Fetch/i })
+      .getByRole("link", { name: /hello.*Fetch/i })
       .closest<HTMLElement>('[data-slot="card"]');
     if (!card) throw new Error("no card for hello");
     expect(screen.queryByText(/another mutation of hello/)).toBeNull();

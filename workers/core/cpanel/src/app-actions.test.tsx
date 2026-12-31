@@ -138,7 +138,12 @@ const inRow = (name: string, label: string) => async () => {
   await click(within(row).getByRole("button", { name: label }));
 };
 const versionAction = (version: string, action: string) => async () => {
-  if (!screen.queryByRole("table")) await click(button(/^shop/));
+  if (!screen.queryByRole("table")) {
+    const toggle = screen.getByRole("button", {
+      name: "shop: show versions",
+    });
+    await click(toggle);
+  }
   await inRow(version, "Worker actions")();
   await click(screen.getByRole("menuitem", { name: action }));
 };
@@ -410,7 +415,8 @@ describe("an action of the page", () => {
 
   it("shows a dash for the Health of a disabled version", async () => {
     await open("/cpanel/workers");
-    if (!screen.queryByRole("table")) await click(button(/^shop/));
+    if (!screen.queryByRole("table"))
+      await click(button(/^shop\b/));
     const disabledRow = screen.getAllByRole("row").find((row) => row.textContent?.includes("1.2.0"))!;
     const enabledRow = screen.getAllByRole("row").find((row) => row.textContent?.includes("1.0.0"))!;
     const cells = (row: HTMLElement) =>
@@ -786,7 +792,7 @@ describe("what the screens say before and after a choice", () => {
 
   it("says why a disabled version has no address to open", async () => {
     await open("/cpanel/workers");
-    await click(button(/^shop/));
+    await click(button(/^shop\b/));
     const link = (version: string) =>
       within(screen.getAllByRole("row").find((row) => row.textContent?.includes(version))!)
         .getByRole("button", { name: "Open URL" });

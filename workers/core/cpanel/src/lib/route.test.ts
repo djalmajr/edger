@@ -21,11 +21,23 @@ const routes: Record<string, RouteState> = {
   "worker files": { path: "src/hello world/índex.txt", target, view: "files" },
   "worker logs": { path: "", target, view: "logs" },
   "worker observability": { path: "", target, view: "observability" },
+  metrics: { path: "", view: "metrics" },
+  "metrics 24h": { path: "", range: "24h", view: "metrics" },
+  "metrics 7d": { path: "", range: "7d", view: "metrics" },
+  "metrics 30d": { path: "", range: "30d", view: "metrics" },
+  "metrics app": { app: "@team/app", path: "", view: "metrics" },
+  "metrics app 30d": {
+    app: "@team/app",
+    path: "",
+    range: "30d",
+    view: "metrics",
+  },
 };
 
 function roundTrip(base: string) {
   for (const route of Object.values(routes)) {
-    expect(readRoute(routePath(route, base), base)).toEqual(route);
+    const [pathname, search] = routePath(route, base).split("?");
+    expect(readRoute(pathname, base, search ?? "")).toEqual(route);
   }
 }
 
@@ -157,6 +169,64 @@ describe("missing routes", () => {
       target: { name: "shop", version: "1.0.0" },
       view: "files",
     });
+  });
+});
+
+describe("metrics addresses", () => {
+  const base = "/cpanel";
+
+  it("keeps the chosen period in the query", () => {
+    expect(readRoute(`${base}/metrics`, base, "range=7d")).toEqual({
+      path: "",
+      range: "7d",
+      view: "metrics",
+    });
+    expect(readRoute(`${base}/workers/shop/metrics`, base, "range=30d")).toEqual(
+      {
+        app: "shop",
+        path: "",
+        range: "30d",
+        view: "metrics",
+      },
+    );
+    expect(routePath({ path: "", range: "7d", view: "metrics" }, base)).toBe(
+      `${base}/metrics?range=7d`,
+    );
+    expect(
+      routePath(
+        { app: "@team/app", path: "", range: "24h", view: "metrics" },
+        base,
+      ),
+    ).toBe(`${base}/workers/%40team%2Fapp/metrics?range=24h`);
+  });
+
+  it("drops a period the API would refuse", () => {
+    expect(readRoute(`${base}/metrics`, base, "range=bogus")).toEqual({
+      path: "",
+      view: "metrics",
+    });
+  });
+
+  it("has no version segment and no extra segment", () => {
+    // The screen is per app: the version-shaped path is not its address.
+    expect(readRoute(`${base}/workers/shop/1.0.0/metrics`, base)).toEqual({
+      path: "",
+      view: "missing",
+    });
+    expect(readRoute(`${base}/workers/shop/metrics/extra`, base)).toEqual({
+      path: "",
+      view: "missing",
+    });
+    expect(readRoute(`${base}/metrics/extra`, base)).toEqual({
+      path: "",
+      view: "missing",
+    });
+  });
+
+  it("builds the per-app address without a version", () => {
+    expect(
+      routePath({ app: "shop", path: "", view: "metrics" }, base),
+    ).toBe(`${base}/workers/shop/metrics`);
   });
 });
 

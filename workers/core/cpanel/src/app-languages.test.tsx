@@ -136,12 +136,13 @@ async function openWorkers(user: ReturnType<typeof userEvent.setup>) {
 }
 
 async function expandShop(user: ReturnType<typeof userEvent.setup>) {
-  const header = await screen.findByRole("button", {
+  const link = await screen.findByRole("link", {
     name: /shop.*Fetch/i,
   });
-  const card = header.closest<HTMLElement>('[data-slot="card"]') as HTMLElement;
-  if (within(card).queryAllByRole("columnheader").length === 0)
-    await user.click(header);
+  const card = link.closest<HTMLElement>('[data-slot="card"]') as HTMLElement;
+  const toggle = within(card).queryByRole("button", { expanded: false });
+  if (within(card).queryAllByRole("columnheader").length === 0 && toggle)
+    await user.click(toggle);
   return card;
 }
 
