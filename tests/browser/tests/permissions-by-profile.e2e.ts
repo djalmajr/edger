@@ -68,6 +68,15 @@ test("permissions-by-profile: root, an operator and a key for one app see and do
     await dialog.getByRole("button", "New user").tap();
     await expect(dialog).toHaveCount(0);
     await expect(screen.getByRole("row").filter({ hasText: "operator-01" })).toContainText("Active");
+    // EDG-227: the root row keeps its four actions, disabled, each saying
+    // the true reason — never an empty cell.
+    const rootRow = screen.getByRole("row").filter({ hasText: "root" });
+    for (const name of ["Edit", "Disable", "Reset password", "Delete"]) {
+      await expect(rootRow.getByRole("button", name)).toBeDisabled();
+    }
+    await expect(rootRow).toContainText(
+      "The root account cannot be changed here.",
+    );
     await signOut();
   });
 
@@ -341,7 +350,7 @@ test("permissions-by-profile: an empty or wrong scope is refused, and is never a
     });
     expect(status).toBe(201);
     await section(screen, "Users").tap();
-    await screen.getByRole("button", "Edit").tap();
+    await screen.getByRole("row").filter({ hasText: "operator-01" }).getByRole("button", "Edit").tap();
     const dialog = screen.getByRole("dialog");
     await dialog.getByLabel("Workers (CSV, suffix glob)").fill("");
     await expect(dialog.getByRole("alert")).toHaveText(

@@ -151,7 +151,7 @@ describe("ConsoleSessions", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it("lists sessions for a ses- admin and renders revoke only for revocable rows", async () => {
+  it("lists sessions for a ses- admin and puts revoke on every row, disabled with the reason where it cannot be done", async () => {
     globalThis.fetch = fetchMock;
     const adminBody = {
       sessions: [
@@ -195,8 +195,19 @@ describe("ConsoleSessions", () => {
     );
     fireEvent.click(currentButton);
     expect(screen.queryByRole("dialog")).toBeNull();
-    // A session the caller cannot revoke renders no action at all.
-    expect(within(rootRow as HTMLElement).queryByRole("button")).toBeNull();
+    // A session the caller cannot revoke keeps the button too: disabled,
+    // with the reason the console knows (EDG-227). The root session is the
+    // root user's own to end.
+    const rootButton = within(rootRow as HTMLElement).getByRole("button", {
+      name: "Revoke",
+    });
+    expect(rootButton.getAttribute("aria-disabled")).toBe("true");
+    expect(
+      document.getElementById(rootButton.getAttribute("aria-describedby")!)
+        ?.textContent,
+    ).toBe("The root account's session is ended only by the root user.");
+    fireEvent.click(rootButton);
+    expect(screen.queryByRole("dialog")).toBeNull();
     // …while the covered operator's session keeps a live revoke.
     expect(
       within(operatorRow as HTMLElement)

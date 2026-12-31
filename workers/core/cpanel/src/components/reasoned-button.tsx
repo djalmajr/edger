@@ -9,7 +9,10 @@ import {
 
 /**
  * A button that is off and says why. It keeps the focus and the pointer, or
- * nobody could reach the reason; the click does nothing.
+ * nobody could reach the reason; the click does nothing. The one component
+ * for a disabled action in every table (EDG-227): the reason rides in the
+ * tooltip and in the accessible description, so a keyboard user reaches it
+ * by Tab and a screen reader announces it with the disabled state.
  */
 export function ReasonedButton({
   children,
