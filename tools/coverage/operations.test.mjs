@@ -59,6 +59,8 @@ test("a route in two areas is an error", () => {
 const DECIDES = {
   "DELETE /workers/{name}/data": ["workerd_data", "workerd_backup", "workerd_backup/check", "observability"],
   "POST /workers/{name}/data/backup": ["workerd_data", "workerd_backup", "workerd_backup/check", "observability"],
+  "GET /workers/{name}/data/backups": ["workerd_data", "workerd_backup"],
+  "POST /workers/{name}/data/restore": ["workerd_data", "workerd_backup", "workerd_backup/check", "observability"],
   "GET /state/export": ["state_export", "api_keys", "app_secrets", "app_secrets_file", "manifest_loader", "deploy"],
   "GET /keys": ["api_keys"],
   "POST /keys": ["api_keys", "security"],
@@ -102,6 +104,7 @@ test("the operations that reach a process expire with the code of the engines", 
   for (const [operation, file] of [
     ["DELETE /workers/{name}/data", "crates/edger-isolation/src/workerd/data.rs"],
     ["POST /workers/{name}/data/backup", "crates/edger-isolation/src/workerd/still.rs"],
+    ["POST /workers/{name}/data/restore", "crates/edger-isolation/src/workerd/still.rs"],
     ["ANY /workers/{name}/invoke/{*path}", "crates/edger-isolation/src/multiproc_harness.mjs"],
     ["POST /workers/{name}/recycle", "crates/edger-worker/src/pool.rs"],
     ["POST /workers/install", "crates/edger-isolation/src/version_dir.rs"],
