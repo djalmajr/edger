@@ -29,6 +29,7 @@ import {
   type DataTableColumnDef,
 } from "./data-table";
 import { ActionError, FailedRead } from "./live-state";
+import { ReasonedButton } from "./reasoned-button";
 import { RecycleChoice, ValueDialog } from "./value-dialog";
 
 /** Never a value: the server has no route that gives one. */
@@ -159,9 +160,17 @@ export function WorkerSecrets({
         cell: ({ row: { original } }) => {
           const label = (key: TranslationKey) =>
             fill(t(key), { name: original.name });
+          // EDG-227: the actions of every visible row stay on the row,
+          // disabled with the true reason when they cannot be done. The
+          // permission comes first: the server would refuse on it before it
+          // ever looked at the secret's versions.
+          const readOnly = !mutable ? t("secrets.reasonReadOnly") : "";
+          const restorable = mutable && original.versions.length > 1;
+          const restoreReason =
+            readOnly || t("secrets.reasonRestoreSingle");
           return (
             <div className="flex justify-end gap-1">
-              {original.versions.length > 1 && (
+              {restorable ? (
                 <Button
                   aria-label={label("secrets.restore.accessible")}
                   onClick={() => setRestoring(original)}
@@ -171,32 +180,63 @@ export function WorkerSecrets({
                 >
                   <RotateCcwIcon />
                 </Button>
+              ) : (
+                <ReasonedButton
+                  aria-label={label("secrets.restore.accessible")}
+                  reason={restoreReason}
+                  size="icon-sm"
+                  variant="ghost"
+                >
+                  <RotateCcwIcon />
+                </ReasonedButton>
               )}
-              <Button
-                aria-label={label("values.edit.accessible")}
-                onClick={() => setEditing(original)}
-                size="icon-sm"
-                title={label("values.edit.accessible")}
-                variant="ghost"
-              >
-                <PencilIcon />
-              </Button>
-              <Button
-                aria-label={label("values.delete.accessible")}
-                onClick={() => setDeleting(original)}
-                size="icon-sm"
-                title={label("values.delete.accessible")}
-                variant="ghost"
-              >
-                <Trash2Icon />
-              </Button>
+              {mutable ? (
+                <Button
+                  aria-label={label("values.edit.accessible")}
+                  onClick={() => setEditing(original)}
+                  size="icon-sm"
+                  title={label("values.edit.accessible")}
+                  variant="ghost"
+                >
+                  <PencilIcon />
+                </Button>
+              ) : (
+                <ReasonedButton
+                  aria-label={label("values.edit.accessible")}
+                  reason={readOnly}
+                  size="icon-sm"
+                  variant="ghost"
+                >
+                  <PencilIcon />
+                </ReasonedButton>
+              )}
+              {mutable ? (
+                <Button
+                  aria-label={label("values.delete.accessible")}
+                  onClick={() => setDeleting(original)}
+                  size="icon-sm"
+                  title={label("values.delete.accessible")}
+                  variant="ghost"
+                >
+                  <Trash2Icon />
+                </Button>
+              ) : (
+                <ReasonedButton
+                  aria-label={label("values.delete.accessible")}
+                  reason={readOnly}
+                  size="icon-sm"
+                  variant="ghost"
+                >
+                  <Trash2Icon />
+                </ReasonedButton>
+              )}
             </div>
           );
         },
         size: 120,
       },
     ],
-    [t, time],
+    [mutable, t, time],
   );
   const filtered = React.useMemo(() => {
     const term = search.trim().toLowerCase();
@@ -206,7 +246,6 @@ export function WorkerSecrets({
     columns,
     data: filtered,
     initialState: { pagination: { pageIndex: 0, pageSize: DEFAULT_PAGE_SIZE } },
-    state: { columnVisibility: { actions: mutable } },
   });
   const edited = editing === "new" ? undefined : editing;
   return (

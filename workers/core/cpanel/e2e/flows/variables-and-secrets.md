@@ -30,9 +30,9 @@ Mudar o que um app recebe no ambiente, sem publicar de novo.
 ## Steps (each step is a UI ACTION + the expected result)
 
 1. No entry point, **abra Workers, expanda o app e escolha Secrets nas ações da versão** → a aba Secrets diz que o app não tem segredos.
-2. **abra a aba Environment** → GREETING vem do manifesto e REGION do arquivo .env, com o valor de cada uma.
+2. **abra a aba Environment** → GREETING vem do manifesto e REGION do arquivo .env, com o valor de cada uma; em cada linha o ícone de voltar ao valor do pacote fica lá, desligado nas linhas que já têm o valor do pacote, dizendo `The value in use is already the package's: there is nothing to undo.`.
 3. **altere GREETING, marque Apply now e salve** → o aviso diz que já vale, a origem passa a "Set here" e o app responde com o valor novo.
-4. **volte GREETING ao valor do pacote** → a origem volta a ser o manifesto.
+4. **volte GREETING ao valor do pacote** → a origem volta a ser o manifesto, e o ícone de voltar nessa linha fica desligado de novo com o mesmo motivo.
 5. **abra Secrets, crie API_KEY e marque Apply now** → a versão 1 está em uso, o aviso diz qual versão do app reiniciou, o app recebe o valor e a tela não o mostra.
 6. **troque o valor e depois volte à versão 1** → a versão em uso passa a 3 e o app recebe de novo o primeiro valor.
 7. **remova API_KEY e confirme** → a lista fica vazia.

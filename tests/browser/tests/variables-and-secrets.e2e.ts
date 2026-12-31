@@ -47,6 +47,16 @@ test("variables-and-secrets: the app gets each change, and no secret is on the s
     await expect(row("GREETING")).toContainText("Manifest");
     await expect(row("GREETING")).toContainText("hello");
     await expect(row("REGION")).toContainText("File .env");
+    // EDG-227: the undo icon stays on the rows that came from the package,
+    // disabled, with the reason in the row.
+    for (const name of ["GREETING", "REGION"]) {
+      await expect(
+        row(name).getByRole("button", `Go back to the value of the package for ${name}`),
+      ).toBeDisabled();
+      await expect(row(name)).toContainText(
+        "The value in use is already the package's: there is nothing to undo.",
+      );
+    }
     expect(await served()).toEqual({ greeting: "hello", key: null, region: "south" });
   });
 
@@ -62,6 +72,14 @@ test("variables-and-secrets: the app gets each change, and no secret is on the s
     await screen.getByRole("button", "Go back to the value of the package for GREETING").tap();
     await dialog.getByRole("button", "Use the value of the package").tap();
     await expect(row("GREETING")).toContainText("Manifest");
+    // The undo of the row follows the row: back on the package's value, it
+    // is disabled again with the same reason (EDG-227).
+    await expect(
+      row("GREETING").getByRole("button", "Go back to the value of the package for GREETING"),
+    ).toBeDisabled();
+    await expect(row("GREETING")).toContainText(
+      "The value in use is already the package's: there is nothing to undo.",
+    );
   });
 
   await test.step("5. A secret reaches the app and not the screen", async () => {

@@ -511,9 +511,16 @@ describe("ApiKeys permission editing", () => {
     });
     const user = userEvent.setup();
     await screen.findByText("studio-key");
+    const revokedEdit = screen.getByRole("button", {
+      name: "Edit revoked-key",
+    });
+    expect(revokedEdit.getAttribute("aria-disabled")).toBe("true");
     expect(
-      screen.queryByRole("button", { name: "Edit revoked-key" }),
-    ).toBeNull();
+      document.getElementById(revokedEdit.getAttribute("aria-describedby")!)
+        ?.textContent,
+    ).toBe("The key was revoked: it stays only for history.");
+    await user.click(revokedEdit);
+    expect(screen.queryByRole("dialog")).toBeNull();
     await user.click(
       screen.getByRole("button", { name: "Edit studio-key" }),
     );
@@ -690,9 +697,15 @@ describe("ApiKeys rotation", () => {
     await renderKeys();
     const user = userEvent.setup();
     await screen.findByText("studio-key");
+    const revokedRotate = screen.getByRole("button", {
+      name: "Rotate the secret of revoked-key",
+    });
+    expect(revokedRotate.getAttribute("aria-disabled")).toBe("true");
     expect(
-      screen.queryByRole("button", { name: "Rotate the secret of revoked-key" }),
-    ).toBeNull();
+      document.getElementById(revokedRotate.getAttribute("aria-describedby")!)
+        ?.textContent,
+    ).toBe("The key was revoked: it stays only for history.");
+    await user.click(revokedRotate);
     expect(screen.queryByText(/Previous secret until/)).toBeNull();
     await user.click(
       screen.getByRole("button", { name: "Rotate the secret of studio-key" }),
