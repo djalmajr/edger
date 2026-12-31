@@ -62,14 +62,14 @@ Remove-Item Env:GOOS, Env:GOARCH, Env:GOTOOLCHAIN, Env:GOWORK, Env:GOPROXY
 
 ## 2. Build the SPA
 
-`package.json` pins `vite` 8.1.4, the version the control-panel UI already
+`package.json` pins `vite` 8.4.6, the version the control-panel UI already
 installs. With dependencies installed (`bun install` or `npm install`):
 
 ```sh
 bun run build      # or: npm run build
 ```
 
-Offline, without installing anything, run an existing Vite 8.1.4 install on
+Offline, without installing anything, run an existing Vite 8.4.6 install on
 this directory (use the path of your own install):
 
 ```sh
@@ -92,7 +92,7 @@ Check the listing before use: entries must be `manifest.yaml`, `dist/...` and
 `backend/index.wasm` with `/` separators and nothing else.
 
 `scripts/build-wasm-fixtures.sh <dir>` does the three steps for the tests, with
-the Vite 8.1.4 of the `workers/` lockfile, and writes `go-wasm-fullstack.zip`
+the Vite 8.4.6 of the `workers/` lockfile, and writes `go-wasm-fullstack.zip`
 with a `.provenance` record next to it.
 
 ## Manifest notes

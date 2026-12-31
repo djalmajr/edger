@@ -10,7 +10,7 @@
 # the standard output, one NAME=path per line; everything else goes to stderr.
 set -euo pipefail
 
-VITE_VERSION=8.1.4
+VITE_VERSION=8.4.6
 
 if [ "$#" -ne 1 ] || [ -z "$1" ]; then
   echo "usage: $0 <output directory>" >&2
