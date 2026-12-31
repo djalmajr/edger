@@ -589,6 +589,9 @@ crons também. O `cron[]` do manifesto não muda.
 - Não há saída de rede controlada: o app alcança qualquer endereço público. O
   próprio workerd recusa endereços privados e de loopback.
 - WebSocket ainda não passa: o app recebe o pedido sem `Upgrade` (EDG-216).
+- `fetch` com `redirect: "error"` falha sempre, com um `TypeError`: é regra do workerd. Use
+  `redirect: "manual"` e trate a resposta 3xx como erro; a chave do pedido também não segue
+  para o outro endereço. O Deno aceita os dois, então este erro só aparece na troca de motor.
 - O caminho chega ao app sem a barra final: `/app/a/` vira `/a` (EDG-217). Num site com
   subpastas, use `html_handling: "none"` nos `assets`.
 - Um app não chama outro por binding (`services`), e dois apps não dividem um banco.

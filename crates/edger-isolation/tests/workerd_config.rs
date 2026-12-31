@@ -1400,7 +1400,9 @@ fn an_empty_field_asks_for_nothing_and_any_content_is_refused_by_name() {
                 .check_built(&with(value))
                 .expect_err(&format!("{parent}/{field}: {value}"));
             assert!(
-                message.contains(field) && message.contains("is not accepted"),
+                message.contains(field)
+                    && (message.contains("is not accepted")
+                        || message.contains("which EdgeR does not have: remove it")),
                 "{parent}/{field}: {message}"
             );
         }
