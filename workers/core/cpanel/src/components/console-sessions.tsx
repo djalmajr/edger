@@ -1,12 +1,4 @@
 import { useQueryClient } from "@tanstack/react-query";
-import {
-  getCoreRowModel,
-  getPaginationRowModel,
-  getSortedRowModel,
-  type ColumnDef,
-  type SortingState,
-  useReactTable,
-} from "@tanstack/react-table";
 import { Badge } from "@edger/ui/components/ui/badge";
 import { Button } from "@edger/ui/components/ui/button";
 import { Input } from "@edger/ui/components/ui/input";
@@ -16,7 +8,9 @@ import {
   DataGrid,
   DataGridColumnHeader,
   DEFAULT_PAGE_SIZE,
-} from "./data-grid";
+  useDataTable,
+  type DataTableColumnDef,
+} from "./data-table";
 import { apiJson, isUserManager, type Principal } from "../lib/api";
 import { useI18n } from "../lib/i18n";
 import { useLiveQuery } from "../lib/live-query";
@@ -78,7 +72,6 @@ function SessionsPanel({ apiKey }: { apiKey: string }) {
     refetchInterval: 30_000,
   });
   const [search, setSearch] = React.useState("");
-  const [sorting, setSorting] = React.useState<SortingState>([]);
   const [revoking, setRevoking] = React.useState<AdminSession | null>(null);
 
   const sessions = sessionsQuery.data?.sessions ?? [];
@@ -87,7 +80,7 @@ function SessionsPanel({ apiKey }: { apiKey: string }) {
     queryClient.invalidateQueries({ queryKey: ["cpanel", "sessions"] });
 
 
-  const columns = React.useMemo<ColumnDef<AdminSession>[]>(
+  const columns = React.useMemo<DataTableColumnDef<AdminSession>[]>(
     () => [
       {
         accessorKey: "username",
@@ -221,15 +214,10 @@ function SessionsPanel({ apiKey }: { apiKey: string }) {
     );
   }, [search, sessions]);
 
-  const table = useReactTable({
+  const { table } = useDataTable<AdminSession>({
     columns,
     data: filteredSessions,
-    getCoreRowModel: getCoreRowModel(),
-    getPaginationRowModel: getPaginationRowModel(),
-    getSortedRowModel: getSortedRowModel(),
     initialState: { pagination: { pageIndex: 0, pageSize: DEFAULT_PAGE_SIZE } },
-    onSortingChange: setSorting,
-    state: { sorting },
   });
 
   return (

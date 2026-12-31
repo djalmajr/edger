@@ -146,7 +146,14 @@ describe("the variables of a version", () => {
     expect(writes).toEqual([
       'PUT %40acme%2Fshop/env/NEW_ONE?version=1.0.0 {"value":"a b"}',
     ]);
-    expect(screen.getByRole("status").textContent).toContain("start again");
+    // The screen's notice and the table's row-count live region are both
+    // status regions (EDG-225); the assertion is about the notice.
+    expect(
+      screen
+        .getAllByRole("status")
+        .find((region) => !region.classList.contains("sr-only"))!
+        .textContent,
+    ).toContain("start again");
     await waitFor(() => expect(reads).toBe(2));
   });
 

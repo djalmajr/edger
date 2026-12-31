@@ -216,15 +216,22 @@ describe("ConsoleSessions", () => {
     expect(within(table).getByText("analyst-01")).toBeTruthy();
     expect(within(table).getByText("Current session")).toBeTruthy();
     // The grid is fixed-layout with the username column elastic: it takes
-    // the leftover width while the dated columns keep their px.
+    // the leftover width while the dated columns keep their px. The widths
+    // ride the per-column custom properties the shared table sets on itself
+    // (EDG-225): the cell points at its variable, the variable carries the
+    // size — `auto` for the elastic column.
     expect(table.style.tableLayout).toBe("fixed");
     expect(table.style.minWidth).toBe("720px");
     expect(
       (table.querySelector("thead th:first-child") as HTMLElement).style.width,
-    ).toBe("");
+    ).toBe("var(--column-username-size)");
     expect(
       (table.querySelector("thead th:nth-child(3)") as HTMLElement).style.width,
-    ).toBe("154px");
+    ).toBe("var(--column-createdAt-size)");
+    expect(table.style.getPropertyValue("--column-username-size")).toBe("auto");
+    expect(table.style.getPropertyValue("--column-createdAt-size")).toBe(
+      "154px",
+    );
   });
 
   it("filters by username or role case-insensitively and clears to everything", async () => {

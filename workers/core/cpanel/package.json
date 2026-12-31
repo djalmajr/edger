@@ -14,7 +14,7 @@
     "@edger/ui": "workspace:*",
     "@tanstack/react-query": "^5.109.0",
     "@tanstack/react-router": "^1.172.1",
-    "@tanstack/react-table": "^8.21.3",
+    "@tanstack/react-table": "^9.3.8",
     "fflate": "^0.8.4",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",

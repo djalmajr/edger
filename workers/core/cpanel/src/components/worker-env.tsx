@@ -1,12 +1,4 @@
 import { useQueryClient } from "@tanstack/react-query";
-import {
-  type ColumnDef,
-  getCoreRowModel,
-  getPaginationRowModel,
-  getSortedRowModel,
-  type SortingState,
-  useReactTable,
-} from "@tanstack/react-table";
 import { Badge } from "@edger/ui/components/ui/badge";
 import { Button } from "@edger/ui/components/ui/button";
 import { Input } from "@edger/ui/components/ui/input";
@@ -27,7 +19,9 @@ import {
   DataGrid,
   DataGridColumnHeader,
   DEFAULT_PAGE_SIZE,
-} from "./data-grid";
+  useDataTable,
+  type DataTableColumnDef,
+} from "./data-table";
 import { FailedRead } from "./live-state";
 import { ValueDialog } from "./value-dialog";
 
@@ -82,7 +76,6 @@ export function WorkerEnv({
   });
   const variables = query.data?.variables ?? [];
   const [search, setSearch] = React.useState("");
-  const [sorting, setSorting] = React.useState<SortingState>([]);
   const [editing, setEditing] = React.useState<EnvVariable | "new">();
   const [asking, setAsking] = React.useState<{
     action: "remove" | "restore";
@@ -109,7 +102,7 @@ export function WorkerEnv({
     );
   }
 
-  const columns = React.useMemo<ColumnDef<EnvVariable>[]>(
+  const columns = React.useMemo<DataTableColumnDef<EnvVariable>[]>(
     () => [
       {
         accessorKey: "name",
@@ -213,15 +206,11 @@ export function WorkerEnv({
     const term = search.trim().toLowerCase();
     return variables.filter(({ name }) => name.toLowerCase().includes(term));
   }, [search, query.data]);
-  const table = useReactTable({
+  const { table } = useDataTable<EnvVariable>({
     columns,
     data: filtered,
-    getCoreRowModel: getCoreRowModel(),
-    getPaginationRowModel: getPaginationRowModel(),
-    getSortedRowModel: getSortedRowModel(),
     initialState: { pagination: { pageIndex: 0, pageSize: DEFAULT_PAGE_SIZE } },
-    onSortingChange: setSorting,
-    state: { columnVisibility: { actions: mutable }, sorting },
+    state: { columnVisibility: { actions: mutable } },
   });
   const edited = editing === "new" ? undefined : editing;
   return (

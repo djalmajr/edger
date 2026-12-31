@@ -18,7 +18,14 @@ const SCOPED = new Set([
   "DeployDialog",
 ]);
 
-const SHARED = ["confirm-dialog", "data-grid", "live-state", "metric-card"];
+const SHARED = [
+  "column-visibility",
+  "confirm-dialog",
+  "data-table",
+  "live-state",
+  "metric-card",
+  "pagination-controls",
+];
 
 // `confirmLabel`, `searchPlaceholder`, `rowsPerPage` and `pageSummary` too.
 const readable = (name: string) =>

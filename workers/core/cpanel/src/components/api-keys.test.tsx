@@ -333,7 +333,15 @@ describe("ApiKeys permission editing", () => {
     expect(table.style.tableLayout).toBe("fixed");
     expect(table.style.minWidth).toBe("1360px");
     const permissionCell = table.querySelector("tbody tr td:nth-child(3)")!;
-    expect((permissionCell as HTMLElement).style.width).toBe("256px");
+    // The shared table sizes every column through the custom properties it
+    // sets on itself (EDG-225): the cell points at its variable, the variable
+    // carries the px.
+    expect((permissionCell as HTMLElement).style.width).toBe(
+      "var(--column-permissions-size)",
+    );
+    expect(table.style.getPropertyValue("--column-permissions-size")).toBe(
+      "256px",
+    );
     const permissionList = permissionCell.querySelector<HTMLElement>(
       "[data-permission-badges]",
     )!;
@@ -355,16 +363,20 @@ describe("ApiKeys permission editing", () => {
 
     // Elastic layout (opt-in on name): the main column absorbs the surplus
     // width, so the tail columns (status/dates/actions) keep their defined
-    // px instead of sharing the leftover uniformly.
+    // px instead of sharing the leftover uniformly. The name cell is the row
+    // header (the first accessor column), rendered as a th by the shared
+    // table; its variable is `auto`.
     expect(
       (table.querySelector("thead th:first-child") as HTMLElement).style.width,
-    ).toBe("");
-    const nameCell = table.querySelector("tbody tr td:first-child") as HTMLElement;
-    expect(nameCell.style.width).toBe("");
+    ).toBe("var(--column-name-size)");
+    const nameCell = table.querySelector("tbody tr th:first-child") as HTMLElement;
+    expect(nameCell.style.width).toBe("var(--column-name-size)");
+    expect(table.style.getPropertyValue("--column-name-size")).toBe("auto");
     const statusCell = table.querySelector(
       "tbody tr td:nth-child(6)",
     ) as HTMLElement;
-    expect(statusCell.style.width).toBe("96px");
+    expect(statusCell.style.width).toBe("var(--column-status-size)");
+    expect(table.style.getPropertyValue("--column-status-size")).toBe("96px");
 
     await userEvent.click(screen.getByRole("button", { name: "Nome" }));
     expect(within(table).getByText("key-00")).toBeTruthy();

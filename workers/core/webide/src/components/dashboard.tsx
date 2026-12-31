@@ -1,10 +1,10 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  type ColumnDef,
-  getCoreRowModel,
-  getPaginationRowModel,
-  useReactTable,
-} from "@tanstack/react-table";
+  DataTable,
+} from "@edger/ui/components/data-table/data-table";
+import { DataTableLabelsProvider } from "@edger/ui/components/data-table/labels";
+import { useDataTable } from "@edger/ui/hooks/use-data-table";
+import type { DataTableColumnDef } from "@edger/ui/lib/data-table-types";
 import * as React from "react";
 import DenoLogo from "~icons/logos/deno";
 import HtmlLogo from "~icons/logos/html-5";
@@ -79,7 +79,6 @@ import {
   detectProjectBrand,
   type ProjectBrand,
 } from "../lib/project-brand";
-import { DataTable } from "./data-table/data-table";
 
 type DashboardProps = { onOpenProject(id: string): void };
 type ProjectDialog = { kind: "delete" | "rename"; project: Project } | null;
@@ -280,7 +279,7 @@ export function Dashboard({ onOpenProject }: DashboardProps) {
     });
   }
 
-  const projectColumns: ColumnDef<Project>[] = [
+  const projectColumns: DataTableColumnDef<Project>[] = [
     {
       accessorKey: "name",
       header: "Project",
@@ -366,17 +365,17 @@ export function Dashboard({ onOpenProject }: DashboardProps) {
       },
     },
   ];
-  const projectTable = useReactTable({
+  const { table: projectTable } = useDataTable<Project>({
     columns: projectColumns,
-    data: projects,
-    getCoreRowModel: getCoreRowModel(),
-    getPaginationRowModel: getPaginationRowModel(),
+    data: projectsQuery.data,
+    error: projectsQuery.error ?? undefined,
     initialState: {
       pagination: {
         pageIndex: 0,
         pageSize: 10,
       },
     },
+    onRetry: () => void projectsQuery.refetch(),
   });
 
   return (
@@ -493,21 +492,23 @@ export function Dashboard({ onOpenProject }: DashboardProps) {
                 Recent projects
               </h2>
             ) : null}
-            <DataTable
-              emptyState={
-                projectsQuery.isLoading ? (
-                  "Loading projects…"
-                ) : (
+            {/* The table says what it is loading in its own words: the
+                dashboard's rows are projects, so that is the caption the
+                skeleton carries — the text the old grid's empty state
+                showed while the list loaded (EDG-225, review F4). */}
+            <DataTableLabelsProvider labels={{ loading: "Loading projects…" }}>
+              <DataTable
+                emptyText={
                   <span className="flex flex-col items-center gap-2">
                     <ImportIcon className="size-6" />
                     No projects yet. Create or import one to get started.
                   </span>
-                )
-              }
-              onRowClick={(row) => onOpenProject(row.original.id)}
-              paginated={section === "projects"}
-              table={projectTable}
-            />
+                }
+                onRowClick={(project) => onOpenProject(project.id)}
+                paginated={section === "projects"}
+                table={projectTable}
+              />
+            </DataTableLabelsProvider>
           </section>
         </div>
       </ScrollArea>
