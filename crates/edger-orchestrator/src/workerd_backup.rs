@@ -52,6 +52,37 @@ const SWAP: &str = ".swap-";
 const READY: &str = ".edger-ready";
 /// The data that a restore replaced.
 const BEFORE: &str = "before-";
+/// (EDG-211) A copy that EdgeR made by itself.
+const SCHEDULED: &str = "scheduled-";
+
+/// Each kind has its own [`KEEP`], so that the schedule never deletes a copy that
+/// somebody asked for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CopyKind {
+    Asked,
+    Scheduled,
+}
+
+impl CopyKind {
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::Asked => "",
+            Self::Scheduled => SCHEDULED,
+        }
+    }
+}
+
+/// The kind and the time that the name of a copy tells; `None` for another name,
+/// which somebody gave.
+fn copy_of_name(name: &str) -> Option<(CopyKind, jiff::Timestamp)> {
+    let (kind, time) = match name.strip_prefix(SCHEDULED) {
+        Some(time) => (CopyKind::Scheduled, time),
+        None => (CopyKind::Asked, name),
+    };
+    let time = jiff::civil::DateTime::strptime("%Y%m%dT%H%M%S%fZ", time).ok()?;
+    let time = jiff::tz::TimeZone::UTC.to_timestamp(time).ok()?;
+    Some((kind, time))
+}
 
 #[derive(Debug)]
 pub(crate) enum CopyError {
@@ -532,6 +563,18 @@ impl Copies {
         names
     }
 
+    /// When the newest copy was made, of any kind. One of the future does not count:
+    /// the clock was wrong then, or is now.
+    pub(crate) fn last(&self) -> Option<jiff::Timestamp> {
+        let now = jiff::Timestamp::now();
+        let names = self.list();
+        let times = names.iter().filter_map(|name| copy_of_name(name));
+        times
+            .map(|(_, time)| time)
+            .filter(|time| *time <= now)
+            .max()
+    }
+
     /// Everything that can be restored, by the name.
     pub(crate) fn kept(&self) -> io::Result<Vec<Kept>> {
         let mut kept = Vec::new();
@@ -631,13 +674,14 @@ impl Copies {
     /// blocks for as long as the copy takes, and one copy runs at a time.
     pub(crate) fn make<Still>(
         &self,
+        kind: CopyKind,
         data: &Path,
         still: impl Fn() -> Result<Option<Still>, CopyError>,
         stop: &dyn Fn() -> bool,
     ) -> Result<Option<DataCopy>, CopyError> {
         let mut tries = 1;
         loop {
-            match self.make_one(data, &still, stop) {
+            match self.make_one(kind, data, &still, stop) {
                 Err(CopyError::Unsound(file, why)) if tries < TRIES => {
                     tracing::warn!(?file, why, "a copy of data is not whole; trying again");
                     tries += 1;
@@ -649,6 +693,7 @@ impl Copies {
 
     fn make_one<Still>(
         &self,
+        kind: CopyKind,
         data: &Path,
         still: impl Fn() -> Result<Option<Still>, CopyError>,
         stop: &dyn Fn() -> bool,
@@ -749,10 +794,12 @@ impl Copies {
         }
         let bytes = workerd_tree_bytes(&copy);
         flush.now()?;
-        let name = self.publish(&copy)?;
+        let name = self.publish(kind, &copy)?;
         drop(staging);
         // By the name, but for this one: the clock may be behind the others.
-        let others = self.list().into_iter().filter(|other| *other != name);
+        let same_kind = |other: &String| copy_of_name(other).is_some_and(|(of, _)| of == kind);
+        let others = self.list().into_iter().filter(same_kind);
+        let others = others.filter(|other| *other != name);
         for old in others.rev().skip(KEEP - 1) {
             fs::remove_dir_all(self.directory.join(old))?;
         }
@@ -817,8 +864,8 @@ impl Copies {
     }
 
     /// Put the copy, which is already on the disk, in its place.
-    fn publish(&self, copy: &Path) -> io::Result<String> {
-        let name = free_name(&self.directory, "");
+    fn publish(&self, kind: CopyKind, copy: &Path) -> io::Result<String> {
+        let name = free_name(&self.directory, kind.prefix());
         fs::rename(copy, self.directory.join(&name))?;
         fs::File::open(&self.directory)?.sync_all()?;
         Ok(name)
@@ -908,7 +955,12 @@ mod tests {
     }
 
     fn copy_of(app: &App) -> String {
-        let made = app.copies().make(&app.data(), || Ok(Some(())), &|| false);
+        make(app, CopyKind::Asked)
+    }
+
+    fn make(app: &App, kind: CopyKind) -> String {
+        let still = || Ok(Some(()));
+        let made = app.copies().make(kind, &app.data(), still, &|| false);
         made.unwrap().unwrap().name
     }
 
@@ -1023,6 +1075,49 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_only_takes_the_place_of_one_of_its_kind_and_of_no_other_name() {
+        let (app, _database) = App::new();
+        let asked = copy_of(&app);
+        let brought = app.copies().directory.join("from-the-other-server");
+        fs::create_dir_all(&brought).unwrap();
+        let scheduled: Vec<_> = (0..KEEP + 2)
+            .map(|_| make(&app, CopyKind::Scheduled))
+            .collect();
+        let mut left = vec![asked, "from-the-other-server".to_owned()];
+        left.extend_from_slice(&scheduled[2..]);
+        assert_eq!(app.copies().list(), left);
+        for _ in 0..KEEP {
+            copy_of(&app);
+        }
+        let now = app.copies().list();
+        assert_eq!(now.len(), KEEP + 1 + KEEP);
+        assert_eq!(now[KEEP..], left[1..]);
+    }
+
+    #[test]
+    fn the_last_copy_is_the_newest_of_any_kind_that_is_not_of_the_future() {
+        let (app, _database) = App::new();
+        assert_eq!(app.copies().last(), None);
+        let has = |name: &str| {
+            fs::create_dir_all(app.copies().directory.join(name)).unwrap();
+            app.copies().last().map(|time| time.to_string())
+        };
+        for name in [".new-1", "before-20260101T000000000Z", "strange", "2026"] {
+            assert_eq!(has(name), None, "{name}");
+        }
+        let time = Some("2026-01-02T03:04:05.678Z".to_owned());
+        assert_eq!(has("scheduled-20260102T030405678Z"), time);
+        assert_eq!(has("20250101T000000000Z"), time);
+        assert_eq!(has("scheduled-21000101T000000000Z"), time);
+        let time = Some("2026-01-02T03:04:05.679Z".to_owned());
+        assert_eq!(has("20260102T030405679Z"), time);
+        // What EdgeR writes is what it reads.
+        make(&app, CopyKind::Scheduled);
+        let age = jiff::Timestamp::now().duration_since(app.copies().last().unwrap());
+        assert!(age.as_secs() < 60, "{age}");
+    }
+
+    #[test]
     fn a_damaged_copy_or_a_strange_name_is_never_ready() {
         let (app, _database) = App::new();
         let copy = copy_of(&app);
@@ -1079,15 +1174,20 @@ mod tests {
         let mut copies = app.copies();
         copies.free_bytes = |_| Ok(SPARE_BYTES);
         let never = || -> Result<Option<()>, CopyError> { panic!("the app was stopped") };
-        let refused = copies.make(&app.data(), never, &|| false);
+        let refused = copies.make(CopyKind::Asked, &app.data(), never, &|| false);
         assert!(matches!(refused, Err(CopyError::NoSpace)), "{refused:?}");
         copies.free_bytes = |_| Ok(u64::MAX);
-        let ending = copies.make(&app.data(), never, &|| true);
+        let ending = copies.make(CopyKind::Asked, &app.data(), never, &|| true);
         assert!(matches!(ending, Err(CopyError::Stopped)), "{ending:?}");
-        let busy = copies.make::<()>(&app.data(), || Err(CopyError::Busy), &|| false);
+        let busy = copies.make::<()>(
+            CopyKind::Asked,
+            &app.data(),
+            || Err(CopyError::Busy),
+            &|| false,
+        );
         assert!(matches!(busy, Err(CopyError::Busy)), "{busy:?}");
         let gone = copies
-            .make::<()>(&app.data(), || Ok(None), &|| false)
+            .make::<()>(CopyKind::Asked, &app.data(), || Ok(None), &|| false)
             .unwrap();
         assert!(gone.is_none());
         assert_eq!(app.everything(), [""; 0]);
@@ -1225,7 +1325,9 @@ mod tests {
             }
             Ok(None)
         };
-        app.copies().make(&app.data(), still, &stop).unwrap();
+        app.copies()
+            .make(CopyKind::Asked, &app.data(), still, &stop)
+            .unwrap();
         assert!(looked.get() >= 19, "{}", looked.get());
     }
 
@@ -1252,7 +1354,9 @@ mod tests {
             }
             Ok(Some(()))
         };
-        let made = app.copies().make(&app.data(), still, &|| false);
+        let made = app
+            .copies()
+            .make(CopyKind::Asked, &app.data(), still, &|| false);
         let copy = app.copies().directory.join(made.unwrap().unwrap().name);
         assert_eq!(
             fs::read_to_string(copy.join("kv/blobs/value")).unwrap(),
@@ -1271,7 +1375,9 @@ mod tests {
             app.change("first", "second", SECOND);
             Ok(Some(Then(|| app.change("second", "third", THIRD))))
         };
-        let made = app.copies().make(&app.data(), still, &|| false);
+        let made = app
+            .copies()
+            .make(CopyKind::Asked, &app.data(), still, &|| false);
         let copy = app.copies().directory.join(made.unwrap().unwrap().name);
         let read = |path: &str| fs::read_to_string(copy.join(path)).unwrap();
         assert!(read("r2/objects/hot").contains(SECOND));
@@ -1311,7 +1417,9 @@ mod tests {
             (app, database)
         };
         let (app, _database) = good();
-        let made = app.copies().make(&app.data(), || Ok(Some(())), &|| false);
+        let made = app
+            .copies()
+            .make(CopyKind::Asked, &app.data(), || Ok(Some(())), &|| false);
         assert_eq!(app.everything(), [made.unwrap().unwrap().name]);
 
         type Harm = fn(&App);
@@ -1340,7 +1448,10 @@ mod tests {
                 tries.set(tries.get() + 1);
                 Ok(Some(()))
             };
-            match app.copies().make(&app.data(), still, &|| false) {
+            match app
+                .copies()
+                .make(CopyKind::Asked, &app.data(), still, &|| false)
+            {
                 Err(CopyError::Unsound(file, _)) => assert_eq!(file, Path::new(wrong)),
                 made => panic!("{wrong}: {made:?}"),
             }
@@ -1361,7 +1472,9 @@ mod tests {
             }
             Ok(Some(()))
         };
-        let made = app.copies().make(&app.data(), still, &|| false);
+        let made = app
+            .copies()
+            .make(CopyKind::Asked, &app.data(), still, &|| false);
         assert_eq!(app.everything(), [made.unwrap().unwrap().name]);
         assert_eq!(tries.get(), 2);
     }
@@ -1397,7 +1510,9 @@ mod tests {
                 alarm("app-Other/f.sqlite", "600");
             })))
         };
-        let made = app.copies().make(&app.data(), still, &|| false);
+        let made = app
+            .copies()
+            .make(CopyKind::Asked, &app.data(), still, &|| false);
         let copy = app.copies().directory.join(made.unwrap().unwrap().name);
         let listed = |class: &str| -> Vec<(String, i64, Option<String>)> {
             let database = Connection::open(copy.join(class).join("metadata.sqlite")).unwrap();
@@ -1426,7 +1541,10 @@ mod tests {
                 app.write("app-Room/a.facets", "01234");
                 Ok(Some(Then(|| fs::write(&place, then).unwrap())))
             };
-            match app.copies().make(&app.data(), still, &|| false) {
+            match app
+                .copies()
+                .make(CopyKind::Asked, &app.data(), still, &|| false)
+            {
                 Ok(Some(_)) => assert!(whole),
                 Err(CopyError::Unsound(file, _)) => {
                     assert_eq!(file, Path::new("app-Room/a.facets"));
@@ -1441,7 +1559,7 @@ mod tests {
     fn a_copy_older_than_the_others_by_its_name_is_kept() {
         let (app, _database) = App::new();
         let copies = app.copies();
-        let make = || copies.make(&app.data(), || Ok(Some(())), &|| false);
+        let make = || copies.make(CopyKind::Asked, &app.data(), || Ok(Some(())), &|| false);
         for name in [
             "20990101T000000000Z",
             "20990101T000000001Z",

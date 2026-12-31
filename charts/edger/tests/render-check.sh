@@ -58,6 +58,18 @@ render --set consoleLogs.persistent=true >"$tmp/console-logs.yaml"
 require 'EDGER_CONSOLE_LOGS_PERSIST: "on"' "$tmp/console-logs.yaml"
 require 'EDGER_CONSOLE_LOGS_MAX_MB: "20"' "$tmp/console-logs.yaml"
 require 'EDGER_CONSOLE_LOGS_DAYS: "7"' "$tmp/console-logs.yaml"
+if grep -F 'EDGER_WORKERD_BACKUP_EVERY' "$tmp/default.yaml"; then
+  echo 'FAIL: EDGER_WORKERD_BACKUP_EVERY present without workerdBackup.every' >&2
+  exit 1
+fi
+render --set workerdBackup.every=6h >"$tmp/workerd-backup.yaml"
+require 'EDGER_WORKERD_BACKUP_EVERY: "6h"' "$tmp/workerd-backup.yaml"
+for every in 6 0h 1d 30s "6h "; do
+  if render --set-string "workerdBackup.every=$every" >"$tmp/workerd-backup-bad.yaml" 2>&1; then
+    echo "FAIL: workerdBackup.every=$every was rendered" >&2
+    exit 1
+  fi
+done
 render --set autoDisableOldVersions=false >"$tmp/keep-versions.yaml"
 require 'EDGER_AUTO_DISABLE_OLD_VERSIONS: "off"' "$tmp/keep-versions.yaml"
 if grep -F 'EDGER_ROOT_USERNAME' "$tmp/default.yaml"; then

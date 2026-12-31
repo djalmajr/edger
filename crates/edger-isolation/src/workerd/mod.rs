@@ -50,8 +50,8 @@ pub use config::{
 };
 pub use d1::{MigrationOutcome, MigrationReport, WORKERD_MIGRATION_FAILED};
 pub use data::{
-    clear_removed_workerd_data, has_workerd_data, workerd_data_sizes, workerd_tree_bytes,
-    DataAccess, DataOwner, WorkerdData, WorkerdDataSize, WORKERD_DATA_BUSY,
+    clear_removed_workerd_data, has_workerd_data, workerd_data_keys, workerd_data_sizes,
+    workerd_tree_bytes, DataAccess, DataOwner, WorkerdData, WorkerdDataSize, WORKERD_DATA_BUSY,
     WORKERD_DATA_OTHER_VERSION, WORKERD_NOT_DELIVERED,
 };
 pub(crate) use process::spawn_tied_to_edger;

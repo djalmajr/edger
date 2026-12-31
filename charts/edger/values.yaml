@@ -217,6 +217,13 @@ consoleLogs:
   # 1 to 90.
   days: 7
 
+# Copy the data of each app on workerd by itself (EDGER_WORKERD_BACKUP_EVERY):
+# "" for never, or a time in hours or minutes, "1m" at least, such as "6h". The
+# copies stay on the same volume, 3 of each app: count their size in the volume,
+# and take them to another place. Only with `runtime.jsRuntime: workerd`.
+workerdBackup:
+  every: ""
+
 # Hosts no app may declare in `hosts:` (EDGER_RESERVED_HOSTS). Reserve the
 # console host here, so that no app can claim it. Exact host names; a
 # subdomain is another host. An invalid entry (URL, wildcard, non-punycode

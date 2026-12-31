@@ -270,7 +270,26 @@ pub struct WorkerdDataSize {
     pub namespace: Option<String>,
     /// The name of the app or, when the key does not tell it, the key.
     pub name: String,
+    /// The name of the folder, which its copies have too.
+    pub key: String,
     pub bytes: u64,
+}
+
+/// The key of every folder, of an app that is installed or not, and the name of the
+/// app when the key tells it.
+pub fn workerd_data_keys(state_root: &Path) -> Vec<(String, Option<String>)> {
+    let root = state_root.join(STATE_DIR).join(DATA_DIR);
+    let entries = std::fs::read_dir(root).into_iter().flatten().flatten();
+    let mut keys: Vec<_> = entries
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| {
+            let key = entry.file_name().to_string_lossy().into_owned();
+            let name = app_of_key(&key).map(|(_, name)| name);
+            (key, name)
+        })
+        .collect();
+    keys.sort();
+    keys
 }
 
 /// The size of every folder, of an app that is installed or not. It reads the
@@ -283,10 +302,11 @@ pub fn workerd_data_sizes(state_root: &Path) -> Vec<WorkerdDataSize> {
             continue;
         }
         let key = entry.file_name().to_string_lossy().into_owned();
-        let (namespace, name) = app_of_key(&key).unwrap_or((None, key));
+        let (namespace, name) = app_of_key(&key).unwrap_or((None, key.clone()));
         sizes.push(WorkerdDataSize {
             namespace,
             name,
+            key,
             bytes: tree_bytes(entry.path()),
         });
     }

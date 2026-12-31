@@ -404,7 +404,8 @@ async fn a_damaged_copy_is_refused_and_the_app_does_not_notice() {
         files.remove(0)
     };
     let database = |name: &str| name.ends_with(".sqlite") && name != "metadata.sqlite";
-    let damages: [(PathBuf, fn(&mut Vec<u8>)); 4] = [
+    type Damage = fn(&mut Vec<u8>);
+    let damages: [(PathBuf, Damage); 4] = [
         (first("d1", database), |file| {
             let from = file.len().saturating_sub(4096);
             file[from..].fill(0xff);
@@ -791,4 +792,146 @@ async fn a_kill_at_any_moment_leaves_one_set_or_the_other() {
     has_exactly(&edger, &left, &[]).await;
     let names = copies(&volume, "w");
     assert!(names.iter().all(|name| !name.starts_with('.')), "{names:?}");
+}
+
+/// `EDGER_WORKERD_BACKUP_EVERY`, longer than any of these tests.
+fn every_hour() -> [(&'static str, String); 1] {
+    [("EDGER_WORKERD_BACKUP_EVERY", "1h".to_owned())]
+}
+
+/// The name of a copy that EdgeR made by itself this long ago.
+fn scheduled(age: Duration) -> String {
+    let time = jiff::Timestamp::now() - jiff::SignedDuration::try_from(age).unwrap();
+    time.strftime("scheduled-%Y%m%dT%H%M%S%3fZ").to_string()
+}
+
+async fn eventually_copies(volume: &Volume, key: &str, number: usize) -> Vec<String> {
+    eventually("the scheduled copies", || {
+        let copies = copies(volume, key);
+        copies.len() == number && copies.iter().all(|name| !name.starts_with('.'))
+    })
+    .await;
+    copies(volume, key)
+}
+
+/// (EDG-211) What a server loses comes back from the copy that left it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs workerd"]
+async fn the_data_are_copied_by_themselves_and_come_back_on_another_server() {
+    let volume = Volume::new();
+    for name in ["w", "@team/x"] {
+        let folder = name.replace("@team/", "");
+        add(&volume, &folder, "1.0.0", &stores(), &[LINES]);
+        let manifest = volume.path("apps").join(folder + "@1.0.0/manifest.yaml");
+        fs::write(manifest, format!("name: \"{name}\"\nversion: 1.0.0\n")).unwrap();
+    }
+    let edger = Edger::start(&volume).await;
+    edger.text("/w/put?v=a-0").await;
+    edger.text("/@team/x/put?v=a-0").await;
+    // Off by default.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert!(copies(&volume, "w").is_empty());
+    drop(edger);
+
+    let edger = Edger::start_with(&volume, &every_hour()).await;
+    let first = eventually_copies(&volume, "w", 1).await;
+    assert!(first[0].starts_with("scheduled-"), "{first:?}");
+    let other = "_40team._40team_2fx";
+    eventually_copies(&volume, other, 1).await;
+    // The hour did not pass, and a restart does not make it pass.
+    drop(edger);
+    let edger = Edger::start_with(&volume, &every_hour()).await;
+    let line = "edger_workerd_backup_timestamp_seconds{worker=\"w\",namespace=\"\"}";
+    let copied_at: i64 = edger.metric(line).await.unwrap().trim().parse().unwrap();
+    let age = jiff::Timestamp::now().as_second() - copied_at;
+    assert!((0..60).contains(&age), "{age}");
+    edger.text("/w/put?v=b-0").await;
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert_eq!(copies(&volume, "w"), first);
+
+    // It passed.
+    let old = scheduled(Duration::from_secs(3601));
+    let place = backups_place(&volume, "w");
+    fs::rename(place.join(&first[0]), place.join(&old)).unwrap();
+    let two = eventually_copies(&volume, "w", 2).await;
+    assert_eq!(two[0], old);
+    assert_eq!(copies(&volume, other).len(), 1);
+
+    // Another server, with nothing but the folder of the copy.
+    let elsewhere = Volume::new();
+    let place = backups_place(&elsewhere, "w");
+    fs::create_dir_all(&place).unwrap();
+    let taken = std::process::Command::new("cp")
+        .arg("-R")
+        .arg(backups_place(&volume, "w").join(&two[1]))
+        .arg(&place)
+        .status();
+    assert!(taken.unwrap().success());
+    drop(edger);
+    drop(volume);
+    let edger = Edger::start(&elsewhere).await;
+    let (status, body) = restore(&edger, "w", &json!({ "backup": two[1] })).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["replaced"], Value::Null);
+    add(&elsewhere, "w", "1.0.0", &stores(), &[LINES]);
+    let rescan = edger.admin(Method::POST, "/workers/rescan");
+    edger
+        .admin_ok(rescan.json(&json!({ "dryRun": false })))
+        .await;
+    assert!(missing(&edger, &["a-0", "b-0"]).await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs workerd"]
+async fn a_scheduled_copy_that_fails_is_seen_and_does_not_stop_the_others() {
+    let volume = Volume::new();
+    add(&volume, "a", "1.0.0", &stores(), &[LINES]);
+    add(&volume, "b", "1.0.0", &stores(), &[LINES]);
+    let edger = Edger::start(&volume).await;
+    edger.text("/a/put?v=a-0").await;
+    edger.text("/b/put?v=a-0").await;
+    drop(edger);
+    // There is no place for the copies of the first one.
+    fs::create_dir_all(volume.path("apps/.edger/workerd-backups")).unwrap();
+    fs::write(backups_place(&volume, "a"), "").unwrap();
+
+    let edger = Edger::start_with(&volume, &every_hour()).await;
+    eventually_copies(&volume, "b", 1).await;
+    // More than one look later, and it is tried once.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let events = "/observability/events?kind=workerd.data_backup";
+    let events = edger.admin_ok(edger.admin(Method::GET, events)).await;
+    let mut found: Vec<_> = events["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|one| {
+            (
+                one["worker"].as_str().unwrap(),
+                one["outcome"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    found.sort();
+    assert_eq!(found, [("a", "failed"), ("b", "ok")], "{events}");
+    let line = "edger_workerd_backup_timestamp_seconds{worker=\"a\",namespace=\"\"}";
+    assert_eq!(edger.metric(line).await.unwrap().trim(), "0");
+    // The app did not notice.
+    edger.text("/a/put?v=b-0").await;
+}
+
+/// Two instances share the volume while one takes the place of the other.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs workerd"]
+async fn only_the_leader_makes_the_scheduled_copies() {
+    let volume = Volume::new();
+    add(&volume, "w", "1.0.0", &stores(), &[LINES]);
+    let leader = Edger::start(&volume).await;
+    leader.text("/w/put?v=a-0").await;
+    let next = Edger::start_with(&volume, &every_hour()).await;
+    tokio::time::sleep(Duration::from_secs(7)).await;
+    assert!(copies(&volume, "w").is_empty());
+    drop(leader);
+    eventually_copies(&volume, "w", 1).await;
+    assert!(missing(&next, &["a-0"]).await.is_empty());
 }

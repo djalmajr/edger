@@ -56,6 +56,7 @@ use crate::routing_policy::parse_routing_policy;
 use crate::security::validate_admin_mutation_security;
 use crate::server::request_id_from_headers;
 use crate::version_dir::{self, entry_kind, open_subdir, segments, DirError, Point, READ_DIR};
+use crate::workerd_data::{copy_message, record_data_event, COPY_EVENT};
 use crate::{
     auth::extract_api_key,
     console_auth::{
@@ -3295,29 +3296,6 @@ async fn workerd_data_target(
     })
 }
 
-/// The event of an operation on the data of an app, in the log and in the store.
-fn record_data_event<T>(
-    state: &OrchestratorState,
-    kind: &str,
-    name: &str,
-    since: std::time::Instant,
-    result: &Result<T, CoreError>,
-    message: impl FnOnce(&T) -> String,
-) {
-    use crate::observability::OperationalEventLevel as Level;
-
-    let (level, outcome, code, message) = match result {
-        Ok(done) => (Level::Info, "ok", None, message(done)),
-        Err(err) => (Level::Warn, "failed", Some(err.code.clone()), String::new()),
-    };
-    let event =
-        crate::workerd_data::data_event(kind, level, name, outcome, since.elapsed(), message);
-    state
-        .server
-        .operational_events()
-        .record(crate::observability::OperationalEventInput { code, ..event });
-}
-
 async fn backup_worker_data(
     State(state): State<OrchestratorState>,
     headers: HeaderMap,
@@ -3339,18 +3317,12 @@ async fn backup_worker_data(
             .back_up(target.runtime, state.server.leadership(), &name)
             .await;
         record_data_event(
-            &state,
-            "workerd.data_backup",
+            &state.server.operational_events(),
+            COPY_EVENT,
             &name,
-            since,
+            since.elapsed(),
             &copied,
-            |copy| {
-                format!(
-                    "{} bytes, app stopped for {} ms",
-                    copy.bytes,
-                    copy.still.as_millis()
-                )
-            },
+            copy_message,
         );
         let copy = copied?;
         Ok(json!({
@@ -3425,10 +3397,10 @@ async fn restore_worker_data(
             )
             .await;
         record_data_event(
-            &state,
+            &state.server.operational_events(),
             "workerd.data_restored",
             &name,
-            since,
+            since.elapsed(),
             &restored,
             |restored| {
                 format!(
@@ -3482,10 +3454,10 @@ async fn delete_worker_data(
             .remove(&target.runtime, &state.index, &name)
             .await;
         record_data_event(
-            &state,
+            &state.server.operational_events(),
             "workerd.data_deleted",
             &name,
-            since,
+            since.elapsed(),
             &removed,
             |removed| format!("{} bytes", removed.bytes),
         );

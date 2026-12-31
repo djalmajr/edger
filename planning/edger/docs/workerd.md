@@ -371,7 +371,7 @@ curl -X POST -H "Authorization: Bearer $ROOT_API_KEY" \
 A cópia fica em `<primeira raiz de workers>/.edger/workerd-backups/<app>/<nome>/`, com a
 mesma árvore da pasta dos dados. No nome da pasta, um caractere que não é letra
 minúscula, dígito ou `-` vira `_xx`: `@time/app` fica em `_40time._40time_2fapp`. São mantidas as 3 últimas de cada app. **Elas estão no
-mesmo volume dos dados:** leve-as para outro lugar.
+mesmo volume dos dados:** leve-as para outro lugar, como em "Copiar de tempos em tempos".
 
 - O app para só enquanto o EdgeR anota o que existe, e as visitas esperam. O tempo depende
   do número de arquivos do R2 e do KV, não do tamanho deles: num build de debug,
@@ -393,6 +393,30 @@ mesmo volume dos dados:** leve-as para outro lugar.
   nada começa. O volume precisa aceitar hard links.
 - Durante uma migração, ou se o app não parar a tempo, a resposta é 503
   `WORKERD_DATA_BUSY`.
+
+**Copiar de tempos em tempos** (EDG-211). `EDGER_WORKERD_BACKUP_EVERY=6h`, ou
+`workerdBackup.every` no chart, faz o EdgeR copiar sozinho os dados de cada app. O valor é
+um tempo de `1m` ou mais; vazio, o padrão, ou `0` desliga; um inválido gera um `warn` e
+também desliga.
+
+- **Quando.** Um app é copiado quando a cópia mais nova dele tem essa idade, ou quando não
+  tem nenhuma. A idade vem do nome da cópia no disco, então reiniciar o EdgeR não adianta
+  nem repete uma cópia. Só a instância que lidera copia, um app por vez. O app que foi
+  excluído também é copiado enquanto os dados dele existirem.
+- **Onde.** Ao lado das outras, com o nome `scheduled-<data>`. As 3 últimas de cada app
+  ficam, à parte das 3 que alguém pediu: uma nunca apaga a outra. Uma pasta com outro nome,
+  posta ali por uma pessoa, nunca é apagada. Conte com até 7 vezes o tamanho dos dados no
+  volume, e mais as pastas `before-`.
+- **Uma falha** gera um `warn` e o evento `workerd.data_backup` com `outcome: failed`, e o
+  EdgeR tenta de novo em 5 min. Os outros apps são copiados normalmente.
+- **O alerta.** `edger_workerd_backup_timestamp_seconds{worker,namespace}` é a hora da cópia
+  mais nova de cada app, de qualquer tipo, e `0` quando não há nenhuma. É lida do disco uma
+  vez por minuto. Avise quando a idade passar de umas duas vezes o intervalo:
+  `time() - edger_workerd_backup_timestamp_seconds > 43200`.
+- **Leve para fora do servidor.** Copie a pasta mais nova de cada app, por exemplo com `tar`,
+  num prazo menor que três intervalos, porque a mais velha é apagada. Uma pasta com nome
+  iniciado por ponto está incompleta: ignore-a. Para trazer de volta, veja "O app não precisa
+  estar instalado", abaixo.
 
 **Ver o que pode ser restaurado:**
 
