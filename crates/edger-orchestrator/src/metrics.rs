@@ -1146,10 +1146,16 @@ fn push_worker_sample(
 }
 
 /// (EDG-153) The space that the data of each app takes, of the last look.
-pub(crate) fn data_metrics_prometheus(
-    sizes: &[edger_isolation::workerd::WorkerdDataSize],
-) -> String {
+pub(crate) fn data_metrics_prometheus(measures: &[crate::workerd_data::DataMeasure]) -> String {
     const NAME: &str = "edger_workerd_data_bytes";
+    const COPIED: &str = "edger_workerd_backup_timestamp_seconds";
+    let line = |name: &str, one: &crate::workerd_data::DataMeasure, value: String| {
+        format!(
+            "{name}{{worker=\"{}\",namespace=\"{}\"}} {value}\n",
+            escape_label_value(&one.size.name),
+            escape_label_value(one.size.namespace.as_deref().unwrap_or("")),
+        )
+    };
     let mut out = String::new();
     push_metric_header(
         &mut out,
@@ -1157,13 +1163,17 @@ pub(crate) fn data_metrics_prometheus(
         "gauge",
         "Space on the disk of the data of an app on workerd, measured at most once a minute; a deleted app keeps its data",
     );
-    for size in sizes {
-        out.push_str(&format!(
-            "{NAME}{{worker=\"{}\",namespace=\"{}\"}} {}\n",
-            escape_label_value(&size.name),
-            escape_label_value(size.namespace.as_deref().unwrap_or("")),
-            size.bytes
-        ));
+    for one in measures {
+        out.push_str(&line(NAME, one, one.size.bytes.to_string()));
+    }
+    push_metric_header(
+        &mut out,
+        COPIED,
+        "gauge",
+        "When the newest copy of the data of an app on workerd was made, on this volume; 0 without any copy",
+    );
+    for one in measures {
+        out.push_str(&line(COPIED, one, one.copied_at.unwrap_or(0).to_string()));
     }
     out
 }

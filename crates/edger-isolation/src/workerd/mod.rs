@@ -50,8 +50,8 @@ pub use config::{
 };
 pub use d1::{MigrationOutcome, MigrationReport, WORKERD_MIGRATION_FAILED};
 pub use data::{
-    clear_removed_workerd_data, has_workerd_data, workerd_data_sizes, workerd_tree_bytes,
-    DataAccess, DataOwner, WorkerdData, WorkerdDataSize, WORKERD_DATA_BUSY,
+    clear_removed_workerd_data, has_workerd_data, workerd_data_keys, workerd_data_sizes,
+    workerd_tree_bytes, DataAccess, DataOwner, WorkerdData, WorkerdDataSize, WORKERD_DATA_BUSY,
     WORKERD_DATA_OTHER_VERSION, WORKERD_NOT_DELIVERED,
 };
 pub(crate) use process::spawn_tied_to_edger;
@@ -157,6 +157,8 @@ pub struct WorkerdRuntime {
     /// Who has the data of an app, or waits for them.
     data_users: Mutex<Vec<(String, String, Weak<SharedProcess>)>>,
     data_held: watch::Sender<usize>,
+    /// (EDG-212) The apps whose data are being replaced: nobody opens them.
+    replaced: Mutex<HashSet<String>>,
     /// (EDG-153) Until the next look of who keeps the processes.
     renewals: Mutex<HashSet<(String, Option<String>)>>,
     /// (EDG-163) By name and version.
@@ -176,6 +178,7 @@ impl WorkerdRuntime {
             data: None,
             data_users: Mutex::default(),
             data_held: watch::Sender::new(0),
+            replaced: Mutex::default(),
             renewals: Mutex::default(),
             migrations: Mutex::default(),
         }
@@ -194,9 +197,23 @@ impl WorkerdRuntime {
     /// pool asks before it starts a process that no visit needs.
     pub fn may_start(&self, worker: &WorkerRef) -> bool {
         !worker.config.workerd_data.opens_folder(self.crons())
-            || self.data.as_ref().is_some_and(|data| {
-                data.owner.access(&worker.name, &worker.version) == DataAccess::Open
-            })
+            || self.access(&worker.name, &worker.version) == DataAccess::Open
+    }
+
+    /// Whether the version may open the data of its app now. Every process asks
+    /// here, and not the owner: a restore keeps all of them away for a moment.
+    fn access(&self, name: &str, version: &str) -> DataAccess {
+        let Some(data) = &self.data else {
+            return DataAccess::Never;
+        };
+        match data.owner.access(name, version) {
+            DataAccess::Open if self.replaced().contains(name) => DataAccess::NotYet,
+            access => access,
+        }
+    }
+
+    fn replaced(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+        self.replaced.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The process that new slots of the version get, while it runs.
@@ -213,10 +230,7 @@ impl WorkerdRuntime {
     /// Close the processes that have data of an app and may not have them any
     /// more: another version is the default one, or this EdgeR is ending.
     pub fn close_stale_data(&self) {
-        let Some(data) = &self.data else {
-            return;
-        };
-        self.close_data(|name, version, _| data.owner.access(name, version) != DataAccess::Open);
+        self.close_data(|name, version, _| self.access(name, version) != DataAccess::Open);
     }
 
     /// Wait until no process of this EdgeR has data, because it ended and left
@@ -717,8 +731,7 @@ impl WorkerdIsolate {
             return Err(data::not_delivered());
         }
         loop {
-            let access = data.owner.access(name, version);
-            match access {
+            match runtime.access(name, version) {
                 DataAccess::OtherVersion => return Err(data::other_version()),
                 DataAccess::Never => return Err(data::busy()),
                 DataAccess::NotYet => {}
@@ -742,7 +755,15 @@ impl WorkerdIsolate {
                     // The next look opens it again: a deletion takes the folder away.
                     let opened = folder.take();
                     let locked = opened.expect("just opened").try_lock();
-                    if let Some(folder) = locked.map_err(|err| failed(&err))? {
+                    let mut locked = locked.map_err(|err| failed(&err))?;
+                    if let Some(folder) = &locked {
+                        let namespace = self.worker.namespace.as_deref();
+                        let in_place = data.is_in_place(namespace, name, folder);
+                        if !in_place.map_err(|err| failed(&err))? {
+                            locked = None;
+                        }
+                    }
+                    if let Some(folder) = locked {
                         let held = DataHeld::new(&runtime.data_held);
                         return Ok((ProcessData { folder, held }, waited));
                     }

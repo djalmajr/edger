@@ -215,7 +215,7 @@ impl ServerState {
     /// The `edger_workerd_data_*` lines, only with workerd.
     pub(crate) fn data_metrics_prometheus(&self) -> Option<String> {
         self.data_folders()
-            .map(|folders| crate::metrics::data_metrics_prometheus(&folders.sizes()))
+            .map(|folders| crate::metrics::data_metrics_prometheus(&folders.measures()))
     }
 
     /// Registra o broker SSE do host (EDG-55). Definido no boot, uma vez;

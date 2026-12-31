@@ -175,37 +175,54 @@ Um `dist/server/wrangler.json` do build, encurtado:
 - **Mudar `wranglerConfig`,** ou o conteúdo do arquivo, pela rota `files` vale no processo
   seguinte. Faça um recycle para valer na hora.
 
-### O que tirar: `ai` e `send_email`
+### IA e e-mail: `ai` e `send_email`
 
-O EdgeR ainda não tem estes dois. Com conteúdo, o install responde 400
-`DEPLOY_INVALID_PACKAGE` com o nome do campo. Para tirá-los:
+Os dois são serviços da Cloudflare, e não do workerd. O EdgeR não os tem nem vai ter: o app
+os chama por HTTP. Com conteúdo, o install responde 400 `DEPLOY_INVALID_PACKAGE` com o nome do
+campo.
 
-1. No `wrangler.jsonc` do app, e não no arquivo do build, crie um ambiente sem eles. `ai`,
-   `send_email`, `vars` e os bindings não passam do topo para um ambiente: repita nele os que
-   o app usa.
+**No código,** use o binding quando ele existir e a API do serviço quando não. Assim o mesmo
+código roda na Cloudflare e no EdgeR:
 
-   ```jsonc
-   {
-     "ai": { "binding": "AI" },
-     "send_email": [{ "name": "EMAIL" }],
-     "env": {
-       "edger": {
-         "d1_databases": [{
-           "binding": "DB",
-           "database_id": "principal",
-           "migrations_dir": "migrations"
-         }],
-         "r2_buckets": [{ "binding": "ARQUIVOS", "bucket_name": "loja" }]
-       }
-     }
-   }
-   ```
+```js
+async function enviar(env, mensagem) {
+  if (env.EMAIL) return env.EMAIL.send(mensagem);
+  const resposta = await fetch(env.EMAIL_URL, {
+    method: "POST",
+    headers: { authorization: `Bearer ${env.EMAIL_TOKEN}`, "content-type": "application/json" },
+    body: JSON.stringify(mensagem),
+  });
+  if (!resposta.ok) throw new Error(`e-mail: ${resposta.status}`);
+}
+```
 
-2. Gere com `CLOUDFLARE_ENV=edger vite build`.
-3. No código, trate `env.AI` e `env.EMAIL` como ausentes: sem o campo, eles são
-   `undefined`. Chame o serviço por HTTP, ou desligue a função.
+A chave vem do cofre (`secrets:`), e o endereço, de `vars` ou do `env:` do manifesto. O corpo
+do pedido é o do serviço que você usa. Vale o mesmo para a IA, e para um bucket do R2 que
+fica na Cloudflare, pela API compatível com S3.
 
-Se o app só roda no EdgeR, basta apagar os dois campos e gerar de novo.
+**No pacote,** tire os dois campos. No `wrangler.jsonc` do app, e não no arquivo do build, crie
+um ambiente sem eles. `ai`, `send_email`, `vars` e os bindings não passam do topo para um
+ambiente: repita nele os que o app usa.
+
+```jsonc
+{
+  "ai": { "binding": "AI" },
+  "send_email": [{ "name": "EMAIL" }],
+  "env": {
+    "edger": {
+      "d1_databases": [{
+        "binding": "DB",
+        "database_id": "principal",
+        "migrations_dir": "migrations"
+      }],
+      "r2_buckets": [{ "binding": "ARQUIVOS", "bucket_name": "loja" }]
+    }
+  }
+}
+```
+
+Gere com `CLOUDFLARE_ENV=edger vite build`. Se o app só roda no EdgeR, basta apagar os dois
+campos e gerar de novo.
 
 ## Variáveis e segredos do app
 
@@ -356,8 +373,8 @@ O evento `workerd.migrations` diz a versão, quantos arquivos e quanto tempo.
 
 ### Cópia, restauração e exclusão
 
-As duas rotas aceitam só o root, com a chave dele. Uma cópia ou exclusão roda por vez na
-instância; outra recebe 409 `WORKERD_DATA_OPERATION_IN_PROGRESS`. Com outro motor, a
+Todas estas rotas aceitam só o root, com a chave dele. Uma cópia, restauração ou exclusão
+roda por vez na instância; outra recebe 409 `WORKERD_DATA_OPERATION_IN_PROGRESS`. Com outro motor, a
 resposta é 503 `WORKERD_DATA_UNAVAILABLE`.
 
 **Copiar**, com o app no ar:
@@ -371,7 +388,7 @@ curl -X POST -H "Authorization: Bearer $ROOT_API_KEY" \
 A cópia fica em `<primeira raiz de workers>/.edger/workerd-backups/<app>/<nome>/`, com a
 mesma árvore da pasta dos dados. No nome da pasta, um caractere que não é letra
 minúscula, dígito ou `-` vira `_xx`: `@time/app` fica em `_40time._40time_2fapp`. São mantidas as 3 últimas de cada app. **Elas estão no
-mesmo volume dos dados:** leve-as para outro lugar.
+mesmo volume dos dados:** leve-as para outro lugar, como em "Copiar de tempos em tempos".
 
 - O app para só enquanto o EdgeR anota o que existe, e as visitas esperam. O tempo depende
   do número de arquivos do R2 e do KV, não do tamanho deles: num build de debug,
@@ -394,17 +411,71 @@ mesmo volume dos dados:** leve-as para outro lugar.
 - Durante uma migração, ou se o app não parar a tempo, a resposta é 503
   `WORKERD_DATA_BUSY`.
 
-**Restaurar** não tem rota. Com o EdgeR parado, a cópia toma o lugar da pasta dos dados:
+**Copiar de tempos em tempos** (EDG-211). `EDGER_WORKERD_BACKUP_EVERY=6h`, ou
+`workerdBackup.every` no chart, faz o EdgeR copiar sozinho os dados de cada app. O valor é
+um tempo de `1m` ou mais; vazio, o padrão, ou `0` desliga; um inválido gera um `warn` e
+também desliga.
+
+- **Quando.** Um app é copiado quando a cópia mais nova dele tem essa idade, ou quando não
+  tem nenhuma. A idade vem do nome da cópia no disco, então reiniciar o EdgeR não adianta
+  nem repete uma cópia. Só a instância que lidera copia, um app por vez. O app que foi
+  excluído também é copiado enquanto os dados dele existirem.
+- **Onde.** Ao lado das outras, com o nome `scheduled-<data>`. As 3 últimas de cada app
+  ficam, à parte das 3 que alguém pediu: uma nunca apaga a outra. Uma pasta com outro nome,
+  posta ali por uma pessoa, nunca é apagada. Conte com até 7 vezes o tamanho dos dados no
+  volume, e mais as pastas `before-`.
+- **Uma falha** gera um `warn` e o evento `workerd.data_backup` com `outcome: failed`, e o
+  EdgeR tenta de novo em 5 min, ou no intervalo, se ele for menor. Os outros apps são copiados normalmente.
+- **O alerta.** `edger_workerd_backup_timestamp_seconds{worker,namespace}` é a hora da cópia
+  mais nova de cada app, de qualquer tipo, e `0` quando não há nenhuma. É lida do disco uma
+  vez por minuto. Avise quando a idade passar de umas duas vezes o intervalo:
+  `time() - edger_workerd_backup_timestamp_seconds > 43200`.
+- **Leve para fora do servidor.** Copie a pasta mais nova de cada app, por exemplo com `tar`,
+  num prazo menor que três intervalos, porque a mais velha é apagada. Uma pasta com nome
+  iniciado por ponto está incompleta: ignore-a. Para trazer de volta, veja "O app não precisa
+  estar instalado", abaixo.
+
+**Ver o que pode ser restaurado:**
 
 ```sh
-cd <primeira raiz de workers>/.edger
-rm -rf workerd-data/contador
-cp -a workerd-backups/contador/20261227T133038100Z workerd-data/contador
+curl -H "Authorization: Bearer $ROOT_API_KEY" \
+  "$EDGER/api/admin/workers/contador/data/backups"
+# {"backups":[{"name":"20261227T133038100Z","bytes":169533440,"replaced":false}]}
 ```
 
-A pasta e os arquivos têm de ser do usuário do EdgeR. As migrações que faltarem na cópia
-são aplicadas no início seguinte. Nunca copie por cima de uma pasta existente: o SQLite
-juntaria o banco da cópia com o log do outro.
+**Restaurar** uma delas, com o EdgeR no ar:
+
+```sh
+curl -X POST -H "Authorization: Bearer $ROOT_API_KEY" -H "Content-Type: application/json" \
+  -d '{"backup":"20261227T133038100Z"}' \
+  "$EDGER/api/admin/workers/contador/data/restore"
+# {"restored":"20261227T133038100Z","bytes":169533440,"durationMs":412,"stoppedMs":38,
+#  "replaced":"before-20270102T091500120Z"}
+```
+
+Pelo Pod: `edger admin data backups contador` e
+`edger admin data restore contador 20261227T133038100Z --yes`.
+
+- **O que acontece.** O EdgeR copia e confere tudo com o app no ar. Só então o processo do
+  app termina as visitas que tem, em até 10 s, e as duas pastas trocam de lugar numa
+  operação só. As visitas que chegam nesse intervalo esperam. Os outros apps não param.
+- **Dá para desfazer.** Os dados que o app tinha ficam em `before-<data>`, ao lado das
+  cópias, e são restaurados do mesmo jeito. Eles não contam entre as 3 cópias, e **nada os
+  apaga sozinho**: remova a pasta quando não precisar mais. O `replaced` da resposta é o nome
+  dela, ou `null` se o app não tinha dados.
+- **Uma cópia danificada é recusada** com 409 `WORKERD_BACKUP_DAMAGED`, antes de o app parar,
+  e o log diz o arquivo. A conferência é a mesma da cópia, mais a das páginas de cada banco.
+- **Uma queda no meio** deixa os dados de antes ou os da cópia, nunca uma mistura. Os que
+  saíram ganham o nome `before-` no início seguinte ou na cópia seguinte.
+- **O app não precisa estar instalado.** Para recuperar outro servidor, ponha a pasta da cópia
+  em `<primeira raiz de workers>/.edger/workerd-backups/<app>/`, restaure e depois instale o
+  app. A pasta e os arquivos têm de ser do usuário do EdgeR.
+- **As migrações que faltarem na cópia** são aplicadas no início seguinte.
+- Outra cópia, restauração ou exclusão em andamento responde 409
+  `WORKERD_DATA_OPERATION_IN_PROGRESS`. Sem espaço para mais uma cópia inteira, 507
+  `WORKERD_BACKUP_NO_SPACE`. Se o app não soltar os dados a tempo, 503 `WORKERD_DATA_BUSY`, e
+  nada muda. O sistema de arquivos precisa aceitar a troca de duas pastas (ext4, XFS e Btrfs
+  aceitam).
 
 **Apagar** os dados de um app que não está mais instalado:
 
@@ -517,6 +588,13 @@ crons também. O `cron[]` do manifesto não muda.
   esquema original está em `X-Forwarded-Proto`.
 - Não há saída de rede controlada: o app alcança qualquer endereço público. O
   próprio workerd recusa endereços privados e de loopback.
+- WebSocket ainda não passa: o app recebe o pedido sem `Upgrade` (EDG-216).
+- `fetch` com `redirect: "error"` falha sempre, com um `TypeError`: é regra do workerd. Use
+  `redirect: "manual"` e trate a resposta 3xx como erro; a chave do pedido também não segue
+  para o outro endereço. O Deno aceita os dois, então este erro só aparece na troca de motor.
+- O caminho chega ao app sem a barra final: `/app/a/` vira `/a` (EDG-217). Num site com
+  subpastas, use `html_handling: "none"` nos `assets`.
+- Um app não chama outro por binding (`services`), e dois apps não dividem um banco.
 - Não há `workflows` nem banco gerenciado. Os limites dos dados estão em "O que não há".
 - O trabalho de `waitUntil` que ainda não terminou se perde quando o processo sai.
 - A Cache API não tem limite próprio. Ela grava na pasta do processo e se perde com
@@ -524,6 +602,6 @@ crons também. O `cron[]` do manifesto não muda.
 
 ## Testes
 
-`EDGER_WORKERD_BIN=<binário> cargo test -p edger-orchestrator --test workerd_e2e --test workerd_data_e2e --test workerd_ops_e2e -- --ignored`,
+`EDGER_WORKERD_BIN=<binário> cargo test -p edger-orchestrator --test workerd_e2e --test workerd_data_e2e --test workerd_ops_e2e --test workerd_restore_e2e -- --ignored`,
 ou `scripts/real-tests.sh workerd`. As recusas não precisam do binário:
 `edger-isolation/tests/workerd_config.rs` e `edger-orchestrator/tests/workerd_install.rs`.

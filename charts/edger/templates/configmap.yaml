@@ -55,6 +55,13 @@ data:
   EDGER_CONSOLE_LOGS_MAX_MB: {{ int .Values.consoleLogs.maxMbPerApp | quote }}
   EDGER_CONSOLE_LOGS_DAYS: {{ int .Values.consoleLogs.days | quote }}
   {{- end }}
+  {{- with (.Values.workerdBackup).every }}
+  {{- if not (regexMatch "^[1-9][0-9]*[mh]$" (toString .)) }}
+  {{- fail (printf "workerdBackup.every must be a time in minutes or hours, such as 30m or 6h, not %q" (toString .)) }}
+  {{- end }}
+  # Copies of the data of the apps on workerd (EDG-211).
+  EDGER_WORKERD_BACKUP_EVERY: {{ . | quote }}
+  {{- end }}
   {{- with .Values.reservedHosts }}
   # Hosts no app may declare (EDG-103). The Rancher form sends one
   # comma-separated string instead of a list.

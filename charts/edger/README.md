@@ -418,6 +418,20 @@ version in the console have the tab **Saved console**, with search.
   `edger_saved_output_lost_lines_total`, and the next one of that app says how
   many are missing.
 
+## Copies of the data on workerd
+
+With `runtime.jsRuntime: workerd`, `workerdBackup.every: 6h`
+(`EDGER_WORKERD_BACKUP_EVERY`) makes EdgeR copy the data of each app when its newest
+copy is that old, without stopping the app for more than an instant. The value is in
+minutes (`30m`) or hours (`6h`); empty, the default, never copies by itself.
+
+- **The copies stay on the same volume,** in
+  `<first runtime.workerDirs>/.edger/workerd-backups/<app>/scheduled-<date>/`. The last
+  3 of each app are kept, apart from the ones that you ask for: count their size in the
+  volume, and take the newest to another place.
+- `edger_workerd_backup_timestamp_seconds{worker,namespace}` has the time of the newest
+  copy of each app, and `0` without any. Alert on its age.
+
 ## Reserved hosts
 
 An app claims a domain by declaring it in `hosts:`, and then receives every

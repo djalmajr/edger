@@ -9,10 +9,10 @@ use std::time::Duration;
 
 use edger_core::{CoreError, Isolate, IsolationError, WorkerRef};
 use edger_isolation::workerd::{
-    clear_removed_workerd_data, has_workerd_data, workerd_data_sizes, DataAccess, DataOwner,
-    DataRemoval, KeptProcess, MigrationOutcome, MigrationReport, ProcessEnd, WorkerdDataSize,
-    WorkerdRuntime, WORKERD_DATA_BUSY, WORKERD_DATA_OTHER_VERSION, WORKERD_MIGRATION_FAILED,
-    WORKERD_NOT_DELIVERED,
+    clear_removed_workerd_data, has_workerd_data, workerd_data_keys, workerd_data_sizes,
+    DataAccess, DataOwner, DataRemoval, KeptProcess, MigrationOutcome, MigrationReport, ProcessEnd,
+    WorkerdDataSize, WorkerdRuntime, WORKERD_DATA_BUSY, WORKERD_DATA_OTHER_VERSION,
+    WORKERD_MIGRATION_FAILED, WORKERD_NOT_DELIVERED,
 };
 use edger_worker::IsolateFactory;
 use tokio::task::JoinHandle;
@@ -23,7 +23,7 @@ use crate::manifest_index_stub::{Installation, ManifestIndex};
 use crate::observability::{
     OperationalEventInput, OperationalEventLevel, OperationalEventSource, OperationalStore,
 };
-use crate::workerd_backup::{Copies, CopyError, DataCopy};
+use crate::workerd_backup::{Copies, CopyError, CopyKind, DataCopy, Kept};
 
 /// How often the apps that need a process are looked at: how late one starts
 /// again after it died, and how late a new default version starts by itself.
@@ -47,6 +47,12 @@ const HUNG_REST: u32 = 20;
 /// A start that failed after this may have been in a loop as well.
 const SLOW_START: Duration = Duration::from_secs(5);
 const MEASURE_EVERY: Duration = Duration::from_secs(60);
+/// (EDG-211) How often the time of the last copy of each app is looked at.
+const COPY_LOOK: Duration = Duration::from_secs(5);
+/// The wait after a scheduled copy that failed.
+const COPY_RETRY: Duration = Duration::from_secs(5 * 60);
+const COPY_EVERY_VAR: &str = "EDGER_WORKERD_BACKUP_EVERY";
+const COPY_EVERY_MIN: Duration = Duration::from_secs(60);
 /// How long this EdgeR waits for its processes to leave the data when it ends:
 /// the 10 s of the visits, the 1 s of the process, and a margin.
 const GIVE_BACK_LIMIT: Duration = Duration::from_secs(12);
@@ -143,12 +149,70 @@ pub(crate) fn data_event(
     }
 }
 
+/// The event of an operation on the data of an app, in the log and in the store.
+pub(crate) fn record_data_event<T>(
+    events: &OperationalStore,
+    kind: &str,
+    name: &str,
+    duration: Duration,
+    result: &Result<T, CoreError>,
+    message: impl FnOnce(&T) -> String,
+) {
+    let (level, outcome, code, message) = match result {
+        Ok(done) => (OperationalEventLevel::Info, "ok", None, message(done)),
+        Err(err) => {
+            let code = Some(err.code.clone());
+            (OperationalEventLevel::Warn, "failed", code, String::new())
+        }
+    };
+    let event = data_event(kind, level, name, outcome, duration, message);
+    events.record(OperationalEventInput { code, ..event });
+}
+
+pub(crate) const COPY_EVENT: &str = "workerd.data_backup";
+
+pub(crate) fn copy_message(copy: &DataCopy) -> String {
+    format!(
+        "{} bytes, app stopped for {} ms",
+        copy.bytes,
+        copy.still.as_millis()
+    )
+}
+
+/// (EDG-211) How often EdgeR copies the data of each app by itself; `None`: never.
+pub fn copy_every_from_env() -> Option<Duration> {
+    copy_every(&std::env::var(COPY_EVERY_VAR).unwrap_or_default())
+}
+
+fn copy_every(value: &str) -> Option<Duration> {
+    let value = value.trim();
+    if value.is_empty() || value == "0" {
+        return None;
+    }
+    let every = edger_core::config::parse_duration_string_to_ms(value).map(Duration::from_millis);
+    let every = every.filter(|every| *every >= COPY_EVERY_MIN);
+    if every.is_none() {
+        tracing::warn!(
+            "{COPY_EVERY_VAR} must be a time of 1m or more, such as 6h; the data of the apps are NOT copied by themselves"
+        );
+    }
+    every
+}
+
+/// What is known of the data of one app.
+#[derive(Clone, Debug)]
+pub struct DataMeasure {
+    pub size: WorkerdDataSize,
+    /// In seconds since 1970, of the newest copy.
+    pub copied_at: Option<i64>,
+}
+
 /// Where the data are and how large they were at the last look.
 #[derive(Clone, Debug)]
 pub struct DataFolders {
     state_root: PathBuf,
-    sizes: Arc<Mutex<Vec<WorkerdDataSize>>>,
-    /// (EDG-163) One copy or deletion at a time.
+    measures: Arc<Mutex<Vec<DataMeasure>>>,
+    /// (EDG-163) One copy, restore or deletion at a time.
     turn: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -156,7 +220,7 @@ impl DataFolders {
     pub fn new(state_root: PathBuf) -> Self {
         Self {
             state_root,
-            sizes: Arc::default(),
+            measures: Arc::default(),
             turn: Arc::default(),
         }
     }
@@ -166,8 +230,8 @@ impl DataFolders {
         has_workerd_data(&self.state_root, namespace.as_deref(), name)
     }
 
-    pub fn sizes(&self) -> Vec<WorkerdDataSize> {
-        self.sizes
+    pub fn measures(&self) -> Vec<DataMeasure> {
+        self.measures
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
@@ -204,13 +268,105 @@ impl DataFolders {
     pub async fn measure(self) {
         loop {
             let root = self.state_root.clone();
-            match tokio::task::spawn_blocking(move || workerd_data_sizes(&root)).await {
-                Ok(sizes) => {
-                    *self.sizes.lock().unwrap_or_else(PoisonError::into_inner) = sizes;
+            let measured = tokio::task::spawn_blocking(move || {
+                let sizes = workerd_data_sizes(&root).into_iter();
+                let measures = sizes.map(|size| DataMeasure {
+                    copied_at: Copies::of(&root, size.key.as_ref())
+                        .last()
+                        .map(|time| time.as_second()),
+                    size,
+                });
+                measures.collect()
+            });
+            match measured.await {
+                Ok(measures) => {
+                    *self.measures.lock().unwrap_or_else(PoisonError::into_inner) = measures;
                 }
                 Err(error) => tracing::warn!(%error, "the data of the apps were not measured"),
             }
             tokio::time::sleep(MEASURE_EVERY).await;
+        }
+    }
+
+    /// (EDG-211) Copy the data of each app whose newest copy is older than `every`,
+    /// one app at a time, while this instance leads. The time is the one of the copy
+    /// on the disk, so a restart or another leader neither repeats nor skips one.
+    pub async fn copy_every(
+        self,
+        every: Duration,
+        runtime: Arc<WorkerdRuntime>,
+        leadership: Leadership,
+        events: OperationalStore,
+    ) {
+        tracing::info!(
+            ?every,
+            "the data of each app on workerd are copied by themselves"
+        );
+        // By the name of the folder.
+        let mut failed: HashMap<String, Instant> = HashMap::new();
+        loop {
+            tokio::time::sleep(COPY_LOOK).await;
+            if !leadership.is_leader() {
+                continue;
+            }
+            let root = self.state_root.clone();
+            let due = tokio::task::spawn_blocking(move || {
+                let mut keys = workerd_data_keys(&root);
+                keys.retain(|(key, _)| {
+                    let last = Copies::of(&root, key.as_ref()).last();
+                    let age = last.map(|last| jiff::Timestamp::now().duration_since(last));
+                    // A negative age is a clock that has just gone back.
+                    age.is_none_or(|age| age.unsigned_abs() >= every)
+                });
+                keys
+            });
+            let due = due.await.unwrap_or_else(|error| {
+                tracing::warn!(%error, "the copies of the data were not looked at");
+                Vec::new()
+            });
+            failed.retain(|_, since| since.elapsed() < COPY_RETRY.min(every));
+            for (key, name) in due {
+                if failed.contains_key(&key) {
+                    continue;
+                }
+                // The turn first: what waits for it does not hold the shutdown.
+                let turn = Arc::clone(&self.turn).lock_owned().await;
+                let Ok(_change) = leadership.begin_change() else {
+                    break;
+                };
+                let since = Instant::now();
+                let copied = match &name {
+                    Some(name) => {
+                        let runtime = Arc::clone(&runtime);
+                        self.copy(turn, CopyKind::Scheduled, runtime, leadership.clone(), name)
+                            .await
+                    }
+                    None => Err(unavailable(
+                        &key,
+                        "scheduled backup",
+                        &"the name of the app is too long to be read from its folder; copy it through the route",
+                    )),
+                };
+                match &copied {
+                    // Cut by the end of this EdgeR: the next one makes it.
+                    Err(_) if !leadership.is_leader() => break,
+                    // The data were deleted after the look.
+                    Err(err) if err.code == "NOT_FOUND" => continue,
+                    Err(err) => {
+                        tracing::warn!(worker = name.as_ref().unwrap_or(&key), code = %err.code, "a scheduled copy of the data of an app failed");
+                        failed.insert(key.clone(), Instant::now());
+                    }
+                    Ok(_) => {}
+                }
+                record_data_event(
+                    &events,
+                    COPY_EVENT,
+                    name.as_ref().unwrap_or(&key),
+                    since.elapsed(),
+                    &copied,
+                    |copy| format!("scheduled: {}", copy_message(copy)),
+                );
+            }
         }
     }
 }
@@ -223,6 +379,17 @@ pub(crate) const BACKUP_NO_SPACE: &str = "WORKERD_BACKUP_NO_SPACE";
 pub(crate) const DATA_UNAVAILABLE: &str = "WORKERD_DATA_UNAVAILABLE";
 /// The app is installed, so its data may be in use.
 pub(crate) const DATA_IN_USE: &str = "WORKERD_DATA_IN_USE";
+
+/// (EDG-212) The copy does not agree with itself, so it was not restored.
+pub(crate) const BACKUP_DAMAGED: &str = "WORKERD_BACKUP_DAMAGED";
+
+pub(crate) struct RestoredData {
+    pub bytes: u64,
+    /// For how long no process of the app could have the data.
+    pub away: Duration,
+    /// The name of the data that the app had, which can be restored too.
+    pub replaced: Option<String>,
+}
 
 pub(crate) struct RemovedData {
     pub bytes: u64,
@@ -261,7 +428,7 @@ impl DataFolders {
         Arc::clone(&self.turn).try_lock_owned().map_err(|_| {
             CoreError::new(
                 DATA_OPERATION_IN_PROGRESS,
-                "another copy or deletion of the data of an app is in progress",
+                "another copy, restore or deletion of the data of an app is in progress",
             )
         })
     }
@@ -274,8 +441,20 @@ impl DataFolders {
         leadership: Leadership,
         name: &str,
     ) -> Result<DataCopy, CoreError> {
-        const OPERATION: &str = "backup";
         let turn = self.begin()?;
+        self.copy(turn, CopyKind::Asked, runtime, leadership, name)
+            .await
+    }
+
+    async fn copy(
+        &self,
+        turn: tokio::sync::OwnedMutexGuard<()>,
+        kind: CopyKind,
+        runtime: Arc<WorkerdRuntime>,
+        leadership: Leadership,
+        name: &str,
+    ) -> Result<DataCopy, CoreError> {
+        const OPERATION: &str = "backup";
         let (namespace, _) = edger_core::parse_namespaced_name(name);
         let data = runtime
             .data_path(namespace.as_deref(), name)
@@ -293,7 +472,7 @@ impl DataFolders {
                         _ => CopyError::Io(std::io::Error::other(err.message)),
                     })
             };
-            copies.make(&data, still, &|| !leadership.is_leader())
+            copies.make(kind, &data, still, &|| !leadership.is_leader())
         });
         match copied.await {
             Ok(Ok(copy)) => copy.ok_or_else(no_data),
@@ -308,6 +487,92 @@ impl DataFolders {
             Ok(Err(err)) => Err(unavailable(name, OPERATION, &err)),
             Err(err) => Err(unavailable(name, OPERATION, &err)),
         }
+    }
+
+    /// (EDG-212) What can be restored of the app `name`, installed or not.
+    pub(crate) async fn kept(
+        &self,
+        runtime: &WorkerdRuntime,
+        name: &str,
+    ) -> Result<Vec<Kept>, CoreError> {
+        const OPERATION: &str = "list";
+        let copies = Copies::of(&self.state_root, &runtime.data_key(name));
+        match tokio::task::spawn_blocking(move || copies.kept()).await {
+            Ok(Ok(kept)) => Ok(kept),
+            Ok(Err(err)) => Err(unavailable(name, OPERATION, &err)),
+            Err(err) => Err(unavailable(name, OPERATION, &err)),
+        }
+    }
+
+    /// (EDG-212) Put `backup`, one of [`Self::kept`], in the place of the data of
+    /// the app `name`. The app only waits for the exchange, after everything was
+    /// copied and checked. What it had is kept.
+    pub(crate) async fn restore(
+        &self,
+        runtime: Arc<WorkerdRuntime>,
+        leadership: Leadership,
+        name: &str,
+        backup: &str,
+    ) -> Result<RestoredData, CoreError> {
+        const OPERATION: &str = "restore";
+        let _turn = self.begin()?;
+        let copies = Copies::of(&self.state_root, &runtime.data_key(name));
+        let wanted = backup.to_owned();
+        let made =
+            tokio::task::spawn_blocking(move || copies.ready(&wanted, &|| !leadership.is_leader()));
+        let ready = match made.await {
+            Ok(Ok(Some(ready))) => ready,
+            Ok(Ok(None)) => {
+                return Err(CoreError::new(
+                    "NOT_FOUND",
+                    "this app has no copy with this name",
+                ))
+            }
+            Ok(Err(CopyError::NoSpace)) => {
+                return Err(CoreError::new(
+                    BACKUP_NO_SPACE,
+                    "the volume has no room to restore this copy",
+                ))
+            }
+            Ok(Err(CopyError::Stopped | CopyError::Busy)) => {
+                return Err(CoreError::new(
+                    WORKERD_DATA_BUSY,
+                    "this EdgeR is ending; nothing was restored",
+                ))
+            }
+            Ok(Err(err @ CopyError::Unsound(..))) => {
+                let _ = unavailable(name, OPERATION, &err);
+                return Err(CoreError::new(
+                    BACKUP_DAMAGED,
+                    "this copy is damaged and was not restored; the log of EdgeR says where",
+                ));
+            }
+            Ok(Err(err)) => return Err(unavailable(name, OPERATION, &err)),
+            Err(err) => return Err(unavailable(name, OPERATION, &err)),
+        };
+        let bytes = ready.bytes;
+        let (namespace, _) = edger_core::parse_namespaced_name(name);
+        let away = runtime
+            .replace_data(namespace.as_deref(), name, ready.path().to_owned())
+            .await
+            .map_err(|err| isolation(name, OPERATION, &err))?;
+        // The app has the copy now, whatever happens to the name of the other.
+        let kept = tokio::task::spawn_blocking(move || ready.settle()).await;
+        let replaced = kept
+            .unwrap_or_else(|err| Err(std::io::Error::other(err)))
+            .unwrap_or_else(|error| {
+                tracing::warn!(
+                    worker = name,
+                    %error,
+                    "the data that a restore replaced have no name yet; the next copy or the next start of EdgeR gives them one"
+                );
+                None
+            });
+        Ok(RestoredData {
+            bytes,
+            away,
+            replaced,
+        })
     }
 
     /// Delete the data of the app `name`, which no version may use.
@@ -637,6 +902,16 @@ mod tests {
 
     fn seconds(waits: impl IntoIterator<Item = Duration>) -> Vec<u64> {
         waits.into_iter().map(|wait| wait.as_secs()).collect()
+    }
+
+    #[test]
+    fn only_a_time_of_a_minute_or_more_turns_the_scheduled_copies_on() {
+        for (value, seconds) in [("6h", 21_600), (" 30m ", 1_800), ("1m", 60), ("90", 90)] {
+            assert_eq!(copy_every(value), Some(Duration::from_secs(seconds)));
+        }
+        for value in ["", " ", "0", "59s", "1d", "-1h", "0h", "daily"] {
+            assert_eq!(copy_every(value), None, "{value}");
+        }
     }
 
     #[test]

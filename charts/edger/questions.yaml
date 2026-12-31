@@ -91,6 +91,13 @@ questions:
         max: 90
         default: 7
 
+  - variable: workerdBackup.every
+    label: Copy the Data of the Apps Every
+    description: For the workerd engine, such as 6h. The copies stay on the same volume, 3 of each app. Empty never copies by itself.
+    type: string
+    default: ""
+    group: Runtime
+
   - variable: reservedHosts
     label: Reserved Hosts
     description: Comma-separated hosts no app may declare. Include the console host.

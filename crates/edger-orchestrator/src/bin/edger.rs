@@ -111,7 +111,9 @@ use edger_orchestrator::observability::{
 };
 use edger_orchestrator::spare::{self, SpareSetting};
 use edger_orchestrator::tenant_identity::TenantIdentityClient;
-use edger_orchestrator::workerd_data::{give_data_back, DataFolders, DefaultVersionOwner, Keeper};
+use edger_orchestrator::workerd_data::{
+    copy_every_from_env, give_data_back, DataFolders, DefaultVersionOwner, Keeper,
+};
 use edger_orchestrator::{
     absolute_program, assemble_wasm_isolate, bind_ip_from_env, build_pipeline,
     init_tracing_from_env, load_manifests_at_boot_with_engine, parse_runtime_worker_dirs,
@@ -1096,6 +1098,14 @@ async fn run(instance: Option<InstanceLink>, setting: SpareSetting) -> anyhow::R
     let handover = Arc::new(Handover::start(role, loaded, state.clone(), app.clone(), cron).await);
     // Not before: a start that fails gives the lock back without waiting for a change.
     if let Some(folders) = data_folders {
+        if let (Some(every), Some(runtime)) = (copy_every_from_env(), &isolate_factory.workerd) {
+            tokio::spawn(folders.clone().copy_every(
+                every,
+                Arc::clone(runtime),
+                server.leadership(),
+                server.operational_events(),
+            ));
+        }
         tokio::spawn(folders.clear_leftovers(server.leadership()));
     }
 

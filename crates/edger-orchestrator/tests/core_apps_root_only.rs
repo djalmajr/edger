@@ -566,6 +566,7 @@ fn every_declared_write_route_is_classified() {
         "DELETE {name}/env/{variable}",
         "DELETE {name}/secrets/{secret}",
         "POST {name}/data/backup",
+        "POST {name}/data/restore",
         "POST {name}/database/backup",
         "POST {name}/disable",
         "POST {name}/enable",
