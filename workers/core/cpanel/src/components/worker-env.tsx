@@ -23,6 +23,7 @@ import {
   type DataTableColumnDef,
 } from "./data-table";
 import { FailedRead } from "./live-state";
+import { ReasonedButton } from "./reasoned-button";
 import { ValueDialog } from "./value-dialog";
 
 export type EnvVariable = {
@@ -157,9 +158,23 @@ export function WorkerEnv({
         cell: ({ row: { original } }) => {
           const label = (key: TranslationKey) =>
             fill(t(key), { name: original.name });
+          // EDG-227: an action that cannot be done from this row stays as a
+          // disabled icon with the true reason, never an empty cell. The
+          // permission comes first: the server would refuse on it before it
+          // ever looked at the row's data.
+          const readOnly = !mutable ? t("env.reasonReadOnly") : "";
+          const restorable =
+            mutable && original.source === "operator" && original.inPackage;
+          const restoreReason =
+            readOnly ||
+            (original.source !== "operator"
+              ? t("env.reasonRestorePackage")
+              : t("env.reasonRestoreNoPackage"));
+          const removeReason = readOnly || t("env.reasonRemoveGone");
+          const removable = mutable && original.value !== null;
           return (
             <div className="flex justify-end gap-1">
-              {original.source === "operator" && original.inPackage && (
+              {restorable ? (
                 <Button
                   aria-label={label("env.restore.accessible")}
                   onClick={() =>
@@ -171,17 +186,37 @@ export function WorkerEnv({
                 >
                   <RotateCcwIcon />
                 </Button>
+              ) : (
+                <ReasonedButton
+                  aria-label={label("env.restore.accessible")}
+                  reason={restoreReason}
+                  size="icon-sm"
+                  variant="ghost"
+                >
+                  <RotateCcwIcon />
+                </ReasonedButton>
               )}
-              <Button
-                aria-label={label("values.edit.accessible")}
-                onClick={() => setEditing(original)}
-                size="icon-sm"
-                title={label("values.edit.accessible")}
-                variant="ghost"
-              >
-                <PencilIcon />
-              </Button>
-              {original.value !== null && (
+              {mutable ? (
+                <Button
+                  aria-label={label("values.edit.accessible")}
+                  onClick={() => setEditing(original)}
+                  size="icon-sm"
+                  title={label("values.edit.accessible")}
+                  variant="ghost"
+                >
+                  <PencilIcon />
+                </Button>
+              ) : (
+                <ReasonedButton
+                  aria-label={label("values.edit.accessible")}
+                  reason={readOnly}
+                  size="icon-sm"
+                  variant="ghost"
+                >
+                  <PencilIcon />
+                </ReasonedButton>
+              )}
+              {removable ? (
                 <Button
                   aria-label={label("values.delete.accessible")}
                   onClick={() =>
@@ -193,6 +228,15 @@ export function WorkerEnv({
                 >
                   <Trash2Icon />
                 </Button>
+              ) : (
+                <ReasonedButton
+                  aria-label={label("values.delete.accessible")}
+                  reason={removeReason}
+                  size="icon-sm"
+                  variant="ghost"
+                >
+                  <Trash2Icon />
+                </ReasonedButton>
               )}
             </div>
           );
@@ -200,7 +244,7 @@ export function WorkerEnv({
         size: 120,
       },
     ],
-    [t],
+    [mutable, t],
   );
   const filtered = React.useMemo(() => {
     const term = search.trim().toLowerCase();
@@ -210,7 +254,6 @@ export function WorkerEnv({
     columns,
     data: filtered,
     initialState: { pagination: { pageIndex: 0, pageSize: DEFAULT_PAGE_SIZE } },
-    state: { columnVisibility: { actions: mutable } },
   });
   const edited = editing === "new" ? undefined : editing;
   return (

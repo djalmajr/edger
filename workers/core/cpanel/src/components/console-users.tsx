@@ -65,6 +65,7 @@ import {
 } from "./data-table";
 import { ActionError, FailedRead, useForgetRefusal } from "./live-state";
 import { PermissionBadges } from "./permission-badges";
+import { ReasonedButton } from "./reasoned-button";
 import { ScopeError } from "./scope-error";
 
 // Story 26.04: additional password users over the `/api/admin/users`
@@ -364,11 +365,57 @@ function UsersPanel({
         header: () => <span className="block text-right">{t("keys.actions")}</span>,
         cell: ({ row }) => {
           const user = row.original;
-          // Rows the caller cannot manage (the root row, other admins) carry
-          // no action controls: not rendered, rather than disabled — the
-          // server would 403 every mutation on them.
           if (!user.manageable) {
-            return <span className="sr-only">{t("users.notManageable")}</span>;
+            // EDG-227: the same icons stay in the same places, disabled,
+            // each with the reason the console really knows (the server's
+            // `manageable` keeps the decision): the root account, an admin
+            // account — only root manages those — or the generic text for
+            // a coverage the console cannot name.
+            const reason = user.isRoot
+              ? t("users.reasonRoot")
+              : user.role === "admin"
+                ? t("users.reasonAdmin")
+                : t("users.notManageable");
+            return (
+              <div className="flex justify-end gap-1">
+                <ReasonedButton
+                  aria-label={t("users.edit")}
+                  reason={reason}
+                  size="icon-sm"
+                  variant="ghost"
+                >
+                  <Pencil aria-hidden />
+                </ReasonedButton>
+                <ReasonedButton
+                  aria-label={user.disabled ? t("users.enable") : t("users.disable")}
+                  reason={reason}
+                  size="icon-sm"
+                  variant="ghost"
+                >
+                  {user.disabled ? (
+                    <UserCheck aria-hidden />
+                  ) : (
+                    <UserX aria-hidden />
+                  )}
+                </ReasonedButton>
+                <ReasonedButton
+                  aria-label={t("users.resetPassword")}
+                  reason={reason}
+                  size="icon-sm"
+                  variant="ghost"
+                >
+                  <KeyRound aria-hidden />
+                </ReasonedButton>
+                <ReasonedButton
+                  aria-label={t("users.delete")}
+                  reason={reason}
+                  size="icon-sm"
+                  variant="ghost"
+                >
+                  <Trash2 aria-hidden />
+                </ReasonedButton>
+              </div>
+            );
           }
           // Compact icon actions on one row: the accessible name stays the
           // existing translated label, the tooltip explains each action, and

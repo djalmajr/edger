@@ -169,14 +169,14 @@ function SessionsPanel({ apiKey }: { apiKey: string }) {
         ),
         cell: ({ row }) => {
           const session = row.original;
-          // The caller's current session cannot end from here: the server
-          // would 403, and logging out is the only supported way to close
-          // it — it keeps its disabled rendering with the logout hint.
-          // A session the caller cannot revoke renders no action at all.
-          if (!session.current && !session.revocable) return null;
-          return (
-            <div className="flex justify-end">
-              {session.current ? (
+          // EDG-227: the revoke action is on every visible row. The caller's
+          // current session keeps its disabled rendering with the logout
+          // hint; a session the caller cannot revoke follows the same rule,
+          // each with the reason the console really knows (EDG-115 and the
+          // server's `revocable` keep the decision).
+          if (session.current) {
+            return (
+              <div className="flex justify-end">
                 <ReasonedButton
                   reason={t("sessions.currentHint")}
                   size="sm"
@@ -184,15 +184,32 @@ function SessionsPanel({ apiKey }: { apiKey: string }) {
                 >
                   {t("sessions.revoke")}
                 </ReasonedButton>
-              ) : (
-                <Button
-                  onClick={() => setRevoking(session)}
-                  size="sm"
-                  variant="outline"
-                >
+              </div>
+            );
+          }
+          if (!session.revocable) {
+            const reason = session.isRoot
+              ? t("sessions.reasonRoot")
+              : session.role === "admin"
+                ? t("sessions.reasonAdmin")
+                : t("sessions.reasonNotYours");
+            return (
+              <div className="flex justify-end">
+                <ReasonedButton reason={reason} size="sm" variant="outline">
                   {t("sessions.revoke")}
-                </Button>
-              )}
+                </ReasonedButton>
+              </div>
+            );
+          }
+          return (
+            <div className="flex justify-end">
+              <Button
+                onClick={() => setRevoking(session)}
+                size="sm"
+                variant="outline"
+              >
+                {t("sessions.revoke")}
+              </Button>
             </div>
           );
         },

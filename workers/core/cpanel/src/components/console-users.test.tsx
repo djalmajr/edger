@@ -85,6 +85,17 @@ function stubJson(fetchMock: ReturnType<typeof vi.fn>, body: unknown, status = 2
   fetchMock.mockImplementation(async () => jsonResponse(body, status));
 }
 
+// EDG-227: an unmanageable row carries the same action names, disabled.
+// The enabled one is the control the test acts on; expecting exactly one
+// keeps the oracle on the manageable row.
+function action(name: string) {
+  const enabled = screen
+    .getAllByRole("button", { name })
+    .filter((button) => button.getAttribute("aria-disabled") !== "true");
+  expect(enabled).toHaveLength(1);
+  return enabled[0];
+}
+
 function renderUsers(principal: Principal = rootPrincipal) {
   localStorage.setItem("edger.cpanel.locale", "en-US");
   const client = new QueryClient({
@@ -171,17 +182,18 @@ describe("ConsoleUsers", () => {
     showPermissionsColumn();
     renderUsers();
     await screen.findByText("analyst-01");
-    // The root row is visible but immutable: badge, no action buttons.
+    // The root row is visible and immutable: badge, and the four actions
+    // disabled with the root reason (EDG-227), never an empty cell.
     expect(screen.getAllByText("root").length).toBeGreaterThanOrEqual(2);
     // Both users are enabled: one Active badge each.
     expect(screen.getAllByText("Active").length).toBe(2);
     expect(screen.getByText("workers:read")).toBeTruthy();
     expect(screen.getByText("files:read")).toBeTruthy();
     // One row per non-root user, with the four actions.
-    expect(screen.getByRole("button", { name: "Edit" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Disable" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Reset password" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Delete" })).toBeTruthy();
+    expect(action("Edit")).toBeTruthy();
+    expect(action("Disable")).toBeTruthy();
+    expect(action("Reset password")).toBeTruthy();
+    expect(action("Delete")).toBeTruthy();
     const [url, init] = fetchMock.mock.calls[0] as unknown as [
       string,
       RequestInit,
@@ -368,7 +380,7 @@ describe("ConsoleUsers", () => {
     renderUsers();
     const user = userEvent.setup();
     await screen.findByText("analyst-01");
-    await user.click(screen.getByRole("button", { name: "Reset password" }));
+    await user.click(action("Reset password"));
     const dialog = await screen.findByRole("dialog");
     await user.click(within(dialog).getByRole("button", { name: "Reset" }));
     const password = within(dialog).getByLabelText("Password") as HTMLInputElement;
@@ -383,7 +395,7 @@ describe("ConsoleUsers", () => {
     renderUsers();
     const user = userEvent.setup();
     await screen.findByText("analyst-01");
-    const edit = screen.getByRole("button", { name: "Edit" });
+    const edit = action("Edit");
     await user.click(edit);
     const dialog = await screen.findByRole("dialog");
     await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
@@ -404,7 +416,7 @@ describe("ConsoleUsers", () => {
     renderUsers();
     const user = userEvent.setup();
     await screen.findByText("analyst-01");
-    await user.click(screen.getByRole("button", { name: "Reset password" }));
+    await user.click(action("Reset password"));
     const dialog = await screen.findByRole("dialog");
     await user.type(within(dialog).getByLabelText("Password"), "an0ther!strongPass");
     await user.click(within(dialog).getByRole("button", { name: "Reset" }));
@@ -413,26 +425,26 @@ describe("ConsoleUsers", () => {
     const notice = await screen.findByText("Password reset.");
     expect(notice.getAttribute("role")).toBe("status");
     // It speaks of that change only: another dialog takes it away.
-    await user.click(screen.getByRole("button", { name: "Reset password" }));
+    await user.click(action("Reset password"));
     await screen.findByRole("dialog");
     expect(screen.queryByText("Password reset.")).toBeNull();
   });
 
   it.each(["New user", "Disable", "Delete", "Enable"])(
     "takes the notice of a reset password away with %s",
-    async (action) => {
+    async (name) => {
       globalThis.fetch = fetchMock;
-      stubJson(fetchMock, { users: [makeUser({ disabled: action === "Enable" })] });
+      stubJson(fetchMock, { users: [makeUser({ disabled: name === "Enable" })] });
       renderUsers();
       const user = userEvent.setup();
       await screen.findByText("analyst-01");
-      await user.click(screen.getByRole("button", { name: "Reset password" }));
+      await user.click(action("Reset password"));
       const dialog = await screen.findByRole("dialog");
       await user.type(within(dialog).getByLabelText("Password"), "an0ther!strongPass");
       await user.click(within(dialog).getByRole("button", { name: "Reset" }));
       await screen.findByText("Password reset.");
       await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-      await user.click(screen.getByRole("button", { name: action }));
+      await user.click(screen.getByRole("button", { name }));
       await waitFor(() => expect(screen.queryByText("Password reset.")).toBeNull());
     },
   );
@@ -443,7 +455,7 @@ describe("ConsoleUsers", () => {
     renderUsers();
     const user = userEvent.setup();
     await screen.findByText("analyst-01");
-    await user.click(screen.getByRole("button", { name: "Reset password" }));
+    await user.click(action("Reset password"));
     const dialog = await screen.findByRole("dialog");
     fetchMock.mockImplementation(() => new Promise(() => {}));
     await user.type(
@@ -468,7 +480,7 @@ describe("ConsoleUsers", () => {
     renderUsers();
     const user = userEvent.setup();
     await screen.findByText("analyst-01");
-    await user.click(screen.getByRole("button", { name: "Disable" }));
+    await user.click(action("Disable"));
     const dialog = await screen.findByRole("dialog");
     expect(dialog.textContent).toContain(
       "The user's active sessions are revoked and they cannot sign in until re-enabled.",
@@ -479,7 +491,7 @@ describe("ConsoleUsers", () => {
       fetchMock.mock.calls.filter(([, init]) => init?.method === "PATCH").length,
     ).toBe(0);
     // Confirm path: the PATCH body only carries the disabled flag.
-    await user.click(screen.getByRole("button", { name: "Disable" }));
+    await user.click(action("Disable"));
     const again = await screen.findByRole("dialog");
     await user.click(within(again).getByRole("button", { name: "Confirm" }));
     await waitFor(() =>
@@ -506,7 +518,7 @@ describe("ConsoleUsers", () => {
     const te = userEvent.setup();
     await screen.findByText("analyst-01");
     expect(screen.getByText("Disabled")).toBeTruthy();
-    await te.click(screen.getByRole("button", { name: "Enable" }));
+    await te.click(action("Enable"));
     await waitFor(() =>
       expect(
         fetchMock.mock.calls.some(([, init]) => init?.method === "PATCH"),
@@ -531,7 +543,7 @@ describe("ConsoleUsers", () => {
     renderUsers();
     const user = userEvent.setup();
     await screen.findByText("analyst-01");
-    await user.click(screen.getByRole("button", { name: "Delete" }));
+    await user.click(action("Delete"));
     const dialog = await screen.findByRole("dialog");
     expect(dialog.textContent).toContain("This cannot be undone.");
     await user.click(within(dialog).getByRole("button", { name: "Confirm" }));
@@ -551,13 +563,13 @@ describe("ConsoleUsers", () => {
     renderUsers();
     const user = userEvent.setup();
     await screen.findByText("analyst-01");
-    await user.click(screen.getByRole("button", { name: "Delete" }));
+    await user.click(action("Delete"));
     const dialog = await screen.findByRole("dialog");
     await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
     expect(
       fetchMock.mock.calls.filter(([, init]) => init?.method === "DELETE").length,
     ).toBe(0);
-    await user.click(screen.getByRole("button", { name: "Delete" }));
+    await user.click(action("Delete"));
     const again = await screen.findByRole("dialog");
     await user.click(within(again).getByRole("button", { name: "Confirm" }));
     await waitFor(() =>
@@ -578,7 +590,7 @@ describe("ConsoleUsers", () => {
     renderUsers();
     const user = userEvent.setup();
     await screen.findByText("analyst-01");
-    await user.click(screen.getByRole("button", { name: "Reset password" }));
+    await user.click(action("Reset password"));
     const dialog = await screen.findByRole("dialog");
     expect(dialog.textContent).toContain(
       "revokes all of the user's active sessions immediately",
@@ -616,7 +628,7 @@ describe("ConsoleUsers", () => {
       );
     renderUsers();    const user = userEvent.setup();
     await screen.findByText("analyst-01");
-    await user.click(screen.getByRole("button", { name: "Reset password" }));
+    await user.click(action("Reset password"));
     const dialog = await screen.findByRole("dialog");
     await user.type(within(dialog).getByLabelText("Password"), "an0ther!strongPass");
     await user.click(within(dialog).getByRole("button", { name: "Reset" }));
@@ -641,7 +653,7 @@ describe("ConsoleUsers", () => {
     renderUsers();
     const user = userEvent.setup();
     await screen.findByText("analyst-01");
-    await user.click(screen.getByRole("button", { name: "Edit" }));
+    await user.click(action("Edit"));
     const dialog = await screen.findByRole("dialog");
     await user.click(within(dialog).getByRole("button", { name: "Save" }));
     expect((await screen.findByRole("alert")).textContent).toBe("unknown worker");
@@ -660,7 +672,7 @@ describe("ConsoleUsers", () => {
     renderUsers();
     const user = userEvent.setup();
     await screen.findByText("analyst-01");
-    await user.click(screen.getByRole("button", { name: "Edit" }));
+    await user.click(action("Edit"));
     const dialog = await screen.findByRole("dialog");
     expect(within(dialog).queryByLabelText("Password")).toBeNull();
     await user.click(within(dialog).getByRole("checkbox", { name: "files:read" }));
@@ -708,7 +720,7 @@ describe("ConsoleUsers", () => {
     renderUsers();
     const user = userEvent.setup();
     await screen.findByText("analyst-01");
-    await user.click(screen.getByRole("button", { name: "Edit" }));
+    await user.click(action("Edit"));
     const dialog = await screen.findByRole("dialog");
     const save = within(dialog).getByRole<HTMLButtonElement>("button", { name: "Save" });
     const field = within(dialog).getByLabelText("Workers (CSV, suffix glob)");
@@ -734,7 +746,7 @@ describe("ConsoleUsers", () => {
     renderUsers();
     const user = userEvent.setup();
     await screen.findByText("analyst-01");
-    await user.click(screen.getByRole("button", { name: "Edit" }));
+    await user.click(action("Edit"));
     const dialog = await screen.findByRole("dialog");
     expect(within(dialog).queryByRole("alert")).toBeNull();
     await user.click(within(dialog).getByRole("button", { name: "Save" }));
@@ -883,6 +895,50 @@ describe("ConsoleUsers", () => {
     expect(rowOrder()).toEqual(["charlie-03", "bravo-02", "alpha-01"]);
   });
 
+  it("names the reason of every action on a row the admin caller cannot manage", async () => {
+    globalThis.fetch = fetchMock;
+    stubJson(fetchMock, {
+      users: [
+        makeUser({
+          id: 2,
+          manageable: false,
+          permissions: ["workers:read"],
+          role: "operator",
+          username: "covered-no",
+        }),
+        makeUser({
+          id: 3,
+          manageable: false,
+          permissions: ["*"],
+          role: "admin",
+          username: "peer-admin",
+        }),
+      ],
+    });
+    renderUsers(adminPrincipal);
+    await screen.findByText("peer-admin");
+    const table = screen.getByRole("table");
+    const [operatorRow, adminRow] = table.querySelectorAll("tbody tr");
+    // The console names the causes it really knows: an admin account is
+    // root's to manage; for a coverage it cannot see, the generic text.
+    for (const [row, reason] of [
+      [operatorRow, "This user cannot be managed by you."],
+      [adminRow, "Only the root user manages an admin account."],
+    ] as const) {
+      const element = row as HTMLElement;
+      for (const name of ["Edit", "Disable", "Reset password", "Delete"]) {
+        const button = within(element).getByRole("button", { name });
+        expect(button.getAttribute("aria-disabled")).toBe("true");
+        expect(
+          document.getElementById(button.getAttribute("aria-describedby")!)
+            ?.textContent,
+        ).toBe(reason);
+      }
+      fireEvent.click(within(element).getByRole("button", { name: "Edit" }));
+      expect(screen.queryByRole("dialog")).toBeNull();
+    }
+  });
+
   it("keeps the root row immutable and exposes truncated values in full", async () => {
     const longName = "operator-with-a-very-long-username";
     const longWorkers = ["p-alpha", "p-beta-gamma", "p-delta-epsilon"];
@@ -905,9 +961,23 @@ describe("ConsoleUsers", () => {
     await screen.findByText(longName);
     const table = screen.getByRole("table");
     const [rootRow, longRow] = table.querySelectorAll("tbody tr");
-    // The root row is visible but carries no mutable buttons.
+    // EDG-227: the root row keeps the four icons, disabled, each with the
+    // reason in its accessible description — the root account is the true
+    // cause the console knows.
     expect(rootRow.textContent).toContain("root");
-    expect(within(rootRow as HTMLElement).queryByRole("button")).toBeNull();
+    const rootButtons = within(rootRow as HTMLElement).getAllByRole("button");
+    expect(rootButtons.map((button) => button.getAttribute("aria-disabled"))).toEqual([
+      "true",
+      "true",
+      "true",
+      "true",
+    ]);
+    expect(
+      document.getElementById(rootButtons[0].getAttribute("aria-describedby")!)
+        ?.textContent,
+    ).toBe("The root account cannot be changed here.");
+    fireEvent.click(rootButtons[0]);
+    expect(screen.queryByRole("dialog")).toBeNull();
     // Long values truncate in the cell; the full value stays accessible in
     // the title of the truncated element.
     // The username cell is the row header (a th) of the shared table.
@@ -973,7 +1043,7 @@ describe("ConsoleUsers", () => {
     expect(
       within(table).getByRole("columnheader", { name: "Username" }),
     ).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Edit" })).toBeTruthy();
+    expect(action("Edit")).toBeTruthy();
     expect(table.style.minWidth).toBe("850px");
     expect(
       screen.getByRole("button", { name: "Show and hide columns" }),
@@ -1033,12 +1103,26 @@ describe("ConsoleUsers", () => {
     expect(within(table).getByText("admin")).toBeTruthy();
     // …and the temporary-password badge shows for the flagged row.
     expect(within(table).getByText("Temporary password")).toBeTruthy();
-    // No action controls on the rows the caller cannot manage…
+    // Every row carries the actions; the ones the caller cannot manage are
+    // disabled with the reason (EDG-227): root's row is root's own, a peer
+    // admin is root's to manage.
     const [rootRow, bossRow, analystRow] =
       table.querySelectorAll("tbody tr");
-    expect(within(rootRow as HTMLElement).queryByRole("button")).toBeNull();
-    expect(within(bossRow as HTMLElement).queryByRole("button")).toBeNull();
-    // …while the covered operator row keeps all four.
+    for (const [row, reason] of [
+      [rootRow, "The root account cannot be changed here."],
+      [bossRow, "Only the root user manages an admin account."],
+    ] as const) {
+      const element = row as HTMLElement;
+      for (const name of ["Edit", "Disable", "Reset password", "Delete"]) {
+        const button = within(element).getByRole("button", { name });
+        expect(button.getAttribute("aria-disabled")).toBe("true");
+        expect(
+          document.getElementById(button.getAttribute("aria-describedby")!)
+            ?.textContent,
+        ).toBe(reason);
+      }
+    }
+    // …while the covered operator row keeps all four enabled.
     expect(
       within(analystRow as HTMLElement).getByRole("button", { name: "Edit" }),
     ).toBeTruthy();
@@ -1130,7 +1214,7 @@ describe("ConsoleUsers", () => {
     expect(createBody.permissions).toEqual(["workers:read"]);
     // …and the edit request carries it no less: the dialog offers no
     // selector and the PATCH body has no role field.
-    await te.click(await screen.findByRole("button", { name: "Edit" }));
+    await te.click(action("Edit"));
     dialog = await screen.findByRole("dialog");
     expect(within(dialog).queryByLabelText("Role")).toBeNull();
     await te.click(within(dialog).getByRole("button", { name: "Save" }));

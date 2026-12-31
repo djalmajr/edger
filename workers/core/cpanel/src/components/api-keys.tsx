@@ -43,6 +43,7 @@ import { EditKeyDialog } from "./edit-key-dialog";
 import { ActionError, FailedRead, MissingPermission, useForgetRefusal } from "./live-state";
 import { PermissionBadges } from "./permission-badges";
 import { RateLimitFields } from "./rate-limit-fields";
+import { ReasonedButton } from "./reasoned-button";
 import { RotateKeyDialog } from "./rotate-key-dialog";
 import { ScopeError } from "./scope-error";
 import {
@@ -225,7 +226,7 @@ export function ApiKeys({
             {row.original.keyPrefix}…
           </code>
         ),
-        size: 140,
+        size: 124,
       },
       {
         accessorFn: (key) => key.permissions.join(", "),
@@ -252,7 +253,7 @@ export function ApiKeys({
             </code>
           );
         },
-        size: 140,
+        size: 124,
       },
       {
         accessorFn: (key) => hostsLabel(key, t),
@@ -275,7 +276,7 @@ export function ApiKeys({
             </span>
           );
         },
-        size: 140,
+        size: 124,
       },
       {
         accessorFn: keyStatus,
@@ -376,7 +377,16 @@ export function ApiKeys({
           const status = keyStatus(key);
           return (
             <div className="flex min-w-20 justify-end gap-1">
-              {status === "active" && (
+              {status === "revoked" ? (
+                <ReasonedButton
+                  aria-label={t("keys.editKey").replace("{name}", key.name)}
+                  reason={t("keys.reasonRevoked")}
+                  size="icon"
+                  variant="ghost"
+                >
+                  <PencilIcon />
+                </ReasonedButton>
+              ) : (
                 <Tooltip>
                   <TooltipTrigger
                     render={
@@ -396,7 +406,7 @@ export function ApiKeys({
                   <TooltipContent>{t("keys.edit.title")}</TooltipContent>
                 </Tooltip>
               )}
-              {status === "active" && (
+              {status === "active" ? (
                 <Tooltip>
                   <TooltipTrigger
                     render={
@@ -415,6 +425,22 @@ export function ApiKeys({
                   </TooltipTrigger>
                   <TooltipContent>{t("keys.rotate.title")}</TooltipContent>
                 </Tooltip>
+              ) : (
+                <ReasonedButton
+                  aria-label={t("keys.rotate.accessible").replace(
+                    "{name}",
+                    () => key.name,
+                  )}
+                  reason={
+                    status === "expired"
+                      ? t("keys.reasonExpired")
+                      : t("keys.reasonRevoked")
+                  }
+                  size="icon"
+                  variant="ghost"
+                >
+                  <RefreshCwIcon />
+                </ReasonedButton>
               )}
               <Tooltip>
                 <TooltipTrigger
@@ -437,7 +463,7 @@ export function ApiKeys({
             </div>
           );
         },
-        size: 140,
+        size: 112,
       },
     ],
     [locale, t],

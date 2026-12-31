@@ -81,6 +81,18 @@ const secret = (name: string, ...versions: number[]): AppSecret => ({
 
 const button = (name: string | RegExp) => screen.getByRole("button", { name });
 
+/** A disabled action of EDG-227: off, focusable, with the reason in the
+ * accessible description. Returns after checking all three. */
+function disabledWithReason(name: string | RegExp, reason: string) {
+  const control = screen.getByRole("button", { name });
+  expect(control.getAttribute("aria-disabled")).toBe("true");
+  expect(control.hasAttribute("disabled")).toBe(false);
+  expect(
+    document.getElementById(control.getAttribute("aria-describedby")!)
+      ?.textContent,
+  ).toBe(reason);
+}
+
 beforeAll(() => {
   ensureConsoleUsersDom();
   localStorage.setItem("edger.cpanel.locale", "en-US");
@@ -113,11 +125,24 @@ describe("the variables of a version", () => {
     expect((await row("API_URL")).getByText("Manifest")).toBeTruthy();
     expect((await row("EMPTY")).getByText("empty")).toBeTruthy();
     expect((await row("GONE")).getByText("removed")).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "Remove GONE" })).toBeNull();
+    // EDG-227: the actions of a row that cannot do them stay on the row,
+    // disabled, each with the reason that is true for that row.
+    disabledWithReason(
+      "Remove GONE",
+      "There is no value to remove: this name already went back to the package's.",
+    );
     button("Go back to the value of the package for GONE");
-    expect(
-      screen.queryByRole("button", { name: /value of the package for MINE/ }),
-    ).toBeNull();
+    disabledWithReason(
+      /value of the package for MINE/,
+      "The package does not set this variable, so there is no value to go back to.",
+    );
+    disabledWithReason(
+      /value of the package for API_URL/,
+      "The value in use is already the package's: there is nothing to undo.",
+    );
+    // The disabled undo does nothing on a click, dialog included.
+    await userEvent.click(button(/value of the package for API_URL/));
+    expect(screen.queryByRole("dialog")).toBeNull();
   });
 
   it("writes a new one, and only with a name that the server takes", async () => {
@@ -209,11 +234,20 @@ describe("the variables of a version", () => {
     expect(value.value).toBe("one!");
   });
 
-  it("shows no action to who only reads, and tells an error from an empty list", async () => {
+  it("gives every action to who only reads, disabled, with the reason", async () => {
     serve(list);
     showEnv({ mutable: false });
     await screen.findByText("MINE");
-    expect(screen.queryByRole("button", { name: /Change|Remove|New/ })).toBeNull();
+    disabledWithReason("Change MINE", "You can read the variables, but not change them.");
+    disabledWithReason("Remove API_URL", "You can read the variables, but not change them.");
+    disabledWithReason(
+      /value of the package for GONE/,
+      "You can read the variables, but not change them.",
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Change MINE" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    // Creating is not an action of a row: a reader still does not get it.
+    expect(screen.queryByRole("button", { name: "New variable" })).toBeNull();
     cleanup();
     serve({ variables: [] });
     showEnv();
@@ -258,7 +292,10 @@ describe("the secrets of an app", () => {
     serve(list, { secret: "API_KEY", version: 4 });
     showSecrets();
     await screen.findByText("API_KEY");
-    expect(screen.queryByRole("button", { name: /earlier version of TOKEN/ })).toBeNull();
+    disabledWithReason(
+      /earlier version of TOKEN/,
+      "This secret has only the version in use: there is no earlier version.",
+    );
     await userEvent.click(button("Go back to an earlier version of API_KEY"));
     const dialog = within(screen.getByRole("dialog"));
     expect(dialog.getAllByRole("radio")).toHaveLength(2);
@@ -280,6 +317,22 @@ describe("the secrets of an app", () => {
     );
     const plain = screen.getByText("PLAIN_KEY").closest("tr")!;
     expect(plain.textContent).not.toContain("external vault");
+  });
+
+  it("gives every action to who only reads the secrets, disabled, with the reason", async () => {
+    serve(list);
+    showSecrets({ mutable: false });
+    await screen.findByText("API_KEY");
+    disabledWithReason("Change API_KEY", "You can read the secrets, but not change them.");
+    disabledWithReason("Remove API_KEY", "You can read the secrets, but not change them.");
+    disabledWithReason(
+      /earlier version of API_KEY/,
+      "You can read the secrets, but not change them.",
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Change API_KEY" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    // Creating is not an action of a row: a reader still does not get it.
+    expect(screen.queryByRole("button", { name: "New secret" })).toBeNull();
   });
 
   it("asks before it deletes, and says why a secret in use stays", async () => {
