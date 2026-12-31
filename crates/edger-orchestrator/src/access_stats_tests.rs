@@ -392,7 +392,89 @@ fn a_new_day_gets_its_own_salt_and_yesterday_keeps_its_row() {
     let days: i64 = conn
         .query_row("SELECT COUNT(*) FROM salts", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(days, 2, "the turnover adds a row, it never rewrites");
+    assert_eq!(
+        days, 3,
+        "yesterday, today and the one that waits for tomorrow"
+    );
+}
+
+#[test]
+fn the_first_visit_of_a_day_has_its_own_salt_before_the_writer_works() {
+    // (EDG-218 F4) The writer left the salt of tomorrow in the memory and in
+    // the store, so the visit asks nobody.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("access-stats.db");
+    let conn = open_writer(&path).unwrap();
+    let shared = test_shared(dir.path());
+    ensure_day_salt(&conn, &shared).unwrap();
+    let stats = AccessStats(Arc::clone(&shared));
+    let now = now_secs();
+    let stored = |day: i64| -> Vec<u8> {
+        conn.query_row("SELECT salt FROM salts WHERE day = ?1", [day], |r| r.get(0))
+            .unwrap()
+    };
+    let (today, tomorrow) = (stats.salt_for(now), stats.salt_for(now + 86_400));
+    assert_eq!(today[..], stored(utc_day(now))[..]);
+    assert_eq!(tomorrow[..], stored(utc_day(now) + 1)[..]);
+    assert_ne!(today, tomorrow, "a fixed salt links days");
+    // Without the store too: the file is gone and the answer is the same.
+    drop(conn);
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(stats.salt_for(now + 86_400), tomorrow);
+    drop(stats);
+}
+
+#[test]
+fn a_restart_in_the_same_day_keeps_the_salt_of_the_visitors() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = now_secs();
+    let settled = |stats: &AccessStats| {
+        let until = Instant::now() + Duration::from_secs(10);
+        while stats.0.salt.read().unwrap().day == SaltCell::NO_DAY {
+            assert!(Instant::now() < until, "the writer reads the store at once");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        (stats.salt_for(now), stats.salt_for(now + 86_400))
+    };
+    let first = AccessStats::start(dir.path(), AccessStatsSettings { days: 30 });
+    let before = settled(&first);
+    drop(first);
+    let second = AccessStats::start(dir.path(), AccessStatsSettings { days: 30 });
+    assert_eq!(settled(&second), before);
+}
+
+#[test]
+fn a_sample_is_bucked_by_the_instant_of_the_visit_not_the_drain() {
+    // (EDG-218 F4) The sample carries the instant its visit began: a drain
+    // after the UTC turn keeps yesterday in yesterday.
+    let mut acc = Accumulator::default();
+    let at = now_secs() - 86_400;
+    let sample = AccessSample {
+        worker: "app".to_string(),
+        namespace: String::new(),
+        version: "1.0.0".to_string(),
+        at_secs: at,
+        status: 200,
+        duration_ms: 1,
+        bytes: 10,
+        path: Some("/y".to_string()),
+        country: None,
+        referrer: None,
+        device: "other",
+        visitor: Some(3),
+    };
+    acc.add(&sample);
+    assert_eq!(
+        acc.hours.keys().next().unwrap().3,
+        (at / 3_600) * 3_600,
+        "the hour of the visit, not of the drain"
+    );
+    assert_eq!(acc.days.keys().next().unwrap().3, utc_day(at));
+    assert!(acc.hlls.keys().all(|k| k.3 == utc_day(at)));
+    assert!(
+        acc.lists.keys().all(|k| k.2 == utc_day(at)),
+        "the lists enter the day of the visit"
+    );
 }
 
 fn test_shared(root: &Path) -> Arc<Shared> {
@@ -403,10 +485,7 @@ fn test_shared(root: &Path) -> Arc<Shared> {
         dropped: AtomicU64::new(0),
         handles: AtomicUsize::new(1),
         path: root.join("access-stats.db"),
-        salt: RwLock::new(SaltCell {
-            day: utc_day(now_secs()),
-            salt,
-        }),
+        salt: RwLock::new(SaltCell::before_the_store(salt)),
         thread: Mutex::new(None),
     })
 }
@@ -424,18 +503,36 @@ fn counters_for(requests: u64, bytes: u64, s2: u64, s5: u64) -> Counters {
 
 #[test]
 fn two_writers_on_one_file_add_up_and_the_read_sees_the_sum() {
+    // (EDG-218 F6) Two real connections on one file, writing at the same
+    // time behind a barrier, as leader and standby do on one volume: the
+    // additive `IMMEDIATE` protocol and the per-connection `busy_timeout`
+    // are what this proves, and a sequential reuse of one connection
+    // cannot see either of them.
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("access-stats.db");
-    let mut conn = open_writer(&path).unwrap();
-    let shared = test_shared(dir.path());
+    let conn_a = open_writer(&path).unwrap();
+    let shared_a = test_shared(dir.path());
+    let conn_b = open_writer(&path).unwrap();
+    let shared_b = test_shared(dir.path());
     let now = now_secs();
-    let hour = (now / 3_600) * 3_600;
     let day = utc_day(now);
-    for round in 1..=2 {
+
+    fn round(
+        conn: &mut rusqlite::Connection,
+        shared: &Shared,
+        now: i64,
+        day: i64,
+        hll_seed: u64,
+        list_n: u64,
+    ) {
+        let hour = (now / 3_600) * 3_600;
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .unwrap();
-        ensure_day_salt_in(&tx, &shared).unwrap();
+        // Hold the transaction open so the other writer is certainly
+        // inside its own BEGIN while this one still owns the write lock.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        ensure_day_salt(&tx, shared).unwrap();
         write_counters(
             &tx,
             "access_hour",
@@ -461,16 +558,32 @@ fn two_writers_on_one_file_add_up_and_the_read_sees_the_sum() {
         )
         .unwrap();
         let mut hll = Hll::default();
-        hll.add(mix(round));
+        hll.add(mix(hll_seed));
         write_hll(&tx, &("a".into(), String::new(), "1.0.0".into(), day), &hll).unwrap();
         write_list(
             &tx,
             &("a".into(), String::new(), day, "path", "/x".to_string()),
-            round,
+            list_n,
         )
         .unwrap();
         tx.commit().unwrap();
     }
+
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let b = std::sync::Arc::clone(&barrier);
+    let first = std::thread::spawn(move || {
+        let mut conn = conn_a;
+        b.wait();
+        round(&mut conn, &shared_a, now, day, 1, 1);
+    });
+    let b = std::sync::Arc::clone(&barrier);
+    let second = std::thread::spawn(move || {
+        let mut conn = conn_b;
+        b.wait();
+        round(&mut conn, &shared_b, now, day, 2, 2);
+    });
+    first.join().unwrap();
+    second.join().unwrap();
 
     // 24h: totals over both rounds: a has 4 requests, b has 6 (two rounds).
     let q = AccessQuery {
@@ -534,7 +647,7 @@ fn the_scope_and_the_filters_narrow_everything_and_never_404() {
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .unwrap();
-    ensure_day_salt_in(&tx, &shared).unwrap();
+    ensure_day_salt(&tx, &shared).unwrap();
     write_counters(
         &tx,
         "access_day",
@@ -744,6 +857,7 @@ fn a_sample_with_everything_present_lands_in_every_list_and_the_counters() {
         worker: "app".to_string(),
         namespace: "team".to_string(),
         version: "1.0.0".to_string(),
+        at_secs: now_secs(),
         status: 200,
         duration_ms: 12,
         bytes: 1234,
@@ -781,6 +895,7 @@ fn a_failed_write_puts_the_batch_back_on_top_of_the_new_samples() {
         worker: "app".to_string(),
         namespace: String::new(),
         version: "1.0.0".to_string(),
+        at_secs: now_secs(),
         status: 500,
         duration_ms: 1,
         bytes: 10,

@@ -12,7 +12,9 @@
 //! - a damaged store is moved aside on the first write, a store that cannot
 //!   be opened answers 503 and not zeros;
 //! - the visitor's address and User-Agent appear neither in the file nor in
-//!   the log line of the visit.
+//!   the log line of the visit;
+//! - the start of the record (`recordedSince`) is a real timestamp on the
+//!   daily range and follows the `namespace` filter without a worker.
 
 use std::io::{Read, Write};
 use std::net::SocketAddr;
@@ -671,5 +673,129 @@ async fn a_body_dropped_without_being_read_counts_once() {
     assert_eq!(
         json["totals"]["requests"], 1,
         "the dropped body must record the visit exactly once: {json}"
+    );
+}
+
+// ------------------------------------------------------- the record's start
+
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+}
+
+/// The exact RFC 3339 answer for the start of a UTC day number: Howard
+/// Hinnant's `civil_from_days`, so the test never repeats the code's own
+/// formatting and agrees with it only by luck.
+fn utc_day_stamp(day: i64) -> String {
+    let z = day + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}T00:00:00Z")
+}
+
+#[tokio::test]
+async fn the_start_of_the_record_for_a_daily_range_is_the_utc_day_start() {
+    // (EDG-218 F2) On the daily table the buckets are day numbers: the
+    // start of the record is the UTC start of that day, not the day count
+    // read as seconds, which answered a 1970 timestamp.
+    let root = tempfile::tempdir().unwrap();
+    spa_app(root.path());
+    let app = build_pipeline(state(root.path(), true));
+    call(
+        &app,
+        Method::GET,
+        "/spa-app/",
+        &[("user-agent", "Mozilla/5.0 (X11; Linux x86_64)")],
+        Some("198.51.100.7:9"),
+    )
+    .await;
+
+    let json = report(&app, "?range=30d").await;
+    let points = json["points"].as_array().unwrap();
+    let last = points[29]["start"].as_str().unwrap();
+    assert!(
+        last.ends_with("T00:00:00Z"),
+        "a daily point starts a UTC day: {last}"
+    );
+    assert_eq!(
+        json["recordedSince"], last,
+        "one day of history: the record starts today, not in 1970: {json}"
+    );
+
+    // The hourly ranges keep their seconds: the record starts in the hour
+    // the visit happened in.
+    let json = report(&app, "?range=24h").await;
+    let hour = json["points"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|p| p["requests"].as_u64() == Some(1))
+        .expect("the hour of the visit");
+    assert_eq!(json["recordedSince"], hour["start"], "{json}");
+}
+
+#[tokio::test]
+async fn the_start_of_the_record_follows_the_namespace_filter() {
+    // (EDG-218 F3) Without a worker filter an app outside the requested
+    // namespace never answers for the start of the record.
+    let root = tempfile::tempdir().unwrap();
+    spa_app(root.path());
+    let app = build_pipeline(state(root.path(), true));
+    call(
+        &app,
+        Method::GET,
+        "/spa-app/",
+        &[("user-agent", "Mozilla/5.0 (X11; Linux x86_64)")],
+        Some("198.51.100.7:9"),
+    )
+    .await;
+    // The read flushes the writer: the file exists with its schema.
+    report(&app, "?range=30d").await;
+
+    // Two other apps in the same store, recorded on different days and in
+    // different namespaces, as a leader and a standby would leave them.
+    let now = now_secs();
+    let day = now.div_euclid(86_400);
+    let conn = rusqlite::Connection::open(root.path().join(".edger/access-stats.db")).unwrap();
+    conn.busy_timeout(std::time::Duration::from_secs(2))
+        .unwrap();
+    conn.execute(
+        "INSERT INTO access_day(worker, namespace, version, day, requests, bytes, s2, s3, s4, s5, hist)
+         VALUES('a-new','@new','1.0.0',?1,1,10,1,0,0,0,X''),
+               ('a-old','@old','1.0.0',?2,5,50,5,0,0,0,X'')",
+        rusqlite::params![day, day - 3],
+    )
+    .unwrap();
+    drop(conn);
+
+    let json = report(&app, "?range=30d&namespace=@new").await;
+    assert_eq!(
+        json["recordedSince"],
+        utc_day_stamp(day),
+        "the three days of @old are outside this filter: {json}"
+    );
+    assert_eq!(
+        json["totals"]["requests"], 1,
+        "only @new is added up: {json}"
+    );
+
+    let json = report(&app, "?range=30d&namespace=@old").await;
+    assert_eq!(json["recordedSince"], utc_day_stamp(day - 3), "{json}");
+
+    let json = report(&app, "?range=30d").await;
+    assert_eq!(
+        json["recordedSince"],
+        utc_day_stamp(day - 3),
+        "without a filter the oldest namespace starts the record: {json}"
     );
 }

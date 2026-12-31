@@ -404,6 +404,9 @@ struct AccessSample {
     worker: String,
     namespace: String,
     version: String,
+    /// The instant the visit began: the bucket and the salt of the day come
+    /// from this one instant, never from the drain time (EDG-218).
+    at_secs: i64,
     status: u16,
     duration_ms: u64,
     bytes: u64,
@@ -420,11 +423,28 @@ enum Command {
     Stop(mpsc::Sender<()>),
 }
 
-/// The salt of the day, shared with the requests: the writer refreshes it
-/// when the UTC day turns over, so a visit can hash its visitor at once.
+/// The salts of `day` and of the day after it, shared with the requests. The
+/// writer has the next one ready long before the UTC day turns over, so the
+/// first visit of a day finds its own salt here, with no look at the disk.
 struct SaltCell {
     day: i64,
     salt: [u8; 32],
+    next: [u8; 32],
+}
+
+impl SaltCell {
+    /// Before the store answers: a salt of no day, so that the writer takes
+    /// the ones of the store, which another process or the run before this
+    /// one may have written.
+    const NO_DAY: i64 = i64::MIN;
+
+    fn before_the_store(salt: [u8; 32]) -> Self {
+        Self {
+            day: Self::NO_DAY,
+            salt,
+            next: salt,
+        }
+    }
 }
 
 struct Shared {
@@ -512,10 +532,7 @@ impl AccessStats {
             dropped: AtomicU64::new(0),
             handles: AtomicUsize::new(1),
             path,
-            salt: RwLock::new(SaltCell {
-                day: utc_day(now_secs()),
-                salt,
-            }),
+            salt: RwLock::new(SaltCell::before_the_store(salt)),
             thread: Mutex::new(None),
         });
         let writer = Writer {
@@ -561,8 +578,17 @@ impl AccessStats {
         &self.0.path
     }
 
-    fn salt_for(&self) -> [u8; 32] {
-        self.0.salt.read().unwrap().salt
+    /// The salt to hash a visitor that started at `now`. Only memory: the
+    /// writer holds the lock for the assignment alone, never across a write
+    /// to the disk. With a writer that could not work for more than a day
+    /// the last salt stays, and the disk still sees only a hash.
+    fn salt_for(&self, now: i64) -> [u8; 32] {
+        let cell = self.0.salt.read().unwrap();
+        if utc_day(now) == cell.day + 1 {
+            cell.next
+        } else {
+            cell.salt
+        }
     }
 }
 
@@ -661,7 +687,9 @@ struct Accumulator {
 
 impl Accumulator {
     fn add(&mut self, sample: &AccessSample) {
-        let secs = now_secs();
+        // The bucket is the instant the visit began, captured at the request
+        // side: a late drain never moves a visit to the next day (EDG-218).
+        let secs = sample.at_secs;
         let hour_key = (
             sample.worker.clone(),
             sample.namespace.clone(),
@@ -784,6 +812,11 @@ struct Writer {
 
 impl Writer {
     fn run(mut self) {
+        // The salt of the day is in the store: a visit right after a restart
+        // must find it, or its visitor would count twice in that day.
+        if let Err(err) = self.ensure_conn() {
+            self.warn(&err);
+        }
         loop {
             let msg = match self.rx.recv_timeout(TICK) {
                 Ok(msg) => Some(msg),
@@ -887,6 +920,8 @@ impl Writer {
             Ok(conn) => conn,
             Err(err) if is_damaged(&err) => {
                 self.quarantine()?;
+                // The salts left with the damaged file.
+                self.shared.salt.write().unwrap().day = SaltCell::NO_DAY;
                 open_writer(&self.shared.path)?
             }
             Err(err) => return Err(err),
@@ -926,7 +961,6 @@ impl Writer {
         let spent = std::mem::take(&mut self.acc);
         let result = (|| -> Result<(), rusqlite::Error> {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            ensure_day_salt_in(&tx, &self.shared)?;
             for (key, c) in &spent.hours {
                 write_counters(&tx, "access_hour", "bucket", key, c)?;
             }
@@ -1035,58 +1069,40 @@ fn store_io(err: io::Error) -> rusqlite::Error {
     )
 }
 
+/// The salt of `day` in the store, made there when it has none. Another
+/// process may write first: what the store has is what both use.
+fn day_salt(conn: &rusqlite::Connection, day: i64) -> Result<[u8; 32], rusqlite::Error> {
+    let stored = |conn: &rusqlite::Connection| {
+        conn.query_row(
+            "SELECT salt FROM salts WHERE day = ?1",
+            rusqlite::params![day],
+            |r| r.get::<_, Vec<u8>>(0),
+        )
+    };
+    if let Some(salt) = stored(conn).ok().and_then(|s| s.try_into().ok()) {
+        return Ok(salt);
+    }
+    let mut fresh = [0u8; 32];
+    getrandom::fill(&mut fresh).map_err(|e| store_io(io::Error::other(format!("no salt: {e}"))))?;
+    conn.execute(
+        "INSERT OR IGNORE INTO salts(day, salt) VALUES(?1, ?2)",
+        rusqlite::params![day, &fresh[..]],
+    )?;
+    Ok(stored(conn)?.try_into().unwrap_or(fresh))
+}
+
 fn ensure_day_salt(conn: &rusqlite::Connection, shared: &Shared) -> Result<(), rusqlite::Error> {
     let day = utc_day(now_secs());
     if shared.salt.read().unwrap().day == day {
         return Ok(());
     }
-    let existing: Option<Vec<u8>> = conn
-        .query_row(
-            "SELECT salt FROM salts WHERE day = ?1",
-            rusqlite::params![day],
-            |r| r.get(0),
-        )
-        .ok();
-    let salt = match existing {
-        Some(bytes) if bytes.len() == 32 => {
-            let mut s = [0u8; 32];
-            s.copy_from_slice(&bytes);
-            s
-        }
-        _ => {
-            let mut fresh = [0u8; 32];
-            getrandom::fill(&mut fresh)
-                .map_err(|e| store_io(io::Error::other(format!("no salt: {e}"))))?;
-            conn.execute(
-                "INSERT OR IGNORE INTO salts(day, salt) VALUES(?1, ?2)",
-                rusqlite::params![day, &fresh[..]],
-            )?;
-            // Another process may have written first: the store decides.
-            let read: Vec<u8> = conn.query_row(
-                "SELECT salt FROM salts WHERE day = ?1",
-                rusqlite::params![day],
-                |r| r.get(0),
-            )?;
-            if read.len() == 32 {
-                let mut s = [0u8; 32];
-                s.copy_from_slice(&read);
-                s
-            } else {
-                fresh
-            }
-        }
+    let ready = SaltCell {
+        day,
+        salt: day_salt(conn, day)?,
+        next: day_salt(conn, day + 1)?,
     };
-    let mut cell = shared.salt.write().unwrap();
-    cell.day = day;
-    cell.salt = salt;
+    *shared.salt.write().unwrap() = ready;
     Ok(())
-}
-
-fn ensure_day_salt_in(
-    tx: &rusqlite::Transaction<'_>,
-    shared: &Shared,
-) -> Result<(), rusqlite::Error> {
-    ensure_day_salt(tx, shared)
 }
 
 fn write_counters(
@@ -1707,20 +1723,32 @@ fn read_report_at(
             .map_err(|_| fail())?
             .filter(|_| scope_ok(w))
     } else {
-        let mut stmt = conn
-            .prepare(&format!(
-                "SELECT worker, MIN({bucket_col}) FROM {table} GROUP BY worker"
-            ))
-            .map_err(|_| fail())?;
+        // (EDG-218 F3) The same filters the rest of the answer honours: a
+        // namespace on the request never lets a date of an app outside it
+        // answer for the start of the record.
+        let mut sql = format!("SELECT worker, MIN({bucket_col}) FROM {table}");
+        let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+        if let Some(ns) = &q.namespace {
+            args.push(Box::new(ns.clone()));
+            sql.push_str(&format!(" WHERE namespace = ?{}", args.len()));
+        }
+        sql.push_str(" GROUP BY worker");
+        let refs: Vec<&dyn rusqlite::ToSql> = args.iter().map(|a| a.as_ref()).collect();
+        let mut stmt = conn.prepare(&sql).map_err(|_| fail())?;
         let rows: Vec<(String, i64)> = stmt
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+            .query_map(refs.as_slice(), |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })
             .map_err(|_| fail())?
             .filter_map(|row| row.ok())
             .filter(|(w, _)| scope_ok(w))
             .collect();
         rows.iter().map(|(_, min)| *min).min()
     };
-    report.recorded_since = recorded.map(fmt_rfc3339);
+    // (EDG-218 F2) On the daily table the bucket is a day number: the start
+    // of the record is the start of that UTC day, not the day count read as
+    // seconds.
+    report.recorded_since = recorded.map(|v| fmt_rfc3339(if daily { v * 86_400 } else { v }));
     Ok(report)
 }
 
@@ -1758,6 +1786,9 @@ pub(crate) struct AccessVisit {
     worker: String,
     namespace: String,
     version: String,
+    /// The instant this visit began: the salt of the hash and the bucket of
+    /// the day come from this one instant (EDG-218).
+    at_secs: i64,
     path: Option<String>,
     method_get: bool,
     country: Option<String>,
@@ -1802,6 +1833,10 @@ pub(crate) fn begin_visit(
         return None;
     }
     let stats = slot.stats()?;
+    // One instant for the whole visit: the salt of the hash and the bucket
+    // of the day come from it, so a visit just after UTC midnight never
+    // hashes with yesterday's salt (EDG-218).
+    let now = now_secs();
     let ua = input
         .headers
         .get(header::USER_AGENT)
@@ -1818,7 +1853,7 @@ pub(crate) fn begin_visit(
         let mut msg = address.into_bytes();
         msg.push(0);
         msg.extend_from_slice(&ua[..ua.len().min(UA_CAP)]);
-        let mac = hmac_sha256(&stats.salt_for(), &msg);
+        let mac = hmac_sha256(&stats.salt_for(now), &msg);
         let mut head = [0u8; 8];
         head.copy_from_slice(&mac[..8]);
         u64::from_be_bytes(head)
@@ -1850,6 +1885,7 @@ pub(crate) fn begin_visit(
             worker: input.worker.to_string(),
             namespace: input.namespace.unwrap_or("").to_string(),
             version: input.version.to_string(),
+            at_secs: now,
             path: Some(path),
             method_get: input.method == Method::GET,
             country,
@@ -1919,6 +1955,7 @@ impl CountedBody {
             worker: visit.worker,
             namespace: visit.namespace,
             version: visit.version,
+            at_secs: visit.at_secs,
             status: visit.status,
             duration_ms: visit.duration_ms,
             bytes: self.bytes,

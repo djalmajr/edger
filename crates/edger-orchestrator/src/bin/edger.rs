@@ -686,8 +686,11 @@ async fn run(instance: Option<InstanceLink>, setting: SpareSetting) -> anyhow::R
     // (EDG-43) Also on standby: each instance writes only to files of its own.
     if console_sender.is_some() {
         keep_the_output(&server, &worker_dirs);
-        keep_the_visits(&server, &worker_dirs);
     }
+    // (EDG-218) The visits are gated by their own option alone: turning the
+    // console capture off (`EDGER_CONSOLE_LOGS_ENABLED=false`) does not turn
+    // the access statistics off.
+    keep_the_visits(&server, &worker_dirs);
     let boot_wait = BootWait::new(BOOT_STORES_WAIT);
     let mut master_evidence = None;
     let app_secrets: Option<std::sync::Arc<edger_orchestrator::app_secrets::AppSecretVault>> = {
