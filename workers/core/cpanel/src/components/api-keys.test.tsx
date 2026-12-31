@@ -331,7 +331,7 @@ describe("ApiKeys permission editing", () => {
     expect(within(table).getByText("key-15")).toBeTruthy();
     expect(within(table).queryByText("key-00")).toBeNull();
     expect(table.style.tableLayout).toBe("fixed");
-    expect(table.style.minWidth).toBe("1360px");
+    expect(table.style.minWidth).toBe("1284px");
     const permissionCell = table.querySelector("tbody tr td:nth-child(3)")!;
     // The shared table sizes every column through the custom properties it
     // sets on itself (EDG-225): the cell points at its variable, the variable
@@ -455,7 +455,7 @@ describe("ApiKeys permission editing", () => {
     expect(
       screen.getByRole("button", { name: "Edit studio-key" }),
     ).toBeTruthy();
-    expect(table.style.minWidth).toBe("1104px");
+    expect(table.style.minWidth).toBe("1028px");
     expect(
       screen.getByRole("button", { name: "Show and hide columns" }),
     ).toBeTruthy();
@@ -473,7 +473,7 @@ describe("ApiKeys permission editing", () => {
       expect(
         within(table).getByRole("columnheader", { name: "Permissions" }),
       ).toBeTruthy();
-      expect(table.style.minWidth).toBe("1360px");
+      expect(table.style.minWidth).toBe("1284px");
       expect(
         JSON.parse(localStorage.getItem("edger.cpanel.columns.keys")!),
       ).toEqual({ permissions: true });

@@ -226,7 +226,7 @@ export function ApiKeys({
             {row.original.keyPrefix}…
           </code>
         ),
-        size: 140,
+        size: 124,
       },
       {
         accessorFn: (key) => key.permissions.join(", "),
@@ -253,7 +253,7 @@ export function ApiKeys({
             </code>
           );
         },
-        size: 140,
+        size: 124,
       },
       {
         accessorFn: (key) => hostsLabel(key, t),
@@ -276,7 +276,7 @@ export function ApiKeys({
             </span>
           );
         },
-        size: 140,
+        size: 124,
       },
       {
         accessorFn: keyStatus,
@@ -463,7 +463,7 @@ export function ApiKeys({
             </div>
           );
         },
-        size: 140,
+        size: 112,
       },
     ],
     [locale, t],

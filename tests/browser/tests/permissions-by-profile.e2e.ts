@@ -75,7 +75,7 @@ test("permissions-by-profile: root, an operator and a key for one app see and do
       await expect(rootRow.getByRole("button", name)).toBeDisabled();
     }
     await expect(rootRow).toContainText(
-      "This is the root account: nobody manages it from here.",
+      "The root account cannot be changed here.",
     );
     await signOut();
   });

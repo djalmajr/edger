@@ -975,7 +975,7 @@ describe("ConsoleUsers", () => {
     expect(
       document.getElementById(rootButtons[0].getAttribute("aria-describedby")!)
         ?.textContent,
-    ).toBe("This is the root account: nobody manages it from here.");
+    ).toBe("The root account cannot be changed here.");
     fireEvent.click(rootButtons[0]);
     expect(screen.queryByRole("dialog")).toBeNull();
     // Long values truncate in the cell; the full value stays accessible in
@@ -1109,7 +1109,7 @@ describe("ConsoleUsers", () => {
     const [rootRow, bossRow, analystRow] =
       table.querySelectorAll("tbody tr");
     for (const [row, reason] of [
-      [rootRow, "This is the root account: nobody manages it from here."],
+      [rootRow, "The root account cannot be changed here."],
       [bossRow, "Only the root user manages an admin account."],
     ] as const) {
       const element = row as HTMLElement;

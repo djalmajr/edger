@@ -52,7 +52,7 @@ Dar a cada pessoa ou automação só o acesso necessário, sem depender do que a
 ## Steps (each step is a UI ACTION + the expected result)
 
 1. No entry point, **entre com a chave root, abra Workers e Worker actions da 1.0.0 de `shop`** → todas as seções aparecem, com Deploy app e todas as ações.
-2. **abra Users, clique em New user e crie `operator-01` com `workers:read` e `workers:toggle`** → o usuário aparece na lista como Active; na linha da conta root os quatro ícones de ação ficam lá, desligados, cada um dizendo `This is the root account: nobody manages it from here.`; depois saia.
+2. **abra Users, clique em New user e crie `operator-01` com `workers:read` e `workers:toggle`** → o usuário aparece na lista como Active; na linha da conta root os quatro ícones de ação ficam lá, desligados, cada um dizendo `The root account cannot be changed here.`; depois saia.
 3. **entre como `operator-01` com a senha temporária** → o console exige uma senha nova antes de mostrar qualquer dado, e abre depois da troca.
 4. **abra Overview** → aparecem Apps, Worker versions, Access context e a lista de workers só com o nome; não há erro, e o que depende de `observability:read` (requisições, processos, saúde, atividade recente) não aparece nem é lido. Quando um app que não inicia recebe uma visita e a 1.0.0 de `blog` é desabilitada, Needs attention mostra os dois, com o código do erro, e o clique leva a Workers; sem itens, o bloco não aparece. Depois, habilite de novo a versão de `blog` e apague o app que não inicia.
 5. **abra Workers e Worker actions da 1.0.0 de `shop`** → só Overview e Workers existem no menu, a tabela não tem Health nem Processes, não há Deploy app e a única ação é Disable version.

@@ -134,7 +134,7 @@ describe("the variables of a version", () => {
     button("Go back to the value of the package for GONE");
     disabledWithReason(
       /value of the package for MINE/,
-      "The package has no value for this name: there is no value to go back to.",
+      "The package does not set this variable, so there is no value to go back to.",
     );
     disabledWithReason(
       /value of the package for API_URL/,
