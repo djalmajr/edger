@@ -279,15 +279,15 @@ describe("Workers, Observability and Logs in Portuguese", () => {
         .filter((row) => row.textContent?.includes("-event"));
     await screen.findByText("today-event");
     const todayRow = rows().find((row) => row.textContent?.includes("today-event"))!;
-    expect(todayRow.querySelector("td")?.textContent).toBe(
+    expect(todayRow.querySelector("th")?.textContent).toBe(
       today.toLocaleString("pt-BR"),
     );
     const yesterdayRow = rows().find((row) => row.textContent?.includes("yesterday-event"))!;
-    expect(yesterdayRow.querySelector("td")?.textContent).toBe(
+    expect(yesterdayRow.querySelector("th")?.textContent).toBe(
       yesterday.toLocaleString("pt-BR"),
     );
     const oldRow = rows().find((row) => row.textContent?.includes("old-event"))!;
-    expect(oldRow.querySelector("td")?.textContent).toBe(
+    expect(oldRow.querySelector("th")?.textContent).toBe(
       oldYear.toLocaleString("pt-BR"),
     );
   }, 30000);
@@ -333,7 +333,7 @@ describe("Workers, Observability and Logs in Portuguese", () => {
     const todayRow = screen
       .getAllByRole("row")
       .find((candidate) => candidate.textContent?.includes("today-event"))!;
-    expect(todayRow.querySelector("td")?.textContent).toBe(
+    expect(todayRow.querySelector("th")?.textContent).toBe(
       today.toLocaleString("es-ES"),
     );
 

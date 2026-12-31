@@ -3,6 +3,9 @@
   "private": true,
   "version": "0.1.0",
   "type": "module",
+  "scripts": {
+    "test": "vitest run"
+  },
   "exports": {
     "./components/*": "./src/components/*",
     "./hooks/*": "./src/hooks/*",
@@ -12,11 +15,13 @@
   },
   "dependencies": {
     "@base-ui/react": "^1.10.0",
+    "@base-ui/utils": "^0.6.0",
     "@dnd-kit/core": "^6.3.1",
     "@dnd-kit/modifiers": "^9.0.0",
     "@dnd-kit/sortable": "^10.0.0",
     "@dnd-kit/utilities": "^3.2.2",
     "@fontsource-variable/noto-sans": "^6.0.2",
+    "@tanstack/react-table": "^9.3.8",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "cmdk": "^1.1.1",
@@ -36,6 +41,7 @@
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
     "typescript": "6.0.3",
-    "unplugin-icons": "24.0.1"
+    "unplugin-icons": "24.0.1",
+    "vitest": "^5.1.2"
   }
 }

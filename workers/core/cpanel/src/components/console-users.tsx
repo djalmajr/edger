@@ -1,13 +1,5 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import {
-  getCoreRowModel,
-  getPaginationRowModel,
-  getSortedRowModel,
-  type ColumnDef,
-  type SortingState,
-  type VisibilityState,
-  useReactTable,
-} from "@tanstack/react-table";
+import type { ColumnVisibilityState } from "@tanstack/react-table";
 import { Badge } from "@edger/ui/components/ui/badge";
 import { Button } from "@edger/ui/components/ui/button";
 import {
@@ -68,7 +60,9 @@ import {
   DataGrid,
   DataGridColumnHeader,
   DEFAULT_PAGE_SIZE,
-} from "./data-grid";
+  useDataTable,
+  type DataTableColumnDef,
+} from "./data-table";
 import { ActionError, FailedRead, useForgetRefusal } from "./live-state";
 import { PermissionBadges } from "./permission-badges";
 import { ScopeError } from "./scope-error";
@@ -97,7 +91,9 @@ const HIDEABLE_USER_COLUMNS = [
   "status",
   "createdAt",
 ] as const;
-const DEFAULT_USER_COLUMN_VISIBILITY: VisibilityState = { permissions: false };
+const DEFAULT_USER_COLUMN_VISIBILITY: ColumnVisibilityState = {
+  permissions: false,
+};
 
 // What the caller may grant in a scope dimension, or null for any entry.
 // The server re-checks everything with the real actor.
@@ -227,7 +223,6 @@ function UsersPanel({
   const [disableTarget, setDisableTarget] = React.useState<AdminUser | null>(
     null,
   );
-  const [sorting, setSorting] = React.useState<SortingState>([]);
   const [search, setSearch] = React.useState("");
   const [notice, setNotice] = React.useState<string | null>(null);
   const returnFocusRef = React.useRef<FocusTarget | null>(null);
@@ -261,7 +256,7 @@ function UsersPanel({
   // Shared DataGrid, the same shape as the API keys screen: 15 rows per page
   // (15/30/60 options), bounded fixed-layout columns, long values truncated
   // with the full value in the title, and compact permission badges.
-  const columns = React.useMemo<ColumnDef<AdminUser>[]>(
+  const columns = React.useMemo<DataTableColumnDef<AdminUser>[]>(
     () => [
       {
         accessorKey: "username",
@@ -477,7 +472,12 @@ function UsersPanel({
     [enableMutation, locale, t],
   );
 
-  const { columnVisibility, onColumnVisibilityChange } = useColumnVisibility({
+  const {
+    columnOrder,
+    columnState,
+    onColumnVisibilityChange,
+    setColumnOrder,
+  } = useColumnVisibility({
     columnIds: HIDEABLE_USER_COLUMNS,
     defaultVisibility: DEFAULT_USER_COLUMN_VISIBILITY,
     storageKey: columnVisibilityStorageKey("users"),
@@ -509,21 +509,22 @@ function UsersPanel({
     );
   }, [usersQuery.data, search]);
 
-  const table = useReactTable({
+  const { table } = useDataTable<AdminUser>({
     columns,
     data: filteredUsers,
-    getCoreRowModel: getCoreRowModel(),
-    getPaginationRowModel: getPaginationRowModel(),
-    getSortedRowModel: getSortedRowModel(),
     initialState: { pagination: { pageIndex: 0, pageSize: DEFAULT_PAGE_SIZE } },
     onColumnVisibilityChange,
-    onSortingChange: setSorting,
-    state: { columnVisibility, sorting },
+    state: columnState,
   });
 
   const pageActions = (
     <>
-      <ColumnVisibilityMenu columns={visibilityColumns} table={table} />
+      <ColumnVisibilityMenu
+        columnOrder={columnOrder}
+        columns={visibilityColumns}
+        onColumnOrderChange={setColumnOrder}
+        table={table}
+      />
       <Button
         onClick={() => {
           setNotice(null);

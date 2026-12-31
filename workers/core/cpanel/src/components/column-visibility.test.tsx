@@ -73,37 +73,73 @@ describe("sanitizeVisibility", () => {
   });
 });
 
-describe("stored visibility (isolated read/write)", () => {
+describe("sanitizeOrder", () => {
+  it("keeps only known ids, without repeats", () => {
+    expect(
+      helpers.sanitizeOrder(
+        ["workers", "name", "workers", "bogus", 7],
+        KNOWN,
+      ),
+    ).toEqual(["workers", "name"]);
+  });
+
+  it("rejects non-array payloads", () => {
+    expect(helpers.sanitizeOrder(null, KNOWN)).toEqual([]);
+    expect(helpers.sanitizeOrder("workers,name", KNOWN)).toEqual([]);
+    expect(helpers.sanitizeOrder({ 0: "name" }, KNOWN)).toEqual([]);
+  });
+});
+
+describe("stored columns (isolated read/write)", () => {
   it("round-trips a sanitized preference", () => {
     const key = KEYS_STORAGE();
-    helpers.writeStoredVisibility(key, {
-      permissions: true,
-      workers: false,
+    helpers.writeStoredColumns(
+      key,
+      { permissions: true, workers: false },
+      ["workers", "name"],
+    );
+    expect(helpers.readStoredColumns(key, KNOWN, FALLBACK)).toEqual({
+      order: ["workers", "name"],
+      visibility: { permissions: true, workers: false },
     });
-    expect(helpers.readStoredVisibility(key, KNOWN, FALLBACK)).toEqual({
-      permissions: true,
-      workers: false,
+  });
+
+  it("reads a value an older console wrote (bare visibility map)", () => {
+    const key = KEYS_STORAGE();
+    localStorage.setItem(
+      key,
+      JSON.stringify({ permissions: true, workers: false }),
+    );
+    expect(helpers.readStoredColumns(key, KNOWN, FALLBACK)).toEqual({
+      order: [],
+      visibility: { permissions: true, workers: false },
     });
   });
 
   it("falls back to the defaults when nothing is stored", () => {
-    expect(helpers.readStoredVisibility(KEYS_STORAGE(), KNOWN, FALLBACK)).toEqual(
-      FALLBACK,
-    );
+    expect(helpers.readStoredColumns(KEYS_STORAGE(), KNOWN, FALLBACK)).toEqual({
+      visibility: FALLBACK,
+      order: [],
+    });
   });
 
   it("keeps the defaults for an invalid payload or unknown ids only", () => {
     const key = KEYS_STORAGE();
     localStorage.setItem(key, "{not-json");
-    expect(helpers.readStoredVisibility(key, KNOWN, FALLBACK)).toEqual(
-      FALLBACK,
-    );
+    expect(helpers.readStoredColumns(key, KNOWN, FALLBACK)).toEqual({
+      visibility: FALLBACK,
+      order: [],
+    });
     localStorage.setItem(
       key,
-      JSON.stringify({ bogus: false, permissions: true }),
+      JSON.stringify({
+        order: ["bogus"],
+        visibility: { bogus: false, permissions: true },
+      }),
     );
-    expect(helpers.readStoredVisibility(key, KNOWN, FALLBACK)).toEqual({
-      permissions: true,
+    expect(helpers.readStoredColumns(key, KNOWN, FALLBACK)).toEqual({
+      order: [],
+      visibility: { permissions: true },
     });
   });
 
@@ -111,12 +147,12 @@ describe("stored visibility (isolated read/write)", () => {
     const key = KEYS_STORAGE();
     expect(
       withBlockedLocalStorageGetter(() =>
-        helpers.readStoredVisibility(key, KNOWN, FALLBACK),
+        helpers.readStoredColumns(key, KNOWN, FALLBACK),
       ),
-    ).toEqual(FALLBACK);
+    ).toEqual({ order: [], visibility: FALLBACK });
     expect(
       withBlockedLocalStorageGetter(() =>
-        helpers.writeStoredVisibility(key, { permissions: true }),
+        helpers.writeStoredColumns(key, { permissions: true }, []),
       ),
     ).toBeUndefined();
   });
@@ -136,26 +172,38 @@ describe("useColumnVisibility", () => {
   it("falls back to the defaults when nothing is stored", () => {
     const { result } = renderVisibility(KEYS_STORAGE());
     expect(result.current.columnVisibility).toEqual(FALLBACK);
+    expect(result.current.columnOrder).toEqual([]);
   });
 
   it("restores the stored preference on mount (reload)", () => {
     const key = KEYS_STORAGE();
     localStorage.setItem(
       key,
-      JSON.stringify({ permissions: true, workers: false }),
+      JSON.stringify({
+        order: ["workers", "permissions", "name"],
+        visibility: { permissions: true, workers: false },
+      }),
     );
     const { result } = renderVisibility(key);
     expect(result.current.columnVisibility).toEqual({
       permissions: true,
       workers: false,
     });
+    expect(result.current.columnOrder).toEqual([
+      "workers",
+      "permissions",
+      "name",
+    ]);
   });
 
   it("drops a stored actions flag so the actions column stays visible", () => {
     const key = KEYS_STORAGE();
     localStorage.setItem(
       key,
-      JSON.stringify({ actions: false, permissions: true }),
+      JSON.stringify({
+        order: [],
+        visibility: { actions: false, permissions: true },
+      }),
     );
     const { result } = renderVisibility(key);
     expect(result.current.columnVisibility).toEqual({ permissions: true });
@@ -171,10 +219,43 @@ describe("useColumnVisibility", () => {
     });
     expect(result.current.columnVisibility).toEqual({ permissions: true });
     expect(JSON.parse(localStorage.getItem(KEYS_STORAGE())!)).toEqual({
-      permissions: true,
+      order: [],
+      visibility: { permissions: true },
     });
     const { result: users } = renderVisibility(USERS_STORAGE());
     expect(users.current.columnVisibility).toEqual(FALLBACK);
+  });
+
+  it("persists an order change and gives it back on a reload", () => {
+    const { result } = renderVisibility(KEYS_STORAGE());
+    act(() => {
+      result.current.setColumnOrder(["workers", "name", "permissions"]);
+    });
+    expect(result.current.columnOrder).toEqual([
+      "workers",
+      "name",
+      "permissions",
+    ]);
+    expect(
+      JSON.parse(localStorage.getItem(KEYS_STORAGE())!).order,
+    ).toEqual(["workers", "name", "permissions"]);
+    const reloaded = renderVisibility(KEYS_STORAGE());
+    expect(reloaded.result.current.columnOrder).toEqual([
+      "workers",
+      "name",
+      "permissions",
+    ]);
+  });
+
+  it("controls both slices through one state object", () => {
+    const { result } = renderVisibility(KEYS_STORAGE());
+    act(() => {
+      result.current.setColumnOrder(["workers", "name"]);
+    });
+    expect(result.current.columnState).toEqual({
+      columnOrder: ["workers", "name"],
+      columnVisibility: FALLBACK,
+    });
   });
 
   it("keeps the state working when storage reads or writes fail", () => {

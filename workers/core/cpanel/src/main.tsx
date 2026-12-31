@@ -11,14 +11,6 @@ import {
   createRouter,
   RouterProvider,
 } from "@tanstack/react-router";
-import {
-  type ColumnDef,
-  getCoreRowModel,
-  getPaginationRowModel,
-  getSortedRowModel,
-  type SortingState,
-  useReactTable,
-} from "@tanstack/react-table";
 import * as React from "react";
 import { createPortal } from "react-dom";
 import { createRoot } from "react-dom/client";
@@ -164,8 +156,10 @@ import {
   DataGrid,
   DataGridColumnHeader,
   DEFAULT_PAGE_SIZE,
-  PaginationControls,
-} from "./components/data-grid";
+  useDataTable,
+  type DataTableColumnDef,
+} from "./components/data-table";
+import { PaginationControls } from "./components/pagination-controls";
 import { ConsoleSessions } from "./components/console-sessions";
 import { ConsoleSettings } from "./components/console-settings";
 import { ApiKeys } from "./components/api-keys";
@@ -441,7 +435,7 @@ function Workers({
   const [expanded, setExpanded] = React.useState<Set<string>>(() => new Set());
   const [deployOpen, setDeployOpen] = React.useState(false);
   const [page, setPage] = React.useState(0);
-  const [pageSize, setPageSize] = React.useState(DEFAULT_PAGE_SIZE);
+  const [pageSize, setPageSize] = React.useState<number>(DEFAULT_PAGE_SIZE);
   const [actionError, setActionError] = React.useState<Error | null>(null);
   const [promoted, setPromoted] = React.useState<PromotedWorker | null>(null);
   const [deleteTarget, setDeleteTarget] = React.useState<Worker | null>(null);
@@ -1270,9 +1264,6 @@ function Logs({
   const [query, setQuery] = React.useState("");
   const [selectedEvent, setSelectedEvent] =
     React.useState<OperationalEvent | null>(openedEvent ?? null);
-  const [sorting, setSorting] = React.useState<SortingState>([
-    { desc: true, id: "atMs" },
-  ]);
   const levelLabels: Record<string, string> = {
     all: t("logs.level.all"),
     error: t("logs.level.error"),
@@ -1302,7 +1293,7 @@ function Logs({
       (!query ||
         JSON.stringify(event).toLowerCase().includes(query.toLowerCase())),
   );
-  const columns = React.useMemo<ColumnDef<OperationalEvent>[]>(
+  const columns = React.useMemo<DataTableColumnDef<OperationalEvent>[]>(
     () => [
       {
         accessorKey: "atMs",
@@ -1377,18 +1368,13 @@ function Logs({
     // eslint-disable-next-line react-hooks/exhaustive-deps -- levelLabels and formatLogTime are recreated with locale through t
     [locale, t],
   );
-  const table = useReactTable({
-    autoResetPageIndex: false,
+  const { table } = useDataTable<OperationalEvent>({
     columns,
     data: events,
-    getCoreRowModel: getCoreRowModel(),
-    getPaginationRowModel: getPaginationRowModel(),
-    getSortedRowModel: getSortedRowModel(),
     initialState: {
       pagination: { pageIndex: 0, pageSize: DEFAULT_PAGE_SIZE },
+      sorting: [{ desc: true, id: "atMs" }],
     },
-    onSortingChange: setSorting,
-    state: { sorting },
   });
   React.useEffect(() => {
     table.setPageIndex(0);

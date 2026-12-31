@@ -1,13 +1,5 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import {
-  getCoreRowModel,
-  getPaginationRowModel,
-  getSortedRowModel,
-  type ColumnDef,
-  type SortingState,
-  type VisibilityState,
-  useReactTable,
-} from "@tanstack/react-table";
+import type { ColumnVisibilityState } from "@tanstack/react-table";
 import { Badge } from "@edger/ui/components/ui/badge";
 import { Button } from "@edger/ui/components/ui/button";
 import {
@@ -43,7 +35,9 @@ import {
   DataGrid,
   DataGridColumnHeader,
   DEFAULT_PAGE_SIZE,
-} from "./data-grid";
+  useDataTable,
+  type DataTableColumnDef,
+} from "./data-table";
 import { ConfirmDialog } from "./confirm-dialog";
 import { EditKeyDialog } from "./edit-key-dialog";
 import { ActionError, FailedRead, MissingPermission, useForgetRefusal } from "./live-state";
@@ -112,7 +106,7 @@ const HIDEABLE_KEY_COLUMNS = [
   "lastUsedAt",
   "expiresAt",
 ] as const;
-const DEFAULT_KEY_COLUMN_VISIBILITY: VisibilityState = {
+const DEFAULT_KEY_COLUMN_VISIBILITY: ColumnVisibilityState = {
   permissions: false,
   rateLimit: false,
 };
@@ -160,7 +154,6 @@ export function ApiKeys({
     restoreFocus(returnFocusRef.current);
     returnFocusRef.current = null;
   };
-  const [sorting, setSorting] = React.useState<SortingState>([]);
   const [search, setSearch] = React.useState("");
 
   const invalidate = () =>
@@ -208,7 +201,7 @@ export function ApiKeys({
     }
   }
 
-  const columns = React.useMemo<ColumnDef<ApiKey>[]>(
+  const columns = React.useMemo<DataTableColumnDef<ApiKey>[]>(
     () => [
       {
         accessorKey: "name",
@@ -450,7 +443,12 @@ export function ApiKeys({
     [locale, t],
   );
 
-  const { columnVisibility, onColumnVisibilityChange } = useColumnVisibility({
+  const {
+    columnOrder,
+    columnState,
+    onColumnVisibilityChange,
+    setColumnOrder,
+  } = useColumnVisibility({
     columnIds: HIDEABLE_KEY_COLUMNS,
     defaultVisibility: DEFAULT_KEY_COLUMN_VISIBILITY,
     storageKey: columnVisibilityStorageKey("keys"),
@@ -487,21 +485,22 @@ export function ApiKeys({
     );
   }, [keysQuery.data, search]);
 
-  const table = useReactTable({
+  const { table } = useDataTable<ApiKey>({
     columns,
     data: filteredKeys,
-    getCoreRowModel: getCoreRowModel(),
-    getPaginationRowModel: getPaginationRowModel(),
-    getSortedRowModel: getSortedRowModel(),
     initialState: { pagination: { pageIndex: 0, pageSize: DEFAULT_PAGE_SIZE } },
     onColumnVisibilityChange,
-    onSortingChange: setSorting,
-    state: { columnVisibility, sorting },
+    state: columnState,
   });
 
   const pageActions = (
     <>
-      <ColumnVisibilityMenu columns={visibilityColumns} table={table} />
+      <ColumnVisibilityMenu
+        columnOrder={columnOrder}
+        columns={visibilityColumns}
+        onColumnOrderChange={setColumnOrder}
+        table={table}
+      />
       <Button onClick={() => setCreateOpen(true)}>
         <PlusIcon /> {t("keys.new")}
       </Button>

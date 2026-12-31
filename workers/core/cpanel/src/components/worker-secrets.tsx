@@ -1,12 +1,4 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import {
-  type ColumnDef,
-  getCoreRowModel,
-  getPaginationRowModel,
-  getSortedRowModel,
-  type SortingState,
-  useReactTable,
-} from "@tanstack/react-table";
 import { Button } from "@edger/ui/components/ui/button";
 import {
   Dialog,
@@ -33,7 +25,9 @@ import {
   DataGrid,
   DataGridColumnHeader,
   DEFAULT_PAGE_SIZE,
-} from "./data-grid";
+  useDataTable,
+  type DataTableColumnDef,
+} from "./data-table";
 import { ActionError, FailedRead } from "./live-state";
 import { RecycleChoice, ValueDialog } from "./value-dialog";
 
@@ -81,7 +75,6 @@ export function WorkerSecrets({
   });
   const secrets = query.data ?? [];
   const [search, setSearch] = React.useState("");
-  const [sorting, setSorting] = React.useState<SortingState>([]);
   const [editing, setEditing] = React.useState<AppSecret | "new">();
   const [restoring, setRestoring] = React.useState<AppSecret>();
   const [deleting, setDeleting] = React.useState<AppSecret>();
@@ -109,7 +102,7 @@ export function WorkerSecrets({
     refresh();
   }
 
-  const columns = React.useMemo<ColumnDef<AppSecret>[]>(
+  const columns = React.useMemo<DataTableColumnDef<AppSecret>[]>(
     () => [
       {
         accessorKey: "name",
@@ -141,7 +134,7 @@ export function WorkerSecrets({
         size: 100,
       },
       ...(["createdAt", "updatedAt"] as const).map(
-        (field): ColumnDef<AppSecret> => ({
+        (field): DataTableColumnDef<AppSecret> => ({
           accessorKey: field,
           header: ({ column }) => (
             <DataGridColumnHeader
@@ -209,15 +202,11 @@ export function WorkerSecrets({
     const term = search.trim().toLowerCase();
     return secrets.filter(({ name }) => name.toLowerCase().includes(term));
   }, [search, query.data]);
-  const table = useReactTable({
+  const { table } = useDataTable<AppSecret>({
     columns,
     data: filtered,
-    getCoreRowModel: getCoreRowModel(),
-    getPaginationRowModel: getPaginationRowModel(),
-    getSortedRowModel: getSortedRowModel(),
     initialState: { pagination: { pageIndex: 0, pageSize: DEFAULT_PAGE_SIZE } },
-    onSortingChange: setSorting,
-    state: { columnVisibility: { actions: mutable }, sorting },
+    state: { columnVisibility: { actions: mutable } },
   });
   const edited = editing === "new" ? undefined : editing;
   return (

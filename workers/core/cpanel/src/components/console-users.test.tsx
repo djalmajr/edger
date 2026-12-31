@@ -392,7 +392,10 @@ describe("ConsoleUsers", () => {
     await waitFor(() =>
       expect(document.activeElement?.getAttribute("aria-label")).toBe("Edit"),
     );
-    expect(edit.isConnected).toBe(false);
+    // The shared table keeps the row DOM between renders, so focus lands
+    // back on the same button node (the old grid re-mounted the row and the
+    // focus went to its replacement).
+    expect(document.activeElement).toBe(edit);
   });
 
   it("announces a reset password as done above the list", async () => {
@@ -405,7 +408,10 @@ describe("ConsoleUsers", () => {
     const dialog = await screen.findByRole("dialog");
     await user.type(within(dialog).getByLabelText("Password"), "an0ther!strongPass");
     await user.click(within(dialog).getByRole("button", { name: "Reset" }));
-    expect((await screen.findByRole("status")).textContent).toBe("Password reset.");
+    // The shared table keeps its own row-count status region, so the notice
+    // is pinned by its text and role instead of by the only status region.
+    const notice = await screen.findByText("Password reset.");
+    expect(notice.getAttribute("role")).toBe("status");
     // It speaks of that change only: another dialog takes it away.
     await user.click(screen.getByRole("button", { name: "Reset password" }));
     await screen.findByRole("dialog");
@@ -779,7 +785,10 @@ describe("ConsoleUsers", () => {
     // Changing the page size re-paginates the grid (default reset to page 1).
     if (pageSizeControl instanceof HTMLSelectElement) {
       await user.selectOptions(pageSizeControl, "30");
-      expect(await screen.findByText("Page 1 of 1")).toBeTruthy();
+      // One page now: the page controls leave and the live region announces
+      // the whole result (EDG-225).
+      expect(await screen.findByText("20 results")).toBeTruthy();
+      expect(screen.queryByText(/Rows per page/)).toBeNull();
       expect(table.querySelectorAll("tbody tr")).toHaveLength(20);
     }
   });
@@ -816,7 +825,8 @@ describe("ConsoleUsers", () => {
     // Set complete search values: each intermediate keystroke re-renders the
     // grid, but this test asserts filtering and pagination, not keyboard input.
     fireEvent.change(search, { target: { value: "user-07" } });
-    expect(screen.getByText("Page 1 of 1")).toBeTruthy();
+    // One match: no page controls, and the live region announces the count.
+    expect(await screen.findByText("1 result")).toBeTruthy();
     expect(table.querySelectorAll("tbody tr")).toHaveLength(1);
     expect(screen.getByText("user-07")).toBeTruthy();
 
@@ -858,11 +868,12 @@ describe("ConsoleUsers", () => {
       ],
     });
     renderUsers();
-    await screen.findByText("Page 1 of 1");
+    await screen.findByText("charlie-03");
     const table = screen.getByRole("table");
     const rowOrder = () =>
       [...table.querySelectorAll("tbody tr")].map((row) =>
-        row.querySelector("td [title]")?.getAttribute("title") ?? "",
+        // The username cell is the row header (first accessor, a th).
+        row.querySelector("th [title]")?.getAttribute("title") ?? "",
       );
     expect(rowOrder()).toEqual(["charlie-03", "alpha-01", "bravo-02"]);
     const user = userEvent.setup();
@@ -891,7 +902,7 @@ describe("ConsoleUsers", () => {
       ],
     });
     renderUsers();
-    await screen.findByText("Page 1 of 1");
+    await screen.findByText(longName);
     const table = screen.getByRole("table");
     const [rootRow, longRow] = table.querySelectorAll("tbody tr");
     // The root row is visible but carries no mutable buttons.
@@ -899,11 +910,13 @@ describe("ConsoleUsers", () => {
     expect(within(rootRow as HTMLElement).queryByRole("button")).toBeNull();
     // Long values truncate in the cell; the full value stays accessible in
     // the title of the truncated element.
-    const longNameCell = longRow.querySelector("td") as HTMLElement;
+    // The username cell is the row header (a th) of the shared table.
+    const longNameCell = longRow.querySelector("th") as HTMLElement;
     expect(
       longNameCell.querySelector("[title]")?.getAttribute("title"),
     ).toBe(longName);
-    const workersCell = longRow.querySelectorAll("td")[3] as HTMLElement;
+    // Cells after the row header: permissions(0), namespaces(1), workers(2).
+    const workersCell = longRow.querySelectorAll("td")[2] as HTMLElement;
     expect(workersCell.querySelector("code")?.getAttribute("title")).toBe(
       longWorkers.join(", "),
     );
@@ -924,11 +937,12 @@ describe("ConsoleUsers", () => {
     showPermissionsColumn();
     stubJson(fetchMock, { users: [makeUser({ id: 2, permissions })] });
     renderUsers();
-    await screen.findByText("Page 1 of 1");
+    await screen.findByText("analyst-01");
     const row = screen
       .getByRole("table")
       .querySelector("tbody tr") as HTMLElement;
-    const permissionsCell = row.querySelectorAll("td")[1] as HTMLElement;
+    // The username row header is not a td: permissions is the first one.
+    const permissionsCell = row.querySelectorAll("td")[0] as HTMLElement;
     const list = permissionsCell.querySelector<HTMLElement>(
       "[data-permission-badges]",
     )!;
@@ -949,7 +963,7 @@ describe("ConsoleUsers", () => {
     globalThis.fetch = fetchMock;
     stubJson(fetchMock, listBody);
     renderUsers();
-    await screen.findByText("Page 1 of 1");
+    await screen.findByText("analyst-01");
     const table = screen.getByRole("table");
     // Default: the permissions data is hidden, the other columns and the
     // actions stay put, and the hidden column reserves no width.
@@ -982,7 +996,7 @@ describe("ConsoleUsers", () => {
       expect(table.style.minWidth).toBe("1074px");
       expect(
         JSON.parse(localStorage.getItem("edger.cpanel.columns.users")!),
-      ).toEqual({ permissions: true });
+      ).toEqual({ visibility: { permissions: true }, order: [] });
     }
   });
 
