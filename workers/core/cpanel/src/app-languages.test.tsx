@@ -136,12 +136,15 @@ async function openWorkers(user: ReturnType<typeof userEvent.setup>) {
 }
 
 async function expandShop(user: ReturnType<typeof userEvent.setup>) {
-  const header = await screen.findByRole("button", {
-    name: /shop.*Fetch/i,
+  // The name of the entry link speaks the screen's language: these tests
+  // use it with the page in Portuguese and in Spanish.
+  const link = await screen.findByRole("link", {
+    name: /de shop$/,
   });
-  const card = header.closest<HTMLElement>('[data-slot="card"]') as HTMLElement;
-  if (within(card).queryAllByRole("columnheader").length === 0)
-    await user.click(header);
+  const card = link.closest<HTMLElement>('[data-slot="card"]') as HTMLElement;
+  const toggle = within(card).queryByRole("button", { expanded: false });
+  if (within(card).queryAllByRole("columnheader").length === 0 && toggle)
+    await user.click(toggle);
   return card;
 }
 

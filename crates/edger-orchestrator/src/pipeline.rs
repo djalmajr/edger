@@ -1,6 +1,7 @@
 //! Request pipeline — route resolution and pool dispatch.
 
 use std::collections::HashSet;
+use std::net::SocketAddr;
 
 use axum::body::Body;
 use axum::extract::{MatchedPath, State};
@@ -132,6 +133,13 @@ pub fn build_pipeline(state: OrchestratorState) -> Router {
     } else {
         inner
     };
+    // (EDG-218) The access count sits OUTSIDE the compression stack: the
+    // bytes it records are the bytes of the answer as they leave. The module
+    // off means the middleware passes the request through untouched.
+    let router = router.layer(axum::middleware::from_fn_with_state(
+        state.clone(),
+        crate::access_stats::count_access_visits,
+    ));
     // RFC 9110 §15.4.5: a 304 carries no representation data. Mounted as the
     // OUTERMOST layer — outside every other middleware, where the axum
     // `RouteFuture` post-processing (`set_content_length`) has already run —
@@ -229,6 +237,9 @@ async fn metrics_handler(
     }
     if let Some(sse) = state.server.sse_metrics_prometheus() {
         body.push_str(&sse);
+    }
+    if let Some(access) = state.server.access_stats() {
+        body.push_str(&access.metrics_prometheus());
     }
     (
         [(
@@ -549,6 +560,7 @@ async fn dispatch_resolved_route(
                                 cohort_cookie,
                                 owned_host: None,
                                 allow_sse: true,
+                                allow_internal,
                             },
                             pending,
                         )
@@ -594,6 +606,7 @@ async fn dispatch_resolved_route(
                         cohort_cookie,
                         owned_host: None,
                         allow_sse: true,
+                        allow_internal,
                     },
                     pending,
                 )
@@ -653,6 +666,7 @@ async fn dispatch_resolved_route(
                         // real origin (EDG-33).
                         owned_host,
                         allow_sse: true,
+                        allow_internal,
                     },
                     pending,
                 )
@@ -942,6 +956,10 @@ struct DispatchParams {
     base_path: Option<String>,
     trusted_tenant: Option<String>,
     cohort_cookie: Option<String>,
+    /// (EDG-218) An authenticated internal caller (cron, health check on the
+    /// data plane): its visits are not the app's audience and are not
+    /// counted in the access statistics.
+    allow_internal: bool,
     /// (EDG-33) The routed authority — with the port when the client sent
     /// one — when the request arrived on the worker's own host (vhost
     /// routing, D6; the `required_host` of the resolved route): the data
@@ -990,6 +1008,9 @@ pub(crate) async fn invoke_worker(
                 // keeps the relative URI (EDG-33).
                 owned_host: None,
                 allow_sse: false,
+                // (EDG-218) An authenticated control-plane call: its answer
+                // is not the app's audience and is not counted.
+                allow_internal: true,
             },
             &mut pending,
         )
@@ -1004,7 +1025,67 @@ pub(crate) async fn invoke_worker(
 
 /// Every response of an app comes out of here, whatever the route, the kind of
 /// the app or the shape of the answer.
+///
+/// (EDG-218) The access statistics count every answer that leaves here, the
+/// errors included: the visit begins before the dispatch and is settled with
+/// the status the answer carries. A `Recycled` answer is not counted: nothing
+/// executed and the loop counts the next attempt. Core apps, `invoke` and the
+/// trusted internal (cron) never count.
 async fn dispatch_worker(
+    state: &OrchestratorState,
+    req: Request<Body>,
+    params: DispatchParams,
+    pending: &mut PendingRequest,
+) -> Result<Response<Body>, DispatchError> {
+    let visit = begin_access_visit(&req, &params);
+    let outcome = dispatch_worker_inner(state, req, params, pending).await;
+    match outcome {
+        Ok(mut response) => {
+            if let Some(visit) = visit {
+                let status = response.status();
+                response.extensions_mut().insert(visit.finish(status));
+            }
+            Ok(response)
+        }
+        Err(err) => {
+            if let Some(visit) = visit {
+                match &err {
+                    DispatchError::Core(core) => visit.fail(map_error_status(core)),
+                    DispatchError::Recycled(_) => visit.discard(),
+                }
+            }
+            Err(err)
+        }
+    }
+}
+
+/// (EDG-218) Begins the counted visit from the slot the counting middleware
+/// left in the request, or `None` when the answer of this dispatch must not
+/// count.
+fn begin_access_visit(
+    req: &Request<Body>,
+    params: &DispatchParams,
+) -> Option<crate::access_stats::PendingVisit> {
+    let slot = crate::access_stats::AccessVisitSlot::of(req)?;
+    let worker = &params.worker;
+    let input = crate::access_stats::VisitInput {
+        headers: req.headers(),
+        peer: req
+            .extensions()
+            .get::<axum::extract::ConnectInfo<SocketAddr>>()
+            .map(|ci| ci.0),
+        worker: &worker.name,
+        namespace: worker.namespace.as_deref(),
+        version: &worker.version,
+        path: params.rewritten_path.split('?').next().unwrap_or(""),
+        method: req.method(),
+        redacted: worker.config.log_path == LogPathMode::Redacted,
+        skip: is_core_app(&worker.name) || params.principal.is_some() || params.allow_internal,
+    };
+    crate::access_stats::begin_visit(Some(slot), &input)
+}
+
+async fn dispatch_worker_inner(
     state: &OrchestratorState,
     mut req: Request<Body>,
     params: DispatchParams,
@@ -1146,6 +1227,7 @@ async fn dispatch_to_worker(
         cohort_cookie,
         owned_host,
         allow_sse,
+        allow_internal: _,
     } = params;
 
     // No request header can assert tenant identity. Only the authenticated

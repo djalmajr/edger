@@ -418,6 +418,31 @@ version in the console have the tab **Saved console**, with search.
   `edger_saved_output_lost_lines_total`, and the next one of that app says how
   many are missing.
 
+## Access statistics per app
+
+With `accessStats.enabled: true` (on by default), every answer of a user app is
+counted: requests, bytes as they left (after compression), statuses, the time to
+the head of the answer, unique visitors, and four short lists of keys (paths,
+countries, referrer origins, devices). The numbers live in
+`<first runtime.workerDirs>/.edger/access-stats.db` for `days` days, answer
+`GET /api/admin/observability/access` and the **Access** tab of the app, and the
+counts of the whole installation are kept for 30 days whatever `days` says.
+
+| Value | Variable | Default |
+| --- | --- | --- |
+| `accessStats.enabled` | `EDGER_ACCESS_STATS` (`on`/`off`) | `true` |
+| `accessStats.days` | `EDGER_ACCESS_STATS_DAYS` (1 to 90) | `30` |
+
+- **Nothing personal is stored.** The visitor's address and User-Agent exist
+  only as one hash per day (a daily key, so a visitor cannot be followed across
+  days), and are never written, logged or exported; bots are not visitors.
+- The visit never waits for the disk: the request hands a small sample to a
+  writer thread of its own, which writes every 10 s and once at the exit. A
+  full queue drops the sample and counts in `edger_access_stats_dropped_total`;
+  a broken file renames to `access-stats.db.damaged` and a new one starts.
+- Core apps (`cpanel`, `webide`), the control plane, health checks, warmups,
+  cron and internal calls are not counted. The store is not in the state export.
+
 ## Copies of the data on workerd
 
 With `runtime.jsRuntime: workerd`, `workerdBackup.every: 6h`

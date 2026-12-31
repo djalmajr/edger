@@ -687,6 +687,10 @@ async fn run(instance: Option<InstanceLink>, setting: SpareSetting) -> anyhow::R
     if console_sender.is_some() {
         keep_the_output(&server, &worker_dirs);
     }
+    // (EDG-218) The visits are gated by their own option alone: turning the
+    // console capture off (`EDGER_CONSOLE_LOGS_ENABLED=false`) does not turn
+    // the access statistics off.
+    keep_the_visits(&server, &worker_dirs);
     let boot_wait = BootWait::new(BOOT_STORES_WAIT);
     let mut master_evidence = None;
     let app_secrets: Option<std::sync::Arc<edger_orchestrator::app_secrets::AppSecretVault>> = {
@@ -1371,6 +1375,22 @@ fn keep_the_output(server: &ServerState, worker_dirs: &[PathBuf]) {
         Ok(saved) => server.operational_events().keep_output(saved),
         Err(error) => tracing::warn!(%error, "the console output cannot be kept on the volume"),
     }
+}
+
+/// (EDG-218) Per-app access statistics, kept on the volume. The module off
+/// (`EDGER_ACCESS_STATS=off`) leaves the server without a handle: the route
+/// answers the zeros and the middleware passes every request through.
+fn keep_the_visits(server: &ServerState, worker_dirs: &[PathBuf]) {
+    use edger_orchestrator::access_stats::{AccessStats, AccessStatsSettings};
+
+    let Some(settings) = AccessStatsSettings::from_env() else {
+        return;
+    };
+    let Some(first_root) = worker_dirs.first() else {
+        tracing::warn!("the access statistics are not kept: there is no worker directory");
+        return;
+    };
+    server.set_access_stats(AccessStats::start(first_root, settings));
 }
 
 fn start_lifecycle_capture(server: &ServerState) -> LifecycleEventSender {

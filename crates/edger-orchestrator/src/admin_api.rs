@@ -101,6 +101,7 @@ pub fn router(state: OrchestratorState) -> Router<OrchestratorState> {
         .route("/api/admin/workers/{name}/errors", get(worker_errors))
         .route("/api/admin/observability/events", get(observability_events))
         .route("/api/admin/observability/series", get(observability_series))
+        .route("/api/admin/observability/access", get(observability_access))
         .route("/api/admin/observability/output", get(saved_output))
         .route("/api/admin/cron/jobs", get(list_cron_jobs))
         .route(
@@ -3914,6 +3915,114 @@ async fn observability_series(
     .into_response()
 }
 
+/// (EDG-218) The access statistics of the apps: totals, points, the four top
+/// lists and the per-app lines, kept on the volume for `days` days.
+/// Permission `observability:read` with the key's worker scope, the same
+/// single predicate (`principal_can_access_worker_name`) `list_workers`
+/// applies: nothing outside the scope is added up anywhere, and an app out
+/// of the scope reads as zeros, never as 404. `range` is `24h` (24 hourly
+/// points), `7d` (168 hourly) or `30d` (30 daily); anything else is 400
+/// `VALIDATION_ERROR`, as is `version` without `worker`. The module off
+/// answers 200 with `enabled: false` and everything zero, without touching
+/// a file; a store that cannot be read is 503 `ACCESS_STATS_UNAVAILABLE`.
+/// The read runs on its own thread, one at a time, five seconds at most,
+/// after asking the writer to flush: the last seconds are in the answer.
+#[derive(serde::Deserialize)]
+struct AccessStatsQuery {
+    range: Option<String>,
+    worker: Option<String>,
+    namespace: Option<String>,
+    version: Option<String>,
+}
+
+/// One read at a time over the store.
+static ACCESS_READ_TURN: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+async fn observability_access(
+    State(state): State<OrchestratorState>,
+    headers: HeaderMap,
+    Query(query): Query<AccessStatsQuery>,
+) -> Response {
+    let principal = match authenticate(&state, &headers).await.and_then(|principal| {
+        require_permission(&principal, "observability:read")?;
+        Ok(principal)
+    }) {
+        Ok(principal) => principal,
+        Err(err) => return access_no_store(admin_error(map_error_status(&err), &err, &headers)),
+    };
+    let range =
+        match crate::access_stats::AccessRange::parse(query.range.as_deref().unwrap_or("24h")) {
+            Some(range) => range,
+            None => {
+                let err = CoreError::validation("range", "expected 24h, 7d or 30d");
+                return access_no_store(admin_error(StatusCode::BAD_REQUEST, &err, &headers));
+            }
+        };
+    if query.version.is_some() && query.worker.is_none() {
+        let err = CoreError::validation("version", "version needs worker");
+        return access_no_store(admin_error(StatusCode::BAD_REQUEST, &err, &headers));
+    }
+    let Some(stats) = state.server.access_stats() else {
+        let report = crate::access_stats::AccessReport::disabled(range);
+        let report = if query.worker.is_some() {
+            report.without_apps()
+        } else {
+            report
+        };
+        return access_no_store(Json(report).into_response());
+    };
+    let q = crate::access_stats::AccessQuery {
+        range,
+        worker: query.worker,
+        namespace: query.namespace,
+        version: query.version,
+    };
+    // The writer's memory is part of the answer: ask for the write first.
+    stats.flush(std::time::Duration::from_millis(400));
+    let turn = match tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        ACCESS_READ_TURN.acquire(),
+    )
+    .await
+    {
+        Ok(Ok(turn)) => turn,
+        _ => return access_no_store(access_unavailable(&headers)),
+    };
+    let path = stats.db_path().to_path_buf();
+    let read = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::task::spawn_blocking(move || {
+            let _turn = turn;
+            crate::access_stats::read_report(&path, &q, &|name| {
+                crate::manifest_index_stub::ManifestIndex::principal_can_access_worker_name(
+                    &principal, name,
+                )
+            })
+        }),
+    )
+    .await;
+    match read {
+        Ok(Ok(Ok(report))) => access_no_store(Json(report).into_response()),
+        _ => access_no_store(access_unavailable(&headers)),
+    }
+}
+
+fn access_unavailable(headers: &HeaderMap) -> Response {
+    let err = CoreError::new(
+        "ACCESS_STATS_UNAVAILABLE",
+        "the access statistics store cannot be read right now",
+    );
+    admin_error(StatusCode::SERVICE_UNAVAILABLE, &err, headers)
+}
+
+fn access_no_store(mut res: Response) -> Response {
+    res.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        http::HeaderValue::from_static("no-store"),
+    );
+    res
+}
+
 /// (EDG-34) The cron jobs the scheduler tracks, for operators who cannot
 /// read the logs. Permission `observability:read` (root passes); the list
 /// is filtered by the key's worker scope — the same single predicate
@@ -6627,6 +6736,7 @@ pub(crate) fn map_error_status(err: &CoreError) -> StatusCode {
         | "SECRETS_UNAVAILABLE"
         | "SECRET_PROVIDER_UNAVAILABLE"
         | "SQLD_UNAVAILABLE"
+        | "ACCESS_STATS_UNAVAILABLE"
         | "STORE_ERROR"
         | "STATE_BUSY"
         | "LOCK_ERROR"
