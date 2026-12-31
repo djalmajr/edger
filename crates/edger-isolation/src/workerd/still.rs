@@ -44,6 +44,22 @@ impl StillData {
     }
 }
 
+/// While it lives, no process opens the data of the app.
+struct Away<'a>(&'a WorkerdRuntime, String);
+
+impl<'a> Away<'a> {
+    fn keep(runtime: &'a WorkerdRuntime, name: &str) -> Self {
+        runtime.replaced().insert(name.to_owned());
+        Self(runtime, name.to_owned())
+    }
+}
+
+impl Drop for Away<'_> {
+    fn drop(&mut self) {
+        self.0.replaced().remove(&self.1);
+    }
+}
+
 /// How the deletion of the data of an app went.
 #[derive(Debug, Eq, PartialEq)]
 pub enum DataRemoval {
@@ -138,6 +154,45 @@ impl WorkerdRuntime {
             .filter_map(|shared| shared.members().process.clone())
             .filter(|process| process.is_alive())
             .collect()
+    }
+
+    /// (EDG-212) Put the folder `ready`, which is on the disk already, in the place
+    /// of the data of `name`, and the data that it had in the place of `ready`. An
+    /// app without data gets them, and an empty folder is what leaves. The visits
+    /// wait meanwhile, and the process that has the data ends as in a recycle.
+    /// Says for how long no process could have them. An error may come after the
+    /// exchange, when the disk fails: look at what is in `ready`.
+    pub async fn replace_data(
+        &self,
+        namespace: Option<&str>,
+        name: &str,
+        ready: PathBuf,
+    ) -> Result<Duration, IsolationError> {
+        let data = self.data.clone().ok_or_else(|| unusable("none"))?;
+        let _away = Away::keep(self, name);
+        let since = Instant::now();
+        loop {
+            // Not one that waits for the data: it goes on when they are free again.
+            self.close_data(|app, _, shared| app == name && shared.members().process.is_some());
+            let (data, app) = (data.clone(), name.to_owned());
+            let (namespace, ready) = (namespace.map(str::to_owned), ready.clone());
+            let replaced = tokio::task::spawn_blocking(move || {
+                let namespace = namespace.as_deref();
+                match data.open(namespace, &app)?.try_lock()? {
+                    // It is given back after the exchange.
+                    Some(_locked) => data.exchange(namespace, &app, &ready).map(|()| true),
+                    None => Ok(false),
+                }
+            });
+            if replaced.await.map_err(unusable)?.map_err(unusable)? {
+                self.renew(name, None);
+                return Ok(since.elapsed());
+            }
+            if since.elapsed() >= STILL_LIMIT {
+                return Err(data::busy());
+            }
+            tokio::time::sleep(TRY_AGAIN).await;
+        }
     }
 
     /// Delete the data of `name`, for good. The lock comes first, then `unused`

@@ -61,6 +61,7 @@ workerd  edger-isolation/workerd_data
 workerd  edger-orchestrator/workerd_e2e
 workerd  edger-orchestrator/workerd_data_e2e
 workerd  edger-orchestrator/workerd_ops_e2e
+workerd  edger-orchestrator/workerd_restore_e2e
 workerd  edger-orchestrator/spare_workerd_e2e
 '
 

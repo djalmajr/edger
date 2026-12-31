@@ -546,12 +546,8 @@ async fn apply_locked(
         Some(data),
         Instant::now() + START_LIMIT,
     );
-    let owner = runtime.data.as_ref().map(|data| Arc::clone(&data.owner));
     let lost = async {
-        while owner
-            .as_ref()
-            .is_some_and(|o| o.access(&worker.worker, &worker.version) == DataAccess::Open)
-        {
+        while runtime.access(&worker.worker, &worker.version) == DataAccess::Open {
             tokio::time::sleep(OWNER_LOOK).await;
         }
     };

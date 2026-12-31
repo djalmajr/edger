@@ -174,6 +174,15 @@ pub fn router(state: OrchestratorState) -> Router<OrchestratorState> {
             "/api/admin/workers/{name}/data/backup",
             post(backup_worker_data).layer(axum::middleware::map_response(sqld_no_store)),
         )
+        // (EDG-212)
+        .route(
+            "/api/admin/workers/{name}/data/backups",
+            get(list_worker_data_backups).layer(axum::middleware::map_response(sqld_no_store)),
+        )
+        .route(
+            "/api/admin/workers/{name}/data/restore",
+            post(restore_worker_data).layer(axum::middleware::map_response(sqld_no_store)),
+        )
         .route(
             "/api/admin/workers/{name}/files",
             get(worker_files)
@@ -3350,6 +3359,92 @@ async fn backup_worker_data(
                 "bytes": copy.bytes,
                 "durationMs": since.elapsed().as_millis() as u64,
             },
+        }))
+    }
+    .await;
+    data_response(&headers, result)
+}
+
+/// (EDG-212) What can be restored: the copies, and the data that a restore
+/// replaced. Of an app that is not installed too.
+async fn list_worker_data_backups(
+    State(state): State<OrchestratorState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    uri: axum::http::Uri,
+) -> Response {
+    let result = async {
+        let target = workerd_data_target(&state, &headers, "GET").await?;
+        if uri.query().is_some() {
+            return Err(SqldApiError::invalid("query parameters are not accepted"));
+        }
+        let kept = target.folders.kept(&target.runtime, &name).await?;
+        let backups: Vec<_> = kept
+            .iter()
+            .map(|one| json!({ "name": one.name, "bytes": one.bytes, "replaced": one.replaced }))
+            .collect();
+        Ok(json!({ "backups": backups }))
+    }
+    .await;
+    data_response(&headers, result)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RestoreDataBody {
+    backup: String,
+}
+
+/// (EDG-212) The app waits only while its data are exchanged, and what it had can be
+/// restored in the same way.
+async fn restore_worker_data(
+    State(state): State<OrchestratorState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    request: Request<axum::body::Body>,
+) -> Response {
+    let result = async {
+        let (parts, body) = request.into_parts();
+        let target = workerd_data_target(&state, &headers, "POST").await?;
+        if parts.uri.query().is_some() {
+            return Err(SqldApiError::invalid("query parameters are not accepted"));
+        }
+        let bytes = sqld_read_body(&headers, body).await?;
+        let wanted: RestoreDataBody = Some(&bytes[..])
+            .filter(|bytes| sqld_is_json_object(bytes))
+            .and_then(|bytes| serde_json::from_slice(bytes).ok())
+            .ok_or_else(|| SqldApiError::invalid("body must be {\"backup\": <name of a copy>}"))?;
+        let since = std::time::Instant::now();
+        let restored = target
+            .folders
+            .restore(
+                target.runtime,
+                state.server.leadership(),
+                &name,
+                &wanted.backup,
+            )
+            .await;
+        record_data_event(
+            &state,
+            "workerd.data_restored",
+            &name,
+            since,
+            &restored,
+            |restored| {
+                format!(
+                    "{} bytes, app without data for {} ms",
+                    restored.bytes,
+                    restored.away.as_millis()
+                )
+            },
+        );
+        let restored = restored?;
+        Ok(json!({
+            "restored": wanted.backup,
+            "bytes": restored.bytes,
+            "durationMs": since.elapsed().as_millis() as u64,
+            "stoppedMs": restored.away.as_millis() as u64,
+            "replaced": restored.replaced,
         }))
     }
     .await;
@@ -6552,6 +6647,7 @@ pub(crate) fn map_error_status(err: &CoreError) -> StatusCode {
         "STATE_EXPORT_IN_PROGRESS"
         | WORKERD_DATA_OTHER_VERSION
         | crate::workerd_data::DATA_IN_USE
+        | crate::workerd_data::BACKUP_DAMAGED
         | crate::workerd_data::DATA_OPERATION_IN_PROGRESS => StatusCode::CONFLICT,
         crate::workerd_data::BACKUP_NO_SPACE => StatusCode::INSUFFICIENT_STORAGE,
         "CONSOLE_STORE_UNAVAILABLE"

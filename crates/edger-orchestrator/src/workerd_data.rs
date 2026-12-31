@@ -23,7 +23,7 @@ use crate::manifest_index_stub::{Installation, ManifestIndex};
 use crate::observability::{
     OperationalEventInput, OperationalEventLevel, OperationalEventSource, OperationalStore,
 };
-use crate::workerd_backup::{Copies, CopyError, DataCopy};
+use crate::workerd_backup::{Copies, CopyError, DataCopy, Kept};
 
 /// How often the apps that need a process are looked at: how late one starts
 /// again after it died, and how late a new default version starts by itself.
@@ -148,7 +148,7 @@ pub(crate) fn data_event(
 pub struct DataFolders {
     state_root: PathBuf,
     sizes: Arc<Mutex<Vec<WorkerdDataSize>>>,
-    /// (EDG-163) One copy or deletion at a time.
+    /// (EDG-163) One copy, restore or deletion at a time.
     turn: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -224,6 +224,17 @@ pub(crate) const DATA_UNAVAILABLE: &str = "WORKERD_DATA_UNAVAILABLE";
 /// The app is installed, so its data may be in use.
 pub(crate) const DATA_IN_USE: &str = "WORKERD_DATA_IN_USE";
 
+/// (EDG-212) The copy does not agree with itself, so it was not restored.
+pub(crate) const BACKUP_DAMAGED: &str = "WORKERD_BACKUP_DAMAGED";
+
+pub(crate) struct RestoredData {
+    pub bytes: u64,
+    /// For how long no process of the app could have the data.
+    pub away: Duration,
+    /// The name of the data that the app had, which can be restored too.
+    pub replaced: Option<String>,
+}
+
 pub(crate) struct RemovedData {
     pub bytes: u64,
     pub backups: usize,
@@ -261,7 +272,7 @@ impl DataFolders {
         Arc::clone(&self.turn).try_lock_owned().map_err(|_| {
             CoreError::new(
                 DATA_OPERATION_IN_PROGRESS,
-                "another copy or deletion of the data of an app is in progress",
+                "another copy, restore or deletion of the data of an app is in progress",
             )
         })
     }
@@ -308,6 +319,92 @@ impl DataFolders {
             Ok(Err(err)) => Err(unavailable(name, OPERATION, &err)),
             Err(err) => Err(unavailable(name, OPERATION, &err)),
         }
+    }
+
+    /// (EDG-212) What can be restored of the app `name`, installed or not.
+    pub(crate) async fn kept(
+        &self,
+        runtime: &WorkerdRuntime,
+        name: &str,
+    ) -> Result<Vec<Kept>, CoreError> {
+        const OPERATION: &str = "list";
+        let copies = Copies::of(&self.state_root, &runtime.data_key(name));
+        match tokio::task::spawn_blocking(move || copies.kept()).await {
+            Ok(Ok(kept)) => Ok(kept),
+            Ok(Err(err)) => Err(unavailable(name, OPERATION, &err)),
+            Err(err) => Err(unavailable(name, OPERATION, &err)),
+        }
+    }
+
+    /// (EDG-212) Put `backup`, one of [`Self::kept`], in the place of the data of
+    /// the app `name`. The app only waits for the exchange, after everything was
+    /// copied and checked. What it had is kept.
+    pub(crate) async fn restore(
+        &self,
+        runtime: Arc<WorkerdRuntime>,
+        leadership: Leadership,
+        name: &str,
+        backup: &str,
+    ) -> Result<RestoredData, CoreError> {
+        const OPERATION: &str = "restore";
+        let _turn = self.begin()?;
+        let copies = Copies::of(&self.state_root, &runtime.data_key(name));
+        let wanted = backup.to_owned();
+        let made =
+            tokio::task::spawn_blocking(move || copies.ready(&wanted, &|| !leadership.is_leader()));
+        let ready = match made.await {
+            Ok(Ok(Some(ready))) => ready,
+            Ok(Ok(None)) => {
+                return Err(CoreError::new(
+                    "NOT_FOUND",
+                    "this app has no copy with this name",
+                ))
+            }
+            Ok(Err(CopyError::NoSpace)) => {
+                return Err(CoreError::new(
+                    BACKUP_NO_SPACE,
+                    "the volume has no room to restore this copy",
+                ))
+            }
+            Ok(Err(CopyError::Stopped | CopyError::Busy)) => {
+                return Err(CoreError::new(
+                    WORKERD_DATA_BUSY,
+                    "this EdgeR is ending; nothing was restored",
+                ))
+            }
+            Ok(Err(err @ CopyError::Unsound(..))) => {
+                let _ = unavailable(name, OPERATION, &err);
+                return Err(CoreError::new(
+                    BACKUP_DAMAGED,
+                    "this copy is damaged and was not restored; the log of EdgeR says where",
+                ));
+            }
+            Ok(Err(err)) => return Err(unavailable(name, OPERATION, &err)),
+            Err(err) => return Err(unavailable(name, OPERATION, &err)),
+        };
+        let bytes = ready.bytes;
+        let (namespace, _) = edger_core::parse_namespaced_name(name);
+        let away = runtime
+            .replace_data(namespace.as_deref(), name, ready.path().to_owned())
+            .await
+            .map_err(|err| isolation(name, OPERATION, &err))?;
+        // The app has the copy now, whatever happens to the name of the other.
+        let kept = tokio::task::spawn_blocking(move || ready.settle()).await;
+        let replaced = kept
+            .unwrap_or_else(|err| Err(std::io::Error::other(err)))
+            .unwrap_or_else(|error| {
+                tracing::warn!(
+                    worker = name,
+                    %error,
+                    "the data that a restore replaced have no name yet; the next copy or the next start of EdgeR gives them one"
+                );
+                None
+            });
+        Ok(RestoredData {
+            bytes,
+            away,
+            replaced,
+        })
     }
 
     /// Delete the data of the app `name`, which no version may use.

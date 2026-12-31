@@ -89,12 +89,59 @@ impl WorkerdData {
 
     /// The folder of the app, when it has one.
     pub(super) fn existing(&self, namespace: Option<&str>, name: &str) -> Option<PathBuf> {
-        has_workerd_data(&self.state_root, namespace, name).then(|| {
-            self.state_root
-                .join(STATE_DIR)
-                .join(DATA_DIR)
-                .join(data_key(namespace, name))
-        })
+        has_workerd_data(&self.state_root, namespace, name).then(|| self.place(namespace, name))
+    }
+
+    /// Where the folder of the app is, or would be.
+    fn place(&self, namespace: Option<&str>, name: &str) -> PathBuf {
+        let data = self.state_root.join(STATE_DIR).join(DATA_DIR);
+        data.join(data_key(namespace, name))
+    }
+
+    /// (EDG-212) Whether `locked` is still the folder of the app. Who opened it
+    /// before a restore has the one that was replaced, and gets its lock after.
+    #[cfg(unix)]
+    pub(super) fn is_in_place(
+        &self,
+        namespace: Option<&str>,
+        name: &str,
+        locked: &LockedFolder,
+    ) -> io::Result<bool> {
+        use rustix::fs::{fstat, lstat};
+
+        let mine = fstat(&locked.dir)?;
+        match lstat(self.place(namespace, name)) {
+            Ok(there) => Ok((there.st_dev, there.st_ino) == (mine.st_dev, mine.st_ino)),
+            Err(rustix::io::Errno::NOENT) => Ok(false),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    /// (EDG-212) Put `ready` in the place of the folder of the app, which goes to
+    /// the place of `ready`, in one step: with two, a cut between them would leave
+    /// the app without data, and it would start with none. Whoever calls has the
+    /// lock of the folder that leaves.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn exchange(
+        &self,
+        namespace: Option<&str>,
+        name: &str,
+        ready: &Path,
+    ) -> io::Result<()> {
+        use rustix::fs::{renameat_with, RenameFlags, CWD};
+
+        let place = self.place(namespace, name);
+        renameat_with(CWD, ready, CWD, &place, RenameFlags::EXCHANGE)?;
+        // Neither end of the exchange may come back after a power cut.
+        for directory in [&place, ready].into_iter().filter_map(|path| path.parent()) {
+            std::fs::File::open(directory)?.sync_all()?;
+        }
+        Ok(())
+    }
+
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+    pub(super) fn exchange(&self, _: Option<&str>, _: &str, _: &Path) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
     }
 
     /// Delete the folder that `locked` is, and say how much it took.
@@ -457,6 +504,40 @@ impl LockedFolder {
 mod tests {
     use super::*;
     use std::os::unix::fs::{symlink, PermissionsExt};
+
+    struct Nobody;
+
+    impl DataOwner for Nobody {
+        fn access(&self, _: &str, _: &str) -> DataAccess {
+            DataAccess::Never
+        }
+    }
+
+    /// Who opened the folder before the exchange gets its lock when the restore
+    /// ends, and would write in what the app does not have any more.
+    #[test]
+    fn a_folder_opened_before_an_exchange_is_not_the_one_of_the_app() {
+        let root = tempfile::tempdir().unwrap();
+        let data = WorkerdData::new(root.path(), Arc::new(Nobody), false);
+        let early = data.open(None, "app").unwrap();
+        let locked = data.open(None, "app").unwrap().try_lock().unwrap().unwrap();
+        assert!(data.is_in_place(None, "app", &locked).unwrap());
+        let ready = root.path().join("ready");
+        std::fs::create_dir(&ready).unwrap();
+        std::fs::write(ready.join("new"), "").unwrap();
+        assert!(early.try_lock().unwrap().is_none());
+        data.exchange(None, "app", &ready).unwrap();
+        drop(locked);
+
+        let late = early.try_lock().unwrap().unwrap();
+        assert!(!data.is_in_place(None, "app", &late).unwrap());
+        let right = data.open(None, "app").unwrap().try_lock().unwrap().unwrap();
+        assert!(data.is_in_place(None, "app", &right).unwrap());
+        assert!(data.existing(None, "app").unwrap().join("new").exists());
+        assert!(ready.join(LOCK_FILE).exists());
+        std::fs::remove_dir_all(data.existing(None, "app").unwrap()).unwrap();
+        assert!(!data.is_in_place(None, "app", &right).unwrap());
+    }
 
     #[test]
     fn two_apps_never_share_a_key() {

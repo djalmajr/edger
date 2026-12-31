@@ -1,7 +1,9 @@
 //! Copies of the data of one app on workerd, with the app running (EDG-163).
 //!
 //! `<state root>/.edger/workerd-backups/<key>/<date>/` has the same tree as the
-//! data folder, so to restore is to put it in the place of that folder.
+//! data folder, so to restore is to put a copy of it in the place of that folder
+//! (EDG-212). What the app had goes to `before-<date>`, next to the copies: it is
+//! restored in the same way, and only a person deletes it.
 //!
 //! The app is stopped only while it is noted what there is at one instant: a
 //! link to each file and a read transaction in each database. The copy then
@@ -43,6 +45,13 @@ const STEP_PAGES: i32 = 2048;
 const TRIES: usize = 2;
 /// A copy that is not complete.
 const STAGING: &str = ".new-";
+/// What takes the place of the data and, right after, the data that left.
+const SWAP: &str = ".swap-";
+/// In the folder that is going to take the place of the data, with the name of that
+/// folder. After the exchange, the one with the name `.swap-` does not have it.
+const READY: &str = ".edger-ready";
+/// The data that a restore replaced.
+const BEFORE: &str = "before-";
 
 #[derive(Debug)]
 pub(crate) enum CopyError {
@@ -95,6 +104,47 @@ pub(crate) struct DataCopy {
     pub bytes: u64,
     /// How long the app was stopped.
     pub still: Duration,
+}
+
+/// Data that can be restored.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct Kept {
+    pub name: String,
+    pub bytes: u64,
+    /// The data that a restore replaced, and not a copy.
+    pub replaced: bool,
+}
+
+/// A folder on the disk that can take the place of the data of the app. After the
+/// exchange it has the data that left, so it only goes away through [`settle`],
+/// whatever ends the restore.
+#[derive(Debug)]
+pub(crate) struct Ready {
+    /// Empty when it was settled.
+    folder: PathBuf,
+    pub bytes: u64,
+}
+
+impl Ready {
+    pub(crate) fn path(&self) -> &Path {
+        &self.folder
+    }
+
+    /// The end of the restore: the name that the data that left got, or `None` when
+    /// the app had nothing or the exchange was not made.
+    pub(crate) fn settle(mut self) -> io::Result<Option<String>> {
+        settle(&std::mem::take(&mut self.folder))
+    }
+}
+
+impl Drop for Ready {
+    fn drop(&mut self) {
+        if !self.folder.as_os_str().is_empty() {
+            if let Err(error) = settle(&self.folder) {
+                tracing::warn!(%error, "what a restore left is looked at again at the next copy or start");
+            }
+        }
+    }
 }
 
 /// The copies of one app, next to the folder of its data.
@@ -382,11 +432,69 @@ fn directories(parent: &Path) -> io::Result<Vec<PathBuf>> {
 fn clear_unfinished_in(copies: &Path) -> io::Result<()> {
     for directory in directories(copies)? {
         let name = directory.file_name().unwrap_or_default();
-        if name.to_string_lossy().starts_with(STAGING) {
+        let name = name.to_string_lossy();
+        if name.starts_with(STAGING) {
             fs::remove_dir_all(directory)?;
+        } else if name.starts_with(SWAP) {
+            settle(&directory)?;
         }
     }
     Ok(())
+}
+
+/// The end of a restore, or of one that was cut: the folder has what was going to
+/// take the place of the data, or the data that left. Says the name that these got.
+fn settle(folder: &Path) -> io::Result<Option<String>> {
+    let own = folder.file_name().unwrap_or_default();
+    let never_used = match fs::read(folder.join(READY)) {
+        Ok(name) => name == own.as_encoded_bytes(),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+        Err(err) => return Err(err),
+    };
+    let found = look(folder)?;
+    if never_used || (found.files.is_empty() && found.databases.is_empty()) {
+        fs::remove_dir_all(folder)?;
+        return Ok(None);
+    }
+    let copies = folder.parent().unwrap_or(folder);
+    let name = free_name(copies, BEFORE);
+    fs::rename(folder, copies.join(&name))?;
+    fs::File::open(copies)?.sync_all()?;
+    Ok(Some(name))
+}
+
+/// The time now after `prefix`, or the first millisecond after it that no other one
+/// has. Every name has the same length, so they have the order of the times.
+fn free_name(copies: &Path, prefix: &str) -> String {
+    let mut time = jiff::Timestamp::now();
+    loop {
+        let name = format!("{prefix}{}", time.strftime("%Y%m%dT%H%M%S%3fZ"));
+        if !copies.join(&name).exists() {
+            return name;
+        }
+        time += jiff::SignedDuration::from_millis(1);
+    }
+}
+
+/// Open the database, which takes what is only in its log, and look at each page.
+fn check_database(copy: &Path, path: &Path) -> Result<(), CopyError> {
+    let damaged = || CopyError::Unsound(path.to_path_buf(), "the database is damaged");
+    let looked = Connection::open_with_flags(copy.join(path), OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .and_then(|database| {
+            let state = database.query_row("PRAGMA quick_check(1)", [], |row| row.get(0));
+            database.close().map_err(|(_, err)| err)?;
+            state
+        });
+    match looked {
+        Ok(state) if state == "ok" => Ok(()),
+        Ok::<String, _>(_) => Err(damaged()),
+        Err(err) => match err.sqlite_error_code() {
+            Some(rusqlite::ErrorCode::NotADatabase | rusqlite::ErrorCode::DatabaseCorrupt) => {
+                Err(damaged())
+            }
+            _ => Err(err.into()),
+        },
+    }
 }
 
 impl Copies {
@@ -418,10 +526,105 @@ impl Copies {
         let mut names: Vec<_> = entries
             .flatten()
             .filter_map(|entry| entry.file_name().into_string().ok())
-            .filter(|name| !name.starts_with('.'))
+            .filter(|name| !name.starts_with('.') && !name.starts_with(BEFORE))
             .collect();
         names.sort();
         names
+    }
+
+    /// Everything that can be restored, by the name.
+    pub(crate) fn kept(&self) -> io::Result<Vec<Kept>> {
+        let mut kept = Vec::new();
+        for directory in directories(&self.directory)? {
+            let name = directory.file_name().unwrap_or_default().to_string_lossy();
+            if !name.starts_with('.') {
+                kept.push(Kept {
+                    bytes: workerd_tree_bytes(&directory),
+                    replaced: name.starts_with(BEFORE),
+                    name: name.into_owned(),
+                });
+            }
+        }
+        kept.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(kept)
+    }
+
+    /// (EDG-212) A copy of `name`, one of [`Self::kept`], checked and on the disk,
+    /// ready to take the place of the data. `None` when there is none with this
+    /// name. Neither the app nor what is kept changes.
+    pub(crate) fn ready(
+        &self,
+        name: &str,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Option<Ready>, CopyError> {
+        // Of what is there, so the name is never a path.
+        let mut kept = directories(&self.directory)?.into_iter();
+        let is_it = |path: &PathBuf| path.file_name().is_some_and(|found| found == name);
+        let Some(from) = kept.find(is_it).filter(|_| !name.starts_with('.')) else {
+            return Ok(None);
+        };
+        clear_unfinished_in(&self.directory)?;
+        let needed = workerd_tree_bytes(&from).saturating_add(SPARE_BYTES);
+        if (self.free_bytes)(&self.directory)? < needed {
+            return Err(CopyError::NoSpace);
+        }
+        let folder = tempfile::Builder::new()
+            .prefix(SWAP)
+            .tempdir_in(&self.directory)?;
+        let copy = folder.path();
+        // On the disk before the first file: without it, what is here is the data
+        // that left.
+        let mut mark = fs::File::create(copy.join(READY))?;
+        let own = copy.file_name().unwrap_or_default();
+        io::Write::write_all(&mut mark, own.as_encoded_bytes())?;
+        mark.sync_all()?;
+        fs::File::open(copy)?.sync_all()?;
+
+        let mut flush = Flush {
+            volume: fs::File::open(copy)?,
+            waiting: 0,
+        };
+        let mut found = look(&from)?;
+        for directory in &found.directories {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(copy.join(directory))?;
+        }
+        let mut copy_one = |path: &Path| -> Result<u64, CopyError> {
+            let bytes = fs::copy(from.join(path), copy.join(path))?;
+            fs::set_permissions(copy.join(path), fs::Permissions::from_mode(0o600))?;
+            flush.wrote(bytes)?;
+            match stop() {
+                true => Err(CopyError::Stopped),
+                false => Ok(bytes),
+            }
+        };
+        for (path, file) in &mut found.files {
+            file.bytes = copy_one(path)?;
+        }
+        for path in &found.databases {
+            copy_one(path)?;
+            // Of the data that a restore replaced: nobody closed them.
+            let mut log = path.clone().into_os_string();
+            log.push("-wal");
+            if from.join(&log).exists() {
+                copy_one(Path::new(&log))?;
+            }
+            check_database(copy, path)?;
+        }
+        let check = check::Check {
+            copy,
+            noted: &found.files,
+            stop,
+        };
+        check.run()?;
+        flush.now()?;
+        let bytes = workerd_tree_bytes(copy);
+        Ok(Some(Ready {
+            folder: folder.keep(),
+            bytes,
+        }))
     }
 
     /// Copy `data`. `still` stops the app until what it gives is dropped. It
@@ -615,14 +818,8 @@ impl Copies {
 
     /// Put the copy, which is already on the disk, in its place.
     fn publish(&self, copy: &Path) -> io::Result<String> {
-        let now = jiff::Timestamp::now();
-        // As long as the last one, so the names have the order of the copies.
-        let name = now.strftime("%Y%m%dT%H%M%S%3fZ").to_string();
-        let place = self.directory.join(&name);
-        if place.exists() {
-            return Err(io::ErrorKind::AlreadyExists.into());
-        }
-        fs::rename(copy, &place)?;
+        let name = free_name(&self.directory, "");
+        fs::rename(copy, self.directory.join(&name))?;
         fs::File::open(&self.directory)?.sync_all()?;
         Ok(name)
     }
@@ -694,6 +891,186 @@ mod tests {
         assert_eq!(rows(&app.data().join("d1/D1Database/a.sqlite")), 2);
         let stopped = snapshot.copy_to(&app.0.path().join("other.sqlite"), &mut flush, &|| true);
         assert!(matches!(stopped, Ok(()) | Err(CopyError::Stopped)));
+    }
+
+    /// What [`Connection::open`] finds in the database of `root`.
+    fn rows_in(root: &Path) -> i64 {
+        Connection::open(root.join("d1/D1Database/a.sqlite"))
+            .unwrap()
+            .query_row("SELECT count(*) FROM a", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    /// As `replace_data` does, without a process.
+    fn exchange(app: &App, ready: &Ready) {
+        use rustix::fs::{renameat_with, RenameFlags, CWD};
+        renameat_with(CWD, ready.path(), CWD, app.data(), RenameFlags::EXCHANGE).unwrap();
+    }
+
+    fn copy_of(app: &App) -> String {
+        let made = app.copies().make(&app.data(), || Ok(Some(())), &|| false);
+        made.unwrap().unwrap().name
+    }
+
+    #[test]
+    fn a_restore_keeps_what_the_app_had_and_can_be_undone() {
+        let (app, database) = App::new();
+        let copy = copy_of(&app);
+        database.execute_batch("INSERT INTO a VALUES (2)").unwrap();
+        fs::write(app.data().join("r2/two"), "two").unwrap();
+
+        // The app goes on until the exchange, and nothing of it changes before.
+        let ready = app.copies().ready(&copy, &|| false).unwrap().unwrap();
+        assert_eq!(rows_in(ready.path()), 1);
+        assert_eq!(rows_in(&app.data()), 2);
+        assert!(!ready.path().join("r2/two").exists());
+        exchange(&app, &ready);
+        // Killed: the last row is only in the log.
+        std::mem::forget(database);
+        let before = ready.settle().unwrap().unwrap();
+        assert_eq!(rows_in(&app.data()), 1);
+
+        let kept = app.copies().kept().unwrap();
+        let named: Vec<_> = kept
+            .iter()
+            .map(|one| (one.name.as_str(), one.replaced))
+            .collect();
+        assert_eq!(named, [(copy.as_str(), false), (before.as_str(), true)]);
+        assert!(kept.iter().all(|one| one.bytes > 0));
+
+        let ready = app.copies().ready(&before, &|| false).unwrap().unwrap();
+        assert_eq!(rows_in(ready.path()), 2);
+        assert_eq!(fs::read(ready.path().join("r2/two")).unwrap(), b"two");
+        exchange(&app, &ready);
+        assert!(ready.settle().unwrap().is_some());
+        assert_eq!(rows_in(&app.data()), 2);
+        // Both are still there, to restore again.
+        assert_eq!(app.copies().kept().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn the_data_that_left_are_kept_when_the_restore_ends_in_the_middle() {
+        let (app, database) = App::new();
+        let copy = copy_of(&app);
+        database.execute_batch("INSERT INTO a VALUES (2)").unwrap();
+        drop(database);
+        let ready = app.copies().ready(&copy, &|| false).unwrap().unwrap();
+        exchange(&app, &ready);
+        // An error right after the exchange.
+        drop(ready);
+        let kept = app.copies().kept().unwrap();
+        let before: Vec<_> = kept.iter().filter(|one| one.replaced).collect();
+        assert_eq!(before.len(), 1);
+        assert_eq!(rows_in(&app.copies().directory.join(&before[0].name)), 2);
+        // And before it, what was made goes away.
+        drop(app.copies().ready(&copy, &|| false).unwrap().unwrap());
+        assert_eq!(app.everything().len(), 2, "{:?}", app.everything());
+    }
+
+    /// EdgeR was killed: the next leader, or the next copy, looks at what is there.
+    #[test]
+    fn a_cut_restore_never_loses_the_data_that_left() {
+        let (app, _database) = App::new();
+        let copies = app.copies().directory;
+        let make = |name: &str, mark: Option<&str>, data: bool| {
+            let folder = copies.join(name);
+            fs::create_dir_all(folder.join("r2")).unwrap();
+            if let Some(mark) = mark {
+                fs::write(folder.join(READY), mark).unwrap();
+            }
+            if data {
+                fs::write(folder.join("r2/one"), name).unwrap();
+            }
+        };
+        // Before the exchange.
+        make(".swap-a", Some(".swap-a"), true);
+        // Right after it: of an app that never had a restore, and of one that had.
+        make(".swap-b", None, true);
+        make(".swap-c", Some(".swap-old"), true);
+        // The app had no data, or the mark was not written yet.
+        make(".swap-d", None, false);
+        for one in [".swap-a", ".swap-b", ".swap-c", ".swap-d"] {
+            settle(&copies.join(one)).unwrap();
+        }
+        let kept = app.copies().kept().unwrap();
+        let has = |one: &Kept| fs::read_to_string(copies.join(&one.name).join("r2/one")).unwrap();
+        assert_eq!(
+            kept.iter().map(has).collect::<Vec<_>>(),
+            [".swap-b", ".swap-c"]
+        );
+        assert!(kept.iter().all(|one| one.replaced));
+
+        make(".swap-e", None, true);
+        make(".swap-f", Some(".swap-f"), true);
+        Copies::clear_unfinished(app.0.path(), &|| false).unwrap();
+        assert_eq!(app.copies().kept().unwrap().len(), 3);
+        assert_eq!(app.everything().len(), 3, "{:?}", app.everything());
+    }
+
+    /// A copy takes the place of an old copy, never of what a restore replaced.
+    #[test]
+    fn copies_never_push_out_the_data_that_a_restore_replaced() {
+        let (app, _database) = App::new();
+        let before = app.copies().directory.join("before-20200101T000000000Z/r2");
+        fs::create_dir_all(&before).unwrap();
+        fs::write(before.join("one"), "one").unwrap();
+        for _ in 0..KEEP + 2 {
+            copy_of(&app);
+        }
+        assert_eq!(app.copies().list().len(), KEEP);
+        assert_eq!(app.copies().kept().unwrap().len(), KEEP + 1);
+        assert!(before.join("one").exists());
+    }
+
+    #[test]
+    fn a_damaged_copy_or_a_strange_name_is_never_ready() {
+        let (app, _database) = App::new();
+        let copy = copy_of(&app);
+        let strange = ["", ".", "..", "../a", "a/b", ".new-1", ".swap-1", "2020"];
+        for name in strange {
+            fs::create_dir_all(app.copies().directory.join(".new-1")).unwrap();
+            fs::create_dir_all(app.copies().directory.join(".swap-1")).unwrap();
+            let ready = app.copies().ready(name, &|| false).unwrap();
+            assert!(ready.is_none(), "{name:?}");
+        }
+        let full = Copies {
+            free_bytes: |_| Ok(SPARE_BYTES),
+            ..app.copies()
+        };
+        assert!(matches!(
+            full.ready(&copy, &|| false),
+            Err(CopyError::NoSpace)
+        ));
+        let stopped = app.copies().ready(&copy, &|| true);
+        assert!(matches!(stopped, Err(CopyError::Stopped)));
+
+        let folder = app.copies().directory.join(&copy);
+        let database = folder.join("d1/D1Database/a.sqlite");
+        let good = fs::read(&database).unwrap();
+        let mut page = good.clone();
+        let last = page.len() - 4096;
+        page[last..last + 100].fill(0xff);
+        let damaged = [
+            b"nothing of a database".repeat(400),
+            page,
+            good[..good.len() / 2].to_vec(),
+        ];
+        for (which, bytes) in damaged.into_iter().enumerate() {
+            fs::write(&database, bytes).unwrap();
+            let ready = app.copies().ready(&copy, &|| false);
+            let Err(CopyError::Unsound(file, _)) = ready else {
+                panic!("{which}: {ready:?}");
+            };
+            assert_eq!(file, Path::new("d1/D1Database/a.sqlite"));
+        }
+        fs::write(&database, good).unwrap();
+        fs::create_dir_all(folder.join("r2/objects")).unwrap();
+        let object = r#"{"etag":"00","blobs":[["gone",3]]}"#;
+        fs::write(folder.join("r2/objects/x"), object).unwrap();
+        let ready = app.copies().ready(&copy, &|| false);
+        assert!(matches!(ready, Err(CopyError::Unsound(..))));
+        // Nothing stays of any of them.
+        assert_eq!(app.everything(), [copy]);
     }
 
     #[test]
