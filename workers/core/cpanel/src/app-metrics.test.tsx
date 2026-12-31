@@ -8,6 +8,7 @@ vi.useFakeTimers({ now: new Date("2026-12-31T12:00:00Z") });
 
 const { act, fireEvent, screen, within } = await import("@testing-library/react");
 const { SESSION_KEY } = await import("./lib/api");
+const { isAlone } = await import("./components/access-metrics");
 
 const originalFetch = globalThis.fetch;
 type Answer = (init?: RequestInit) => Promise<Response> | Response;
@@ -538,5 +539,17 @@ describe("Metrics screen", () => {
     expect(within(requests).queryByText("12K")).toBeNull();
     accessDefault = json(stats());
     await drain();
+  });
+});
+
+describe("the line of the p95 time", () => {
+  const at = (...values: (number | null)[]) => values.map((p95) => ({ p95 }));
+  it("marks a point that has no line to be in", () => {
+    const alone = (points: { p95: number | null }[]) =>
+      points.flatMap((_, index) => (isAlone(points, index) ? [index] : []));
+    expect(alone(at(null, null, 0))).toEqual([2]);
+    expect(alone(at(5, null, 7, 8, null, 9))).toEqual([0, 5]);
+    expect(alone(at(1, 2, 3))).toEqual([]);
+    expect(alone(at(null, null))).toEqual([]);
   });
 });

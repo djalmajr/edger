@@ -845,6 +845,7 @@ const CALL_ONLY: &[(&str, &str)] = &[
     ("DELETE", "/api/admin/routing-policy"),
     ("GET", "/api/admin/workers/error-summary"),
     ("GET", "/api/admin/workers/{name}/errors"),
+    ("GET", "/api/admin/observability/access"),
     ("GET", "/api/admin/observability/series"),
     ("GET", "/api/admin/observability/output"),
     ("GET", "/api/admin/observability/events/stream"),

@@ -199,6 +199,15 @@ function TopList({
   );
 }
 
+/** A point of the line with a value and none right before or after it. */
+export function isAlone(
+  points: readonly { p95: number | null }[],
+  index: number,
+): boolean {
+  const has = (at: number) => typeof points[at]?.p95 === "number";
+  return has(index) && !has(index - 1) && !has(index + 1);
+}
+
 export function AccessMetrics({
   apiKey,
   app,
@@ -605,7 +614,19 @@ function Stats({
               <ChartTooltip content={<ChartTooltipContent />} />
               <Line
                 dataKey="p95"
-                dot={false}
+                // A line needs two points: one with nothing next to it, as in
+                // the first hour of an app, would not be on the screen.
+                dot={({ cx, cy, index }) => (
+                  <circle
+                    cx={cx}
+                    cy={cy}
+                    data-alone={isAlone(chartData, index) || undefined}
+                    fill="var(--color-p95)"
+                    key={index}
+                    r={isAlone(chartData, index) ? 3 : 0}
+                  />
+                )}
+                isAnimationActive={false}
                 stroke="var(--color-p95)"
                 strokeWidth={2}
               />
