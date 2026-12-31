@@ -623,3 +623,98 @@ async fn a_root_app_of_another_namespace_or_visibility_answers_the_absence() {
     assert_absent(&reply, "worker not found: nope", "internal root app");
     fixture.assert_no_app_called();
 }
+
+/// The request of the cron: the path of the app, the internal mark and the
+/// Bearer of the root. Of an app that was removed it fails, as without a root.
+#[tokio::test]
+async fn the_cron_of_a_removed_app_never_runs_in_the_root_app() {
+    let fixture = boot(ReservedHosts::default(), |root| {
+        write_app(root, "home", "1.0.0", "base: /\n");
+    });
+    for path in ["/demo/tick", "/demo@1.0.0/tick", "/@alice"] {
+        let request = Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("x-edger-internal", "true")
+            .header("authorization", "Bearer test-root")
+            .body(Body::empty())
+            .unwrap();
+        let reply = fixture.send(request).await;
+        assert!(reply.status.is_client_error(), "{path}: {reply:?}");
+        fixture.assert_no_app_called();
+    }
+}
+
+#[tokio::test]
+async fn a_path_that_only_looks_like_one_of_edge_r_goes_to_the_root_app() {
+    let fixture = boot(
+        ReservedHosts::parse(CONSOLE)
+            .unwrap()
+            .with_apps_url(APPS_URL)
+            .unwrap(),
+        write_user_apps,
+    );
+    for host in [SHARED, APPS] {
+        for path in [
+            "/apis",
+            "/healthy",
+            "/docs/api",
+            "/a/../b",
+            "/style.css",
+            "/scenes/x.webp",
+        ] {
+            let reply = fixture.get(host, path).await;
+            assert_eq!(reply.status, StatusCode::OK, "{host}{path}: {reply:?}");
+            assert_eq!(fixture.take_seen().0, "home@1.0.0", "{host}{path}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn no_edge_r_spelling_reaches_the_root_app_on_any_surface_or_method() {
+    let hosts = ReservedHosts::parse(CONSOLE)
+        .unwrap()
+        .with_apps_url(APPS_URL)
+        .unwrap();
+    let fixture = boot(hosts, write_user_apps);
+    let spellings = [
+        "/cpanel",
+        "/cpanel/",
+        "//cpanel/",
+        "/cpanel//x",
+        "/cpanel/../x",
+        "/cpanel@1.0.0/",
+        "/./cpanel/",
+        "/%2e/cpanel/",
+        "/%63panel",
+        "/%2563panel",
+        "/x%2f..%2fcpanel",
+        "/x/%2e%2e/cpanel",
+        "/foo/../cpanel/",
+        "/webide/assets/app.js",
+        "/api",
+        "/api/admin/workers",
+        "/health",
+        "/healthz",
+        "/livez",
+        "/ready",
+        "/readyz",
+        "/metrics",
+        "/metrics/stats",
+        "/.well-known/x",
+        "/%2ewell-known/x",
+    ];
+    for host in [SHARED, CONSOLE, APPS] {
+        for method in ["GET", "POST", "OPTIONS", "HEAD"] {
+            for path in spellings {
+                let reply = fixture.call(method, host, path, "").await;
+                let seen = fixture.seen.lock().unwrap().drain(..).collect::<Vec<_>>();
+                assert!(
+                    !seen.iter().any(|(app, _, _, _)| app == "home@1.0.0"),
+                    "{method} {host}{path}: root app answered {seen:?} ({})",
+                    reply.status
+                );
+            }
+        }
+    }
+}

@@ -296,9 +296,7 @@ pub(crate) fn resolve_route_with_internal_excluding(
         ),
         // (EDG-220) `/@alice` alone cannot name an app: the root app takes it
         // too, and without one the error is the one of today.
-        Err(err) => {
-            root_fallback(index, surface, allow_internal, &normalized, err.clone()).ok_or(err)
-        }
+        Err(err) => name_absence(index, surface, allow_internal, &normalized, "", err),
     }
 }
 
@@ -376,6 +374,9 @@ fn names_edge_r_path(path: &str) -> bool {
 /// root app: it is refused today and stays refused on every surface (EDG-103,
 /// EDG-118). The pipeline calls it for the refusal of the route guard after
 /// the choice of the version, which is the absence of that app (EDG-31 F2).
+/// An internal request names the app that it wants: the job of the cron of an
+/// app that was removed must fail, and not run in the root app with the
+/// internal mark.
 pub(crate) fn name_absence(
     index: &ManifestIndex,
     surface: HostSurface,
@@ -384,7 +385,7 @@ pub(crate) fn name_absence(
     name: &str,
     absence: CoreError,
 ) -> Result<ResolvedRoute, CoreError> {
-    if crate::manifest_index_stub::is_core_app(name) {
+    if allow_internal || crate::manifest_index_stub::is_core_app(name) {
         return Err(absence);
     }
     root_fallback(index, surface, allow_internal, path, absence.clone()).ok_or(absence)
