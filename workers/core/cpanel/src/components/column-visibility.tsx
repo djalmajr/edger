@@ -1,7 +1,8 @@
 import type {
-  Table as TanstackTable,
+  ColumnVisibilityState,
+  ReactTable,
+  RowData,
   Updater,
-  VisibilityState,
 } from "@tanstack/react-table";
 
 import { Button } from "@edger/ui/components/ui/button";
@@ -13,6 +14,7 @@ import {
   DropdownMenuTrigger,
 } from "@edger/ui/components/ui/dropdown-menu";
 import { SettingsIcon } from "@edger/ui/icons/lucide";
+import type { DataTableFeatures } from "@edger/ui/lib/data-table-features";
 import * as React from "react";
 
 import { useI18n } from "../lib/i18n";
@@ -32,9 +34,9 @@ export function columnVisibilityStorageKey(table: "keys" | "users"): string {
 export function sanitizeVisibility(
   raw: unknown,
   knownIds: ReadonlySet<string>,
-): VisibilityState {
+): ColumnVisibilityState {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return {};
-  const clean: VisibilityState = {};
+  const clean: ColumnVisibilityState = {};
   for (const [id, value] of Object.entries(raw as Record<string, unknown>)) {
     if (knownIds.has(id) && typeof value === "boolean") {
       clean[id] = value;
@@ -48,8 +50,8 @@ export function sanitizeVisibility(
 export function readStoredVisibility(
   storageKey: string,
   knownIds: ReadonlySet<string>,
-  fallback: VisibilityState,
-): VisibilityState {
+  fallback: ColumnVisibilityState,
+): ColumnVisibilityState {
   try {
     if (typeof window === "undefined") return fallback;
     const raw = window.localStorage.getItem(storageKey);
@@ -67,7 +69,7 @@ export function readStoredVisibility(
 
 export function writeStoredVisibility(
   storageKey: string,
-  value: VisibilityState,
+  value: ColumnVisibilityState,
 ): void {
   try {
     if (typeof window === "undefined") return;
@@ -80,16 +82,16 @@ export function writeStoredVisibility(
 
 export function useColumnVisibility(options: {
   columnIds: readonly string[];
-  defaultVisibility?: VisibilityState;
+  defaultVisibility?: ColumnVisibilityState;
   storageKey: string;
 }) {
   const { columnIds, defaultVisibility = {}, storageKey } = options;
   const knownIds = React.useMemo(() => new Set(columnIds), [columnIds]);
   const [columnVisibility, setColumnVisibility] = React.useState<
-    VisibilityState
+    ColumnVisibilityState
   >(() => readStoredVisibility(storageKey, knownIds, defaultVisibility));
   const onColumnVisibilityChange = React.useCallback(
-    (updater: Updater<VisibilityState>) => {
+    (updater: Updater<ColumnVisibilityState>) => {
       setColumnVisibility((previous) =>
         typeof updater === "function" ? updater(previous) : updater,
       );
@@ -105,12 +107,12 @@ export function useColumnVisibility(options: {
   return { columnVisibility, onColumnVisibilityChange };
 }
 
-export function ColumnVisibilityMenu<TData>({
+export function ColumnVisibilityMenu<TData extends RowData>({
   columns,
   table,
 }: {
   columns: ReadonlyArray<{ id: string; label: string }>;
-  table: TanstackTable<TData>;
+  table: ReactTable<DataTableFeatures, TData, unknown>;
 }) {
   const { t } = useI18n();
   return (
