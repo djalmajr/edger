@@ -2480,7 +2480,9 @@ fn claims_core_path(base: &str) -> bool {
 }
 
 /// Decode percent escapes, nested ones included, in a single pass.
-fn percent_decode_fully(raw: &str) -> String {
+/// (EDG-220) Shared with the router's rule for what the root app may not
+/// answer: the same reading of the EDG-103 spellings, change them together.
+pub(crate) fn percent_decode_fully(raw: &str) -> String {
     let mut out = Vec::with_capacity(raw.len());
     for byte in raw.bytes() {
         out.push(byte);

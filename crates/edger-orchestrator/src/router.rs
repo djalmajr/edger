@@ -6,7 +6,10 @@
 //! - exact `Host` alias -> `Worker` before shell fallback
 //! - plugin `base` prefix -> `PluginBase` (longest match wins)
 //! - `/name`, `/name@ver`, `/@scope/name`, `/@scope/name@ver` -> `Worker`
-//! - `/` or unknown path -> `HomepageFallback` when configured
+//! - `/`, or a path no app and no EdgeR path answers -> `HomepageFallback`
+//!   when the app with `base: /` exists (EDG-220): the root app answers what
+//!   today answers "no such app", last, and `name_absence` is the single
+//!   place that decides it.
 
 use std::collections::HashSet;
 
@@ -46,8 +49,18 @@ pub enum ResolvedRoute {
     Reserved {
         kind: ReservedPath,
     },
+    /// The app with `base: /` answers the path (EDG-101, EDG-220): the
+    /// homepage at `/`, and every path that no other app and no EdgeR path
+    /// answers, when that app exists. It receives the path as it arrived.
+    /// `absence` is the error the route would answer without it: the
+    /// visitor of a root app that the route guard does not admit on this
+    /// origin sees that error, so the app stays indistinguishable from its
+    /// absence (EDG-31).
     HomepageFallback {
         worker: WorkerRef,
+        /// The path the app receives: the path of the request, normalized.
+        rewritten_path: String,
+        absence: Box<CoreError>,
     },
     PluginBase {
         plugin: Box<PluginRef>,
@@ -218,14 +231,50 @@ pub(crate) fn resolve_route_with_internal_excluding(
     }
 
     match PathParser::parse(&normalized) {
-        Ok(parsed) if !surface.serves_app(&parsed.name) => Err(absent_app(&normalized)),
+        // (EDG-118) What does not answer on `surface` is not looked up: the
+        // error is the one of an app that does not exist. (EDG-220) That
+        // answer goes to the app of the root, unless the name itself is of
+        // EdgeR: `cpanel` and `webide` stay refused with or without one.
+        Ok(parsed) if !surface.serves_app(&parsed.name) => name_absence(
+            index,
+            surface,
+            allow_internal,
+            &normalized,
+            &parsed.name,
+            absent_app(&normalized),
+        ),
         Ok(parsed) => {
-            let worker = if allow_internal {
-                index.resolve_worker(&parsed.name, parsed.version.as_deref())?
+            let resolved = if allow_internal {
+                index.resolve_worker(&parsed.name, parsed.version.as_deref())
             } else {
-                index.resolve_public_worker(&parsed.name, parsed.version.as_deref())?
+                index.resolve_public_worker(&parsed.name, parsed.version.as_deref())
             };
-            require_data_plane_visibility(&worker, allow_internal)?;
+            // (EDG-220) The name answers "no such app" on this origin —
+            // no app, hidden app, unknown version — and the route below
+            // takes the answer.
+            let worker = match resolved {
+                Ok(worker) => worker,
+                Err(absence) => {
+                    return name_absence(
+                        index,
+                        surface,
+                        allow_internal,
+                        &normalized,
+                        &parsed.name,
+                        absence,
+                    )
+                }
+            };
+            if let Err(absence) = require_data_plane_visibility(&worker, allow_internal) {
+                return name_absence(
+                    index,
+                    surface,
+                    allow_internal,
+                    &normalized,
+                    &parsed.name,
+                    absence,
+                );
+            }
             Ok(ResolvedRoute::Worker {
                 kind_hint: worker.kind.clone(),
                 rewritten_path: parsed.remainder,
@@ -233,15 +282,112 @@ pub(crate) fn resolve_route_with_internal_excluding(
                 worker,
             })
         }
-        Err(err) if err.code == "HOMEPAGE" => match index.homepage() {
-            Some(worker) if surface.serves_app(&worker.name) => {
-                require_data_plane_visibility(&worker, allow_internal)?;
-                Ok(ResolvedRoute::HomepageFallback { worker })
-            }
-            _ => Err(CoreError::new("NOT_FOUND", "no homepage configured")),
-        },
-        Err(err) => Err(err),
+        Err(err) if err.code == "HOMEPAGE" => root_fallback(
+            index,
+            surface,
+            allow_internal,
+            // Every spelling of the empty path arrives at `/`, as today.
+            "/",
+            CoreError::new("NOT_FOUND", "no homepage configured"),
+        )
+        .map_or_else(
+            || Err(CoreError::new("NOT_FOUND", "no homepage configured")),
+            Ok,
+        ),
+        // (EDG-220) `/@alice` alone cannot name an app: the root app takes it
+        // too, and without one the error is the one of today.
+        Err(err) => {
+            root_fallback(index, surface, allow_internal, &normalized, err.clone()).ok_or(err)
+        }
     }
+}
+
+/// (EDG-220) The root app's route for the path: the app with `base: /` that
+/// answers `surface` and is visible takes `absence` with it, so a refusal of
+/// the route guard on this origin answers exactly what the absence answers.
+/// `None` when there is no root app, when it does not answer on `surface`
+/// (the console host answers no user app, EDG-118), when the path is of
+/// EdgeR in any spelling, or when the app is not visible.
+fn root_fallback(
+    index: &ManifestIndex,
+    surface: HostSurface,
+    allow_internal: bool,
+    path: &str,
+    absence: CoreError,
+) -> Option<ResolvedRoute> {
+    // (EDG-220) What is of EdgeR stays of EdgeR on every surface, in every
+    // spelling the router refuses a base over (EDG-103): the root app takes
+    // only what answers "no such app" today.
+    if names_edge_r_path(path) {
+        return None;
+    }
+    let worker = index.homepage()?;
+    if !surface.serves_app(&worker.name) {
+        return None;
+    }
+    require_data_plane_visibility(&worker, allow_internal).ok()?;
+    Some(ResolvedRoute::HomepageFallback {
+        worker,
+        rewritten_path: normalize_path(path),
+        absence: Box::new(absence),
+    })
+}
+
+/// The names that answer on EdgeR's own address whatever the surface: the
+/// fixed routes of the pipeline (the control plane, `/health`, `/metrics`)
+/// and `/.well-known`. Core app names are of EdgeR too (`is_core_app`).
+const EDGE_R_NAMES: [&str; 8] = [
+    "api",
+    "health",
+    "healthz",
+    "livez",
+    "metrics",
+    "ready",
+    "readyz",
+    ".well-known",
+];
+
+/// Whether `path` names a path of EdgeR — a core app or one of the fixed
+/// routes — in any of the EDG-103 spellings. The reading is the one of
+/// `claims_core_path` (percent escapes decoded, `\` as a slash, empty and
+/// `.` segments skipped, a name with an `@version` suffix): what a `..`
+/// removes depends on who resolves it, so with one of them the name counts
+/// in any segment. Case matters, as in the router. Change the two together.
+fn names_edge_r_path(path: &str) -> bool {
+    let decoded = crate::manifest_index_stub::percent_decode_fully(path).replace('\\', "/");
+    let segments: Vec<&str> = decoded
+        .split('/')
+        .filter(|segment| !segment.is_empty() && *segment != ".")
+        .collect();
+    let checked = if segments.contains(&"..") {
+        segments.len()
+    } else {
+        1
+    };
+    segments.iter().take(checked).any(|segment| {
+        let name = segment.split('@').next().unwrap_or_default();
+        crate::manifest_index_stub::is_core_app(name) || EDGE_R_NAMES.contains(&name)
+    })
+}
+
+/// (EDG-220) The single decision of what answers "no such app" on a name
+/// route: the root app when there is one that answers this surface, the
+/// absence otherwise. A name of EdgeR (`cpanel`, `webide`) never falls to the
+/// root app: it is refused today and stays refused on every surface (EDG-103,
+/// EDG-118). The pipeline calls it for the refusal of the route guard after
+/// the choice of the version, which is the absence of that app (EDG-31 F2).
+pub(crate) fn name_absence(
+    index: &ManifestIndex,
+    surface: HostSurface,
+    allow_internal: bool,
+    path: &str,
+    name: &str,
+    absence: CoreError,
+) -> Result<ResolvedRoute, CoreError> {
+    if crate::manifest_index_stub::is_core_app(name) {
+        return Err(absence);
+    }
+    root_fallback(index, surface, allow_internal, path, absence.clone()).ok_or(absence)
 }
 
 /// The error of `path` when no app has the name in it.

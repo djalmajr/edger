@@ -610,8 +610,16 @@ async fn an_app_whose_name_or_base_starts_another_path_does_not_own_it() {
     assert_refused(&edger.get("/codes", &[SCRIPT]).await, "/codes");
     let answer = edger.get("/codes/sw.js", &[SCRIPT]).await;
     assert_eq!(answer.status, StatusCode::OK);
-    let answer = edger.get("/ab/sw.js", &[SCRIPT]).await;
-    assert_eq!(answer.status, StatusCode::NOT_FOUND);
+    // EDG-220: with the app of the root in the fixture, `/ab/sw.js` is a
+    // path that answers "no such app" and the root takes it — the app of
+    // the base `/a` never does. The root app of a shared origin refuses a
+    // script of the whole origin (EDG-135), the same answer a name of no
+    // app gets; the visitor of no root app still sees the absence
+    // (root_app.rs proves both cases).
+    assert_refused(&edger.get("/ab/sw.js", &[SCRIPT]).await, "/ab/sw.js");
+    let answer = edger.get("/ab/sw.js", &[]).await;
+    assert_eq!(answer.status, StatusCode::OK, "/ab/sw.js: {}", answer.body);
+    assert_eq!(answer.body, "guest");
 }
 
 #[tokio::test]
@@ -689,9 +697,14 @@ async fn the_own_host_counts_only_for_a_request_that_arrives_on_it() {
         let answer = edger.get("/hosted/sw.js", &[host, SCRIPT]).await;
         assert_eq!(answer.status, StatusCode::OK);
         assert_guest_without_scope(&answer, "/hosted/sw.js");
-        // An app that does not answer here is still absent, not refused.
-        let answer = edger.get("/hidden", &[host, SCRIPT]).await;
-        assert_eq!(answer.status, StatusCode::NOT_FOUND);
+        // EDG-220: an app that does not answer here answers "no such app",
+        // and the fixture has the app of the root: the path goes to the
+        // root app, which refuses the script of a shared origin (EDG-135)
+        // — the same answer a name of no app gets, so the hidden app stays
+        // indistinguishable from the one that does not exist. The route
+        // app answering without the script and the absence without a root
+        // app are proven in the root_app.rs table.
+        assert_refused(&edger.get("/hidden", &[host, SCRIPT]).await, "/hidden");
     }
 }
 
