@@ -55,6 +55,10 @@ data:
   EDGER_CONSOLE_LOGS_MAX_MB: {{ int .Values.consoleLogs.maxMbPerApp | quote }}
   EDGER_CONSOLE_LOGS_DAYS: {{ int .Values.consoleLogs.days | quote }}
   {{- end }}
+  # Per-app access statistics (EDG-218): on by default; the binary validates
+  # days (1 to 90) and falls back to 30 with a warning.
+  EDGER_ACCESS_STATS: {{ if .Values.accessStats.enabled }}"on"{{ else }}"off"{{ end }}
+  EDGER_ACCESS_STATS_DAYS: {{ int .Values.accessStats.days | quote }}
   {{- with (.Values.workerdBackup).every }}
   {{- if not (regexMatch "^[1-9][0-9]*[mh]$" (toString .)) }}
   {{- fail (printf "workerdBackup.every must be a time in minutes or hours, such as 30m or 6h, not %q" (toString .)) }}
