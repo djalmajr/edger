@@ -38,7 +38,7 @@ use crate::observability::{OperationalEventInput, OperationalEventLevel, Operati
 use crate::operational_log::log_operational_error;
 use crate::request_host::settle_host;
 use crate::router::{
-    absent_app, resolve_host_route_with_internal, resolve_route_with_internal,
+    absent_app, name_absence, resolve_host_route_with_internal, resolve_route_with_internal,
     resolve_route_with_internal_excluding, ReservedPath, ResolvedRoute,
 };
 use crate::routing_policy::{
@@ -556,7 +556,14 @@ async fn dispatch_resolved_route(
                     }
                 }
             }
-            ResolvedRoute::HomepageFallback { worker } => {
+            // (EDG-220) The app with `base: /` answers the path as it
+            // arrived. Its refusal of this origin is the error of its
+            // absence, which the route carries (EDG-31 F2).
+            ResolvedRoute::HomepageFallback {
+                worker,
+                rewritten_path,
+                absence,
+            } => {
                 let input = CohortInput {
                     version_pinned: false,
                     required_host: None,
@@ -569,9 +576,7 @@ async fn dispatch_resolved_route(
                     .map_err(|err| match err {
                         // EDG-31 (F2): the homepage keeps answering exactly
                         // what an unconfigured homepage would answer.
-                        PrepareWorkerError::AliasRefusal => {
-                            route_absence_error(&worker.name, RouteKind::Homepage)
-                        }
+                        PrepareWorkerError::AliasRefusal => *absence,
                         PrepareWorkerError::Core(err) => err,
                     })?;
                 let (worker, trusted_tenant, cohort_cookie) = prepared;
@@ -581,7 +586,7 @@ async fn dispatch_resolved_route(
                     DispatchParams {
                         request_id,
                         worker,
-                        rewritten_path: "/".into(),
+                        rewritten_path,
                         kind_hint: None,
                         principal: None,
                         base_path: None,
@@ -608,17 +613,28 @@ async fn dispatch_resolved_route(
                     authority: request_authority(&req),
                     cookie_header: cookie_header_from(&req),
                 };
-                let prepared = prepare_worker(state, worker.clone(), allow_internal, input)
-                    .await
-                    .map_err(|err| match err {
-                        // EDG-31 (F2): the nominal route keeps answering
-                        // exactly what an unknown worker of the requested
-                        // name would answer.
-                        PrepareWorkerError::AliasRefusal => {
-                            route_absence_error(&worker.name, RouteKind::Worker)
+                let prepared =
+                    match prepare_worker(state, worker.clone(), allow_internal, input).await {
+                        Ok(prepared) => prepared,
+                        Err(PrepareWorkerError::AliasRefusal) => {
+                            // EDG-31 (F2): the nominal route keeps answering
+                            // exactly what an unknown worker of the requested
+                            // name would answer. (EDG-220) When an app of the
+                            // root answers this origin, the refusal follows the
+                            // absence there: the router decides, and the refusal
+                            // dispatches, so it is not a `map_err`.
+                            route = name_absence(
+                                &state.index,
+                                surface,
+                                allow_internal,
+                                path,
+                                &worker.name,
+                                route_absence_error(&worker.name),
+                            )?;
+                            continue;
                         }
-                        PrepareWorkerError::Core(err) => err,
-                    })?;
+                        Err(PrepareWorkerError::Core(err)) => return Err(err.into()),
+                    };
                 let (worker, trusted_tenant, cohort_cookie) = prepared;
                 return dispatch_worker(
                     state,
@@ -654,27 +670,16 @@ struct CohortInput {
     cookie_header: Option<String>,
 }
 
-/// EDG-31 (F2): the public route an absence-shaped error must imitate. A
-/// plugin base never reaches here (emenda 3): its refusal is the typed
-/// `PrepareWorkerError::AliasRefusal` and the pipeline re-resolves the
-/// original path through the router excluding the base instead of
-/// imitating the absence.
-#[derive(Clone, Copy)]
-enum RouteKind {
-    /// `/<name>/…` with or without an `@version` pin: the absence answers
-    /// `worker not found: <requested name>`, and on this route the resolved
-    /// worker's name is exactly the requested name.
-    Worker,
-    /// Homepage fallback: the absence answers `no homepage configured`.
-    Homepage,
-}
-
-/// EDG-31 (F2): the error the ABSENCE of the route would answer on this
+/// EDG-31 (F2): the error the ABSENCE of a name route would answer on this
 /// origin — a hidden app's refusal must not reveal more than the absence
 /// does (the app's real name, or a 503 where the absence answers 404):
-/// - name/pin route: `worker not found: <requested name>` (the resolved
-///   worker's name is exactly the requested name on that route);
-/// - homepage fallback: the unconfigured homepage error, same status.
+/// `worker not found: <requested name>` (the resolved worker's name is
+/// exactly the requested name on that route). (EDG-220) With an app of the
+/// root the refusal does not stop here: the pipeline hands the route to
+/// `name_absence`, which carries this same error with the fallback, so a
+/// root app that this origin does not admit answers exactly what its
+/// absence answers. The homepage fallback carries its own absence (the
+/// unconfigured-homepage error, EDG-31 F2) from the router.
 ///
 /// A plugin base never imitates the absence (EDG-31, emenda 3): its
 /// refusal is the typed `PrepareWorkerError::AliasRefusal`, and the
@@ -682,13 +687,8 @@ enum RouteKind {
 /// base — the answer is whatever the router itself answers without that
 /// base (the next matching base, the nominal route, the homepage or its
 /// absence, the `HOMEPAGE` signal handled by the router, `PARSE_ERROR`…).
-fn route_absence_error(worker_name: &str, route: RouteKind) -> CoreError {
-    match route {
-        RouteKind::Worker => {
-            CoreError::new("NOT_FOUND", format!("worker not found: {worker_name}"))
-        }
-        RouteKind::Homepage => CoreError::new("NOT_FOUND", "no homepage configured"),
-    }
+fn route_absence_error(worker_name: &str) -> CoreError {
+    CoreError::new("NOT_FOUND", format!("worker not found: {worker_name}"))
 }
 
 /// EDG-31 (emenda 3): `prepare_worker`'s error split. `AliasRefusal` is
@@ -2530,7 +2530,7 @@ mod tests {
             "a recusa é o sinal tipado, não um erro client-facing"
         );
         // A rota por nome continua respondendo a forma de ausência.
-        let absence = route_absence_error("hosted", RouteKind::Worker);
+        let absence = route_absence_error("hosted");
         assert_eq!(absence.code, "NOT_FOUND");
         assert_eq!(absence.message, "worker not found: hosted");
     }
@@ -2551,14 +2551,36 @@ mod tests {
 
     #[test]
     fn data_plane_route_refusal_on_the_homepage_keeps_the_unconfigured_absence_shape() {
-        // EDG-31 (F2): a homepage responde a mesma mensagem de uma homepage
-        // não configurada — sem o nome real do worker.
+        // EDG-31 (F2): the homepage route answers the same message as an
+        // unconfigured homepage — without the worker's real name. (EDG-220)
+        // The shape is decided by the router and rides the route: the
+        // pipeline never synthesizes it.
         let worker = hosted_ref(false, vec!["app.example.test"]);
         let err = require_data_plane_route_allowed(&worker, false, false).unwrap_err();
         assert!(matches!(err, PrepareWorkerError::AliasRefusal));
-        let absence = route_absence_error("hosted", RouteKind::Homepage);
-        assert_eq!(absence.code, "NOT_FOUND");
-        assert_eq!(absence.message, "no homepage configured");
+        let mut index = ManifestIndex::new();
+        index
+            .insert(
+                PathBuf::from("/w/hosted"),
+                WorkerManifest {
+                    name: "hosted".into(),
+                    version: Some("1.0.0".into()),
+                    base: Some("/".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let route = crate::router::resolve_route("//", None, &index).unwrap();
+        match route {
+            ResolvedRoute::HomepageFallback {
+                worker, absence, ..
+            } => {
+                assert_eq!(worker.name, "hosted");
+                assert_eq!(absence.code, "NOT_FOUND");
+                assert_eq!(absence.message, "no homepage configured");
+            }
+            other => panic!("expected homepage fallback, got {other:?}"),
+        }
     }
 
     #[test]

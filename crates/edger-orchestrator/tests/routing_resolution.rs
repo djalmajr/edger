@@ -383,9 +383,24 @@ fn namespaced_subpath_without_explicit_version() {
 
 #[test]
 fn missing_version_returns_not_found() {
-    let index = build_index();
+    // Without a root app the unknown version answers the absence (EDG-220
+    // keeps it byte for byte); with one, the version of no app goes to the
+    // root and the route carries the absence.
+    let mut index = ManifestIndex::new();
+    index
+        .insert(
+            PathBuf::from("/workers/acme-app-1"),
+            manifest("@acme/app", "1.0.0"),
+        )
+        .unwrap();
     let err = resolve_route("/@acme/app@9.9.9", None, &index).unwrap_err();
     assert_eq!(err.code, "NOT_FOUND");
+
+    let route = resolve_route("/@acme/app@9.9.9", None, &build_index()).unwrap();
+    match route {
+        ResolvedRoute::HomepageFallback { worker, .. } => assert_eq!(worker.name, "home"),
+        other => panic!("expected homepage fallback, got {other:?}"),
+    }
 }
 
 #[test]
@@ -438,7 +453,7 @@ fn homepage_fallback_for_root() {
     let index = build_index();
     let route = resolve_route("/", None, &index).unwrap();
     match route {
-        ResolvedRoute::HomepageFallback { worker } => assert_eq!(worker.name, "home"),
+        ResolvedRoute::HomepageFallback { worker, .. } => assert_eq!(worker.name, "home"),
         other => panic!("expected homepage, got {other:?}"),
     }
 }
@@ -468,7 +483,7 @@ fn staged_homepage_does_not_replace_active_homepage() {
 
     let route = resolve_route("/", None, &index).unwrap();
     match route {
-        ResolvedRoute::HomepageFallback { worker } => {
+        ResolvedRoute::HomepageFallback { worker, .. } => {
             assert_eq!(worker.version, "1.0.0");
         }
         other => panic!("expected active homepage, got {other:?}"),
@@ -614,9 +629,30 @@ fn host_alias_claim_follows_the_versions_that_declare_it() {
 
 #[test]
 fn unknown_worker_returns_not_found() {
-    let index = build_index();
+    // Without a root app the absence stands (EDG-220).
+    let mut index = ManifestIndex::new();
+    index
+        .insert(PathBuf::from("/workers/hello"), manifest("hello", "1.0.0"))
+        .unwrap();
     let err = resolve_route("/nope", None, &index).unwrap_err();
     assert_eq!(err.code, "NOT_FOUND");
+
+    // With a root app the name of no app goes to the root, and the route
+    // carries the absence it replaces.
+    let route = resolve_route("/nope", None, &build_index()).unwrap();
+    match route {
+        ResolvedRoute::HomepageFallback {
+            worker,
+            rewritten_path,
+            absence,
+        } => {
+            assert_eq!(worker.name, "home");
+            assert_eq!(rewritten_path, "/nope");
+            assert_eq!(absence.code, "NOT_FOUND");
+            assert_eq!(absence.message, "worker not found: nope");
+        }
+        other => panic!("expected homepage fallback, got {other:?}"),
+    }
 }
 
 #[test]
@@ -626,8 +662,22 @@ fn disabled_worker_is_removed_from_route_resolution_and_inventory() {
     assert_eq!(disabled.name, "hello");
     assert_eq!(disabled.status, "disabled");
 
-    let err = resolve_route("/hello", None, &index).unwrap_err();
-    assert_eq!(err.code, "NOT_FOUND");
+    // EDG-220: with a root app, the disabled app is a name that answers "no
+    // such app" on this origin: the root takes it and the route carries the
+    // absence the visitor of no root app would see.
+    let route = resolve_route("/hello", None, &index).unwrap();
+    match route {
+        ResolvedRoute::HomepageFallback {
+            worker,
+            rewritten_path,
+            absence,
+        } => {
+            assert_eq!(worker.name, "home");
+            assert_eq!(rewritten_path, "/hello");
+            assert_eq!(absence.message, "worker not found: hello");
+        }
+        other => panic!("expected homepage fallback, got {other:?}"),
+    }
     let workers = index.admin_workers();
     let hello = workers
         .iter()
