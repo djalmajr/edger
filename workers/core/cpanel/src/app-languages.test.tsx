@@ -136,8 +136,10 @@ async function openWorkers(user: ReturnType<typeof userEvent.setup>) {
 }
 
 async function expandShop(user: ReturnType<typeof userEvent.setup>) {
+  // The name of the entry link speaks the screen's language: these tests
+  // use it with the page in Portuguese and in Spanish.
   const link = await screen.findByRole("link", {
-    name: /shop.*Fetch/i,
+    name: /de shop$/,
   });
   const card = link.closest<HTMLElement>('[data-slot="card"]') as HTMLElement;
   const toggle = within(card).queryByRole("button", { expanded: false });

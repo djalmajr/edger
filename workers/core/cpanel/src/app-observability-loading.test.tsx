@@ -91,7 +91,7 @@ async function openObservability(
 ) {
   await user.click(await screen.findByRole("button", { name: "Workers" }));
   const link = await screen.findByRole("link", {
-    name: new RegExp(`${name}.*Fetch`, "i"),
+    name: `Access statistics for ${name}`,
   });
   const app = link.closest<HTMLElement>('[data-slot="card"]');
   if (!app) throw new Error(`no card for ${name}`);

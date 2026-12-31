@@ -330,20 +330,34 @@ function Stats({
   const milliseconds = (value: number | null) =>
     value === null ? t("observability.noData") : `${formatCount(locale, value)} ms`;
 
-  // The tooltip and the screen-reader table carry the full local moment;
-  // the axis only has room for the short one.
+  // A point of 30 days is a whole day in UTC (`start` = 00:00Z, see the
+  // contract): the tooltip and the screen-reader table say that calendar
+  // day, never the local day it lands on, and the axis has no room for
+  // more. Hourly points (24h, 7d) keep the local time; the axis there only
+  // has room for the short one.
   const shortOf = new Map<string, string>();
   const chartData = data.points.map((point) => {
     const date = new Date(point.start);
-    const at = date.toLocaleString(locale);
-    shortOf.set(
-      at,
-      data.range === "7d"
-        ? `${date.toLocaleDateString(locale, { weekday: "short" })} ${date.toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" })}`
-        : data.range === "30d"
-          ? date.toLocaleDateString(locale, { month: "2-digit", day: "2-digit" })
-          : date.toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" }),
-    );
+    const at =
+      data.range === "30d"
+        ? date.toLocaleDateString(locale, {
+            day: "2-digit",
+            month: "2-digit",
+            timeZone: "UTC",
+          })
+        : date.toLocaleString(locale);
+    if (data.range === "7d") {
+      shortOf.set(
+        at,
+        `${date.toLocaleDateString(locale, { weekday: "short" })} ${date.toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" })}`,
+      );
+    } else if (data.range === "24h") {
+      shortOf.set(
+        at,
+        date.toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" }),
+      );
+    }
+    // 30 days: the axis says the same UTC date as the tooltip.
     return {
       at,
       p95: point.p95,
@@ -423,8 +437,13 @@ function Stats({
                     >
                       <TableCell>
                         <a
+                          aria-label={fill(t("metrics.appDescription"), {
+                            app: row.name,
+                          })}
                           className="font-medium"
-                          href={`${basePath}/workers/${encodeURIComponent(row.name)}/metrics`}
+                          href={`${basePath}/workers/${encodeURIComponent(row.name)}/metrics${
+                            data.range === "24h" ? "" : `?range=${data.range}`
+                          }`}
                           onClick={(event) => {
                             if (event.metaKey || event.ctrlKey) return;
                             event.preventDefault();

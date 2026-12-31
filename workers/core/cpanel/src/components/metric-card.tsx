@@ -33,6 +33,12 @@ export function MetricCard({
             title={valueTitle}
           >
             {value}
+            {/* The exact value behind an abbreviated one: the tooltip says
+                it to the mouse, this text says it to the keyboard and to a
+                screen reader. */}
+            {valueTitle && (
+              <span className="sr-only">{" — "}{valueTitle}</span>
+            )}
           </strong>
         )}
         {description !== undefined && (

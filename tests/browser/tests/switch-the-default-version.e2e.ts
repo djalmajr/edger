@@ -1,7 +1,7 @@
 import { expect } from "e2e";
 
 import { appPackage, install } from "../lib/apps.ts";
-import { appHeader, chooseAction, openApp, signIn, versionRow } from "../lib/console.ts";
+import { appRow, chooseAction, openApp, signIn, versionRow } from "../lib/console.ts";
 import { journey } from "../lib/journey.ts";
 
 const test = journey("switch-the-default-version");
@@ -37,7 +37,7 @@ test("switch-the-default-version: the address without a version follows each cha
     const result = screen.getByRole("dialog", "App deployed");
     await result.getByRole("button", "Show in the list").tap();
     await expect(result).toHaveCount(0);
-    await expect(appHeader(screen, "shop")).toContainText("2 versions");
+    await expect(appRow(screen, "shop")).toContainText("2 versions");
     await expect(versionRow(screen, "1.1.0")).toContainText("Default");
     await expect(versionRow(screen, "1.0.0")).toContainText("Enabled");
     expect(await served("/shop")).toBe("1.1.0");

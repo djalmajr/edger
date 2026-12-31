@@ -158,10 +158,18 @@ describe("Workers list — core apps for a session that is not root", () => {
       ["webide", false],
     ] as const) {
       const link = await screen.findByRole("link", {
-        name: new RegExp(`${name}.*Fetch`, "i"),
+        name: `Access statistics for ${name}`,
       });
       const card = link.closest<HTMLElement>('[data-slot="card"]');
       if (!card) throw new Error(`no card for ${name}`);
+      // The line of the app is one group named after it: the name, the kind,
+      // the number of versions and the default, the same with and without
+      // the entry link.
+      const row = screen.getByRole("group", { name });
+      const line = within(row).getByText(
+        (_content, element) => element?.tagName === "SMALL",
+      );
+      expect(line.textContent).toMatch(/\d+ versions?/);
       await user.click(within(card).getByRole("button", { expanded: false }));
       await user.click(
         within(card).getAllByRole("button", { name: "Worker actions" })[0],
@@ -183,7 +191,7 @@ describe("Workers list — core apps for a session that is not root", () => {
         ["webide", new URL("/webide", document.baseURI).href],
       ] as const) {
         const card = screen
-          .getByRole("link", { name: new RegExp(`${name}.*Fetch`, "i") })
+          .getByRole("link", { name: `Access statistics for ${name}` })
           .closest<HTMLElement>('[data-slot="card"]');
         if (!card) throw new Error(`no card for ${name}`);
         const row = within(card).getByText(url).closest("tr");
@@ -204,7 +212,9 @@ describe("Workers list — core apps for a session that is not root", () => {
     const user = userEvent.setup();
     const open = vi.spyOn(window, "open").mockReturnValue(null);
     try {
-      const link = screen.getByRole("link", { name: /shop.*Fetch/i });
+      const link = screen.getByRole("link", {
+        name: "Access statistics for shop",
+      });
       const card = link.closest<HTMLElement>('[data-slot="card"]');
       if (!card) throw new Error("no card for shop");
       await user.click(within(card).getByRole("button", { expanded: false }));
@@ -232,7 +242,7 @@ describe("Workers list — core apps for a session that is not root", () => {
   it("shows the error of a refused version toggle", async () => {
     const user = userEvent.setup();
     const card = screen
-      .getByRole("link", { name: /hello.*Fetch/i })
+      .getByRole("link", { name: "Access statistics for hello" })
       .closest<HTMLElement>('[data-slot="card"]');
     if (!card) throw new Error("no card for hello");
     expect(screen.queryByText(/another mutation of hello/)).toBeNull();

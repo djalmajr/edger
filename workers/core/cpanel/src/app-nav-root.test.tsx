@@ -128,7 +128,9 @@ describe("review: Shell navigation matrix — root", () => {
   it("does not offer to turn off the core version that answers, with a staged one next to it", async () => {
     const user = userEvent.setup();
     await user.click(screen.getByRole("button", { name: "Workers" }));
-    const link = await screen.findByRole("link", { name: /webide.*Fetch/i });
+    const link = await screen.findByRole("link", {
+      name: "Access statistics for webide",
+    });
     const card = link.closest<HTMLElement>('[data-slot="card"]');
     if (!card) throw new Error("no card for webide");
     await user.click(within(card).getByRole("button", { expanded: false }));

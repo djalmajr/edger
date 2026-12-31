@@ -215,15 +215,18 @@ describe("Metrics screen", () => {
     await open("/cpanel/metrics");
     await pass(500);
 
-    // The exact value rides in the tooltip of the abbreviated one.
+    // The exact value rides in the tooltip of the abbreviated one — and in
+    // the card's text, where a keyboard or a screen reader reaches it.
     const requests = screen.getByRole("group", { name: "Requests" });
     expect(within(requests).getByText("12K").getAttribute("title")).toBe(
       "12,000",
     );
+    expect(within(requests).getByText("— 12,000")).toBeTruthy();
     const visitors = screen.getByRole("group", { name: "Unique visitors" });
     expect(within(visitors).getByText("4.3K").getAttribute("title")).toBe(
       "4,321",
     );
+    expect(within(visitors).getByText("— 4,321")).toBeTruthy();
     // Bandwidth keeps the exact byte count in its tooltip.
     expect(
       screen
@@ -240,17 +243,17 @@ describe("Metrics screen", () => {
     expect(text()).toContain("Brazil (BR)");
     expect(text()).toContain("Mobile");
 
-    // The apps table leads to the screen of one app.
-    const appLink = screen.getByRole("link", { name: "shop" });
+    // The apps table leads to the screen of one app, and says so.
+    const appLink = screen.getByRole("link", {
+      name: "Access statistics for shop",
+    });
     expect(appLink.getAttribute("href")).toBe("/cpanel/workers/shop/metrics");
 
     // The screen says what a proxy cache hides and keeps the exact times in
     // the sr-only table.
     expect(text()).toContain("never reached EdgeR");
     expect(
-      within(document.querySelector(".sr-only") as HTMLElement).getAllByRole(
-        "table",
-      ).length,
+      document.querySelectorAll(".sr-only table").length,
     ).toBeGreaterThan(0);
   });
 
@@ -270,11 +273,73 @@ describe("Metrics screen", () => {
     ).toBe("true");
   });
 
+  it("keeps the period when an app of the table is opened", async () => {
+    answers.set("range=7d", json(stats({ range: "7d" })));
+    await open("/cpanel/metrics?range=7d");
+    await pass(500);
+
+    // The link of the apps table carries the period the screen shows.
+    const appLink = screen.getByRole("link", {
+      name: "Access statistics for shop",
+    });
+    expect(appLink.getAttribute("href")).toBe(
+      "/cpanel/workers/shop/metrics?range=7d",
+    );
+
+    accessAsked = [];
+    await click(appLink);
+    expect(location.pathname).toBe("/cpanel/workers/shop/metrics");
+    expect(location.search).toBe("?range=7d");
+    expect(
+      accessAsked.some(
+        (search) => search.includes("worker=shop") && search.includes("range=7d"),
+      ),
+    ).toBe(true);
+  });
+
+  it("labels a daily point with its UTC day in a time zone behind UTC", async () => {
+    const savedTz = process.env.TZ;
+    process.env.TZ = "America/Sao_Paulo";
+    try {
+      // Precondition of the scenario: in this zone a UTC midnight is still
+      // the day before locally. Without it the test would prove nothing.
+      expect(
+        new Date("2026-12-31T00:00:00Z").toLocaleDateString("en-US", {
+          day: "2-digit",
+          month: "2-digit",
+        }),
+      ).toBe("12/30");
+      answers.set(
+        "range=30d",
+        json(
+          stats({
+            points: [point("2026-12-31T00:00:00Z", 500, 100)],
+            range: "30d",
+            since: "2026-12-01T00:00:00Z",
+          }),
+        ),
+      );
+      await open("/cpanel/metrics?range=30d");
+      await pass(500);
+
+      // The tooltip, the axis and the screen-reader table all speak the same
+      // string, built here: the UTC calendar day of the point, as a date
+      // without a time. The shifted local day is nowhere on the screen.
+      expect(text()).toContain("12/31");
+      expect(text()).not.toContain("12/30");
+    } finally {
+      if (savedTz === undefined) delete process.env.TZ;
+      else process.env.TZ = savedTz;
+    }
+  });
+
   it("opens from the app name and from the menu of the version", async () => {
     await open("/cpanel/workers");
     await pass(500);
-    // The name of the app in the list leads to its Metrics screen.
-    await click(screen.getByRole("link", { name: /shop.*Fetch/i }));
+    // The name of the app in the list leads to its Metrics screen, and says so.
+    await click(screen.getByRole("link", {
+      name: "Access statistics for shop",
+    }));
     expect(location.pathname).toBe("/cpanel/workers/shop/metrics");
     expect(text()).toContain("Access statistics for shop");
 

@@ -693,6 +693,9 @@ function Workers({
               </button>
               {canObserve ? (
                 <a
+                  aria-label={fill(t("metrics.appDescription"), {
+                    app: group.name,
+                  })}
                   className="flex min-w-0 flex-1 items-center gap-3 text-left"
                   href={`${cpanelBase}/workers/${encodeURIComponent(group.name)}/metrics`}
                   onClick={(event) => {
@@ -723,7 +726,14 @@ function Workers({
           ) : null;
           return (
             <Card className="gap-0 py-0" key={group.name}>
-              <div className="flex w-full items-center gap-3 p-3">
+              {/* The row is a named group: the line of the app (name, kind,
+                  number of versions, default) as one thing, the same with
+                  and without the entry link. */}
+              <div
+                aria-label={group.name}
+                className="flex w-full items-center gap-3 p-3"
+                role="group"
+              >
                 {headerButton}
                 {alertBadge}
               </div>
@@ -2831,8 +2841,14 @@ function Shell({
                 apiKey={apiKey}
                 app={route.app}
                 basePath={cpanelBase}
+                // Drilling into one app keeps the period the screen shows.
                 onOpenApp={(name) =>
-                  navigate({ app: name, path: "", view: "metrics" })
+                  navigate({
+                    app: name,
+                    path: "",
+                    range: route.range,
+                    view: "metrics",
+                  })
                 }
                 onRange={(range) =>
                   navigate({ app: route.app, path: "", range, view: "metrics" })
