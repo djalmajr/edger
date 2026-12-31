@@ -85,6 +85,7 @@ const DECIDES = {
   "GET /observability/series": ["observability"],
   "GET /observability/events/stream": ["observability"],
   "GET /observability/output": ["observability", "saved_output"],
+  "GET /observability/access": ["access_stats"],
   "GET /cron/jobs": ["cron", "cron_expression", "manifest_index_stub"],
   "GET /login-options": ["oidc", "auth", "console_auth"],
   "POST /login": ["console_auth", "sqlite_store"],

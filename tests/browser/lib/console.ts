@@ -40,9 +40,14 @@ export async function openApp(screen: Screen, name: string): Promise<void> {
   await screen.getByRole("table").waitFor();
 }
 
-/** The line of an app in Workers: its name, kind, number of versions and default version. */
+/** The button that expands the versions of an app in Workers. */
 export function appHeader(screen: Screen, name: string) {
   return screen.getByRole("button", new RegExp(`^${name}\\b`));
+}
+
+/** The line of an app in Workers: its name, kind, number of versions and default version. It is one group with and without the entry link. */
+export function appRow(screen: Screen, name: string) {
+  return screen.getByRole("group", name);
 }
 
 /** The row of one version in the table of the expanded app. */

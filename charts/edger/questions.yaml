@@ -91,6 +91,21 @@ questions:
         max: 90
         default: 7
 
+  - variable: accessStats.enabled
+    label: Keep Access Statistics per App
+    description: Requests, bytes, visitors and short lists of keys per app, kept on the volume for a number of days. The address and the User-Agent are never stored.
+    type: boolean
+    default: true
+    show_subquestion_if: true
+    group: Runtime
+    subquestions:
+      - variable: accessStats.days
+        label: Days to Keep
+        type: int
+        min: 1
+        max: 90
+        default: 30
+
   - variable: workerdBackup.every
     label: Copy the Data of the Apps Every
     description: For the workerd engine, such as 6h. The copies stay on the same volume, 3 of each app. Empty never copies by itself.

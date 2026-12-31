@@ -217,6 +217,17 @@ consoleLogs:
   # 1 to 90.
   days: 7
 
+# Per-app access statistics (EDGER_ACCESS_STATS): every answer of a user app is
+# counted — requests, bytes as they left, statuses, visitors and four short lists
+# of keys — and the numbers stay on the volume at `.edger/access-stats.db`, for
+# `days` days, in the cPanel and in `GET /api/admin/observability/access`. The
+# address and the User-Agent are never stored: a visitor is one daily-salted
+# hash. The file is a few MB for a normal app.
+accessStats:
+  enabled: true
+  # 1 to 90.
+  days: 30
+
 # Copy the data of each app on workerd by itself (EDGER_WORKERD_BACKUP_EVERY):
 # "" for never, or a time in hours or minutes, "1m" at least, such as "6h". The
 # copies stay on the same volume, 3 of each app: count their size in the volume,

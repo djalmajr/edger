@@ -102,6 +102,9 @@ struct ServerStateInner {
     service_worker_refusals: crate::service_worker::RefusalLimit,
     /// (EDG-118) When a refused `Host` last had a line in the log.
     invalid_hosts: crate::request_host::InvalidHostLog,
+    /// (EDG-218) The access statistics of the apps, off when the boot did
+    /// not start the module.
+    access_stats: std::sync::OnceLock<crate::access_stats::AccessStats>,
 }
 
 /// Shared application state for health/readiness and future pipeline wiring.
@@ -138,6 +141,7 @@ impl ServerState {
                 leadership: crate::leadership::Leadership::default(),
                 service_worker_refusals: crate::service_worker::RefusalLimit::default(),
                 invalid_hosts: crate::request_host::InvalidHostLog::default(),
+                access_stats: std::sync::OnceLock::new(),
             }),
         }
     }
@@ -227,6 +231,17 @@ impl ServerState {
     /// O broker SSE registrado, ou `None` (broker desligado).
     pub fn sse_broker(&self) -> Option<std::sync::Arc<crate::sse_broker::SseBroker>> {
         self.inner.sse_broker.get().cloned()
+    }
+
+    /// (EDG-218) Registra as estatísticas de acesso (uma vez; a segunda
+    /// chamada é no-op).
+    pub fn set_access_stats(&self, stats: crate::access_stats::AccessStats) {
+        let _ = self.inner.access_stats.set(stats);
+    }
+
+    /// As estatísticas de acesso, ou `None` (módulo desligado).
+    pub fn access_stats(&self) -> Option<crate::access_stats::AccessStats> {
+        self.inner.access_stats.get().cloned()
     }
 
     /// As linhas Prometheus `edger_sse_*`, ou `None` sem broker. Os dois

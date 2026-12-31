@@ -393,13 +393,19 @@ describe("screens that read the API every 5 s", () => {
     // The row leads to a screen that this profile has.
     await click(screen.getByText("shop@1.0.0"));
     expect(screen.getByRole("heading", { name: "Workers" })).toBeTruthy();
-    await click(screen.getByRole("button", { name: /^shop/ }));
+    await click(
+      screen.getByRole("button", { name: "shop: show versions" }),
+    );
     expect(headers()).toEqual(["Version", "Pathname", "Routing", "Actions"]);
     for (const row of screen.getAllByRole("row"))
       expect(row.querySelectorAll("th, td")).toHaveLength(4);
     expect(text()).not.toMatch(/—|Unobserved/i);
     // The recent errors need only workers:read.
-    expect(screen.getByRole("button", { name: /^shop/ }).parentElement?.textContent).toMatch(/7$/);
+    expect(
+      screen
+        .getByRole("button", { name: "shop: show versions" })
+        .parentElement?.textContent,
+    ).toMatch(/7$/);
     await pass(12_000);
 
     expect(alerts()).toEqual([]);
@@ -526,7 +532,10 @@ describe("screens that read the API every 5 s", () => {
     async (name, path, data) => {
       await signIn();
       await SCREENS[name]();
-      if (name === "Workers") await click(screen.getByRole("button", { name: /^shop/ }));
+      if (name === "Workers")
+        await click(
+          screen.getByRole("button", { name: "shop: show versions" }),
+        );
       expect(text()).toContain(data);
       for (const status of [401, 403]) {
         api[path] = json({ message: `refused ${status}` }, status);

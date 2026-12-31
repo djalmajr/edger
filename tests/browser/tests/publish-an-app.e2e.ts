@@ -1,7 +1,7 @@
 import { expect } from "e2e";
 
 import { appPackage } from "../lib/apps.ts";
-import { appHeader, section, signIn, versionRow } from "../lib/console.ts";
+import { appRow, section, signIn, versionRow } from "../lib/console.ts";
 import { journey } from "../lib/journey.ts";
 import { zip } from "../lib/zip.ts";
 
@@ -77,8 +77,8 @@ test("publish-an-app: a valid package answers at its address and a refused one c
   await test.step("5. Show in the list opens the new app, and not the refused one", async () => {
     await result.getByRole("button", "Show in the list").tap();
     await expect(result).toHaveCount(0);
-    await expect(appHeader(screen, "hello")).toContainText("1 version");
-    await expect(appHeader(screen, "broken")).toHaveCount(0);
+    await expect(appRow(screen, "hello")).toContainText("1 version");
+    await expect(appRow(screen, "broken")).toHaveCount(0);
     await expect(versionRow(screen, "1.0.0")).toContainText("Default");
   });
 

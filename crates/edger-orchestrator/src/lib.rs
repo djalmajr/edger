@@ -5,6 +5,7 @@
 // no code generation changes.
 #![allow(clippy::double_must_use)]
 
+pub mod access_stats;
 pub mod admin_api;
 pub mod admin_cli;
 #[cfg(test)]

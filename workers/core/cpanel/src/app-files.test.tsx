@@ -141,9 +141,12 @@ describe("root app: deleting a file updates the rendered listing", () => {
     const user = userEvent.setup();
     await screen.findByRole("heading", { name: "Visão geral" });
     await user.click(screen.getByRole("button", { name: "Workers" }));
-    await user.click(
-      await screen.findByRole("button", { name: /hello.*Fetch/i }),
-    );
+    const link = await screen.findByRole("link", {
+      name: "Estatísticas de acesso de hello",
+    });
+    const card = link.closest<HTMLElement>('[data-slot="card"]');
+    if (!card) throw new Error("no card for hello");
+    await user.click(within(card).getByRole("button", { expanded: false }));
     await user.click(screen.getByRole("button", { name: "Explorar arquivos" }));
     await screen.findByText("old.txt");
     await user.click(screen.getByRole("button", { name: "Excluir old.txt" }));

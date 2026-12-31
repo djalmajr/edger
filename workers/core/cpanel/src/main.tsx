@@ -122,6 +122,7 @@ import {
   HeartPulseIcon,
   KeyRoundIcon,
   Layers3Icon,
+  LayoutDashboardIcon,
   LogOutIcon,
   MoreVerticalIcon,
   PanelsTopLeftIcon,
@@ -143,6 +144,7 @@ import StarIcon from "~icons/lucide/star";
 import { ThemeProvider } from "@edger/ui/lib/theme";
 
 import "./app.css";
+import { AccessMetrics } from "./components/access-metrics";
 import {
   DeployResult,
   EnvFileResult,
@@ -274,6 +276,12 @@ const NAVIGATION = [
     icon: ActivityIcon,
     id: "observability" as const,
     titleKey: "nav.observability" as TranslationKey,
+  },
+  {
+    descriptionKey: "nav.metrics.description" as TranslationKey,
+    icon: LayoutDashboardIcon,
+    id: "metrics" as const,
+    titleKey: "nav.metrics" as TranslationKey,
   },
   {
     descriptionKey: "nav.keys.description" as TranslationKey,
@@ -417,12 +425,15 @@ type PromotedWorker = {
 function Workers({
   apiKey,
   data,
+  onMetrics,
   onOpen,
   onRefresh,
   staleSince,
 }: {
   apiKey: string;
   data: RuntimeData;
+  /** Opens the access statistics of one app (the name is the entry). */
+  onMetrics(name: string): void;
   onOpen(
     worker: Target,
     view: "files" | "logs" | "observability" | "secrets",
@@ -638,21 +649,8 @@ function Workers({
           const errors = data.workerErrors[group.name]?.count ?? 0;
           const showBadge = disabled > 0 || errors > 0;
           const badgeDescription = `${plural(disabled, "workers.badge.disabled.one", "workers.badge.disabled.other")} · ${plural(errors, "workers.badge.errors.one", "workers.badge.errors.other")}`;
-          const headerButton = (
-            <button
-              className="flex min-w-0 flex-1 items-center gap-3 text-left"
-              onClick={() =>
-                setExpanded((current) => {
-                  const next = new Set(current);
-                  next.has(group.name)
-                    ? next.delete(group.name)
-                    : next.add(group.name);
-                  return next;
-                })
-              }
-              type="button"
-            >
-              {open ? <ChevronDownIcon /> : <ChevronRightIcon />}
+          const identity = (
+            <>
               <span className="grid size-9 place-items-center rounded-lg bg-primary/15 text-primary">
                 <KindIcon className="size-5" />
               </span>
@@ -668,11 +666,56 @@ function Workers({
                   <span className="font-mono">{defaultVersion}</span>
                 </Badge>
               )}
-            </button>
+            </>
           );
-          // The attention badge lives outside the header button as a sibling
-          // (a focusable element nested in a button is invalid HTML) and is
-          // the tooltip trigger; the button area alone expands/collapses.
+          // The chevron expands the version table; the app itself is the
+          // entry to its Metrics screen (the name is the link), so the
+          // disclosure and the entry are separate focusable elements and
+          // neither nests inside the other.
+          const headerButton = (
+            <>
+              <button
+                aria-expanded={open}
+                aria-label={fill(t("workers.expand"), { name: group.name })}
+                className="grid size-8 shrink-0 place-items-center rounded-md text-muted-foreground hover:bg-muted"
+                onClick={() =>
+                  setExpanded((current) => {
+                    const next = new Set(current);
+                    next.has(group.name)
+                      ? next.delete(group.name)
+                      : next.add(group.name);
+                    return next;
+                  })
+                }
+                type="button"
+              >
+                {open ? <ChevronDownIcon /> : <ChevronRightIcon />}
+              </button>
+              {canObserve ? (
+                <a
+                  aria-label={fill(t("metrics.appDescription"), {
+                    app: group.name,
+                  })}
+                  className="flex min-w-0 flex-1 items-center gap-3 text-left"
+                  href={`${cpanelBase}/workers/${encodeURIComponent(group.name)}/metrics`}
+                  onClick={(event) => {
+                    if (event.metaKey || event.ctrlKey) return;
+                    event.preventDefault();
+                    onMetrics(group.name);
+                  }}
+                >
+                  {identity}
+                </a>
+              ) : (
+                <span className="flex min-w-0 flex-1 items-center gap-3">
+                  {identity}
+                </span>
+              )}
+            </>
+          );
+          // The attention badge lives outside the header as a sibling (a
+          // focusable element nested in the link is invalid HTML) and is the
+          // tooltip trigger.
           const alertBadge = showBadge ? (
             <WorkersBadgeTooltip description={badgeDescription}>
               <Badge variant="outline">
@@ -683,7 +726,14 @@ function Workers({
           ) : null;
           return (
             <Card className="gap-0 py-0" key={group.name}>
-              <div className="flex w-full items-center gap-3 p-3">
+              {/* The row is a named group: the line of the app (name, kind,
+                  number of versions, default) as one thing, the same with
+                  and without the entry link. */}
+              <div
+                aria-label={group.name}
+                className="flex w-full items-center gap-3 p-3"
+                role="group"
+              >
                 {headerButton}
                 {alertBadge}
               </div>
@@ -843,6 +893,14 @@ function Workers({
                                           >
                                             <ScrollTextIcon />
                                             {t("workers.menu.viewLogs")}
+                                          </DropdownMenuItem>
+                                          <DropdownMenuItem
+                                            onClick={() =>
+                                              onMetrics(worker.name)
+                                            }
+                                          >
+                                            <LayoutDashboardIcon />
+                                            {t("workers.menu.metrics")}
                                           </DropdownMenuItem>
                                         </>
                                       )}
@@ -2455,7 +2513,7 @@ function Shell({
     React.useState<HTMLDivElement | null>(null);
   const [openedEvent, setOpenedEvent] = React.useState<OperationalEvent>();
   const [route, setRoute] = React.useState(() =>
-    readRoute(location.pathname, cpanelBase),
+    readRoute(location.pathname, cpanelBase, location.search),
   );
   const active =
     NAVIGATION.find((entry) => entry.id === route.view) ??
@@ -2468,17 +2526,18 @@ function Shell({
       (entry.id !== "keys" || canManageKeys(data.principal)) &&
       (entry.id !== "workers" || can(data.principal, "workers:read")) &&
       (entry.id !== "observability" || can(data.principal, "observability:read")) &&
+      (entry.id !== "metrics" || can(data.principal, "observability:read")) &&
       (!["users", "sessions"].includes(entry.id) || isUserManager(data.principal)) &&
       (entry.id !== "settings" || data.principal.isRoot),
   );
   const navigationGroups = [
     {
       label: t("nav.management"),
-      entries: visibleNavigation.filter((entry) => !["observability", "sessions", "settings"].includes(entry.id)),
+      entries: visibleNavigation.filter((entry) => !["observability", "metrics", "sessions", "settings"].includes(entry.id)),
     },
     {
       label: t("nav.operations"),
-      entries: visibleNavigation.filter((entry) => entry.id === "observability"),
+      entries: visibleNavigation.filter((entry) => ["observability", "metrics"].includes(entry.id)),
     },
     {
       label: t("nav.system"),
@@ -2488,7 +2547,7 @@ function Shell({
   React.useEffect(() => {
     const pop = () => {
       setOpenedEvent(undefined);
-      setRoute(readRoute(location.pathname, cpanelBase));
+      setRoute(readRoute(location.pathname, cpanelBase, location.search));
     };
     addEventListener("popstate", pop);
     return () => removeEventListener("popstate", pop);
@@ -2527,7 +2586,9 @@ function Shell({
         ? "secrets:read"
       : ["observability", "logs"].includes(route.view) && !canObserve
         ? "observability:read"
-        : ["overview", "workers"].includes(route.view) &&
+        : route.view === "metrics" && !canObserve
+          ? "observability:read"
+          : ["overview", "workers"].includes(route.view) &&
             !can(data.principal, "workers:read")
           ? "workers:read"
           : undefined;
@@ -2540,12 +2601,16 @@ function Shell({
     : undefined;
   const title = route.view === "missing"
     ? t("route.notFound")
-    : route.target
-      ? route.target.name
-      : t(active.titleKey);
+    : route.app
+      ? route.app
+      : route.target
+        ? route.target.name
+        : t(active.titleKey);
   const description = route.view === "missing"
     ? ""
-    : route.target
+    : route.app
+      ? fill(t("metrics.appDescription"), { app: route.app })
+      : route.target
       ? fill(t("shell.targetDescription"), {
           version: route.target.version,
           view:
@@ -2601,7 +2666,9 @@ function Shell({
       </Sidebar>
       <SidebarInset className="min-w-0">
         <header className="flex min-h-16 items-center gap-3 border-b px-4">
-          {route.target && (
+          {/* Back is for a screen of one app: a version target or the
+              Metrics screen of the app without a version. */}
+          {(route.target || route.app) && (
             <ActionButton
               label={t("shell.backToWorkers")}
               onClick={() => navigate({ path: "", view: "workers" })}
@@ -2755,6 +2822,9 @@ function Shell({
               <Workers
                 apiKey={apiKey}
                 data={data}
+                onMetrics={(name) =>
+                  navigate({ app: name, path: "", view: "metrics" })
+                }
                 onOpen={(worker, view) =>
                   navigate({
                     path: "",
@@ -2764,6 +2834,26 @@ function Shell({
                 }
                 onRefresh={refresh}
                 staleSince={staleSince}
+              />
+            )}
+            {route.view === "metrics" && !missingPermission && (
+              <AccessMetrics
+                apiKey={apiKey}
+                app={route.app}
+                basePath={cpanelBase}
+                // Drilling into one app keeps the period the screen shows.
+                onOpenApp={(name) =>
+                  navigate({
+                    app: name,
+                    path: "",
+                    range: route.range,
+                    view: "metrics",
+                  })
+                }
+                onRange={(range) =>
+                  navigate({ app: route.app, path: "", range, view: "metrics" })
+                }
+                range={route.range ?? "24h"}
               />
             )}
             {route.view === "keys" && (

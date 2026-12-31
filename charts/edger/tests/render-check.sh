@@ -58,6 +58,12 @@ render --set consoleLogs.persistent=true >"$tmp/console-logs.yaml"
 require 'EDGER_CONSOLE_LOGS_PERSIST: "on"' "$tmp/console-logs.yaml"
 require 'EDGER_CONSOLE_LOGS_MAX_MB: "20"' "$tmp/console-logs.yaml"
 require 'EDGER_CONSOLE_LOGS_DAYS: "7"' "$tmp/console-logs.yaml"
+require 'EDGER_ACCESS_STATS: "on"' "$tmp/default.yaml"
+require 'EDGER_ACCESS_STATS_DAYS: "30"' "$tmp/default.yaml"
+render --set accessStats.enabled=false >"$tmp/access-stats-off.yaml"
+require 'EDGER_ACCESS_STATS: "off"' "$tmp/access-stats-off.yaml"
+render --set accessStats.days=7 >"$tmp/access-stats-days.yaml"
+require 'EDGER_ACCESS_STATS_DAYS: "7"' "$tmp/access-stats-days.yaml"
 if grep -F 'EDGER_WORKERD_BACKUP_EVERY' "$tmp/default.yaml"; then
   echo 'FAIL: EDGER_WORKERD_BACKUP_EVERY present without workerdBackup.every' >&2
   exit 1

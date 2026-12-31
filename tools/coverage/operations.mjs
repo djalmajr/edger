@@ -50,6 +50,7 @@ export const AREAS = [
   [/^\/workers\/\{name\}\/files(?:\/(?:delete|download))?$/, [...VERSIONS, ...PROCESSES]],
   [/^\/observability\/(?:events(?:\/stream)?|series)$/, server("observability.rs")],
   [/^\/observability\/output$/, server("observability.rs", "saved_output.rs")],
+  [/^\/observability\/access$/, server("access_stats.rs")],
   [/^\/cron\/jobs$/, [...VERSIONS, ...server("cron.rs", "cron_expression.rs")]],
   [/^\/state\/export$/, [...VERSIONS, ...SECRETS, ...server("state_export.rs")]],
 ]

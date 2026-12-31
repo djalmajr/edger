@@ -280,3 +280,76 @@ test("read-logs-and-metrics: the search and the level filter fit a narrow screen
     await expect(visits).toContainText("http_5xx");
   });
 });
+
+test("read-logs-and-metrics: Metrics counts the visits of each app, for the chosen period", async ({
+  app,
+  browser,
+  edger,
+  screen,
+}) => {
+  await install(edger, "shop", "1.0.0");
+  await install(edger, "quiet", "1.0.0");
+  for (let visit = 0; visit < 3; visit += 1) expect((await edger.call("/shop")).status).toBe(200);
+  expect((await edger.call("/shop/fail")).status).toBe(500);
+  const card = (label: string, value: string) => screen.getByRole("group", label).getByText(value, { exact: true });
+  const address = () => browser.evaluate(() => location.pathname + location.search);
+  const period = (name: string) => screen.getByRole("group", "Period").getByRole("button", name);
+
+  await test.step("13. The name of an app in Workers opens its metrics", async () => {
+    await signIn(app, screen, edger, edger.rootKey);
+    await section(screen, "Workers").tap();
+    await screen.getByRole("link", "Access statistics for shop").tap();
+    await expect(card("Requests", "4")).toBeVisible();
+    await expect(card("Errors (5xx)", "1")).toBeVisible();
+    expect(await address()).toBe("/cpanel/workers/shop/metrics");
+    // All the visits are in one or two hours, and the line of the p95 needs
+    // two points: the lone one has a mark of its own.
+    const seen = await browser.evaluate(() => ({
+      bars: Array.from(document.querySelectorAll(".recharts-bar-rectangle path")).filter(
+        (bar) => bar.getBoundingClientRect().height > 0,
+      ).length,
+      p95:
+        document.querySelectorAll("circle[data-alone]").length > 0 ||
+        (document.querySelector(".recharts-line-curve")?.getBoundingClientRect().width ?? 0) > 0,
+    }));
+    expect(seen.bars).toBeGreaterThan(0);
+    expect(seen.p95).toBe(true);
+  });
+
+  await test.step("14. The period goes to the address, and the address gives the period", async () => {
+    await period("7 days").tap();
+    await expect(period("7 days")).toHaveAttribute("aria-pressed", "true");
+    expect(await address()).toBe("/cpanel/workers/shop/metrics?range=7d");
+    await expect(card("Requests", "4")).toBeVisible();
+    await period("30 days").tap();
+    await expect(card("Requests", "4")).toBeVisible();
+  });
+
+  await test.step("15. Metrics of all the apps has the visited ones, and leads to each with the same period", async () => {
+    await section(screen, "Metrics").tap();
+    await period("7 days").tap();
+    await expect(card("Requests", "4")).toBeVisible();
+    const shop = screen.getByRole("row").filter({ has: screen.getByRole("link", "Access statistics for shop") });
+    await expect(shop).toContainText("4");
+    await expect(screen.getByRole("link", "Access statistics for quiet")).toHaveCount(0);
+    await shop.getByRole("link").tap();
+    await expect(period("7 days")).toHaveAttribute("aria-pressed", "true");
+    expect(await address()).toBe("/cpanel/workers/shop/metrics?range=7d");
+  });
+
+  await test.step("16. The notes say from when there are numbers, and what is not counted", async () => {
+    await expect(screen.getByText(/^Recording started at /)).toBeVisible();
+    await expect(screen.getByText(/^Estimate, about 2% off, with no identity attached/)).toBeVisible();
+    await expect(
+      screen.getByText("Responses served by a proxy cache in front (like Cloudflare) never reached EdgeR and are not counted."),
+    ).toBeVisible();
+  });
+
+  await test.step("17. An app without visits has zeros and an explanation, not an error", async () => {
+    await section(screen, "Workers").tap();
+    await screen.getByRole("link", "Access statistics for quiet").tap();
+    await expect(card("Requests", "0")).toBeVisible();
+    await expect(screen.getByText("No visits recorded in this period.")).toHaveCount(4);
+    await expect(screen.getByRole("alert")).toHaveCount(0);
+  });
+});
