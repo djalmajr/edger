@@ -45,7 +45,7 @@ export const AREAS = [
   // A write can start the versions that use the secret again.
   [/^\/workers\/\{name\}\/secrets(?:\/\{secret\}(?:\/(?:reference|restore|rotate))?)?$/, [...VERSIONS, ...PROCESSES, ...SECRETS]],
   [/^\/workers\/\{name\}\/database(?:\/backup)?$/, [...SECRETS, ...server("managed_database_config.rs", "sqld_admin.rs", "sqld_backup.rs", "sqld_managed_config.rs", "sqld_provision.rs", "sqld_registry.rs", "sqld_signer.rs")]],
-  [/^\/workers\/\{name\}\/data(?:\/backup)?$/, [...WORKERD_DATA, ...server("observability.rs")]],
+  [/^\/workers\/\{name\}\/data(?:\/backups?|\/restore)?$/, [...WORKERD_DATA, ...server("observability.rs")]],
   [/^\/workers\/\{name\}\/env(?:\/\{variable\}(?:\/restore)?)?$/, [...VERSIONS, ...PROCESSES]],
   [/^\/workers\/\{name\}\/files(?:\/(?:delete|download))?$/, [...VERSIONS, ...PROCESSES]],
   [/^\/observability\/(?:events(?:\/stream)?|series)$/, server("observability.rs")],
