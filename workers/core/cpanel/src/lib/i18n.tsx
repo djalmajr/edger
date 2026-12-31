@@ -1531,7 +1531,7 @@ export const messages = {
     "keys.cancel": "Cancelar",
     "keys.rotate.accessible": "Cambiar el secreto de {name}",
     "keys.reasonExpired": "La clave venció: cree otra clave para tener un secreto nuevo.",
-    "keys.reasonRevoked": "La clave fue revogada: queda solo en el historial.",
+    "keys.reasonRevoked": "La clave fue revocada: queda solo en el historial.",
     "keys.rotate.title": "Cambiar el secreto de la clave",
     "keys.rotate.description": "La clave “{name}” recibe un secreto nuevo y conserva su nombre, permisos y alcances. El secreto actual sigue funcionando durante el tiempo elegido, para que actualice a quien lo usa.",
     "keys.rotate.grace": "El secreto actual funciona durante",

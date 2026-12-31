@@ -350,7 +350,7 @@ test("permissions-by-profile: an empty or wrong scope is refused, and is never a
     });
     expect(status).toBe(201);
     await section(screen, "Users").tap();
-    await screen.getByRole("button", "Edit").tap();
+    await screen.getByRole("row").filter({ hasText: "operator-01" }).getByRole("button", "Edit").tap();
     const dialog = screen.getByRole("dialog");
     await dialog.getByLabel("Workers (CSV, suffix glob)").fill("");
     await expect(dialog.getByRole("alert")).toHaveText(
