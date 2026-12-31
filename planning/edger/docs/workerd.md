@@ -356,8 +356,8 @@ O evento `workerd.migrations` diz a versão, quantos arquivos e quanto tempo.
 
 ### Cópia, restauração e exclusão
 
-As duas rotas aceitam só o root, com a chave dele. Uma cópia ou exclusão roda por vez na
-instância; outra recebe 409 `WORKERD_DATA_OPERATION_IN_PROGRESS`. Com outro motor, a
+Todas estas rotas aceitam só o root, com a chave dele. Uma cópia, restauração ou exclusão
+roda por vez na instância; outra recebe 409 `WORKERD_DATA_OPERATION_IN_PROGRESS`. Com outro motor, a
 resposta é 503 `WORKERD_DATA_UNAVAILABLE`.
 
 **Copiar**, com o app no ar:
@@ -394,17 +394,47 @@ mesmo volume dos dados:** leve-as para outro lugar.
 - Durante uma migração, ou se o app não parar a tempo, a resposta é 503
   `WORKERD_DATA_BUSY`.
 
-**Restaurar** não tem rota. Com o EdgeR parado, a cópia toma o lugar da pasta dos dados:
+**Ver o que pode ser restaurado:**
 
 ```sh
-cd <primeira raiz de workers>/.edger
-rm -rf workerd-data/contador
-cp -a workerd-backups/contador/20261227T133038100Z workerd-data/contador
+curl -H "Authorization: Bearer $ROOT_API_KEY" \
+  "$EDGER/api/admin/workers/contador/data/backups"
+# {"backups":[{"name":"20261227T133038100Z","bytes":169533440,"replaced":false}]}
 ```
 
-A pasta e os arquivos têm de ser do usuário do EdgeR. As migrações que faltarem na cópia
-são aplicadas no início seguinte. Nunca copie por cima de uma pasta existente: o SQLite
-juntaria o banco da cópia com o log do outro.
+**Restaurar** uma delas, com o EdgeR no ar:
+
+```sh
+curl -X POST -H "Authorization: Bearer $ROOT_API_KEY" -H "Content-Type: application/json" \
+  -d '{"backup":"20261227T133038100Z"}' \
+  "$EDGER/api/admin/workers/contador/data/restore"
+# {"restored":"20261227T133038100Z","bytes":169533440,"durationMs":412,"stoppedMs":38,
+#  "replaced":"before-20270102T091500120Z"}
+```
+
+Pelo Pod: `edger admin data backups contador` e
+`edger admin data restore contador 20261227T133038100Z --yes`.
+
+- **O que acontece.** O EdgeR copia e confere tudo com o app no ar. Só então o processo do
+  app termina as visitas que tem, em até 10 s, e as duas pastas trocam de lugar numa
+  operação só. As visitas que chegam nesse intervalo esperam. Os outros apps não param.
+- **Dá para desfazer.** Os dados que o app tinha ficam em `before-<data>`, ao lado das
+  cópias, e são restaurados do mesmo jeito. Eles não contam entre as 3 cópias, e **nada os
+  apaga sozinho**: remova a pasta quando não precisar mais. O `replaced` da resposta é o nome
+  dela, ou `null` se o app não tinha dados.
+- **Uma cópia danificada é recusada** com 409 `WORKERD_BACKUP_DAMAGED`, antes de o app parar,
+  e o log diz o arquivo. A conferência é a mesma da cópia, mais a das páginas de cada banco.
+- **Uma queda no meio** deixa os dados de antes ou os da cópia, nunca uma mistura. Os que
+  saíram ganham o nome `before-` no início seguinte ou na cópia seguinte.
+- **O app não precisa estar instalado.** Para recuperar outro servidor, ponha a pasta da cópia
+  em `<primeira raiz de workers>/.edger/workerd-backups/<app>/`, restaure e depois instale o
+  app. A pasta e os arquivos têm de ser do usuário do EdgeR.
+- **As migrações que faltarem na cópia** são aplicadas no início seguinte.
+- Outra cópia, restauração ou exclusão em andamento responde 409
+  `WORKERD_DATA_OPERATION_IN_PROGRESS`. Sem espaço para mais uma cópia inteira, 507
+  `WORKERD_BACKUP_NO_SPACE`. Se o app não soltar os dados a tempo, 503 `WORKERD_DATA_BUSY`, e
+  nada muda. O sistema de arquivos precisa aceitar a troca de duas pastas (ext4, XFS e Btrfs
+  aceitam).
 
 **Apagar** os dados de um app que não está mais instalado:
 
