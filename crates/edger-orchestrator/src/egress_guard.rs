@@ -472,6 +472,23 @@ impl EgressGuardConfig {
             tls_roots: webpki_roots(),
         }
     }
+
+    /// Classify one resolved IP: the dev-only allow CIDRs win outright
+    /// (they release ranges the classifier would refuse), otherwise S1's
+    /// classifier runs with the operator block CIDRs. A v4 CIDR catches an
+    /// IPv4-mapped v6 through the canonicalized form, mirroring what
+    /// `classify_egress_ip` does for `extra_blocked`.
+    pub fn classify(&self, ip: IpAddr) -> Result<(), EgressBlock> {
+        let canonical = canonical_ip(ip);
+        if self
+            .allow_cidrs
+            .iter()
+            .any(|cidr| cidr.contains(ip) || cidr.contains(canonical))
+        {
+            return Ok(());
+        }
+        classify_egress_ip(ip, &self.block_cidrs)
+    }
 }
 
 fn default_block_cidrs() -> Vec<EgressCidr> {
@@ -821,22 +838,15 @@ impl EgressGuard {
         }
     }
 
-    /// Classify one resolved IP: the dev-only allow CIDRs win outright
-    /// (they release ranges the classifier would refuse), otherwise S1's
-    /// classifier runs with the operator block CIDRs. A v4 CIDR catches an
-    /// IPv4-mapped v6 through the canonicalized form, mirroring what
-    /// `classify_egress_ip` does for `extra_blocked`.
+    /// The same rule for who dials by itself: the gate of an app on workerd.
+    pub fn address_check(&self) -> edger_isolation::workerd::AddressCheck {
+        let config = Arc::clone(&self.config);
+        Arc::new(move |ip| config.classify(ip).is_ok())
+    }
+
+    /// Classify one resolved IP, see [`EgressGuardConfig::classify`].
     fn classify(&self, ip: IpAddr) -> Result<(), EgressBlock> {
-        let canonical = canonical_ip(ip);
-        if self
-            .config
-            .allow_cidrs
-            .iter()
-            .any(|cidr| cidr.contains(ip) || cidr.contains(canonical))
-        {
-            return Ok(());
-        }
-        classify_egress_ip(ip, &self.config.block_cidrs)
+        self.config.classify(ip)
     }
 
     /// One request of a served socket, routed by the socket's kind.

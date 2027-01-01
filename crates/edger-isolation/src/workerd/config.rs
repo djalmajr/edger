@@ -27,6 +27,7 @@ use serde_json::{json, Map, Value};
 
 use super::bindings::{DataBindings, WorkerdStore};
 use super::d1::{migration_files, Migrations};
+use super::network::NetworkRules;
 use crate::guard_env::is_reserved_guard_env;
 use crate::quoted::shortened;
 
@@ -266,14 +267,16 @@ pub fn check_workerd_app(
 fn refuse_manifest(kind: &ExecutionKind, config: &WorkerConfig) -> Result<(), IsolationError> {
     let field = if *kind != ExecutionKind::FetchHandler {
         "kind (only fetch runs on workerd)"
-    } else if config.allow_net.is_some() {
-        "allowNet"
     } else if config.egress.is_some() {
         "egress"
     } else if config.sse.is_some() {
         "sse"
     } else {
-        return Ok(());
+        let hosts = config.allow_net.as_deref().unwrap_or_default();
+        return match NetworkRules::listed(hosts) {
+            Ok(_) => Ok(()),
+            Err(reason) => Err(invalid(format!("allowNet: {reason}"))),
+        };
     };
     Err(invalid(format!(
         "the manifest declares {field}, which EDGER_JS_RUNTIME=workerd does not apply yet"

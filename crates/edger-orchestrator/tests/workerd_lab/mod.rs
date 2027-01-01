@@ -134,6 +134,12 @@ impl Volume {
         self.0.path().join(name)
     }
 
+    /// What EdgeR wrote until now.
+    #[allow(dead_code)]
+    pub fn log(&self) -> String {
+        fs::read_to_string(self.path("edger.log")).unwrap()
+    }
+
     pub fn app(&self, name: &str, manifest: &str, wrangler: &Value) {
         write_app(
             &self.path("apps").join(name),

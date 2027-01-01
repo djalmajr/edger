@@ -16,6 +16,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::watch;
 use tokio::time::Instant;
 
+use super::network::{only_tcp_port, AddressCheck, Gate, Rule};
 use super::{WORKERD_IO, WORKERD_SPAWN_FAILED};
 use crate::memory_guard::WatchedChild;
 use crate::multiproc::{
@@ -51,6 +52,8 @@ pub(super) struct ProcessIdentity {
     pub worker: ConsoleLogContext,
     pub console: Option<ConsoleLogSender>,
     pub memory_guard: Option<Arc<MemoryGuard>>,
+    /// `None` for a process without a limit.
+    pub network: Option<ProcessNetwork>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -188,8 +191,16 @@ pub(super) struct WorkerdProcess {
     hung: OnceLock<ProcessEnd>,
     /// EdgeR closed it, and it was still running.
     closed: AtomicBool,
+    /// (EDG-231) Its calls go out by here.
+    _gate: Option<Gate>,
     /// The socket, the configuration and what workerd stores.
     _workdir: TempDir,
+}
+
+/// The addresses that a process reaches.
+pub(super) struct ProcessNetwork {
+    pub(super) rules: Vec<Rule>,
+    pub(super) check: AddressCheck,
 }
 
 fn spawn_failed(message: impl Into<String>) -> IsolationError {
@@ -260,6 +271,23 @@ impl WorkerdProcess {
                 None
             }
         };
+        let gate = match identity.network {
+            Some(ProcessNetwork { rules, check }) => {
+                let (worker, console) = (identity.worker.clone(), identity.console.clone());
+                let gate = Gate::open(rules, check, worker, console)
+                    .await
+                    .map_err(|err| spawn_failed(format!("no way out for the calls: {err}")))?;
+                only_tcp_port(&mut command, gate.port()).map_err(|err| {
+                    spawn_failed(format!(
+                        "this system cannot keep the app to its allowNet, which needs Landlock for TCP (Linux 6.7 or newer): {err}. EDGER_WORKERD_ALLOW_NET=true starts without a limit the apps that declare no allowNet"
+                    ))
+                })?;
+                command.env("HTTP_PROXY", gate.address());
+                command.env("HTTPS_PROXY", gate.address());
+                Some(gate)
+            }
+            None => None,
+        };
         let mut child = spawn_tied_to_edger(command)
             .await
             .map_err(|err| spawn_failed(format!("{} did not start: {err}", binary.display())))?;
@@ -269,6 +297,9 @@ impl WorkerdProcess {
             child.id().unwrap_or_default(),
             PROCESS_SEQUENCE.fetch_add(1, Ordering::Relaxed)
         );
+        if let Some(gate) = &gate {
+            gate.serves(&id);
+        }
         if let Some(pid) = child.id() {
             prefer_for_oom_kill(pid);
         }
@@ -326,6 +357,7 @@ impl WorkerdProcess {
                     asked: AtomicBool::new(false),
                     hung: OnceLock::new(),
                     closed: AtomicBool::new(false),
+                    _gate: gate,
                     _workdir: workdir,
                 });
             }

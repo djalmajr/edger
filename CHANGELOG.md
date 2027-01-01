@@ -4,6 +4,8 @@ All notable changes to EdgeR will be documented here.
 
 ## [Unreleased]
 
+- **An app on workerd reaches only the addresses that it declares.** `allowNet` of the manifest, refused there until now, works as on Deno, and an app without it reaches no address. Before you update an installation with `EDGER_JS_RUNTIME=workerd`, declare in each app the hosts that it calls, or set `EDGER_WORKERD_ALLOW_NET=true` (chart `runtime.workerdAllowNet`) to keep the apps that declare nothing as they are. It needs Linux 6.7 or newer: on an older one an app with a limit does not start. `connect()` and `node:net` do not work in an app with a limit (EDG-231).
+
 ## [0.7.0] - 2027-01-01
 
 Before you update from 0.6.0:

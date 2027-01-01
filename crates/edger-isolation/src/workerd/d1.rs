@@ -549,6 +549,8 @@ async fn apply_locked(
             worker: worker.clone(),
             console: None,
             memory_guard: runtime.memory_guard.clone(),
+            // A module of EdgeR, which calls nobody.
+            network: None,
         },
         Some(data),
         Instant::now() + START_LIMIT,

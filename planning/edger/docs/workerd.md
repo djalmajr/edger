@@ -11,6 +11,7 @@ instalação inteira, e não para um app; SPA estática e WASM não mudam.
 |---|---|
 | `EDGER_JS_RUNTIME` | `deno` (padrão; `process`, o valor da imagem, é o mesmo), `bridge` ou `workerd`. Outro valor gera um `warn` e usa o padrão. |
 | `EDGER_WORKERD_BIN` | Caminho do binário. Padrão: `workerd` no `PATH`. |
+| `EDGER_WORKERD_ALLOW_NET` | Os endereços dos apps que não declaram `allowNet` (ver "Rede"). Padrão: nenhum. |
 
 No boot, o EdgeR executa o binário com `--version`, por no máximo 10 s, antes de
 escrever qualquer coisa. Se isso falhar, o boot termina com erro. As variáveis
@@ -106,7 +107,7 @@ ponto incluídos. Por isso, a raiz da versão é recusada, e também uma pasta q
 contém o arquivo `main`, o `wrangler.json` (ou `.jsonc`), onde ele estiver, ou o
 manifesto, direto ou por um link. Separe os arquivos públicos numa pasta, como `public` ou `dist/client`.
 
-O manifesto também é conferido: `allowNet`, `egress.enabled`, `sse` e um `kind` JS
+O manifesto também é conferido: `egress.enabled`, `sse` e um `kind` JS
 diferente de `fetch` são recusados, porque este motor ainda não os aplica. Um app
 com banco gerenciado não inicia.
 
@@ -596,13 +597,48 @@ crons também. O `cron[]` do manifesto não muda.
 - O processo termina com o EdgeR, também quando o EdgeR é morto (só no Linux). O mesmo
   vale para os processos do Deno.
 
+## Rede
+
+Um app alcança os endereços do `allowNet` do manifesto; sem ele, os de
+`EDGER_WORKERD_ALLOW_NET`; sem nenhum dos dois, nenhum endereço (EDG-231). É a mesma
+regra do motor Deno.
+
+```yaml
+allowNet: ["api.stripe.com:443", "*.example.com"]
+```
+
+- Cada item é um nome, `*.nome` (só o que está abaixo dele) ou um IP, com ou sem porta.
+  Sem porta valem todas. Um item que não se entende recusa o pacote.
+- `EDGER_WORKERD_ALLOW_NET` (chart `runtime.workerdAllowNet`) vale para os apps que não
+  declaram a lista: `true` abre, uma lista separada por vírgulas limita.
+- Nenhuma lista libera um endereço privado, de loopback ou os de
+  `EDGER_EGRESS_BLOCK_CIDRS` e `EDGER_NODE_IP`, nem por um nome que aponte para eles.
+- Um redirecionamento é outra chamada e também precisa estar na lista.
+- Uma chamada recusada falha no app como erro de rede. O motivo sai no console do app,
+  `EdgeR: a call to <destino> did not go out`: uma linha por destino e motivo, e no
+  máximo 32 por processo.
+
+Duas travas fazem isso. Cada processo tem um porteiro do EdgeR em `127.0.0.1`, por onde
+saem `fetch` e WebSocket, e o kernel (Landlock) só deixa o processo abrir TCP para a porta
+dele. Por isso:
+
+- **Linux 6.7 ou mais novo é obrigatório** para um app com a rede limitada. Num kernel
+  mais antigo ele não inicia, com `WORKERD_SPAWN_FAILED`, em vez de ficar aberto sem
+  aviso. Fora do Linux, só para desenvolvimento, o porteiro limita `fetch` e um `warn`
+  diz que `connect()` fica de fora.
+- `connect()` e `node:net` não funcionam num app limitado, nem para um endereço da lista.
+  Um WebSocket sem TLS (`ws://`) também não.
+- O Landlock limita a porta, e não o endereço, e não cobre o DNS: o nome usado num
+  `connect()` ainda é consultado. Mantenha a NetworkPolicy do cluster, que precisa
+  permitir o que os apps usam.
+
 ## Limites
 
 - Experimental.
 - `request.url` começa sempre com `http://`, mesmo quando o visitante usa HTTPS. O
   esquema original está em `X-Forwarded-Proto`.
-- Não há saída de rede controlada: o app alcança qualquer endereço público. O
-  próprio workerd recusa endereços privados e de loopback.
+- Um app com `allowNet`, ou fechado por padrão, só sai por `fetch`, WebSocket com TLS,
+  `node:http` e `node:https` (ver "Rede").
 - WebSocket ainda não passa: o app recebe o pedido sem `Upgrade` (EDG-216).
 - `fetch` com `redirect: "error"` falha sempre, com um `TypeError`: é regra do workerd. Use
   `redirect: "manual"` e trate a resposta 3xx como erro; a chave do pedido também não segue
@@ -617,6 +653,6 @@ crons também. O `cron[]` do manifesto não muda.
 
 ## Testes
 
-`EDGER_WORKERD_BIN=<binário> cargo test -p edger-orchestrator --test workerd_e2e --test workerd_data_e2e --test workerd_ops_e2e --test workerd_restore_e2e -- --ignored`,
+`EDGER_WORKERD_BIN=<binário> cargo test -p edger-orchestrator --test workerd_e2e --test workerd_data_e2e --test workerd_ops_e2e --test workerd_restore_e2e --test workerd_network_e2e -- --ignored`,
 ou `scripts/real-tests.sh workerd`. As recusas não precisam do binário:
 `edger-isolation/tests/workerd_config.rs` e `edger-orchestrator/tests/workerd_install.rs`.
