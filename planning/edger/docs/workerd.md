@@ -666,8 +666,9 @@ dele. Por isso:
 ## Limites
 
 - Experimental.
-- `request.url` começa sempre com `http://`, mesmo quando o visitante usa HTTPS. O
-  esquema original está em `X-Forwarded-Proto`.
+- `request.url` tem o esquema do visitante quando ele chega pelo domínio do app: o
+  primeiro valor de `X-Forwarded-Proto` (EDG-230). Nos outros endereços ele é
+  `http://edger.local`, como no Deno. Fora do Linux, começa sempre com `http://`.
 - Um app com `allowNet`, ou fechado por padrão, só sai por `fetch`, WebSocket com TLS,
   `node:http` e `node:https` (ver "Rede").
 - `fetch` com `redirect: "error"` falha sempre, com um `TypeError`: é regra do workerd. Use
