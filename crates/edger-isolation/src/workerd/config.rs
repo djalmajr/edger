@@ -25,7 +25,7 @@ use edger_core::{
 use serde::de::{DeserializeSeed, Deserializer, Error as _, MapAccess, SeqAccess, Visitor};
 use serde_json::{json, Map, Value};
 
-use super::bindings::DataBindings;
+use super::bindings::{DataBindings, WorkerdStore};
 use super::d1::{migration_files, Migrations};
 use crate::guard_env::is_reserved_guard_env;
 use crate::quoted::shortened;
@@ -948,6 +948,11 @@ impl WorkerdApp {
         }
         self.data.render(&mut file, with_crons);
         file.to_string()
+    }
+
+    /// (EDG-221) What the app keeps its data in, by the name that its code uses.
+    pub fn stores(&self) -> Vec<WorkerdStore> {
+        self.data.stores()
     }
 
     /// What the app needs the data folder for.

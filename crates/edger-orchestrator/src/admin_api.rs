@@ -184,7 +184,9 @@ pub fn router(state: OrchestratorState) -> Router<OrchestratorState> {
         // (EDG-163) The data of an app on workerd: only a real root, `no-store`.
         .route(
             "/api/admin/workers/{name}/data",
-            delete(delete_worker_data).layer(axum::middleware::map_response(sqld_no_store)),
+            get(get_worker_data)
+                .delete(delete_worker_data)
+                .layer(axum::middleware::map_response(sqld_no_store)),
         )
         .route(
             "/api/admin/workers/{name}/data/backup",
@@ -3698,6 +3700,48 @@ async fn workerd_data_target(
         folders: folders.clone(),
         runtime: std::sync::Arc::clone(runtime),
     })
+}
+
+/// (EDG-221) Where the version that answers keeps its data, how much the app
+/// takes and when its newest copy was made. It reads the whole folder.
+async fn get_worker_data(
+    State(state): State<OrchestratorState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    uri: axum::http::Uri,
+) -> Response {
+    let result = async {
+        let target = workerd_data_target(&state, &headers, "GET").await?;
+        if uri.query().is_some() {
+            return Err(SqldApiError::invalid("query parameters are not accepted"));
+        }
+        let installed = state.index.worker_refs();
+        // The data of an app outlive every version of it.
+        if !installed.iter().any(|worker| worker.name == name) && !target.folders.has_data(&name) {
+            return Err(
+                CoreError::new("NOT_FOUND", "there is no app and no data with this name").into(),
+            );
+        }
+        let answers = state.index.resolve_public_worker(&name, None).ok();
+        let version = answers.as_ref().map(|worker| worker.version.clone());
+        let summary = target
+            .folders
+            .summary(&target.runtime, &name, answers)
+            .await?;
+        let stores: Vec<_> = summary
+            .stores
+            .iter()
+            .map(|store| json!({ "kind": store.kind, "name": store.name }))
+            .collect();
+        Ok(json!({
+            "version": version,
+            "stores": stores,
+            "bytes": summary.bytes,
+            "lastCopyAt": summary.last_copy.map(|time| time.as_millisecond()),
+        }))
+    }
+    .await;
+    data_response(&headers, result)
 }
 
 async fn backup_worker_data(

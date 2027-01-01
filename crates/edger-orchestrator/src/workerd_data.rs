@@ -9,9 +9,10 @@ use std::time::Duration;
 
 use edger_core::{CoreError, Isolate, IsolationError, WorkerRef};
 use edger_isolation::workerd::{
-    clear_removed_workerd_data, has_workerd_data, workerd_data_keys, workerd_data_sizes,
-    DataAccess, DataOwner, DataRemoval, KeptProcess, MigrationOutcome, MigrationReport, ProcessEnd,
-    WorkerdDataSize, WorkerdRuntime, WORKERD_DATA_BUSY, WORKERD_DATA_OTHER_VERSION,
+    check_workerd_app, clear_removed_workerd_data, has_workerd_data, runs_on_workerd,
+    workerd_data_bytes, workerd_data_keys, workerd_data_sizes, DataAccess, DataOwner, DataRemoval,
+    KeptProcess, MigrationOutcome, MigrationReport, ProcessEnd, WorkerdDataSize, WorkerdFiles,
+    WorkerdRuntime, WorkerdStore, WORKERD_DATA_BUSY, WORKERD_DATA_OTHER_VERSION,
     WORKERD_MIGRATION_FAILED, WORKERD_NOT_DELIVERED,
 };
 use edger_worker::IsolateFactory;
@@ -205,6 +206,14 @@ pub struct DataMeasure {
     pub size: WorkerdDataSize,
     /// In seconds since 1970, of the newest copy.
     pub copied_at: Option<i64>,
+}
+
+/// (EDG-221) What an app keeps, for a person.
+#[derive(Debug)]
+pub(crate) struct DataSummary {
+    pub stores: Vec<WorkerdStore>,
+    pub bytes: u64,
+    pub last_copy: Option<jiff::Timestamp>,
 }
 
 /// Where the data are and how large they were at the last look.
@@ -499,6 +508,44 @@ impl DataFolders {
         let copies = Copies::of(&self.state_root, &runtime.data_key(name));
         match tokio::task::spawn_blocking(move || copies.kept()).await {
             Ok(Ok(kept)) => Ok(kept),
+            Ok(Err(err)) => Err(unavailable(name, OPERATION, &err)),
+            Err(err) => Err(unavailable(name, OPERATION, &err)),
+        }
+    }
+
+    /// (EDG-221) The data of the app `name`, of every version of it, and where
+    /// `version`, the one that answers, keeps them.
+    pub(crate) async fn summary(
+        &self,
+        runtime: &WorkerdRuntime,
+        name: &str,
+        version: Option<WorkerRef>,
+    ) -> Result<DataSummary, CoreError> {
+        const OPERATION: &str = "show";
+        let root = self.state_root.clone();
+        let copies = Copies::of(&root, &runtime.data_key(name));
+        let (namespace, _) = edger_core::parse_namespaced_name(name);
+        let app = name.to_owned();
+        let read = tokio::task::spawn_blocking(move || {
+            let stores = match version.filter(|version| runs_on_workerd(&version.kind)) {
+                None => Vec::new(),
+                Some(version) => check_workerd_app(
+                    &version.dir,
+                    &version.kind,
+                    &version.config,
+                    WorkerdFiles::Present,
+                )?
+                .map(|app| app.stores())
+                .unwrap_or_default(),
+            };
+            Ok::<_, IsolationError>(DataSummary {
+                stores,
+                bytes: workerd_data_bytes(&root, namespace.as_deref(), &app),
+                last_copy: copies.last(),
+            })
+        });
+        match read.await {
+            Ok(Ok(summary)) => Ok(summary),
             Ok(Err(err)) => Err(unavailable(name, OPERATION, &err)),
             Err(err) => Err(unavailable(name, OPERATION, &err)),
         }
