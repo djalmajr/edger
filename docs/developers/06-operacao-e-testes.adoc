@@ -1151,6 +1151,16 @@ Checks manuais mínimos:
 * Abrir Workers, Modules, Gateway e Keys sem erro de console.
 * Criar uma chave descartável e revogá-la em seguida.
 
+A página de um app tem aba Settings (EDG-221), aberta com `workers:read`
+sozinho: o endereço e os limites da versão que responde, as tarefas que o
+manifesto agenda lidas do escalonamento vivo (o cartão pede
+`observability:read` a mais, e o resto da tela funciona sem ele) e a zona de
+risco que tira o app inteiro do ar (`POST .../disable?all=true`), o coloca de
+volta pela versão que o histórico aponta (`POST .../enable?version=`) ou o
+apaga (`DELETE ...?purge=true`, com o nome do app digitado). A jornada
+`application-settings` cobre a tela: `workers/core/cpanel/e2e/flows/application-settings.md`,
+teste `tests/browser/tests/application-settings.e2e.ts`.
+
 ==== WebIDE core
 
 A WebIDE é distribuída como Static SPA core em `workers/core/webide` e servida

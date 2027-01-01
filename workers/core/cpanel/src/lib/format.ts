@@ -44,7 +44,7 @@ function dayKey(date: Date): string {
 export function formatWhen(
   locale: string | undefined,
   at: string | number,
-  words: { today: string; yesterday: string },
+  words: { today: string; tomorrow?: string; yesterday: string },
 ): string {
   const date = new Date(at);
   const time = new Intl.DateTimeFormat(locale, {
@@ -56,6 +56,10 @@ export function formatWhen(
   yesterday.setDate(now.getDate() - 1);
   if (dayKey(date) === dayKey(now)) return `${words.today}, ${time}`;
   if (dayKey(date) === dayKey(yesterday)) return `${words.yesterday}, ${time}`;
+  const tomorrow = new Date(now);
+  tomorrow.setDate(now.getDate() + 1);
+  if (words.tomorrow && dayKey(date) === dayKey(tomorrow))
+    return `${words.tomorrow}, ${time}`;
   const day = new Intl.DateTimeFormat(locale, {
     ...(date.getFullYear() === now.getFullYear()
       ? {}

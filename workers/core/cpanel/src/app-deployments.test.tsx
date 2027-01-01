@@ -398,20 +398,21 @@ describe("Deployments screen", () => {
     expect(cardNamed("Live now").textContent).toContain("7.0.0");
   }, 30000);
 
-  it("has the Settings of the app only while a routing feature is on", async () => {
+  it("keeps the Settings of the app with routing off (EDG-221)", async () => {
     await open("/cpanel/workers/shop/settings");
     await reload();
-    // Off: no tab, and the address opens the page of the app.
-    expect(screen.queryByRole("tab", { name: "Settings" })).toBeNull();
-    expect(cardNamed("Live now").textContent).toContain("2.0.0");
+    // Off: the tab is there, the address stays on the Settings screen, and
+    // only the routing card of the screen follows the flag.
+    const tab = screen.getByRole("tab", { name: "Settings" });
+    expect(tab.getAttribute("aria-selected")).toBe("true");
+    expect(screen.queryByText("Live now")).toBeNull();
+    expect(screen.queryByText("Routing policy")).toBeNull();
 
     weighted = true;
     workers = [worker("1.9.0"), worker("1.10.0")];
     await pass(6000);
     await reload();
-    const tab = screen.getByRole("tab", { name: "Settings" });
-    expect(tab.getAttribute("aria-selected")).toBe("true");
-    expect(screen.queryByText("Live now")).toBeNull();
+    expect(screen.getByText("Routing policy")).toBeTruthy();
     // The newest version first, as in the history.
     await click(
       screen.getByRole("checkbox", {
