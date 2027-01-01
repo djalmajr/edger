@@ -1174,6 +1174,60 @@ async fn workers_delete_requires_version_or_all_versions() {
 }
 
 #[tokio::test]
+async fn a_whole_app_is_turned_off_or_deleted_with_its_data_only_when_asked() {
+    let ok = || Reply::Json(200, "{}".into());
+    let server = FakeServer::start(vec![ok(), ok(), ok()]).await;
+    for words in [
+        &["workers", "disable", "app"][..],
+        &["workers", "disable", "app", "--all-versions"][..],
+        &[
+            "workers",
+            "delete",
+            "app",
+            "--all-versions",
+            "--purge",
+            "--yes",
+        ][..],
+    ] {
+        let (code, _, err) = run(&server, words, &[]).await;
+        assert!(is(code, 0), "{words:?} -> {code:?} {err}");
+    }
+    let asked: Vec<String> = server
+        .requests()
+        .iter()
+        .map(|request| format!("{} {}", request.method, request.target))
+        .collect();
+    assert_eq!(
+        asked,
+        [
+            "POST /api/admin/workers/app/disable",
+            "POST /api/admin/workers/app/disable?all=true",
+            "DELETE /api/admin/workers/app?purge=true",
+        ]
+    );
+
+    // Refused here, and nothing is sent.
+    let of_one = [
+        "workers",
+        "delete",
+        "app",
+        "--version",
+        "1.0.0",
+        "--purge",
+        "--yes",
+    ];
+    let (code, _, err) = run(&server, &of_one, &[]).await;
+    assert!(is(code, 2) && err.contains("--all-versions"), "{err}");
+    let without_yes = ["workers", "delete", "app", "--all-versions", "--purge"];
+    let (code, _, err) = run(&server, &without_yes, &[]).await;
+    assert!(
+        is(code, 2) && err.contains("the data and the secrets"),
+        "{err}"
+    );
+    assert_eq!(server.requests().len(), 3);
+}
+
+#[tokio::test]
 async fn install_force_requires_expected_revision_and_sends_headers() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("app.zip");

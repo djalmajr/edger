@@ -40,8 +40,8 @@ test("application-settings: the General card, the tasks of the manifest, and the
   });
   expect(await secrets()).toBe(1);
   const dialog = screen.getByRole("dialog");
-  // The scheduler reconciles every 5 s; the card re-reads on its own only
-  // every 30 s. The journey decides WHEN the screen reads again: it waits
+  // The scheduler reconciles every 5 s; the card reads again on its own
+  // every 10 s. The journey decides WHEN the screen reads again: it waits
   // for the scheduler to say what it must say, then presses Refresh.
   const schedulerHas = async (active: boolean) => {
     for (let left = 80; left > 0; left -= 1) {

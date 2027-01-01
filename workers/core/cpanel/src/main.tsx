@@ -1496,10 +1496,6 @@ function Shell({
   };
   const canObserve = can(data.principal, "observability:read");
   const canReadFiles = can(data.principal, "files:read");
-  // The routing policy section only exists while at least one runtime
-  // routing feature is on: with both flags off the Settings tab is not
-  // drawn, the panel is not mounted at all (no policy API call) and no
-  // disabled-policy message is shown.
   const hasTabs = route.target
     ? canReadFiles || canObserve
     : canObserve && ["observability", "logs"].includes(route.view);

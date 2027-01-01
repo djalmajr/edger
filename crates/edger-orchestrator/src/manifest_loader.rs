@@ -2600,6 +2600,71 @@ mod tests {
         );
     }
 
+    /// (EDG-221) Three versions, with the middle one promoted.
+    fn whole_app(root: &Path) -> ManifestIndex {
+        for version in ["1.0.0", "2.0.0", "3.0.0"] {
+            static_worker(root, &format!("hello@{version}"), "hello", version);
+        }
+        let index = load_manifests_from_roots(&[], None, &[root.to_path_buf()]).unwrap();
+        persist_default_version(&index, "hello", "2.0.0").unwrap();
+        index
+    }
+
+    fn statuses(index: &ManifestIndex) -> Vec<String> {
+        let workers = index.admin_workers().into_iter();
+        workers.map(|worker| worker.status).collect()
+    }
+
+    #[test]
+    fn an_app_off_the_air_stays_off_after_a_restart() {
+        use crate::manifest_index_stub::Toggled;
+        let _plane_lock = crate::deploy::TEST_MUTATION_PLANE_LOCK.blocking_lock();
+        let user = tempfile::tempdir().unwrap();
+        let index = whole_app(user.path());
+        let off =
+            persist_worker_enabled_with_changes(&index, "hello", Toggled::EveryOff, false, None)
+                .unwrap();
+        assert_eq!(off.default_before.as_deref(), Some("2.0.0"));
+        assert_eq!(off.default_after, None);
+        assert_eq!(off.target_version, "2.0.0");
+        assert_eq!(statuses(&index), ["disabled"; 3]);
+
+        let reloaded = load_manifests_from_roots(&[], None, &[user.path().to_path_buf()]).unwrap();
+        assert_eq!(statuses(&reloaded), ["disabled"; 3]);
+        assert!(reloaded.resolve_worker("hello", None).is_err());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_app_that_cannot_leave_the_air_whole_stays_as_it_was() {
+        use crate::manifest_index_stub::Toggled;
+        use std::os::unix::fs::PermissionsExt;
+        let _plane_lock = crate::deploy::TEST_MUTATION_PLANE_LOCK.blocking_lock();
+        let user = tempfile::tempdir().unwrap();
+        let index = whole_app(user.path());
+        // The last one to be written, so that the others were already.
+        let last = user.path().join("hello@3.0.0");
+        fs::set_permissions(&last, fs::Permissions::from_mode(0o555)).unwrap();
+        if fs::write(last.join(".write-probe"), b"x").is_ok() {
+            eprintln!("skipped: this user writes where the permission says no");
+            return;
+        }
+        let refused =
+            persist_worker_enabled_with_changes(&index, "hello", Toggled::EveryOff, false, None);
+        fs::set_permissions(&last, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(refused.unwrap_err().code, "DEPLOY_IO");
+        assert_eq!(statuses(&index), ["loaded"; 3]);
+
+        let reloaded = load_manifests_from_roots(&[], None, &[user.path().to_path_buf()]).unwrap();
+        for index in [&index, &reloaded] {
+            assert_eq!(
+                index.resolve_worker("hello", None).unwrap().version,
+                "2.0.0"
+            );
+        }
+        assert_eq!(statuses(&reloaded), ["loaded"; 3]);
+    }
+
     // EDG-21: disabling the version the persisted default pointer names
     // clears the pointer, or the boot restore would re-enable the version.
     #[test]
