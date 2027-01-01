@@ -52,6 +52,8 @@ pub(super) struct ProcessIdentity {
     pub worker: ConsoleLogContext,
     pub console: Option<ConsoleLogSender>,
     pub memory_guard: Option<Arc<MemoryGuard>>,
+    /// `None` for a process without a limit.
+    pub network: Option<ProcessNetwork>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -215,7 +217,6 @@ impl WorkerdProcess {
         config: &WorkerConfig,
         identity: ProcessIdentity,
         data: Option<ProcessData>,
-        network: Option<ProcessNetwork>,
         deadline: Instant,
     ) -> Result<Self, IsolationError> {
         // 0700, and removed with the process.
@@ -270,7 +271,7 @@ impl WorkerdProcess {
                 None
             }
         };
-        let gate = match network {
+        let gate = match identity.network {
             Some(ProcessNetwork { rules, check }) => {
                 let (worker, console) = (identity.worker.clone(), identity.console.clone());
                 let gate = Gate::open(rules, check, worker, console)

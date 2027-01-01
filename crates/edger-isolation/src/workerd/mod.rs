@@ -931,9 +931,9 @@ impl WorkerdIsolate {
                 worker: self.worker.clone(),
                 console: self.runtime.console.clone(),
                 memory_guard: self.runtime.memory_guard.clone(),
+                network,
             },
             data,
-            network,
             deadline,
         )
         .await;

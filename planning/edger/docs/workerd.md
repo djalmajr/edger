@@ -614,8 +614,9 @@ allowNet: ["api.stripe.com:443", "*.example.com"]
 - Nenhuma lista libera um endereço privado, de loopback ou os de
   `EDGER_EGRESS_BLOCK_CIDRS` e `EDGER_NODE_IP`, nem por um nome que aponte para eles.
 - Um redirecionamento é outra chamada e também precisa estar na lista.
-- Uma chamada recusada falha no app como erro de rede. O motivo sai uma vez por destino
-  no console do app: `EdgeR: a call to <destino> did not go out`.
+- Uma chamada recusada falha no app como erro de rede. O motivo sai no console do app,
+  `EdgeR: a call to <destino> did not go out`: uma linha por destino e motivo, e no
+  máximo 32 por processo.
 
 Duas travas fazem isso. Cada processo tem um porteiro do EdgeR em `127.0.0.1`, por onde
 saem `fetch` e WebSocket, e o kernel (Landlock) só deixa o processo abrir TCP para a porta

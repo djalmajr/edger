@@ -256,7 +256,7 @@ impl Refusal {
     fn reason(self) -> &'static str {
         match self {
             Self::Unreadable => "the destination of the call cannot be read",
-            Self::Unlisted => "it is not in allowNet of the manifest",
+            Self::Unlisted => "it is not an address that allowNet gives to this app",
             Self::Private => "it is an address that no app may reach",
             Self::Unreachable => "it does not answer",
         }
@@ -835,7 +835,7 @@ mod tests {
                 assert_eq!(lab.answer(&head).await, "", "{head}");
             }
         }
-        let unlisted = "did not go out: it is not in allowNet of the manifest";
+        let unlisted = "did not go out: it is not an address that allowNet gives to this app";
         assert_eq!(
             lab.said(),
             [
