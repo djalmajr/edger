@@ -4,7 +4,20 @@ All notable changes to EdgeR will be documented here.
 
 ## [Unreleased]
 
-- **An app on workerd reaches only the addresses that it declares.** `allowNet` of the manifest, refused there until now, works as on Deno, and an app without it reaches no address. Before you update an installation with `EDGER_JS_RUNTIME=workerd`, declare in each app the hosts that it calls, or set `EDGER_WORKERD_ALLOW_NET=true` (chart `runtime.workerdAllowNet`) to keep the apps that declare nothing as they are. It needs Linux 6.7 or newer: on an older one an app with a limit does not start. `connect()` and `node:net` do not work in an app with a limit (EDG-231).
+## [0.8.0] - 2027-01-01
+
+Only for an installation with `EDGER_JS_RUNTIME=workerd`. For the others nothing changes.
+
+Before you update from 0.7.0:
+
+- **An app on workerd reaches only the addresses that it declares.** 0.7.0 refuses `allowNet` there, so first set `EDGER_WORKERD_ALLOW_NET` (chart `runtime.workerdAllowNet`) to `true`, which keeps the apps that declare nothing as they are. Then publish each app with its `allowNet` and remove the variable. Without it, an app that declares nothing reaches no address.
+- An app with a limit needs Linux 6.7 or newer, and does not start on an older one. `connect()` and `node:net` do not work in it.
+
+To go back to 0.7.0: first make a version without `allowNet` the live one of each app that declares it, because 0.7.0 leaves a version with that field out.
+
+What changed since `v0.7.0`:
+
+- `allowNet` of the manifest works on workerd, as on Deno: host names, `*.name` and IP addresses, with or without a port. Each process has a proxy of EdgeR of its own, which refuses what is not in the list and every private address, and the kernel (Landlock) closes the other ways out. The console of the app says which call was refused and why (EDG-231).
 
 ## [0.7.0] - 2027-01-01
 
