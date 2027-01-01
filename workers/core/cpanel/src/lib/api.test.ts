@@ -18,6 +18,7 @@ import {
   isSessionToken,
   isValidUsername,
   kindLabel,
+  listDeployments,
   loadAll,
   listUsers,
   login,
@@ -754,5 +755,82 @@ describe("apiJson read limit", () => {
   it("asks once more after another failure", () => {
     expect(retryRead(0, new TypeError("Failed to fetch"))).toBe(true);
     expect(retryRead(1, new TypeError("Failed to fetch"))).toBe(false);
+  });
+});
+
+describe("deployment history client", () => {
+  const originalFetch = globalThis.fetch;
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  const row = {
+    action: "published",
+    actor: { kind: "key", name: null },
+    at: "2027-01-01T00:00:00Z",
+    default: "1.0.0",
+    id: 4,
+    installed: true,
+    note: "first",
+    previousDefault: null,
+    version: "1.0.0",
+    via: "api",
+  };
+  const page = {
+    defaultVersion: "1.0.0",
+    deployments: [row],
+    name: "shop",
+    next: null,
+    unrecorded: ["0.9.0"],
+  };
+  const served = (body: unknown) => {
+    const calls: Array<{ init?: RequestInit; url: string }> = [];
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, i?: RequestInit) => {
+      calls.push({ init: i, url: String(input) });
+      return Response.json(body);
+    }) as unknown as typeof fetch;
+    return calls;
+  };
+
+  it("keeps the page the server answered and asks with the limit", async () => {
+    const calls = served(page);
+    await expect(listDeployments("key", "a pp", { limit: 50 })).resolves.toEqual(
+      page,
+    );
+    expect(calls[0]?.url).toContain(
+      "/api/admin/workers/a%20pp/deployments?limit=50",
+    );
+  });
+
+  it("pages older rows by the id the server named", async () => {
+    const calls = served(page);
+    await listDeployments("key", "shop", { before: 4, limit: 100 });
+    expect(calls[0]?.url).toContain("before=4");
+  });
+
+  it("rejects a page it cannot read, whole", async () => {
+    for (const broken of [
+      { ...page, name: 1 },
+      { ...page, deployments: {} },
+      { ...page, next: "3" },
+      { ...page, unrecorded: [1] },
+      { ...page, defaultVersion: 2 },
+      { ...page, deployments: [{ ...row, id: "4" }] },
+      { ...page, deployments: [{ ...row, actor: {} }] },
+      { ...page, deployments: [{ ...row, installed: "yes" }] },
+      { ...page, deployments: [{ ...row, note: 5 }] },
+    ]) {
+      served(broken);
+      await expect(
+        listDeployments("key", "shop"),
+      ).rejects.toThrowError();
+    }
+  });
+
+  it("keeps a null name and null optionals as answers, not mistakes", async () => {
+    served(page);
+    const read = await listDeployments("key", "shop");
+    expect(read.deployments[0]?.actor.name).toBeNull();
+    expect(read.deployments[0]?.note).toBe("first");
   });
 });

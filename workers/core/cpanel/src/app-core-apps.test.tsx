@@ -158,7 +158,7 @@ describe("Workers list — core apps for a session that is not root", () => {
       ["webide", false],
     ] as const) {
       const link = await screen.findByRole("link", {
-        name: `Access statistics for ${name}`,
+        name: `Deployments for ${name}`,
       });
       const card = link.closest<HTMLElement>('[data-slot="card"]');
       if (!card) throw new Error(`no card for ${name}`);
@@ -191,7 +191,7 @@ describe("Workers list — core apps for a session that is not root", () => {
         ["webide", new URL("/webide", document.baseURI).href],
       ] as const) {
         const card = screen
-          .getByRole("link", { name: `Access statistics for ${name}` })
+          .getByRole("link", { name: `Deployments for ${name}` })
           .closest<HTMLElement>('[data-slot="card"]');
         if (!card) throw new Error(`no card for ${name}`);
         const row = within(card).getByText(url).closest("tr");
@@ -213,7 +213,7 @@ describe("Workers list — core apps for a session that is not root", () => {
     const open = vi.spyOn(window, "open").mockReturnValue(null);
     try {
       const link = screen.getByRole("link", {
-        name: "Access statistics for shop",
+        name: "Deployments for shop",
       });
       const card = link.closest<HTMLElement>('[data-slot="card"]');
       if (!card) throw new Error("no card for shop");
@@ -242,7 +242,7 @@ describe("Workers list — core apps for a session that is not root", () => {
   it("shows the error of a refused version toggle", async () => {
     const user = userEvent.setup();
     const card = screen
-      .getByRole("link", { name: "Access statistics for hello" })
+      .getByRole("link", { name: "Deployments for hello" })
       .closest<HTMLElement>('[data-slot="card"]');
     if (!card) throw new Error("no card for hello");
     expect(screen.queryByText(/another mutation of hello/)).toBeNull();

@@ -3,8 +3,38 @@ import { CircleAlertIcon } from "@edger/ui/icons/lucide";
 import { cn } from "@edger/ui/lib/utils";
 import * as React from "react";
 
+import type { RuntimeWorker } from "../lib/api";
 import { useI18n } from "../lib/i18n";
 import type { LiveQuery } from "../lib/live-query";
+
+/** The health dot of one running version, as the list and the Deployments
+ * card show it. */
+export function Health({ health }: { health?: RuntimeWorker["health"] }) {
+  const { t } = useI18n();
+  const status = health?.status ?? "unobserved";
+  const color =
+    status === "healthy"
+      ? "bg-emerald-500"
+      : status === "failing"
+        ? "bg-destructive"
+        : status === "degraded"
+          ? "bg-amber-500"
+          : "bg-muted-foreground/40";
+  return (
+    <span className="inline-flex items-center gap-2 text-sm">
+      <span className={`size-2 rounded-full ${color}`} />
+      <span className="inline-block first-letter:uppercase">
+        {status === "healthy"
+          ? t("workers.health.healthy")
+          : status === "failing"
+            ? t("workers.health.failing")
+            : status === "degraded"
+              ? t("workers.health.degraded")
+              : t("workers.health.unobserved")}
+      </span>
+    </span>
+  );
+}
 
 // The text only changes with the time of the last good read, so a screen
 // reader announces it once and not at every failed attempt.

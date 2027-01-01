@@ -13,7 +13,7 @@ import { useI18n } from "../lib/i18n";
 import { ActionError } from "./live-state";
 
 /**
- * Asks before an action that cannot be undone. While the action runs the
+ * Asks before an action that cannot be undone, or that the visits notice. While the action runs the
  * dialog stays open, so its failure always has a place to be said. Give it the
  * `key` of its target: an error never goes with another one.
  */
@@ -21,6 +21,7 @@ export function ConfirmDialog<T>({
   action,
   cancelLabel,
   confirmLabel,
+  confirmVariant = "destructive",
   description,
   describeError = (reason) => reason.message,
   onClose,
@@ -31,6 +32,8 @@ export function ConfirmDialog<T>({
   action(): Promise<T>;
   cancelLabel: string;
   confirmLabel: string;
+  /** "default" for an action that removes nothing. */
+  confirmVariant?: "default" | "destructive";
   description: string;
   describeError?(reason: Error): string;
   onClose(): void;
@@ -63,7 +66,7 @@ export function ConfirmDialog<T>({
           <Button
             disabled={run.isPending}
             onClick={() => run.mutate()}
-            variant="destructive"
+            variant={confirmVariant}
           >
             {run.isPending ? pendingLabel : confirmLabel}
           </Button>

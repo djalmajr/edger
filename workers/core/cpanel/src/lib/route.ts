@@ -8,6 +8,7 @@ export type View =
   | "observability"
   | "logs"
   | "metrics"
+  | "deployments"
   | "files"
   | "env"
   | "secrets"
@@ -20,7 +21,7 @@ export type Target = { name: string; version: string };
 /** The periods of the access statistics, as the API names them. */
 export type MetricsRange = "24h" | "7d" | "30d";
 export type RouteState = {
-  /** The app of the per-app Metrics screen; absent on the all-apps one. */
+  /** The app of the per-app Metrics or Deployments screen; absent on the all-apps one. */
   app?: string;
   path: string;
   /** The period kept in the address of a Metrics screen. */
@@ -78,14 +79,14 @@ export function readRoute(
   }
   if (parts[0] !== "workers") return { path: "", view: "missing" };
   if (parts.length === 1) return { path: "", view: "workers" };
-  // The Metrics screen of one app is per app, not per version: no version
-  // segment between the name and the view.
-  if (parts.length === 3 && parts[2] === "metrics") {
+  // The Metrics and Deployments screens of one app are per app, not per
+  // version: no version segment between the name and the view.
+  if (parts.length === 3 && (parts[2] === "metrics" || parts[2] === "deployments")) {
     return {
-      ...(range ? { range } : {}),
+      ...(parts[2] === "metrics" && range ? { range } : {}),
       app: decodeURIComponent(parts[1]),
       path: "",
-      view: "metrics",
+      view: parts[2] as View,
     };
   }
   if (
@@ -126,6 +127,8 @@ export function routePath(route: RouteState, basePath: string): string {
     return `${basePath}/observability/logs`;
   if (route.view === "metrics" && route.app)
     return `${basePath}/workers/${encodeURIComponent(route.app)}/metrics${route.range ? `?range=${route.range}` : ""}`;
+  if (route.view === "deployments" && route.app)
+    return `${basePath}/workers/${encodeURIComponent(route.app)}/deployments`;
   if (route.view === "metrics" && !route.target)
     return `${basePath}/metrics${route.range ? `?range=${route.range}` : ""}`;
   if (!route.target) return `${basePath}/workers`;

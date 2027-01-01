@@ -572,10 +572,134 @@ export function workerUrl(
   return runtimeUrl(address.path);
 }
 
+// Deployment history of one app (EDG-221). GET /api/admin/workers/{name}/deployments
+// pages newest-first: `next` names the id to ask older rows with, and only when
+// an older row really exists. A row is kept whole or the response is rejected:
+// a partial row must never draw a line that says something the server did not say.
+export type DeploymentActor = {
+  /** `key`, `root` or `user`, as the server records it. */
+  kind: string;
+  /** Hidden by the server from a key reading another's rows. */
+  name?: string | null;
+};
+
+export type DeploymentRow = {
+  /** `published`, `switched` or `removed`; a future action stays a string. */
+  action: string;
+  actor: DeploymentActor;
+  /** RFC 3339 UTC. */
+  at: string;
+  /** The version answering after the change; null when nothing answers. */
+  default: string | null;
+  id: number;
+  /** Whether the version is still in the installation, decided by the route. */
+  installed: boolean;
+  note?: string | null;
+  previousDefault: string | null;
+  version: string | null;
+  /** `console`, `api` or `mcp`; a future channel stays a string. */
+  via: string;
+};
+
+export type DeploymentPage = {
+  /** The version answering the visits now; null when nothing answers. */
+  defaultVersion: string | null;
+  deployments: DeploymentRow[];
+  name: string;
+  /** The id to ask older rows with; null when this is the last page. */
+  next: number | null;
+  /** Installed versions with no row at all, newest first. */
+  unrecorded: string[];
+};
+
+/** `string | null` as read; `undefined` marks something else: reject all. */
+function optionalString(value: unknown): string | null | undefined {
+  if (value === null || value === undefined) return null;
+  return typeof value === "string" ? value : undefined;
+}
+
+function parseDeploymentRow(value: unknown): DeploymentRow {
+  if (typeof value !== "object" || value === null)
+    throw new UnreadableAnswerError();
+  const row = value as Record<string, unknown>;
+  const name =
+    typeof row.actor === "object" && row.actor !== null
+      ? optionalString((row.actor as Record<string, unknown>).name)
+      : undefined;
+  if (
+    typeof row.id !== "number" ||
+    typeof row.action !== "string" ||
+    typeof row.at !== "string" ||
+    typeof row.via !== "string" ||
+    typeof row.installed !== "boolean" ||
+    typeof row.actor !== "object" ||
+    row.actor === null ||
+    typeof (row.actor as Record<string, unknown>).kind !== "string" ||
+    name === undefined ||
+    optionalString(row.version) === undefined ||
+    optionalString(row.previousDefault) === undefined ||
+    optionalString(row.default) === undefined ||
+    optionalString(row.note) === undefined
+  )
+    throw new UnreadableAnswerError();
+  return {
+    action: row.action,
+    actor: {
+      kind: (row.actor as { kind: string }).kind,
+      name: (row.actor as { name?: string | null }).name ?? null,
+    },
+    at: row.at,
+    default: (row.default as string | null) ?? null,
+    id: row.id,
+    installed: row.installed,
+    note: (row.note as string | null) ?? null,
+    previousDefault: (row.previousDefault as string | null) ?? null,
+    version: (row.version as string | null) ?? null,
+    via: row.via,
+  };
+}
+
+export async function listDeployments(
+  apiKey: string,
+  name: string,
+  options: { before?: number; limit?: number } = {},
+): Promise<DeploymentPage> {
+  const query = new URLSearchParams({ limit: String(options.limit ?? 100) });
+  if (options.before !== undefined)
+    query.set("before", String(options.before));
+  const data = await apiJson<unknown>(
+    apiKey,
+    `/api/admin/workers/${encodeURIComponent(name)}/deployments?${query}`,
+  );
+  if (typeof data !== "object" || data === null)
+    throw new UnreadableAnswerError();
+  const page = data as Record<string, unknown>;
+  // `undefined` marks a next that is neither null nor a number: reject all.
+  let next: number | null | undefined;
+  if (page.next === null || page.next === undefined) next = null;
+  else if (typeof page.next === "number") next = page.next;
+  else next = undefined;
+  if (
+    typeof page.name !== "string" ||
+    !Array.isArray(page.deployments) ||
+    !Array.isArray(page.unrecorded) ||
+    !page.unrecorded.every((version) => typeof version === "string") ||
+    next === undefined ||
+    optionalString(page.defaultVersion) === undefined
+  )
+    throw new UnreadableAnswerError();
+  return {
+    defaultVersion: (page.defaultVersion as string | null) ?? null,
+    deployments: page.deployments.map(parseDeploymentRow),
+    name: page.name,
+    next,
+    unrecorded: page.unrecorded as string[],
+  };
+}
+
 export function routingPolicyPath(name: string): string {
   return `/api/admin/routing-policy?name=${encodeURIComponent(name)}`;
 }
-
 export async function getRoutingPolicy(
   apiKey: string,
   name: string,

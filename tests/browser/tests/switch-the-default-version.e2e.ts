@@ -8,10 +8,12 @@ const test = journey("switch-the-default-version");
 
 test("switch-the-default-version: the address without a version follows each change of the default", async ({
   app,
+  browser,
   edger,
   screen,
 }) => {
   await install(edger, "shop", "1.0.0");
+  const address = () => browser.evaluate(() => location.pathname + location.search);
   const served = async (path: string) => (await edger.call(path)).body.version;
   const defaultInApi = async () => {
     const { body } = await edger.call("/api/admin/workers", { key: edger.rootKey });
@@ -53,10 +55,17 @@ test("switch-the-default-version: the address without a version follows each cha
     expect(await served("/shop@1.1.0")).toBe("1.1.0");
   });
 
-  await test.step("4. Set as default moves it back to the second version", async () => {
-    await chooseAction(screen, "1.1.0", "Set as default");
-    await expect(versionRow(screen, "1.1.0")).toContainText("Default");
-    await expect(versionRow(screen, "1.0.0")).toContainText("Enabled");
+  await test.step("4. The deployments page goes the default back to the second version", async () => {
+    // The name of the app in Workers opens its deployments, and the card of
+    // the version answering offers the way back to the one it replaced.
+    await screen.getByRole("link", "Deployments for shop").tap();
+    expect(await address()).toBe("/cpanel/workers/shop/deployments");
+    await expect(screen.getByText("Live now")).toBeVisible();
+    await screen.getByRole("button", "Go back to 1.1.0").tap();
+    const dialog = screen.getByRole("dialog");
+    await expect(dialog).toContainText("Go back to 1.1.0?");
+    await dialog.getByRole("button", "Go back").tap();
+    await expect(screen.getByText("shop@1.1.0 is the default version now.")).toBeVisible();
     expect(await defaultInApi()).toBe("1.1.0");
     expect(await served("/shop")).toBe("1.1.0");
     expect(await served("/shop@1.0.0")).toBe("1.0.0");
