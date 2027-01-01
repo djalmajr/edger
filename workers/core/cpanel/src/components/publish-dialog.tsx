@@ -18,6 +18,7 @@ import {
 import * as React from "react";
 
 import {
+  type AppAddress,
   apiJson,
   ApiError,
   canChangeApp,
@@ -42,6 +43,8 @@ import { ValueDialog } from "./value-dialog";
 
 export interface InspectedPackage {
   adapter: string | null;
+  /** Where a visit would reach the version; `null` when none does. */
+  address?: AppAddress | null;
   base: string | null;
   currentDefault: string | null;
   entrypoint: string | null;
@@ -84,6 +87,12 @@ function bytesBody(bytes: Uint8Array): ArrayBuffer {
     bytes.byteOffset + bytes.byteLength,
   ) as ArrayBuffer;
 }
+
+/** The server counts characters, and a half of one cannot be sent. */
+const cutNote = (text: string) =>
+  Array.from(text.replace(/\p{Surrogate}/gu, ""))
+    .slice(0, NOTE_LIMIT)
+    .join("");
 
 /** An address as a person says it: without the scheme and the last slash. */
 const shownAddress = (url: string) =>
@@ -288,9 +297,8 @@ export function PublishDialog({
     const before = value.slice(0, selectionStart ?? value.length);
     const after = value.slice(selectionEnd ?? value.length);
     setNote(
-      `${before}${pasted.replace(/\s*[\r\n]+\s*/g, " ")}${after}`.slice(
-        0,
-        NOTE_LIMIT,
+      cutNote(
+        `${before}${pasted.replace(/\s*[\r\n]+\s*/g, " ")}${after}`,
       ),
     );
   }
@@ -319,6 +327,11 @@ export function PublishDialog({
     },
   };
   const inspection = stage.inspection;
+  const noteLength = Array.from(note).length;
+  // The version gets the visits: what the server says, never a guess.
+  const goesLive = inspection?.warnings.some(
+    (warning) => warning.code === "REPLACES_DEFAULT",
+  );
   const foreign = inspection !== undefined && app !== undefined && inspection.name !== app;
   const canAddSecrets =
     inspection !== undefined &&
@@ -332,6 +345,22 @@ export function PublishDialog({
       (warning) =>
         warning.code !== "MISSING_SECRETS" && warning.code !== "REPLACES_DEFAULT",
     ) ?? [];
+
+  // Each step has controls of its own. When the one with the focus leaves with
+  // its step, the focus goes to the first one of the next, not to the page.
+  const popup = React.useRef<HTMLDivElement>(null);
+  const step = installed
+    ? "installed"
+    : failure
+      ? "failed"
+      : inspection || stage.inspecting
+        ? "file"
+        : "empty";
+  React.useEffect(() => {
+    if (!open || secretToAdd !== undefined) return;
+    if (document.activeElement !== document.body) return;
+    popup.current?.querySelector<HTMLElement>("[data-step-focus]")?.focus();
+  }, [open, secretToAdd, stage.inspecting, step]);
 
   const header = (title: string, description?: string) => (
     <DialogHeader>
@@ -352,7 +381,11 @@ export function PublishDialog({
     const tookDefault = isDefault && installed.previous !== answer.version;
     return (
       <Dialog onOpenChange={(next) => !next && close(true)} open={open}>
-        <DialogContent className="sm:max-w-lg" closeLabel={t("dialog.close")}>
+        <DialogContent
+          className="sm:max-w-lg"
+          closeLabel={t("dialog.close")}
+          ref={popup}
+        >
           {header(
             fill(
               t(isDefault ? "deploy.result.title" : "deploy.result.installedTitle"),
@@ -388,7 +421,8 @@ export function PublishDialog({
                 done
                 label={t("deploy.traffic.changed")}
                 sub={
-                  installed.previous
+                  installed.previous &&
+                  !answer.retired?.includes(installed.previous)
                     ? fill(t("deploy.traffic.stays"), {
                         previous: installed.previous,
                       })
@@ -412,7 +446,11 @@ export function PublishDialog({
             />
           </div>
           <DialogFooter>
-            <Button onClick={() => close(true)} variant="outline">
+            <Button
+              data-step-focus
+              onClick={() => close(true)}
+              variant="outline"
+            >
               {t("dialog.close")}
             </Button>
             {url && (
@@ -432,7 +470,11 @@ export function PublishDialog({
     const version = inspection?.version ?? "—";
     return (
       <Dialog onOpenChange={(next) => !next && close(false)} open={open}>
-        <DialogContent className="sm:max-w-lg" closeLabel={t("dialog.close")}>
+        <DialogContent
+          className="sm:max-w-lg"
+          closeLabel={t("dialog.close")}
+          ref={popup}
+        >
           {header(
             fill(
               t(answered ? "deploy.failed.title" : "deploy.noanswer.title"),
@@ -440,9 +482,7 @@ export function PublishDialog({
             ),
             answered
               ? inspection?.currentDefault
-                ? fill(t("deploy.failed.keeps"), {
-                    current: inspection.currentDefault,
-                  })
+                ? t("deploy.failed.keeps")
                 : t("deploy.failed.description")
               : t("deploy.failed.noanswer"),
           )}
@@ -456,7 +496,11 @@ export function PublishDialog({
             </pre>
           )}
           <DialogFooter>
-            <Button onClick={() => close(false)} variant="outline">
+            <Button
+              data-step-focus
+              onClick={() => close(false)}
+              variant="outline"
+            >
               {t("dialog.close")}
             </Button>
             <Button onClick={() => setFailure(undefined)}>
@@ -468,28 +512,45 @@ export function PublishDialog({
     );
   }
 
-  // Where the package says that it answers: its hosts, else its base, else the
-  // path of its name. After the install the server says the real one.
-  const inspectedAddress = inspection
-    ? workerUrl(
-        {
-          address: inspection.hosts[0]
-            ? { host: inspection.hosts[0] }
-            : { path: inspection.base ?? `/${inspection.name}` },
-          origin: CORE_APP_NAMES.has(inspection.name) ? "core" : "user",
-        },
-        appsUrl,
-      )
-    : null;
+  // The rule is the server's (EDG-204). An app with hosts of its own answers
+  // at each one of them.
+  const inspectedUrl =
+    inspection &&
+    workerUrl(
+      {
+        address: inspection.address ?? undefined,
+        origin: CORE_APP_NAMES.has(inspection.name) ? "core" : "user",
+      },
+      appsUrl,
+    );
+  const inspectedAddress =
+    inspectedUrl &&
+    (inspection.address && "host" in inspection.address
+      ? inspection.hosts.join(", ")
+      : shownAddress(inspectedUrl));
+  const description = !inspection
+    ? t(app === undefined ? "deploy.description.first" : "deploy.description")
+    : goesLive
+      ? t(
+          inspection.currentDefault
+            ? "deploy.description"
+            : "deploy.description.first",
+        )
+      : inspection.currentDefault
+        ? fill(t("deploy.description.kept"), {
+            current: inspection.currentDefault,
+          })
+        : t("deploy.description.hidden");
 
   return (
     <Dialog onOpenChange={(next) => !next && close(false)} open={open}>
       <DialogContent
         className="sm:max-w-lg"
         closeLabel={t("dialog.close")}
+        ref={popup}
         {...dropHandlers}
       >
-        {header(t("deploy.title"), t("deploy.description"))}
+        {header(t("deploy.title"), description)}
         <div className="grid gap-1.5">
           <span className="text-sm font-medium">{t("deploy.package")}</span>
           {inspection || stage.inspecting ? (
@@ -504,6 +565,7 @@ export function PublishDialog({
                 </small>
               </span>
               <Button
+                data-step-focus
                 disabled={publish.isPending}
                 onClick={() => input.current?.click()}
                 size="sm"
@@ -516,6 +578,7 @@ export function PublishDialog({
             <>
               <button
                 aria-label={t("deploy.drop")}
+                data-step-focus
                 className={
                   dragging
                     ? "grid min-h-24 place-items-center rounded-xl border-2 border-dashed border-primary bg-accent/50 p-4 text-center transition-colors"
@@ -576,9 +639,7 @@ export function PublishDialog({
                   {t("deploy.row.version")}
                 </dt>
                 <dd>
-                  {inspection.warnings.some(
-                    (warning) => warning.code === "REPLACES_DEFAULT",
-                  ) && inspection.currentDefault
+                  {goesLive && inspection.currentDefault
                     ? fill(t("deploy.row.replaces"), {
                         current: inspection.currentDefault,
                         new: inspection.version,
@@ -591,7 +652,7 @@ export function PublishDialog({
                   {t("deploy.row.address")}
                 </dt>
                 <dd className="text-right break-all">
-                  {inspectedAddress ? shownAddress(inspectedAddress) : "—"}
+                  {inspectedAddress || "—"}
                 </dd>
               </div>
             </dl>
@@ -661,9 +722,8 @@ export function PublishDialog({
             aria-invalid={stage.noteError ? true : undefined}
             disabled={publish.isPending}
             id="deploy-note"
-            maxLength={NOTE_LIMIT}
             onChange={(event) =>
-              setNote(event.currentTarget.value.slice(0, NOTE_LIMIT))
+              setNote(cutNote(event.currentTarget.value))
             }
             onPaste={pasteNote}
             value={note}
@@ -676,9 +736,9 @@ export function PublishDialog({
             >
               {stage.noteError ?? ""}
             </p>
-            {note.length >= NOTE_COUNT_FROM && (
+            {noteLength >= NOTE_COUNT_FROM && (
               <p className="ml-auto text-xs text-muted-foreground">
-                {note.length}/{NOTE_LIMIT}
+                {noteLength}/{NOTE_LIMIT}
               </p>
             )}
           </div>

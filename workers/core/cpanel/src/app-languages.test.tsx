@@ -259,7 +259,7 @@ describe("Workers, Observability and Logs in Portuguese", () => {
     ).toBeTruthy();
     expect(
       within(dialog).getByText(
-        "Ela entra no ar assim que o pacote passa na conferência. A atual continua instalada, para voltar.",
+        "Ela entra no ar assim que o pacote passa na conferência.",
       ),
     ).toBeTruthy();
     expect(

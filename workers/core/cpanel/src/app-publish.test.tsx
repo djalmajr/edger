@@ -197,7 +197,7 @@ describe("the publish dialog before the file", () => {
   it("opens with the package button, the note and nothing to publish", async () => {
     await openPublish();
     expect(
-      within(dialog()!).getByText("It goes live as soon as the package passes the check. The current version stays, to go back to."),
+      within(dialog()!).getByText("It goes live as soon as the package passes the check."),
     ).toBeTruthy();
     expect(within(dialog()!).getByText("Package")).toBeTruthy();
     expect(within(dialog()!).getByRole("button", { name: "Choose file" })).toBeTruthy();
@@ -268,19 +268,70 @@ describe("the publish dialog checks the package first", () => {
     expect(inDialog("Publish").hasAttribute("disabled")).toBe(true);
   });
 
-  it("says the address of the package: its host, else its base, else its name", async () => {
+  it("says the address that the server gives, and every host of the app", async () => {
     await openPublish();
     const address = () =>
       within(dialog()!).getByText("Address").parentElement?.textContent;
-    api[INSPECT] = accepted("shop");
+    api[INSPECT] = accepted("shop", [], null, { address: { path: "/shop@1.0.0" } });
     await choose("a.zip");
-    expect(address()).toBe("Addresslocalhost/shop");
-    api[INSPECT] = accepted("shop", [], null, { base: "/store" });
+    expect(address()).toBe("Addresslocalhost/shop@1.0.0");
+    api[INSPECT] = accepted("shop", [], null, {
+      address: { host: "shop.example.com" },
+      hosts: ["shop.example.com", "store.example.com"],
+    });
     await choose("b.zip");
-    expect(address()).toBe("Addresslocalhost/store");
-    api[INSPECT] = accepted("shop", [], null, { base: "/store", hosts: ["shop.example.com"] });
+    expect(address()).toBe("Addressshop.example.com, store.example.com");
+    api[INSPECT] = accepted("shop", [], null, { address: null });
     await choose("c.zip");
-    expect(address()).toBe("Addressshop.example.com");
+    expect(address()).toBe("Address—");
+  });
+
+  it("says what the package will do, and promises the visits only when it gets them", async () => {
+    await openPublish();
+    const says = () =>
+      document.getElementById(dialog()!.getAttribute("aria-describedby")!)
+        ?.textContent;
+    const replaces = [{ code: "REPLACES_DEFAULT", message: "" }];
+    api[INSPECT] = accepted("shop", replaces, "0.9.0");
+    await choose("a.zip");
+    expect(says()).toBe(
+      "It goes live as soon as the package passes the check. The current version stays, to go back to.",
+    );
+    api[INSPECT] = accepted("shop", replaces);
+    await choose("b.zip");
+    expect(says()).toBe("It goes live as soon as the package passes the check.");
+    api[INSPECT] = accepted("shop", [], "2.0.0");
+    await choose("c.zip");
+    expect(says()).toBe("It will be installed, and 2.0.0 keeps answering the visits.");
+    api[INSPECT] = accepted("shop", [], null, { visibility: "internal" });
+    await choose("d.zip");
+    expect(says()).toBe("It will be installed, and no visit reaches it.");
+  });
+
+  it("keeps the focus in the dialog when a step takes its controls away", async () => {
+    await openPublish();
+    const focused = () => document.activeElement?.textContent;
+    inDialog("Choose file").focus();
+    api[INSPECT] = accepted("shop");
+    await choose("shop.zip");
+    expect(focused()).toBe("Change");
+    inDialog("Publish").focus();
+    api[INSTALL] = json({ code: "COLLISION", message: "taken" }, 409);
+    await publish();
+    expect(focused()).toBe("Close");
+    inDialog("Try again").focus();
+    await click(inDialog("Try again"));
+    expect(focused()).toBe("Change");
+    inDialog("Publish").focus();
+    api[INSTALL] = installed();
+    await publish();
+    expect(focused()).toBe("Close");
+    // A field where the person is keeps the focus.
+    await closeDialog();
+    await openPublish();
+    noteField().focus();
+    await choose("shop.zip");
+    expect(document.activeElement).toBe(noteField());
   });
 
   it("names the default the package replaces in the Version line, without a box", async () => {
@@ -441,6 +492,20 @@ describe("the note of the publish dialog", () => {
     api[INSTALL] = installed();
     await publish();
     expect(queryOf(INSTALL)).toContain("note=" + "x".repeat(200));
+  });
+
+  it("counts characters as the server does, and never sends a half of one", async () => {
+    await openPublish();
+    await readyShop();
+    const face = "\u{1F600}";
+    fireEvent.change(noteField(), { target: { value: face.repeat(180) } });
+    expect(noteField().value).toBe(face.repeat(180));
+    expect(screen.getByText("180/200")).toBeTruthy();
+    fireEvent.change(noteField(), { target: { value: `\ud83d${face.repeat(250)}` } });
+    expect(noteField().value).toBe(face.repeat(200));
+    api[INSTALL] = installed();
+    await publish();
+    expect(queryOf(INSTALL)).toBe(`?note=${encodeURIComponent(face.repeat(200))}`);
   });
 
   it("sends nothing when the note is empty and everything when it is not", async () => {
@@ -609,6 +674,11 @@ describe("the answer of a publish", () => {
     expect(text()).toContain("Older versions disabled: 0.8.0, 0.9.0.");
     await publishShop(installed({ defaultVersion: "1.1.0", retireError: "DEPLOY_IN_PROGRESS" }));
     expect(text()).toContain("The older versions were not disabled (DEPLOY_IN_PROGRESS).");
+    // Another default came between the check and the install, and the one that
+    // was checked left with the older ones.
+    await publishShop(installed({ retired: ["0.9.0"] }), [], "0.9.0");
+    expect(text()).toContain("Traffic changed");
+    expect(text()).not.toContain("0.9.0 stays");
   });
 
   it("opens the own host, and only Close when no address leads to the version", async () => {
@@ -628,7 +698,7 @@ describe("the answer of a publish", () => {
       "1.1.0",
     );
     expect(within(dialog()!).getByRole("heading", { name: "1.0.0 did not go live" })).toBeTruthy();
-    expect(text()).toContain("1.1.0 keeps answering. No visit was affected.");
+    expect(text()).toContain("The version that was live keeps answering. No visit was affected.");
     expect(alerts()).toContain("the version is already installed");
     await click(inDialog("Try again"));
     expect(text()).toContain("shop.zip");
