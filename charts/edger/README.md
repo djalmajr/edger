@@ -623,6 +623,10 @@ sse:
   maxConnectionsPerApp: "128"
 ```
 
+`websocket.maxConnections` (default `1024`, `0` accepts none) and
+`websocket.maxConnectionsPerApp` (default `256`) do the same for the WebSockets of
+the apps on workerd (EDG-216).
+
 The broker lives in the process memory, so there is no fan-out across pods (the
 chart is single-replica by design). A client that stopped reading keeps its
 slot until the TCP connection ends, and disabling or deleting a worker does not

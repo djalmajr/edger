@@ -91,6 +91,7 @@ pub mod tenant_identity;
 pub mod tracing_init;
 #[cfg(test)]
 mod undo_tests;
+pub mod websocket;
 pub(crate) use edger_isolation::version_dir;
 #[cfg(test)]
 mod version_dir_tests;

@@ -184,8 +184,8 @@ refuse_external 'externalSecrets.url is required' --set externalSecrets.kubernet
 refuse_external 'exactly one of kubernetes.role and tokenSecret.name' --set externalSecrets.url=https://vault.example
 refuse_external 'exactly one of kubernetes.role and tokenSecret.name' --set externalSecrets.url=https://vault.example --set externalSecrets.kubernetes.role=edger --set externalSecrets.tokenSecret.name=ci-token
 refuse_external 'externalSecrets requires appSecrets.enabled=true' --set appSecrets.enabled=false --set externalSecrets.url=https://vault.example --set externalSecrets.kubernetes.role=edger
-render --set sse.maxConnections=0 --set sse.maxConnectionsPerApp=128 --set sse.heartbeatMs=1000 --set httpDrainMs=0 --set terminationGracePeriodSeconds=60 >"$tmp/tuning.yaml"
-for name in EDGER_SSE_MAX_CONNECTIONS EDGER_SSE_MAX_CONNECTIONS_PER_APP EDGER_SSE_HEARTBEAT_MS EDGER_HTTP_DRAIN_MS; do
+render --set sse.maxConnections=0 --set sse.maxConnectionsPerApp=128 --set sse.heartbeatMs=1000 --set websocket.maxConnections=0 --set websocket.maxConnectionsPerApp=8 --set httpDrainMs=0 --set terminationGracePeriodSeconds=60 >"$tmp/tuning.yaml"
+for name in EDGER_SSE_MAX_CONNECTIONS EDGER_SSE_MAX_CONNECTIONS_PER_APP EDGER_SSE_HEARTBEAT_MS EDGER_WEBSOCKET_MAX_CONNECTIONS EDGER_WEBSOCKET_MAX_CONNECTIONS_PER_APP EDGER_HTTP_DRAIN_MS; do
   require_env "$name" "$tmp/tuning.yaml"
 done
 require 'value: "0"' "$tmp/tuning.yaml"

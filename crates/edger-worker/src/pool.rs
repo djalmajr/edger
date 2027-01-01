@@ -1539,6 +1539,8 @@ impl WorkerPool {
                 });
             }
             WorkerResponse::Streamed(streamed) => streamed,
+            // Dropped, which ends it: this answer has to be complete.
+            WorkerResponse::Upgraded(_) => return Err(WorkerError::CompletedNotGuest),
         };
         let StreamedResponse {
             status,
@@ -1678,7 +1680,14 @@ impl WorkerPool {
         };
 
         match res {
-            Ok(WorkerResponse::Buffered(res)) => {
+            // (EDG-216) The head is the whole answer: what comes after it is of the
+            // client and of the process, and no slot waits for that.
+            Ok(res @ (WorkerResponse::Buffered(_) | WorkerResponse::Upgraded(_))) => {
+                let status = match &res {
+                    WorkerResponse::Upgraded(res) => res.status,
+                    WorkerResponse::Buffered(res) => res.status,
+                    WorkerResponse::Streamed(res) => res.status,
+                };
                 drop(isolate_guard);
                 // Known result: count `ok` NOW (centralized in the guard,
                 // skips synthetic health checks); the cleanup protection
@@ -1691,12 +1700,11 @@ impl WorkerPool {
                 self.inner
                     .metrics
                     .record_worker_group_request(&worker_ref, duration_ms);
-                self.inner.metrics.record_worker_group_outcome(
-                    &worker_ref,
-                    request_outcome_for_status(res.status),
-                );
+                self.inner
+                    .metrics
+                    .record_worker_group_outcome(&worker_ref, request_outcome_for_status(status));
                 self.sync_worker_counts();
-                Ok(WorkerResponse::Buffered(res))
+                Ok(res)
             }
             Ok(WorkerResponse::Streamed(streamed)) => {
                 instance.mark_active_request_streaming();

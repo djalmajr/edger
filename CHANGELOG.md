@@ -4,6 +4,10 @@ All notable changes to EdgeR will be documented here.
 
 ## [Unreleased]
 
+Only for an installation with `EDGER_JS_RUNTIME=workerd`.
+
+- An app on workerd accepts WebSockets, in its module or in a Durable Object, which may sleep while they are open. An open WebSocket takes no slot of `maxProcesses` and has no time limit. At most 1024 are open at once, and 256 for one app (chart `websocket.maxConnections` and `websocket.maxConnectionsPerApp`). They end when the version is recycled or disabled and when EdgeR ends, so a client has to connect again (EDG-216).
+
 ## [0.8.0] - 2027-01-01
 
 Only for an installation with `EDGER_JS_RUNTIME=workerd`. For the others nothing changes.

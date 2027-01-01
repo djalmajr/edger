@@ -364,6 +364,10 @@ sse:
   maxConnections: ""
   maxConnectionsPerApp: ""
   heartbeatMs: ""
+# WebSockets of the apps on workerd (EDG-216), with the same meaning.
+websocket:
+  maxConnections: ""
+  maxConnectionsPerApp: ""
 httpDrainMs: ""
 
 # Limits of a worker bundle (`deno bundle`, one at a time in the process).

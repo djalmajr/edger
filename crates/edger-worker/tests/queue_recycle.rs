@@ -163,7 +163,7 @@ fn attempt(
                 WorkerResponse::Buffered(response) => {
                     String::from_utf8_lossy(&response.body.unwrap()).into_owned()
                 }
-                WorkerResponse::Streamed(_) => unreachable!("buffered isolate"),
+                other => unreachable!("buffered isolate: {other:?}"),
             });
         (result, visit)
     })

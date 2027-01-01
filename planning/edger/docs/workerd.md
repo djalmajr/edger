@@ -12,6 +12,8 @@ instalação inteira, e não para um app; SPA estática e WASM não mudam.
 | `EDGER_JS_RUNTIME` | `deno` (padrão; `process`, o valor da imagem, é o mesmo), `bridge` ou `workerd`. Outro valor gera um `warn` e usa o padrão. |
 | `EDGER_WORKERD_BIN` | Caminho do binário. Padrão: `workerd` no `PATH`. |
 | `EDGER_WORKERD_ALLOW_NET` | Os endereços dos apps que não declaram `allowNet` (ver "Rede"). Padrão: nenhum. |
+| `EDGER_WEBSOCKET_MAX_CONNECTIONS` | WebSockets abertos na instalação (ver "WebSocket"). Padrão: 1024; `0` não aceita nenhum. |
+| `EDGER_WEBSOCKET_MAX_CONNECTIONS_PER_APP` | O mesmo para um app. Padrão: 256. |
 
 No boot, o EdgeR executa o binário com `--version`, por no máximo 10 s, antes de
 escrever qualquer coisa. Se isso falhar, o boot termina com erro. As variáveis
@@ -597,6 +599,35 @@ crons também. O `cron[]` do manifesto não muda.
 - O processo termina com o EdgeR, também quando o EdgeR é morto (só no Linux). O mesmo
   vale para os processos do Deno.
 
+## WebSocket
+
+Um app aceita um WebSocket como na Cloudflare, com `WebSocketPair` e uma resposta 101,
+no próprio módulo ou num Durable Object (EDG-216). `acceptWebSocket`, com o objeto que
+dorme entre as mensagens, também funciona.
+
+- **Sem prazo e sem vaga.** Depois do 101 a conexão não conta em `maxProcesses`, e
+  `timeout` e `streamTimeout` não valem para ela. O EdgeR passa os bytes sem ler e não
+  envia nada por conta própria. O processo fica enquanto houver uma conexão, também
+  depois do `ttl`.
+- **Limite de conexões.** 1024 na instalação e 256 por app, todas as versões juntas
+  (chart `websocket.maxConnections` e `websocket.maxConnectionsPerApp`). Acima disso o
+  pedido recebe 503 `WEBSOCKET_CAPACITY`, com `Retry-After: 5`, sem chegar ao app.
+- **Quando o EdgeR encerra.** Num recycle, num disable, numa troca de arquivos ou quando
+  outra versão passa a usar os dados do app; no desligamento do EdgeR; e quando o
+  processo cai. O navegador vê o código 1006: o cliente precisa conectar de novo, como
+  em qualquer queda de rede. Sem dados, um promote não encerra as conexões da versão
+  antiga enquanto ela estiver ligada.
+- **Quem confere a origem é o app.** Um navegador deixa qualquer página abrir um WebSocket
+  para qualquer endereço e manda os cookies. Compare `Origin` antes de aceitar.
+- **Um proxy na frente pode ter prazo próprio.** A Cloudflare, por exemplo, encerra uma
+  conexão parada. Uma mensagem de tempos em tempos evita isso.
+- Um cliente que some sem avisar é percebido pelo sistema em poucos minutos (keepalive do
+  TCP), quando a conexão dele é direta com o EdgeR.
+- `ttl: 0` e a chamada pelo console (`invoke`) não aceitam WebSocket: o app recebe o
+  pedido sem `Upgrade`.
+- `/metrics` tem `edger_websocket_connections`, `edger_websocket_accepted_total` e
+  `edger_websocket_refused_total`, por app. O pedido aparece no log com status 101.
+
 ## Rede
 
 Um app alcança os endereços do `allowNet` do manifesto; sem ele, os de
@@ -639,7 +670,6 @@ dele. Por isso:
   esquema original está em `X-Forwarded-Proto`.
 - Um app com `allowNet`, ou fechado por padrão, só sai por `fetch`, WebSocket com TLS,
   `node:http` e `node:https` (ver "Rede").
-- WebSocket ainda não passa: o app recebe o pedido sem `Upgrade` (EDG-216).
 - `fetch` com `redirect: "error"` falha sempre, com um `TypeError`: é regra do workerd. Use
   `redirect: "manual"` e trate a resposta 3xx como erro; a chave do pedido também não segue
   para o outro endereço. O Deno aceita os dois, então este erro só aparece na troca de motor.
@@ -653,6 +683,6 @@ dele. Por isso:
 
 ## Testes
 
-`EDGER_WORKERD_BIN=<binário> cargo test -p edger-orchestrator --test workerd_e2e --test workerd_data_e2e --test workerd_ops_e2e --test workerd_restore_e2e --test workerd_network_e2e -- --ignored`,
+`EDGER_WORKERD_BIN=<binário> cargo test -p edger-orchestrator --test workerd_e2e --test workerd_data_e2e --test workerd_ops_e2e --test workerd_restore_e2e --test workerd_network_e2e --test workerd_websocket_e2e -- --ignored`,
 ou `scripts/real-tests.sh workerd`. As recusas não precisam do binário:
 `edger-isolation/tests/workerd_config.rs` e `edger-orchestrator/tests/workerd_install.rs`.
