@@ -724,10 +724,15 @@ async fn compile(binary: &Path, workdir: &Path) -> Result<(PathBuf, Vec<String>)
     std::fs::create_dir_all(state.parent().unwrap_or(workdir))
         .and_then(|()| std::os::unix::fs::symlink("/proc/self/cwd", state))
         .map_err(|err| format!("no link to the data: {err}"))?;
+    // It makes the folders of the stores where it runs, by that link too. Here
+    // nobody uses them, and the directory of EdgeR may be read-only.
+    let scratch = workdir.join("compile");
+    std::fs::create_dir(&scratch).map_err(|err| format!("no place to compile: {err}"))?;
     // Without the secrets, so that no file ever has one.
     let output = Command::new(binary)
         .args(["compile", "--config-only"])
         .arg(workdir.join("wrangler.json"))
+        .current_dir(&scratch)
         .env_clear()
         .stdin(Stdio::null())
         .stderr(Stdio::null())
