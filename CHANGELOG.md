@@ -4,6 +4,29 @@ All notable changes to EdgeR will be documented here.
 
 ## [Unreleased]
 
+## [0.7.0] - 2027-01-01
+
+Before you update from 0.6.0:
+
+- **Old versions are deleted.** When another version of an app starts to answer, the disabled ones that are not among its 5 newest leave the volume, files only: the data and the secrets stay. To look first, install with `keepVersions: 0` (`EDGER_KEEP_VERSIONS=0`), run `edger admin workers cleanup --keep 5`, which deletes nothing, and then choose the number.
+- The access statistics are on. They stay on the volume of EdgeR and use no outside service; `accessStats.enabled: false` turns them off.
+- The new console needs the new server to create a user or reset a password.
+
+To go back to 0.6.0: nothing to undo. That release ignores the history of the deployments, the access statistics and `keepVersions`, and what changes while it runs is not in the history later. A version that was deleted does not come back: keep its package.
+
+What changed since `v0.6.0`:
+
+- Old versions of an app leave the disk by themselves, in the background, after another one starts to answer. The version that answers, the one before it, the enabled ones, the ones with weight, the staged ones, the internal drafts, the ones with a `release` still to run and the core apps never leave. `EDGER_KEEP_VERSIONS`, chart `keepVersions`, 5 by default and `0` for all; `keepVersions` in the manifest decides for its app. `POST /api/admin/workers/cleanup` and `edger admin workers cleanup` list what would leave, and delete with `apply=true` or `--yes` (EDG-222).
+- EdgeR keeps who published each version of an app, how and when: `GET /api/admin/workers/{name}/deployments`, `GET /api/admin/deployments` and `edger admin deployments`. An install takes an optional `note` of one line (EDG-221).
+- The console has a new page for each app, with the tabs Metrics, Deployments, Data and secrets, and Settings. The list has one line for each app, going back to another version is one button, and publishing checks the package first: what it replaces, where it answers, the secrets that are missing and the changes of the databases. Permissions have names instead of codes, and an action that cannot be done is disabled with the reason instead of hidden (EDG-221, EDG-225, EDG-227).
+- An app leaves the air in one step with `disable?all=true`, and `DELETE /api/admin/workers/{name}?purge=true` deletes it with its data on workerd and its secrets. The list of workers says the memory and the time of each version, in `limits` (EDG-221).
+- EdgeR generates the temporary password of a new user, or of a reset, and shows it once (EDG-221).
+- Access statistics of each app, with history, in the console and in `GET /api/admin/observability/access`: requests, bytes, status, time to the first byte, unique visitors, and the most seen pages, countries, referrers and devices. The address, the browser text and the cookies are never kept. `EDGER_ACCESS_STATS`, `EDGER_ACCESS_STATS_DAYS`, chart `accessStats` (EDG-218).
+- The data of an app on workerd can be restored by command, `edger admin data restore`, and copied by themselves, `EDGER_WORKERD_BACKUP_EVERY`, chart `workerdBackup.every`, off by default. The copies stay on the same volume (EDG-211, EDG-212).
+- The bindings `ai` and `send_email` of Cloudflare are still refused on workerd, and the message says how the app reaches these services instead (EDG-166).
+- An app with `base: /` gets its own files. Before, only the exact path `/` reached it (EDG-220).
+- The libraries of the console and of the WebIDE were updated, and the ones that nothing used left (EDG-224).
+
 ## [0.6.0] - 2026-12-30
 
 To go back to 0.5.0: write in EdgeR the value of the secrets that you bound to an external vault, because that release does not read a reference and starts the app without the variable.
