@@ -2,8 +2,8 @@ apiVersion: v2
 name: edger
 description: Helm chart for EdgeR, a Rust runtime for JS and WASM workers
 type: application
-version: 0.8.0
-appVersion: "0.8.0"
+version: 0.9.0
+appVersion: "0.9.0"
 keywords:
   - edger
   - edge-runtime
