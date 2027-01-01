@@ -36,6 +36,31 @@ pub(crate) const RETAINED_ROWS_PER_APP: i64 = 500;
 /// Longest install note the store accepts, after trimming (EDG-221).
 pub(crate) const MAX_NOTE_CHARS: usize = 200;
 
+/// (EDG-221 F1) The ONE rule for what breaks the "one line" promise: the
+/// Unicode controls (`Cc`), the invisible direction and format characters
+/// and the line and paragraph separators (`Zl`/`Zp`). U+200C and U+200D
+/// stay allowed: they join emoji and letters of some languages. The note
+/// validator refuses these characters and `edger admin` prints cells
+/// through the same rule, so a stored note and a printed row of a table
+/// never disagree about what one line is.
+pub(crate) fn breaks_one_line(ch: char) -> bool {
+    match ch {
+        // The joiners are letters and emoji parts, not invisible breaks.
+        '\u{200C}' | '\u{200D}' => false,
+        '\u{00AD}'
+        | '\u{061C}'
+        | '\u{180E}'
+        | '\u{200B}'..='\u{200F}'
+        | '\u{2028}'..='\u{202E}'
+        | '\u{2060}'..='\u{2064}'
+        | '\u{2066}'..='\u{206F}'
+        | '\u{FEFF}'
+        | '\u{FFF9}'..='\u{FFFB}'
+        | '\u{E0000}'..='\u{E007F}' => true,
+        control => control.is_control(),
+    }
+}
+
 /// Longest a store turn waits for the file lock of SQLite before answering
 /// unavailable.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(2);

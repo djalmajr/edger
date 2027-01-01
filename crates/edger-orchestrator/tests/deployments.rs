@@ -741,3 +741,198 @@ async fn a_store_that_cannot_be_read_answers_503_never_the_empty_history() {
     let (status, _, _) = history(app, ROOT_KEY, "zip-app").await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
 }
+
+/// POST de um toggle (EDG-221 F2): a mesma jornada que a console chama.
+async fn toggle(
+    app: &Router,
+    bearer: &str,
+    action: &str,
+    name: &str,
+    version: &str,
+) -> (StatusCode, Value, String) {
+    request(
+        app,
+        "POST",
+        &format!("/api/admin/workers/{name}/{action}?version={version}"),
+        Some(bearer),
+        None,
+        Vec::new(),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_toggle_that_moves_the_default_leaves_one_switched_row() {
+    // (EDG-221 F2) Round trip exigido pelo brief: POST disable → GET
+    // deployments. A linha é a mesma forma do promote: `previousDefault` é
+    // o antes (lido com os slots das versões), `default` é a verdade de
+    // agora; o toggle que não move nada não deixa linha.
+    let fixture = fixture();
+    let app = &fixture.app;
+    install(app, ROOT_KEY, zip_app("1.0.0"), "").await;
+    install(app, ROOT_KEY, zip_app("1.1.0"), "").await; // default 1.1.0
+
+    // Desligar a default move a rota sem versão: uma linha `switched`.
+    let (status, body, text) = toggle(app, ROOT_KEY, "disable", "zip-app", "1.1.0").await;
+    assert_eq!(status, StatusCode::OK, "{text} {body}");
+    let (_, page, _) = history(app, ROOT_KEY, "zip-app").await;
+    assert_eq!(
+        page["defaultVersion"], "1.0.0",
+        "a rota responde 1.0.0: {page}"
+    );
+    let newest = rows(&page)[0].clone();
+    assert_eq!(newest["action"], "switched");
+    assert_eq!(
+        newest["version"], "1.0.0",
+        "a versão que responde: {newest}"
+    );
+    assert_eq!(
+        newest["previousDefault"], "1.1.0",
+        "o antes foi lido ANTES da mudança: {newest}"
+    );
+    assert_eq!(newest["default"], "1.0.0");
+
+    // Repetir o toggle sem mover nada: nenhuma linha nova.
+    let count = rows(&page).len();
+    let (status, _, text) = toggle(app, ROOT_KEY, "disable", "zip-app", "1.1.0").await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let (_, page, _) = history(app, ROOT_KEY, "zip-app").await;
+    assert_eq!(
+        rows(&page).len(),
+        count,
+        "toggle que não move o default não deixa linha: {page}"
+    );
+
+    // Desligar o último default: nada responde. A linha nomeia a versão que
+    // saiu e o `default` é nulo, como `defaultVersion` no topo da página.
+    let (status, _, text) = toggle(app, ROOT_KEY, "disable", "zip-app", "1.0.0").await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let (_, page, _) = history(app, ROOT_KEY, "zip-app").await;
+    assert!(page["defaultVersion"].is_null(), "nada responde: {page}");
+    let newest = rows(&page)[0].clone();
+    assert_eq!(newest["action"], "switched");
+    assert_eq!(newest["previousDefault"], "1.0.0");
+    assert!(
+        newest["default"].is_null(),
+        "o default saiu junto: {newest}"
+    );
+    assert_eq!(newest["version"], "1.0.0", "a versão desligada: {newest}");
+
+    // Ligar traz um default de volta: a linha nasce sem `previousDefault`.
+    let (status, _, text) = toggle(app, ROOT_KEY, "enable", "zip-app", "1.0.0").await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let (_, page, _) = history(app, ROOT_KEY, "zip-app").await;
+    assert_eq!(page["defaultVersion"], "1.0.0");
+    let newest = rows(&page)[0].clone();
+    assert_eq!(newest["action"], "switched");
+    assert!(
+        newest["previousDefault"].is_null(),
+        "antes não havia default: {newest}"
+    );
+    assert_eq!(newest["default"], "1.0.0");
+}
+
+#[tokio::test]
+async fn a_disable_of_a_version_that_is_not_the_default_leaves_no_row() {
+    // (EDG-221 F2) A linha do toggle é a mudança de default, não o ato:
+    // desligar uma versão que não responde pela rota sem versão não muda a
+    // resposta de ninguém e não deixa linha.
+    let fixture = fixture();
+    let app = &fixture.app;
+    install(app, ROOT_KEY, zip_app("1.0.0"), "").await;
+    install(app, ROOT_KEY, zip_app("1.1.0"), "").await;
+    let (_, page, _) = history(app, ROOT_KEY, "zip-app").await;
+    let count = rows(&page).len();
+
+    let (status, _, text) = toggle(app, ROOT_KEY, "disable", "zip-app", "1.0.0").await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let (_, page, _) = history(app, ROOT_KEY, "zip-app").await;
+    assert_eq!(page["defaultVersion"], "1.1.0", "o default não se moveu");
+    assert_eq!(rows(&page).len(), count, "sem mudança, sem linha: {page}");
+}
+
+#[tokio::test]
+async fn a_toggle_through_mcp_rows_the_mcp_channel() {
+    // (EDG-221 F2) O MCP chega à mesma rota pelo self-dispatch; a linha do
+    // toggle tem de dizer `mcp`, como a do install.
+    let fixture = fixture();
+    let app = &fixture.app;
+    let key = create_key(app, "ci-toggle", &["workers:toggle", "workers:read"], &[]).await;
+    install(app, ROOT_KEY, zip_app("1.0.0"), "").await;
+    install(app, ROOT_KEY, zip_app("1.1.0"), "").await;
+
+    let payload = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "edger.disable_worker",
+            "arguments": {"name": "zip-app", "version": "1.1.0"},
+        },
+    });
+    let (status, body, _text) = request(
+        app,
+        "POST",
+        "/api/mcp",
+        Some(&key),
+        Some("application/json"),
+        serde_json::to_vec(&payload).unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["result"]["isError"], false, "{body}");
+
+    let (_, page, text) = history(app, ROOT_KEY, "zip-app").await;
+    let newest = rows(&page)[0].clone();
+    assert_eq!(newest["action"], "switched", "{text}");
+    assert_eq!(newest["via"], "mcp", "o canal é a verdade: {newest}");
+    assert_eq!(newest["actor"]["kind"], "key");
+    assert_eq!(newest["actor"]["name"], "ci-toggle");
+}
+
+#[tokio::test]
+async fn a_note_with_an_invisible_break_is_refused_and_a_joiner_passes() {
+    // (EDG-221 F1) U+202E esconde o resto da linha e abre a linha stampada
+    // (bidi): recusa 400 antes de qualquer escrita. U+200D é letra/emoji e
+    // passa.
+    let fixture = fixture();
+    let app = &fixture.app;
+    let (status, body, _) =
+        install(app, ROOT_KEY, zip_app("1.0.0"), "?note=rtl%E2%80%AEtext").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], "VALIDATION_ERROR");
+    let (status, missing, _) = history(app, ROOT_KEY, "zip-app").await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{missing}");
+
+    let (status, body, text) =
+        install(app, ROOT_KEY, zip_app("1.0.0"), "?note=join%E2%80%8Dok").await;
+    assert_eq!(status, StatusCode::CREATED, "{text} {body}");
+    let (_, page, _) = history(app, ROOT_KEY, "zip-app").await;
+    assert_eq!(rows(&page)[0]["note"], "join\u{200D}ok");
+}
+
+#[tokio::test]
+async fn a_known_secret_in_the_note_is_redacted() {
+    // (EDG-221 F4) O probe da revisão, agora teste nomeado: um segredo que
+    // o EdgeR entregou a um app e aparece na nota não entra no histórico em
+    // claro, por nenhum canal.
+    let fixture = fixture();
+    let app = &fixture.app;
+    edger_orchestrator::known_secrets::register_known_secret("rev221-s3cr3t-note-value");
+    let zip = app_zip("secret-app", "1.0.0");
+    let (status, body, text) = install(
+        app,
+        ROOT_KEY,
+        zip,
+        "?note=published%20rev221-s3cr3t-note-value",
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{text} {body}");
+    let (_, page, _) = history(app, ROOT_KEY, "secret-app").await;
+    assert_eq!(
+        rows(&page)[0]["note"],
+        "published [redacted]",
+        "o segredo não entra em claro: {}",
+        rows(&page)[0]
+    );
+}

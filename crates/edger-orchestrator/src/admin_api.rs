@@ -42,8 +42,8 @@ use crate::deploy::{
     MAX_DEPLOY_PACKAGE_BYTES,
 };
 use crate::deployments::{
-    actor_of, hide_names_from_keys, via_of, ActorKind, DeployAction, DeploymentRecord, ViaMarker,
-    MAX_NOTE_CHARS,
+    actor_of, breaks_one_line, hide_names_from_keys, via_of, ActorKind, DeployAction,
+    DeploymentRecord, ViaMarker, MAX_NOTE_CHARS,
 };
 use crate::manifest_index_stub::{is_core_app, require_core_root, ManifestOwner};
 use crate::manifest_loader::{
@@ -2077,10 +2077,13 @@ async fn promote_worker(
 }
 
 /// (EDG-221) A nota do histórico do install: uma linha de quem publicou. No
-/// máximo `MAX_NOTE_CHARS` depois de aparada, sem caractere de controle —
-/// qualquer outra forma é 400 antes de qualquer escrita. O que se guarda é a
-/// nota depois de `redact_message`: um segredo que o EdgeR entregou a um app
-/// não entra no histórico em claro. Nota vazia não é nota.
+/// máximo `MAX_NOTE_CHARS` depois de aparada, sem caractere que quebre a
+/// linha ou escondam texto ([`crate::deployments::breaks_one_line`]: controles,
+/// marcas invisíveis de direção/formato, separadores de linha/parágrafo; os
+/// joiners U+200C/U+200D passam) — qualquer outra forma é 400 antes de
+/// qualquer escrita. O que se guarda é a nota depois de `redact_message`: um
+/// segredo que o EdgeR entregou a um app não entra no histórico em claro.
+/// Nota vazia não é nota.
 fn validated_install_note(note: Option<&str>) -> Result<Option<String>, CoreError> {
     let Some(note) = note.map(str::trim) else {
         return Ok(None);
@@ -2094,10 +2097,10 @@ fn validated_install_note(note: Option<&str>) -> Result<Option<String>, CoreErro
             format!("note must be at most {MAX_NOTE_CHARS} characters"),
         ));
     }
-    if note.chars().any(char::is_control) {
+    if note.chars().any(breaks_one_line) {
         return Err(CoreError::new(
             "VALIDATION_ERROR",
-            "note must not contain control characters",
+            "note must be one line, without control or invisible characters",
         ));
     }
     Ok(Some(crate::known_secrets::redact_message(note)))
@@ -4535,8 +4538,9 @@ async fn enable_worker(
     headers: HeaderMap,
     Path(name): Path<String>,
     Query(query): Query<WorkerVersionQuery>,
+    mcp: ViaMarker,
 ) -> Response {
-    worker_mutation(state, headers, name, query.version, true).await
+    worker_mutation(state, headers, name, query.version, true, mcp.0).await
 }
 
 async fn disable_worker(
@@ -4544,8 +4548,9 @@ async fn disable_worker(
     headers: HeaderMap,
     Path(name): Path<String>,
     Query(query): Query<WorkerVersionQuery>,
+    mcp: ViaMarker,
 ) -> Response {
-    worker_mutation(state, headers, name, query.version, false).await
+    worker_mutation(state, headers, name, query.version, false, mcp.0).await
 }
 
 async fn recycle_worker_route(
@@ -4729,6 +4734,7 @@ async fn worker_mutation(
     name: String,
     version: Option<String>,
     enabled: bool,
+    mcp: bool,
 ) -> Response {
     // workers:toggle, não root: ligar/desligar versões é decisão de tráfego
     // separada do promote (que escolhe a default).
@@ -4740,16 +4746,48 @@ async fn worker_mutation(
         Ok(principal)
     }
     .await;
-    match auth.and_then(|_| {
-        // EDG-21: the toggle is persisted inside the version dir (same slot +
-        // durable write pattern as the default-version pointer) before the
-        // in-memory flag moves; a failed persist leaves memory unchanged and
-        // errors here. MCP `enable_worker`/`disable_worker` reach the same
-        // route, so they persist through this path too.
-        persist_worker_enabled_with_changes(&state.index, &name, version.as_deref(), enabled, None)
-    }) {
+    // EDG-21: the toggle is persisted inside the version dir (same slot +
+    // durable write pattern as the default-version pointer) before the
+    // in-memory flag moves; a failed persist leaves memory unchanged and
+    // errors here. MCP `enable_worker`/`disable_worker` reach the same
+    // route, so they persist through this path too.
+    let principal = match auth {
+        Ok(principal) => principal,
+        Err(err) => return admin_error(map_error_status(&err), &err, &headers),
+    };
+    match persist_worker_enabled_with_changes(
+        &state.index,
+        &name,
+        version.as_deref(),
+        enabled,
+        None,
+    ) {
         Ok(plan) => {
             let worker = plan.info;
+            // (EDG-221) An enable or a disable that changed the version the
+            // unversioned route answers leaves ONE `switched` row, by the same
+            // helper as the promote. Both defaults come from the operation
+            // itself, so a change at the same time never mixes into this row.
+            // A store failure is one `warn`, never a refused toggle.
+            let default_now = plan.default_after;
+            if default_now != plan.default_before {
+                let row_version = default_now
+                    .clone()
+                    .unwrap_or_else(|| worker.version.clone());
+                record_deployment(
+                    &state,
+                    &principal,
+                    &headers,
+                    mcp,
+                    DeployAction::Switched,
+                    &worker.name,
+                    Some(row_version),
+                    plan.default_before,
+                    default_now,
+                    None,
+                )
+                .await;
+            }
             // Persistence succeeded: release every version this operation
             // disabled, including mutual disables from a cPanel enable.
             let mut disabled_versions: Vec<_> = plan

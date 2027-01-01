@@ -8,8 +8,9 @@ use std::sync::Arc;
 use edger_core::ApiKeyPrincipal;
 
 use crate::deployments::{
-    actor_of, hide_names_from_keys, via_of, ActorKind, DeployAction, DeploymentRecord,
-    DeploymentStore, RecordedActor, RecordedDeployment, StoreFailure, RETAINED_ROWS_PER_APP,
+    actor_of, breaks_one_line, hide_names_from_keys, via_of, ActorKind, DeployAction,
+    DeploymentRecord, DeploymentStore, RecordedActor, RecordedDeployment, StoreFailure,
+    RETAINED_ROWS_PER_APP,
 };
 
 fn record(app: &str, version: &str) -> DeploymentRecord {
@@ -315,4 +316,72 @@ fn an_api_key_reader_only_sees_its_own_key_by_its_number() {
         Some("operador"),
         "a person reader sees the people"
     );
+}
+
+#[test]
+fn the_one_line_rule_refuses_every_invisible_break() {
+    // (EDG-221 F1) Each of these must be refused by the ONE rule: controls,
+    // the invisible direction and format characters, and the line and
+    // paragraph separators. U+202E (the review's mutant) is among them.
+    for ch in [
+        '\u{0000}',
+        '\u{0007}',
+        '\u{000D}',
+        '\u{0085}',
+        '\u{00AD}',
+        '\u{061C}',
+        '\u{180E}',
+        '\u{200B}',
+        '\u{200E}',
+        '\u{2028}',
+        '\u{2029}',
+        '\u{202E}',
+        '\u{2060}',
+        '\u{2064}',
+        '\u{2066}',
+        '\u{206F}',
+        '\u{FEFF}',
+        '\u{FFF9}',
+        '\u{FFFB}',
+        '\u{E0000}',
+        '\u{E007F}',
+    ] {
+        assert!(
+            breaks_one_line(ch),
+            "U+{:04X} must break one line",
+            ch as u32
+        );
+    }
+}
+
+#[test]
+fn the_one_line_rule_keeps_the_joiners() {
+    // (EDG-221 F1) U+200C and U+200D are letters and emoji parts, not
+    // invisible breaks: an ordinary name or a joined emoji must pass.
+    for ch in ['\u{200C}', '\u{200D}'] {
+        assert!(!breaks_one_line(ch), "U+{:04X} must pass", ch as u32);
+    }
+    for ch in ['a', ' ', 'é', '~', '/'] {
+        assert!(!breaks_one_line(ch), "{ch:?} must pass");
+    }
+}
+
+#[tokio::test]
+async fn a_switched_row_survives_with_no_version_and_no_default() {
+    // (EDG-221 F2) A disable of the last defaulting version: the row names
+    // the version that left, with no default after it. The store round-trips
+    // the row with `default` None and `version` present.
+    let (_dir, store, _path) = fixture();
+    let mut row = record("app", "1.0.0");
+    row.action = DeployAction::Switched;
+    row.previous_default = Some("1.0.0".into());
+    row.default = None;
+    store.record(row).await.unwrap();
+    let page = store.page("app", 20, None).await.unwrap().unwrap();
+    assert_eq!(page.len(), 1);
+    let left = &page[0];
+    assert_eq!(left.action, "switched");
+    assert_eq!(left.version.as_deref(), Some("1.0.0"));
+    assert_eq!(left.previous_default.as_deref(), Some("1.0.0"));
+    assert!(left.default.is_none(), "the default left with the version");
 }
