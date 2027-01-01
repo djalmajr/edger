@@ -79,9 +79,12 @@ export function readRoute(
   }
   if (parts[0] !== "workers") return { path: "", view: "missing" };
   if (parts.length === 1) return { path: "", view: "workers" };
-  // The Metrics and Deployments screens of one app are per app, not per
-  // version: no version segment between the name and the view.
-  if (parts.length === 3 && (parts[2] === "metrics" || parts[2] === "deployments")) {
+  // The Metrics, Deployments and Settings screens of one app are per app, not
+  // per version: no version segment between the name and the view.
+  if (
+    parts.length === 3 &&
+    ["metrics", "deployments", "settings"].includes(parts[2])
+  ) {
     return {
       ...(parts[2] === "metrics" && range ? { range } : {}),
       app: decodeURIComponent(parts[1]),
@@ -120,6 +123,8 @@ export function routePath(route: RouteState, basePath: string): string {
   if (route.view === "keys") return `${basePath}/keys`;
   if (route.view === "users") return `${basePath}/users`;
   if (route.view === "sessions") return `${basePath}/sessions`;
+  if (route.view === "settings" && route.app)
+    return `${basePath}/workers/${encodeURIComponent(route.app)}/settings`;
   if (route.view === "settings") return `${basePath}/settings`;
   if (route.view === "observability" && !route.target)
     return `${basePath}/observability`;

@@ -24,7 +24,7 @@ export const MAX_DEPLOYMENTS = 50;
 // so this has to stay well above that.
 const INSTALL_TIMEOUT_MS = 10 * 60_000;
 const MAY_BE_INSTALLED =
-  "The version may have been installed: check Workers in the console before deploying again.";
+  "The version may have been installed: check Applications in the console before deploying again.";
 const NO_ANSWER = `No answer from EdgeR after 10 minutes. ${MAY_BE_INSTALLED}`;
 
 export type PublicationStep = {

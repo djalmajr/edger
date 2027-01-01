@@ -4,10 +4,9 @@ import * as React from "react";
 import { can, type Principal } from "../lib/api";
 import { fill, useI18n } from "../lib/i18n";
 
-// The frame of the two screens of one app (EDG-221): the breadcrumb that
-// replaces the title in the header and the segmented tabs Metrics and
-// Deployments. One component for both screens, so the frame is the same in
-// each and the permission rule for Metrics lives in one place.
+// The frame of the screens of one app (EDG-221): the breadcrumb that replaces
+// the title in the header, and the tabs. One component for all of them, so the
+// frame is the same and the rule of each tab is in one place.
 
 export function AppBreadcrumb({
   appName,
@@ -53,16 +52,21 @@ export function AppBreadcrumb({
 /**
  * The tabs of the page of an app. One that the credential may not open is
  * there, disabled, and its reason is the description that a screen reader
- * says and the title that the pointer shows.
+ * says and the title that the pointer shows. The Settings tab exists only
+ * while the installation has one of the two routing features on: with both
+ * off there is nothing to configure, so the tab is not drawn at all.
  */
 export function AppTabs({
   onOpen,
   principal,
+  routingEnabled,
   view,
 }: {
-  onOpen(view: "deployments" | "metrics"): void;
+  onOpen(view: "deployments" | "metrics" | "settings"): void;
   principal: Principal;
-  view: "deployments" | "metrics";
+  /** Whether the installation has tenant or weighted routing on. */
+  routingEnabled: boolean;
+  view: "deployments" | "metrics" | "settings";
 }) {
   const { t } = useI18n();
   const id = React.useId();
@@ -77,6 +81,15 @@ export function AppTabs({
       permission: "workers:read",
       view: "deployments",
     },
+    ...(routingEnabled
+      ? [
+          {
+            label: t("nav.settings"),
+            permission: "workers:read",
+            view: "settings",
+          },
+        ]
+      : []),
   ].map((tab) => ({
     ...tab,
     reason: can(principal, tab.permission)
@@ -88,7 +101,9 @@ export function AppTabs({
       <Tabs
         className="max-w-full overflow-x-auto"
         value={view}
-        onValueChange={(value) => onOpen(value as "deployments" | "metrics")}
+        onValueChange={(value) =>
+          onOpen(value as "deployments" | "metrics" | "settings")
+        }
       >
         <TabsList variant="segmented">
           {tabs.map((tab) => (

@@ -33,14 +33,6 @@ import {
   type ChartConfig,
 } from "@edger/ui/components/ui/chart";
 import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@edger/ui/components/ui/dialog";
-import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuGroup,
@@ -97,53 +89,34 @@ import {
   TabsList,
   TabsTrigger,
 } from "@edger/ui/components/ui/tabs";
-import {
-  Tooltip,
-  TooltipContent,
-  TooltipProvider,
-  TooltipTrigger,
-} from "@edger/ui/components/ui/tooltip";
+import { TooltipProvider } from "@edger/ui/components/ui/tooltip";
 import {
   ActivityIcon,
   ArrowLeftIcon,
-  BoxIcon,
-  ChevronDownIcon,
-  ChevronRightIcon,
   CircleAlertIcon,
   CopyIcon,
   CpuIcon,
   DownloadIcon,
-  FileArchiveIcon,
   FileIcon,
   FolderIcon,
   FolderOpenIcon,
   GaugeIcon,
   KeyRoundIcon,
-  Layers3Icon,
   LayoutDashboardIcon,
   LogOutIcon,
-  PanelsTopLeftIcon,
   RefreshCwIcon,
-  RocketIcon,
-  RouteIcon,
   SearchIcon,
   SettingsIcon,
   ShieldCheckIcon,
   Trash2Icon,
-  UploadCloudIcon,
   UploadIcon,
-  WebhookIcon,
 } from "@edger/ui/icons/lucide";
 import { ThemeProvider } from "@edger/ui/lib/theme";
 
 import "./app.css";
 import { AccessMetrics } from "./components/access-metrics";
-import {
-  DeployResult,
-  EnvFileResult,
-  type ImportedEnv,
-  type InstalledWorker,
-} from "./components/deploy-result";
+import { AppList } from "./components/app-list";
+import { EnvFileResult, type ImportedEnv } from "./components/deploy-result";
 import { SavedOutput } from "./components/saved-output";
 import {
   DataGrid,
@@ -152,7 +125,6 @@ import {
   useDataTable,
   type DataTableColumnDef,
 } from "./components/data-table";
-import { PaginationControls } from "./components/pagination-controls";
 import { ConsoleSessions } from "./components/console-sessions";
 import { ConsoleSettings } from "./components/console-settings";
 import { ApiKeys } from "./components/api-keys";
@@ -179,15 +151,14 @@ import {
   apiDownload,
   apiJson,
   can,
+  compareSemver,
   canChangeApp,
   canManageKeys,
   clearSession,
-  compareSemver,
   isCredentialRefused,
   isPasswordChangeRequired,
   isSessionToken,
   isUserManager,
-  kindLabel,
   loadAll,
   missingReason,
   retryRead,
@@ -195,9 +166,7 @@ import {
   type OperationalEvent,
   type Principal,
   type RuntimeData,
-  type Worker,
   workerBasePath,
-  workerUrl,
 } from "./lib/api";
 import {
   deleteDialogText,
@@ -210,20 +179,13 @@ import {
 } from "./lib/files";
 import {
   ActionError,
-  Health,
   LoadError,
   MissingPermission,
   StaleNotice,
 } from "./components/live-state";
 import { AppBreadcrumb, AppTabs } from "./components/app-frame";
 import { AppDeployments } from "./components/app-deployments";
-import {
-  ActionButton,
-  useVersionActions,
-  VersionActionDialogs,
-  VersionActionNotices,
-  VersionRowActions,
-} from "./components/version-actions";
+import { ActionButton } from "./components/version-actions";
 import { MetricCard } from "./components/metric-card";
 import {
   cpanelBasePath,
@@ -233,30 +195,10 @@ import {
   type Target,
   type View,
 } from "./lib/route";
-import { servingVersion } from "./lib/versions";
 
 // The mount comes from the runtime-injected <base href>; every SPA URL is
 // built under this prefix so navigation stays inside the proxy prefix.
 const cpanelBase = cpanelBasePath(workerBasePath);
-
-function workerKindIcon(kind: unknown) {
-  switch (kindLabel(kind).toLowerCase()) {
-    case "fetch":
-    case "fetchhandler":
-      return WebhookIcon;
-    case "fullstack":
-      return Layers3Icon;
-    case "routes":
-    case "routestable":
-      return RouteIcon;
-    case "staticspa":
-      return PanelsTopLeftIcon;
-    case "wasm":
-      return BoxIcon;
-    default:
-      return CpuIcon;
-  }
-}
 
 const NAVIGATION = [
   {
@@ -266,22 +208,23 @@ const NAVIGATION = [
     titleKey: "nav.overview" as TranslationKey,
   },
   {
-    descriptionKey: "nav.workers.description" as TranslationKey,
+    // The name of the screen and its table say it all.
+    descriptionKey: undefined,
     icon: CpuIcon,
     id: "workers" as const,
     titleKey: "nav.workers" as TranslationKey,
-  },
-  {
-    descriptionKey: "nav.observability.description" as TranslationKey,
-    icon: ActivityIcon,
-    id: "observability" as const,
-    titleKey: "nav.observability" as TranslationKey,
   },
   {
     descriptionKey: "nav.metrics.description" as TranslationKey,
     icon: LayoutDashboardIcon,
     id: "metrics" as const,
     titleKey: "nav.metrics" as TranslationKey,
+  },
+  {
+    descriptionKey: "nav.observability.description" as TranslationKey,
+    icon: ActivityIcon,
+    id: "observability" as const,
+    titleKey: "nav.observability" as TranslationKey,
   },
   {
     descriptionKey: "nav.keys.description" as TranslationKey,
@@ -341,437 +284,6 @@ const PageActionsContext = React.createContext<HTMLElement | null>(null);
 function PageActions({ children }: { children: React.ReactNode }) {
   const target = React.useContext(PageActionsContext);
   return target ? createPortal(children, target) : null;
-}
-
-// Explains the group attention badge (disabled versions + registered
-// errors). The badge span itself is the tooltip trigger (rendered outside
-// the header button via the render prop): tabIndex makes it keyboard-
-// focusable, so no interactive element nests inside the button. The
-// breakdown text is linked with aria-describedby (PageTitleHelp pattern).
-function WorkersBadgeTooltip({
-  description,
-  children,
-}: {
-  description: string;
-  children: React.ReactElement;
-}) {
-  const descriptionId = React.useId();
-  return (
-    <Tooltip>
-      <TooltipTrigger
-        aria-describedby={descriptionId}
-        render={children}
-        tabIndex={0}
-      />
-      <TooltipContent
-        className="whitespace-normal"
-        id={descriptionId}
-        role="tooltip"
-        side="bottom"
-      >
-        {description}
-      </TooltipContent>
-    </Tooltip>
-  );
-}
-
-function Workers({
-  apiKey,
-  data,
-  onMetrics,
-  onOpen,
-  onOpenApp,
-  onRefresh,
-  staleSince,
-}: {
-  apiKey: string;
-  data: RuntimeData;
-  /** Opens the access statistics of one app (the menu's Metrics item). */
-  onMetrics(name: string): void;
-  onOpen(
-    worker: Target,
-    view: "files" | "logs" | "observability" | "secrets",
-  ): void;
-  /** Opens the Deployments screen of one app (the name is the entry). */
-  onOpenApp(name: string): void;
-  onRefresh(): Promise<void>;
-  staleSince?: number;
-}) {
-  const [query, setQuery] = React.useState("");
-  const [kind, setKind] = React.useState("all");
-  const [expanded, setExpanded] = React.useState<Set<string>>(() => new Set());
-  const [deployOpen, setDeployOpen] = React.useState(false);
-  const [page, setPage] = React.useState(0);
-  const [pageSize, setPageSize] = React.useState<number>(DEFAULT_PAGE_SIZE);
-  const { locale, plural, t } = useI18n();
-  const principal = data.principal;
-  // The shared version actions (EDG-221): the same mutations, notices and
-  // dialogs the Deployments screen mounts.
-  const api = useVersionActions({ apiKey, onChanged: onRefresh });
-  // The routing policy section only exists while at least one runtime
-  // routing feature is on: with both flags off the panel is not mounted at
-  // all (no policy API call) and no disabled-policy message is shown. Each
-  // control inside the panel still follows its own flag.
-  const routingPolicyEnabled =
-    data.tenantRoutingEnabled === true ||
-    data.weightedRoutingEnabled === true;
-  const canDeploy = can(principal, "workers:install");
-  const canObserve = can(principal, "observability:read");
-  const grouped = new Map<string, Worker[]>();
-  data.workers.forEach((worker) =>
-    grouped.set(worker.name, [...(grouped.get(worker.name) ?? []), worker]),
-  );
-  const serving = new Map<string, string>();
-  grouped.forEach((versions, name) => {
-    const version = servingVersion(versions);
-    if (version) serving.set(name, version);
-  });
-  const groups = [...grouped.values()].map((versions) => ({
-    name: versions[0].name,
-    versions: versions.sort((a, b) => compareSemver(b.version, a.version)),
-  }));
-  const normalized = query.trim().toLowerCase();
-  const visible = groups.filter(
-    (group) =>
-      (!normalized ||
-        group.name.toLowerCase().includes(normalized) ||
-        group.versions.some((worker) => worker.version.includes(normalized))) &&
-      (kind === "all" || kindLabel(group.versions[0].kind) === kind),
-  );
-  const pages = Math.max(1, Math.ceil(visible.length / pageSize));
-  const rows = visible.slice(page * pageSize, page * pageSize + pageSize);
-  React.useEffect(() => {
-    if (page >= pages) setPage(pages - 1);
-  }, [page, pages]);
-  const kinds = [
-    ...new Set(groups.map((group) => kindLabel(group.versions[0].kind))),
-  ].sort();
-  return (
-    <div className="grid gap-4">
-      <div className="flex flex-wrap items-center gap-2">
-        <InputGroup className="w-64">
-          <InputGroupAddon>
-            <SearchIcon />
-          </InputGroupAddon>
-          <InputGroupInput
-            aria-label={t("workers.search")}
-            placeholder={t("workers.search.placeholder")}
-            value={query}
-            onChange={(event) => {
-              setQuery(event.currentTarget.value);
-              setPage(0);
-            }}
-          />
-        </InputGroup>
-        <Select
-          value={kind}
-          onValueChange={(value) => {
-            setKind(value ?? "all");
-            setPage(0);
-          }}
-        >
-          <SelectTrigger aria-label={t("workers.filterKind")} className="w-44">
-            <SelectValue>{kind === "all" ? t("workers.allKinds") : kind}</SelectValue>
-          </SelectTrigger>
-          <SelectContent>
-            <SelectGroup>
-              <SelectItem value="all">{t("workers.allKinds")}</SelectItem>
-              {kinds.map((value) => (
-                <SelectItem key={value} value={value}>
-                  {value}
-                </SelectItem>
-              ))}
-            </SelectGroup>
-          </SelectContent>
-        </Select>
-        <div className="ml-auto flex items-center gap-2">
-          {canDeploy && (
-            <Button onClick={() => void onRefresh()} variant="outline">
-              <RefreshCwIcon />
-              {t("workers.refresh")}
-            </Button>
-          )}
-          {canDeploy && (
-            <Button onClick={() => setDeployOpen(true)}>
-              <UploadCloudIcon />
-              {t("workers.deploy")}
-            </Button>
-          )}
-        </div>
-      </div>
-      <VersionActionNotices api={api} />
-      <StaleNotice
-        since={oldest(
-          staleSince,
-          data.metricsFailure?.since,
-          data.workerErrorsFailure?.since,
-        )}
-      />
-      <LoadError
-        messages={[
-          missingReason(data.metricsFailure),
-          missingReason(data.workerErrorsFailure),
-        ]}
-      />
-      <div className="grid gap-2">
-        {rows.map((group) => {
-          const open = expanded.has(group.name);
-          const defaultVersion = serving.get(group.name);
-          const KindIcon = workerKindIcon(group.versions[0].kind);
-          const disabled = group.versions.filter(
-            (worker) => worker.status === "disabled",
-          ).length;
-          const errors = data.workerErrors[group.name]?.count ?? 0;
-          const showBadge = disabled > 0 || errors > 0;
-          const badgeDescription = `${plural(disabled, "workers.badge.disabled.one", "workers.badge.disabled.other")} · ${plural(errors, "workers.badge.errors.one", "workers.badge.errors.other")}`;
-          const identity = (
-            <>
-              <span className="grid size-9 place-items-center rounded-lg bg-primary/15 text-primary">
-                <KindIcon className="size-5" />
-              </span>
-              <span className="min-w-0 flex-1">
-                <strong className="block truncate">{group.name}</strong>
-                <small className="text-muted-foreground">
-                  {kindLabel(group.versions[0].kind)} ·{" "}
-                  {plural(group.versions.length, "workers.versions.one", "workers.versions.other")}
-                </small>
-              </span>
-              {defaultVersion && (
-                <Badge variant="secondary">
-                  <span className="font-mono">{defaultVersion}</span>
-                </Badge>
-              )}
-            </>
-          );
-          // The chevron expands the version table; the app itself is the
-          // entry to its Deployments screen (EDG-221: the name is the link,
-          // and the screen needs only what the list already needs), so the
-          // disclosure and the entry are separate focusable elements and
-          // neither nests inside the other.
-          const headerButton = (
-            <>
-              <button
-                aria-expanded={open}
-                aria-label={fill(t("workers.expand"), { name: group.name })}
-                className="grid size-8 shrink-0 place-items-center rounded-md text-muted-foreground hover:bg-muted"
-                onClick={() =>
-                  setExpanded((current) => {
-                    const next = new Set(current);
-                    next.has(group.name)
-                      ? next.delete(group.name)
-                      : next.add(group.name);
-                    return next;
-                  })
-                }
-                type="button"
-              >
-                {open ? <ChevronDownIcon /> : <ChevronRightIcon />}
-              </button>
-              <a
-                aria-label={fill(t("deployments.appDescription"), {
-                  app: group.name,
-                })}
-                className="flex min-w-0 flex-1 items-center gap-3 text-left"
-                href={`${cpanelBase}/workers/${encodeURIComponent(group.name)}/deployments`}
-                onClick={(event) => {
-                  if (event.metaKey || event.ctrlKey) return;
-                  event.preventDefault();
-                  onOpenApp(group.name);
-                }}
-              >
-                {identity}
-              </a>
-            </>
-          );
-          // The attention badge lives outside the header as a sibling (a
-          // focusable element nested in the link is invalid HTML) and is the
-          // tooltip trigger.
-          const alertBadge = showBadge ? (
-            <WorkersBadgeTooltip description={badgeDescription}>
-              <Badge variant="outline">
-                <CircleAlertIcon />
-                {disabled + errors}
-              </Badge>
-            </WorkersBadgeTooltip>
-          ) : null;
-          return (
-            <Card className="gap-0 py-0" key={group.name}>
-              {/* The row is a named group: the line of the app (name, kind,
-                  number of versions, default) as one thing, the same with
-                  and without the entry link. */}
-              <div
-                aria-label={group.name}
-                className="flex w-full items-center gap-3 p-3"
-                role="group"
-              >
-                {headerButton}
-                {alertBadge}
-              </div>
-              {open && (
-                <>
-                <div className="border-t">
-                  <Table>
-                    <TableHeader>
-                      <TableRow>
-                        <TableHead>{t("workers.table.version")}</TableHead>
-                        <TableHead>{t("workers.table.pathname")}</TableHead>
-                        <TableHead>{t("workers.table.routing")}</TableHead>
-                        {canObserve && (
-                          <>
-                            <TableHead>{t("workers.table.health")}</TableHead>
-                            <TableHead>{t("workers.table.processes")}</TableHead>
-                          </>
-                        )}
-                        <TableHead>
-                          <span className="sr-only">{t("workers.table.actions")}</span>
-                        </TableHead>
-                      </TableRow>
-                    </TableHeader>
-                    <TableBody>
-                      {group.versions.map((worker) => {
-                        const latest = worker.version === defaultVersion;
-                        const runtime = data.metricsStats?.workers?.find(
-                          (candidate) =>
-                            candidate.name === worker.name &&
-                            candidate.version === worker.version,
-                        );
-                        const url = workerUrl(worker, data.appsUrl);
-                        return (
-                          <TableRow key={`${worker.name}@${worker.version}`}>
-                            <TableCell>
-                              <Badge variant="secondary">
-                                <span className="font-mono">
-                                  {worker.version}
-                                </span>
-                              </Badge>
-                            </TableCell>
-                            <TableCell className="font-mono text-xs">
-                              {url ?? "—"}
-                            </TableCell>
-                            <TableCell>
-                              {worker.status === "disabled" ? (
-                                <span className="text-muted-foreground">
-                                  {t("workers.status.disabled")}
-                                </span>
-                              ) : latest ? (
-                                <span className="text-emerald-700">
-                                  {t("workers.status.default")}
-                                </span>
-                              ) : (
-                                <span className="text-primary">{t("workers.status.enabled")}</span>
-                              )}
-                            </TableCell>
-                            {canObserve && (
-                              <>
-                                <TableCell>
-                                  {worker.status === "disabled"
-                                    ? "—"
-                                    : <Health health={runtime?.health} />}
-                                </TableCell>
-                                <TableCell>
-                                  {runtime
-                                    ? fill(t("workers.processes.activeIdle"), {
-                                        active: formatCount(locale, runtime.activeProcesses ?? 0),
-                                        idle: formatCount(locale, runtime.idleProcesses ?? 0),
-                                      })
-                                    : "—"}
-                                </TableCell>
-                              </>
-                            )}
-                            <TableCell>
-                              <VersionRowActions
-                                api={api}
-                                data={data}
-                                onOpen={onOpen}
-                                onMetrics={onMetrics}
-                                versions={group.versions}
-                                worker={worker}
-                              />
-                            </TableCell>
-                          </TableRow>
-                        );
-                      })}
-                    </TableBody>
-                  </Table>
-                </div>
-                {routingPolicyEnabled && (
-                  <RoutingPolicyPanel
-                    apiKey={apiKey}
-                    principal={principal}
-                    tenantRoutingEnabled={data.tenantRoutingEnabled === true}
-                    versions={group.versions}
-                    weightedRoutingEnabled={
-                      data.weightedRoutingEnabled === true
-                    }
-                  />
-                )}
-                </>
-              )}
-            </Card>
-          );
-        })}
-        {rows.length === 0 && (
-          <Card>
-            <CardContent className="py-12 text-center text-muted-foreground">
-              {t(data.workers.length > 0 ? "workers.empty" : "workers.none")}
-            </CardContent>
-          </Card>
-        )}
-      </div>
-      <div className="flex flex-wrap items-center justify-between gap-3 text-sm text-muted-foreground">
-        <span>
-          {fill(
-            plural(
-              visible.length,
-              "workers.showing.one",
-              "workers.showing.other",
-            ),
-            {
-              shown: formatCount(locale, Math.min((page + 1) * pageSize, visible.length)),
-              total: formatCount(locale, visible.length),
-            },
-          )}
-        </span>
-        <nav aria-label={t("workers.pagination")}>
-          <PaginationControls
-            canNextPage={page < pages - 1}
-            canPreviousPage={page > 0}
-            onFirstPage={() => setPage(0)}
-            onLastPage={() => setPage(pages - 1)}
-            onNextPage={() => setPage((value) => value + 1)}
-            onPageSizeChange={(value) => {
-              setPageSize(value);
-              setPage(0);
-            }}
-            onPreviousPage={() => setPage((value) => value - 1)}
-            pageCount={pages}
-            pageIndex={page}
-            pageSize={pageSize}
-          />
-        </nav>
-      </div>
-      <DeployDialog
-        apiKey={apiKey}
-        appsUrl={data.appsUrl}
-        onDeployed={async () => {
-          // The new version may be the default one now.
-          api.clearNotices();
-          await onRefresh();
-        }}
-        onOpen={onOpen}
-        onShow={(name) => {
-          setQuery(name);
-          setKind("all");
-          setPage(0);
-          setExpanded((current) => new Set(current).add(name));
-        }}
-        open={deployOpen}
-        onOpenChange={setDeployOpen}
-        principal={principal}
-      />
-      <VersionActionDialogs apiKey={apiKey} api={api} />
-    </div>
-  );
 }
 
 function Observability({
@@ -1688,346 +1200,6 @@ function Files({
   );
 }
 
-interface InspectedPackage {
-  adapter: string | null;
-  base: string | null;
-  currentDefault: string | null;
-  entrypoint: string | null;
-  expandedBytes: number;
-  files: number;
-  hosts: string[];
-  kind: string;
-  name: string;
-  namespace: string | null;
-  version: string;
-  visibility: string;
-  warnings: { code: string; message: string; names?: string[] }[];
-}
-
-const INSPECT_WARNING_KEYS: Record<string, string> = {
-  ENV_FILE: "deploy.inspect.env_file",
-  MISSING_SECRETS: "deploy.inspect.missing_secrets",
-  NAME_FROM_FILE: "deploy.inspect.name_from_file",
-  REPLACES_DEFAULT: "deploy.inspect.replaces_default",
-  RUNS_RELEASE: "deploy.inspect.runs_release",
-  SECRET_VERSION_MISSING: "deploy.inspect.secret_version_missing",
-  VERSION_LATEST: "deploy.inspect.version_latest",
-};
-
-function DeployDialog({
-  apiKey,
-  appsUrl,
-  onDeployed,
-  onOpen,
-  onOpenChange,
-  onShow,
-  open,
-  principal,
-}: {
-  apiKey: string;
-  appsUrl?: string | null;
-  onDeployed(): Promise<void>;
-  onOpen(worker: Target, view: "files" | "logs"): void;
-  onOpenChange(open: boolean): void;
-  /** Shows the app in the list. */
-  onShow(name: string): void;
-  open: boolean;
-  principal: Principal;
-}) {
-  const [installed, setInstalled] = React.useState<InstalledWorker>();
-  const [stage, setStage] = React.useState<{
-    error?: Error;
-    file?: File;
-    inspecting?: boolean;
-    inspection?: InspectedPackage;
-    zip?: Uint8Array;
-  }>({});
-  const [dragging, setDragging] = React.useState(false);
-  const { locale, plural, t } = useI18n();
-  const input = React.useRef<HTMLInputElement>(null);
-  const generation = React.useRef(0);
-  const inspectController = React.useRef<AbortController | null>(null);
-  React.useEffect(
-    () => () => {
-      generation.current += 1;
-      inspectController.current?.abort();
-    },
-    [],
-  );
-  async function stageFile(file: File) {
-    const current = ++generation.current;
-    inspectController.current?.abort();
-    const controller = new AbortController();
-    inspectController.current = controller;
-    if (file.size > 64 * 1024 * 1024) {
-      setStage({
-        error: new Error(t("deploy.error.tooLarge")),
-        file,
-      });
-      return;
-    }
-    // Nothing to deploy while the new file is read: the accepted one is gone.
-    setStage({ file, inspecting: true });
-    let zip: Uint8Array;
-    try {
-      zip = new Uint8Array(await file.arrayBuffer());
-    } catch {
-      if (generation.current !== current) return;
-      setStage({ error: new Error(t("deploy.error.unreadable")), file });
-      return;
-    }
-    if (generation.current !== current) return;
-    setStage({ file, inspecting: true, zip });
-    try {
-      const inspection = await apiJson<InspectedPackage>(
-        apiKey,
-        "/api/admin/workers/inspect",
-        {
-          body: bytesBody(zip),
-          headers: {
-            "content-type": "application/zip",
-            "x-edger-package-name": file.name,
-          },
-          method: "POST",
-          signal: controller.signal,
-        },
-      );
-      if (generation.current !== current) return;
-      setStage({ file, inspection, zip });
-    } catch (reason) {
-      if (generation.current !== current || controller.signal.aborted) return;
-      setStage({
-        error: reason instanceof Error ? reason : new Error(String(reason)),
-        file,
-        zip,
-      });
-    }
-  }
-  const deploy = useMutation({
-    mutationFn: () =>
-      apiJson<InstalledWorker>(
-        apiKey,
-        "/api/admin/workers/install",
-        {
-          body: stage.zip ? bytesBody(stage.zip) : undefined,
-          headers: {
-            "content-type": "application/zip",
-            "x-edger-package-name": stage.file?.name ?? "app.zip",
-          },
-          method: "POST",
-        },
-      ),
-    onSuccess: (answer) => {
-      // The answer does not wait for the list, which is read again behind it.
-      setInstalled(answer);
-      setStage({});
-      void onDeployed();
-    },
-    onMutate: () => setStage((current) => ({ ...current, error: undefined })),
-    onError: (error) => setStage((current) => ({ ...current, error })),
-  });
-  function close() {
-    if (deploy.isPending) return;
-    inspectController.current?.abort();
-    generation.current += 1;
-    setStage({});
-    setInstalled(undefined);
-    onOpenChange(false);
-  }
-  if (installed) {
-    const leaveFor = (go: () => void) => () => {
-      close();
-      go();
-    };
-    return (
-      <Dialog onOpenChange={(next) => !next && close()} open={open}>
-        <DialogContent className="sm:max-w-lg" closeLabel={t("dialog.close")}>
-          <DialogHeader>
-            <DialogTitle>{t("deploy.result.title")}</DialogTitle>
-            <DialogDescription>
-              {t("deploy.result.description")}
-            </DialogDescription>
-          </DialogHeader>
-          <DeployResult appsUrl={appsUrl} installed={installed} />
-          <DialogFooter className="flex-wrap">
-            {can(principal, "observability:read") && (
-              <Button
-                onClick={leaveFor(() => onOpen(installed, "logs"))}
-                variant="outline"
-              >
-                {t("workers.menu.viewLogs")}
-              </Button>
-            )}
-            {can(principal, "files:read") && (
-              <Button
-                onClick={leaveFor(() => onOpen(installed, "files"))}
-                variant="outline"
-              >
-                {t("workers.action.browseFiles")}
-              </Button>
-            )}
-            <Button onClick={leaveFor(() => onShow(installed.name))}>
-              {t("deploy.result.show")}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-    );
-  }
-  return (
-    <Dialog onOpenChange={(next) => !next && close()} open={open}>
-      <DialogContent
-        className="sm:max-w-lg"
-        closeLabel={t("dialog.close")}
-        onDragOver={(event) => event.preventDefault()}
-        onDrop={(event) => event.preventDefault()}
-      >
-        <DialogHeader>
-          <DialogTitle>{t("deploy.title")}</DialogTitle>
-          <DialogDescription>
-            {t("deploy.description")}
-          </DialogDescription>
-        </DialogHeader>
-        <button
-          className={
-            dragging
-              ? "grid min-h-44 place-items-center rounded-xl border-2 border-dashed border-primary bg-accent/50 p-6 text-center transition-colors"
-              : "grid min-h-44 place-items-center rounded-xl border-2 border-dashed p-6 text-center transition-colors hover:bg-accent/50"
-          }
-          onDragEnter={(event) => {
-            event.preventDefault();
-            event.dataTransfer.dropEffect = "copy";
-            setDragging(true);
-          }}
-          onDragLeave={() => setDragging(false)}
-          onDragOver={(event) => {
-            event.preventDefault();
-            event.dataTransfer.dropEffect = "copy";
-            setDragging(true);
-          }}
-          onDrop={(event) => {
-            event.preventDefault();
-            setDragging(false);
-            const file = event.dataTransfer.files[0];
-            if (!file) return;
-            if (!file.name.toLowerCase().endsWith(".zip")) {
-              generation.current += 1;
-              inspectController.current?.abort();
-              setStage({ error: new Error(t("deploy.error.onlyZip")), file });
-              return;
-            }
-            void stageFile(file);
-          }}
-          onClick={() => input.current?.click()}
-          type="button"
-        >
-          <span>
-            <UploadCloudIcon className="mx-auto mb-2 size-8 text-muted-foreground" />
-            <strong className="block text-sm">
-              {t("deploy.drop")}
-            </strong>
-            <small className="text-muted-foreground">
-              {t("deploy.limit")}
-            </small>
-            {stage.file && (
-              <span className="mt-2 block text-sm break-all">{stage.file.name}</span>
-            )}
-          </span>
-          <Input
-            accept=".zip"
-            className="hidden"
-            ref={input}
-            type="file"
-            onChange={(event) => {
-              const file = event.currentTarget.files?.[0];
-              // The same file, corrected, can be chosen again.
-              event.currentTarget.value = "";
-              if (file) void stageFile(file);
-            }}
-          />
-        </button>
-        <ActionError className="rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-red-700 dark:text-destructive" error={stage.error}>
-          {stage.error?.message}
-        </ActionError>
-        {stage.inspecting && (
-          <p role="status" className="text-sm text-muted-foreground">
-            {t("deploy.inspecting")}
-          </p>
-        )}
-        {stage.inspection && (
-          <Card>
-            <CardContent className="grid gap-2 p-4">
-              <div className="flex items-center gap-2">
-                <FileArchiveIcon className="size-5 text-primary" />
-                <strong>
-                  {stage.inspection.name}@{stage.inspection.version}
-                </strong>
-              </div>
-              <p className="text-sm text-muted-foreground">
-                {fill(t("deploy.entrypoint"), { entrypoint: stage.inspection.entrypoint ?? "—" })} ·{" "}
-                {plural(
-                  stage.inspection.files,
-                  "deploy.files.one",
-                  "deploy.files.other",
-                )}{" "}
-                ·{" "}
-                {formatBytes(stage.inspection.expandedBytes, locale)}
-              </p>
-              {stage.inspection.hosts.length > 0 && (
-                <p className="text-sm text-muted-foreground">
-                  {t("deploy.inspect.hosts")}: {stage.inspection.hosts.join(", ")}
-                </p>
-              )}
-              {stage.inspection.base && (
-                <p className="text-sm text-muted-foreground">
-                  {t("deploy.inspect.base")}: {stage.inspection.base}
-                </p>
-              )}
-              {stage.inspection.currentDefault && (
-                <p className="text-sm text-muted-foreground">
-                  {t("deploy.inspect.currentDefault")}:{" "}
-                  {stage.inspection.currentDefault}
-                </p>
-              )}
-              {stage.inspection.warnings.length > 0 && (
-                <ul className="list-disc pl-5 text-sm">
-                  {stage.inspection.warnings.map((warning) => (
-                    <li key={warning.code}>
-                      {t(
-                        (INSPECT_WARNING_KEYS[warning.code] ??
-                          "deploy.inspect.unknown") as TranslationKey,
-                      )}
-                      {warning.names && warning.names.length > 0
-                        ? `: ${warning.names.join(", ")}`
-                        : ""}
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </CardContent>
-          </Card>
-        )}
-        <DialogFooter>
-          <Button
-            disabled={deploy.isPending}
-            onClick={close}
-            variant="outline"
-          >
-            {t("deploy.cancel")}
-          </Button>
-          <Button
-            disabled={!stage.inspection || stage.inspecting || deploy.isPending}
-            onClick={() => deploy.mutate()}
-          >
-            <RocketIcon />
-            {deploy.isPending ? t("deploy.deploying") : t("deploy.deploy")}
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
-  );
-}
-
 function AccountMenu({
   apiKey,
   logout,
@@ -2124,6 +1296,34 @@ function AccountMenu({
   );
 }
 
+// The Settings screen of one app (EDG-221): the routing policy of its
+// versions. The list used to open the same panel on expansion; the page of
+// the app now has it as its third tab, and the panel itself keeps drawing
+// only what each feature flag allows.
+function AppSettings({
+  apiKey,
+  app,
+  data,
+}: {
+  apiKey: string;
+  app: string;
+  data: RuntimeData;
+}) {
+  const versions = data.workers
+    .filter((worker) => worker.name === app)
+    .sort((left, right) => compareSemver(right.version, left.version));
+  if (versions.length === 0) return null;
+  return (
+    <RoutingPolicyPanel
+      apiKey={apiKey}
+      principal={data.principal}
+      tenantRoutingEnabled={data.tenantRoutingEnabled === true}
+      versions={versions}
+      weightedRoutingEnabled={data.weightedRoutingEnabled === true}
+    />
+  );
+}
+
 function Shell({
   apiKey,
   data,
@@ -2150,9 +1350,18 @@ function Shell({
   const [pageActionsElement, setPageActionsElement] =
     React.useState<HTMLDivElement | null>(null);
   const [openedEvent, setOpenedEvent] = React.useState<OperationalEvent>();
-  const [route, setRoute] = React.useState(() =>
+  const [address, setRoute] = React.useState(() =>
     readRoute(location.pathname, cpanelBase, location.search),
   );
+  const routingPolicyEnabled =
+    data.tenantRoutingEnabled === true ||
+    data.weightedRoutingEnabled === true;
+  // The Settings of an app exist only while a routing feature is on: an
+  // address kept from before opens the page of the app.
+  const route: RouteState =
+    address.view === "settings" && address.app && !routingPolicyEnabled
+      ? { ...address, view: "deployments" }
+      : address;
   const active =
     NAVIGATION.find((entry) => entry.id === route.view) ??
     NAVIGATION.find(
@@ -2168,18 +1377,24 @@ function Shell({
       (!["users", "sessions"].includes(entry.id) || isUserManager(data.principal)) &&
       (entry.id !== "settings" || data.principal.isRoot),
   );
+  // The menu in three groups (EDG-221): the work of the installation first,
+  // without a label of its own; then who gets in; then the machine itself.
   const navigationGroups = [
     {
-      label: t("nav.management"),
-      entries: visibleNavigation.filter((entry) => !["observability", "metrics", "sessions", "settings"].includes(entry.id)),
+      entries: visibleNavigation.filter((entry) =>
+        ["overview", "workers", "metrics", "observability"].includes(entry.id),
+      ),
+      label: undefined as string | undefined,
     },
     {
-      label: t("nav.operations"),
-      entries: visibleNavigation.filter((entry) => ["observability", "metrics"].includes(entry.id)),
+      entries: visibleNavigation.filter((entry) =>
+        ["keys", "users", "sessions"].includes(entry.id),
+      ),
+      label: t("nav.access"),
     },
     {
+      entries: visibleNavigation.filter((entry) => entry.id === "settings"),
       label: t("nav.system"),
-      entries: visibleNavigation.filter((entry) => ["sessions", "settings"].includes(entry.id)),
     },
   ].filter((group) => group.entries.length > 0);
   React.useEffect(() => {
@@ -2212,14 +1427,19 @@ function Shell({
   const canObserve = can(data.principal, "observability:read");
   const canReadFiles = can(data.principal, "files:read");
   const canReadSecrets = can(data.principal, "secrets:read");
+  // The routing policy section only exists while at least one runtime
+  // routing feature is on: with both flags off the Settings tab is not
+  // drawn, the panel is not mounted at all (no policy API call) and no
+  // disabled-policy message is shown.
   const hasTabs = route.target
     ? canReadFiles || canObserve || canReadSecrets
     : canObserve && ["observability", "logs"].includes(route.view);
   // The screens of one app carry the shared frame (EDG-221): the breadcrumb
-  // in the header and the Metrics/Deployments tabs in place of the title.
+  // in the header and the Metrics/Deployments/Settings tabs in place of the
+  // title.
   const appScreen =
     route.app !== undefined &&
-    (route.view === "metrics" || route.view === "deployments");
+    ["metrics", "deployments", "settings"].includes(route.view);
   // The permission that the open screen needs and the credential lacks. The
   // screen is then not mounted, so it asks the API for nothing.
   const missingPermission =
@@ -2231,8 +1451,9 @@ function Shell({
         ? "observability:read"
         : route.view === "metrics" && !canObserve
           ? "observability:read"
-          : ["overview", "workers", "deployments"].includes(route.view) &&
-            !can(data.principal, "workers:read")
+          : (["overview", "workers", "deployments"].includes(route.view) ||
+              (route.view === "settings" && route.app !== undefined)) &&
+              !can(data.principal, "workers:read")
           ? "workers:read"
           : undefined;
   const targetWorker = route.target
@@ -2267,7 +1488,9 @@ function Shell({
                     ? t("logs.tab")
                     : t("observability.tab"),
         })
-      : t(active.descriptionKey);
+      : active.descriptionKey
+        ? t(active.descriptionKey)
+        : "";
   return (
     <SidebarProvider className="h-screen min-h-0">
       <Sidebar>
@@ -2282,8 +1505,10 @@ function Shell({
         </SidebarHeader>
         <SidebarContent>
           {navigationGroups.map((group) => (
-            <SidebarGroup key={group.label}>
-              <SidebarGroupLabel>{group.label}</SidebarGroupLabel>
+            <SidebarGroup key={group.label ?? "main"}>
+              {group.label && (
+                <SidebarGroupLabel>{group.label}</SidebarGroupLabel>
+              )}
               <SidebarMenu>
                 {group.entries.map((entry) => (
                 <SidebarMenuItem key={entry.id}>
@@ -2369,8 +1594,11 @@ function Shell({
           <PageActionsContext.Provider value={pageActionsElement}>
             <div
               className={
-                ["workers", "users", "keys", "sessions", "settings"].includes(route.view) ||
-                (!hasTabs && !appScreen && !can(data.principal, "workers:install"))
+                (["workers", "users", "keys", "sessions", "settings"].includes(
+                  route.view,
+                ) ||
+                  (!hasTabs && !appScreen && !can(data.principal, "workers:install"))) &&
+                !appScreen
                   ? "hidden"
                   : "mb-4 flex min-h-8 flex-wrap items-center gap-3"
               }
@@ -2381,7 +1609,14 @@ function Shell({
                     navigate({ app: route.app, path: "", view })
                   }
                   principal={data.principal}
-                  view={route.view === "deployments" ? "deployments" : "metrics"}
+                  routingEnabled={routingPolicyEnabled}
+                  view={
+                    route.view === "settings"
+                      ? "settings"
+                      : route.view === "deployments"
+                        ? "deployments"
+                        : "metrics"
+                  }
                 />
               )}
               {route.target && hasTabs && (
@@ -2482,12 +1717,9 @@ function Shell({
               />
             )}
             {route.view === "workers" && !missingPermission && (
-              <Workers
+              <AppList
                 apiKey={apiKey}
                 data={data}
-                onMetrics={(name) =>
-                  navigate({ app: name, path: "", view: "metrics" })
-                }
                 onOpen={(worker, view) =>
                   navigate({
                     path: "",
@@ -2560,9 +1792,21 @@ function Shell({
             {route.view === "sessions" && (
               <ConsoleSessions apiKey={apiKey} principal={data.principal} />
             )}
-            {route.view === "settings" && (
-              <ConsoleSettings apiKey={apiKey} principal={data.principal} />
-            )}
+            {route.view === "settings" &&
+              !missingPermission &&
+              (route.app ? (
+                <AppSettings
+                  apiKey={apiKey}
+                  app={route.app}
+                  data={data}
+                  key={route.app}
+                />
+              ) : (
+                <ConsoleSettings
+                  apiKey={apiKey}
+                  principal={data.principal}
+                />
+              ))}
             {missingPermission && (
               <MissingPermission permission={missingPermission} />
             )}

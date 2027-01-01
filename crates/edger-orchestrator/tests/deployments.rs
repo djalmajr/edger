@@ -721,6 +721,72 @@ async fn unrecorded_lists_the_versions_no_row_covers_newest_first() {
 }
 
 #[tokio::test]
+async fn one_request_tells_what_put_each_live_version_in_its_place() {
+    let fixture = fixture();
+    let app = &fixture.app;
+    let live = |body: &Value| body["live"].as_array().unwrap().clone();
+    let (status, body, text) = get(app, "/api/admin/deployments", ROOT_KEY).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(live(&body), Vec::<Value>::new(), "no app, no history");
+
+    let installer = create_key(app, "ci", &["workers:install", "workers:read"], &[]).await;
+    install(app, &installer, zip_app("1.0.0"), "").await;
+    install(app, &installer, zip_app("1.1.0"), "?note=second").await;
+    install(app, &installer, app_zip("other-app", "3.0.0"), "").await;
+    let (_, body, _) = get(app, "/api/admin/deployments", ROOT_KEY).await;
+    let found = live(&body);
+    assert_eq!(found.len(), 2, "{body}");
+    assert_eq!(found[0]["app"], "other-app");
+    assert_eq!(found[0]["version"], "3.0.0");
+    assert_eq!(found[1]["app"], "zip-app");
+    assert_eq!(found[1]["version"], "1.1.0");
+    assert_eq!(found[1]["previousDefault"], "1.0.0");
+    assert_eq!(found[1]["note"], "second");
+    assert_eq!(found[1]["actor"]["name"], "ci");
+    assert_eq!(found[1]["installed"], true);
+
+    // Going back: the row is the one of the change, not the publication of
+    // the version, and a later row that leaves it the default is not it.
+    let (status, _, text) = request(
+        app,
+        "POST",
+        "/api/admin/workers/zip-app/promote?version=1.0.0",
+        Some(ROOT_KEY),
+        None,
+        vec![],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let (status, _, text) = request(
+        app,
+        "DELETE",
+        "/api/admin/workers/zip-app?version=1.1.0",
+        Some(ROOT_KEY),
+        None,
+        vec![],
+    )
+    .await;
+    assert!(status.is_success(), "{text}");
+    let (_, body, _) = get(app, "/api/admin/deployments", ROOT_KEY).await;
+    let back = live(&body)[1].clone();
+    assert_eq!(back["action"], "switched", "{body}");
+    assert_eq!(back["default"], "1.0.0");
+    assert_eq!(back["actor"]["kind"], "root");
+
+    // A key sees its apps, and no name but its own.
+    let reader = create_key(app, "reader", &["workers:read"], &["other-app"]).await;
+    let (_, body, _) = get(app, "/api/admin/deployments", &reader).await;
+    assert_eq!(live(&body).len(), 1, "{body}");
+    assert_eq!(live(&body)[0]["app"], "other-app");
+    assert!(live(&body)[0]["actor"]["name"].is_null(), "{body}");
+    let (_, body, _) = get(app, "/api/admin/deployments", &installer).await;
+    assert_eq!(live(&body)[0]["actor"]["name"], "ci", "{body}");
+    let blind = create_key(app, "blind", &["files:read"], &[]).await;
+    let (status, _, _) = get(app, "/api/admin/deployments", &blind).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
 async fn a_store_that_cannot_be_read_answers_503_never_the_empty_history() {
     let fixture = fixture();
     let app = &fixture.app;
@@ -732,6 +798,9 @@ async fn a_store_that_cannot_be_read_answers_503_never_the_empty_history() {
     std::fs::rename(&foreign, &fixture.db).unwrap();
 
     let (status, body, text) = history(app, ROOT_KEY, "zip-app").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{text}");
+    assert_eq!(body["code"], "DEPLOYMENTS_UNAVAILABLE");
+    let (status, body, text) = get(app, "/api/admin/deployments", ROOT_KEY).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{text}");
     assert_eq!(body["code"], "DEPLOYMENTS_UNAVAILABLE");
 

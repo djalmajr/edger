@@ -40,7 +40,7 @@ test("sign-in-and-out: a wrong credential is refused, the right one enters and s
     await screen.getByLabel("Password").fill(edger.rootPassword);
     await screen.getByRole("button", "Sign in").first().tap();
     await expect(account).toBeVisible();
-    await expect(section(screen, "Workers")).toBeVisible();
+    await expect(section(screen, "Applications")).toBeVisible();
   });
 
   const session = await browser.evaluate(() => sessionStorage.getItem("edger.cpanel.apiKey"));

@@ -43,6 +43,18 @@ globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
       tenantRoutingEnabled: false,
       weightedRoutingEnabled: false,
     });
+  if (pathname === "/api/admin/deployments")
+    return jsonResponse({ live: [] });
+  if (pathname === "/api/admin/workers/shop/deployments")
+    return jsonResponse({
+      defaultVersion: "1.0.0",
+      deployments: [],
+      name: "shop",
+      next: null,
+      unrecorded: ["1.0.0"],
+    });
+  if (pathname.startsWith("/api/admin/observability/access"))
+    return jsonResponse({ apps: [] });
   if (pathname === "/api/admin/workers/error-summary")
     return jsonResponse({ summary: {} });
   if (pathname === "/api/admin/workers")
@@ -131,20 +143,32 @@ localStorage.setItem("edger.cpanel.locale", "pt-BR");
 sessionStorage.setItem(SESSION_KEY, "root-key");
 await import("./main");
 
-async function openWorkers(user: ReturnType<typeof userEvent.setup>) {
-  await user.click(await screen.findByRole("button", { name: "Workers" }));
+async function openWorkers(
+  user: ReturnType<typeof userEvent.setup>,
+  label: string,
+) {
+  await user.click(await screen.findByRole("button", { name: label }));
 }
 
-async function expandShop(user: ReturnType<typeof userEvent.setup>) {
-  // The name of the entry link speaks the screen's language: these tests
-  // use it with the page in Portuguese and in Spanish.
+async function openShop(
+  user: ReturnType<typeof userEvent.setup>,
+  liveTitle: string,
+  searchLabel: string,
+) {
+  // The search narrows the table to the one app: its name speaks the
+  // screen's language, so these tests use it with the page in Portuguese
+  // and in Spanish.
+  await user.type(screen.getByLabelText(searchLabel), "shop");
   const link = await screen.findByRole("link", {
     name: /de shop$/,
   });
-  const card = link.closest<HTMLElement>('[data-slot="card"]') as HTMLElement;
-  const toggle = within(card).queryByRole("button", { expanded: false });
-  if (within(card).queryAllByRole("columnheader").length === 0 && toggle)
-    await user.click(toggle);
+  await user.click(link);
+  // The page of the app opens on its Deployments tab; the version that
+  // answers carries the row menu.
+  const card = (await screen.findByText(liveTitle)).closest<HTMLElement>(
+    '[data-slot="card"]',
+  ) as HTMLElement;
+  if (!card) throw new Error("no card for the answering version");
   return card;
 }
 
@@ -154,17 +178,17 @@ describe("Workers, Observability and Logs in Portuguese", () => {
     globalThis.fetch = originalFetch;
   });
 
-  it("shows Workers, its actions and its empty state in Portuguese", async () => {
+  it("shows the applications list and the app page in Portuguese", async () => {
     const user = userEvent.setup();
-    await openWorkers(user);
-    expect(screen.getByPlaceholderText("Buscar workers…")).toBeTruthy();
-    expect(screen.getByLabelText("Buscar workers")).toBeTruthy();
+    await openWorkers(user, "Aplicações");
+    expect(screen.getByPlaceholderText("Buscar aplicação…")).toBeTruthy();
+    expect(screen.getByLabelText("Buscar aplicação")).toBeTruthy();
     expect(
       screen.getAllByRole("button", { name: "Atualizar" }).length,
     ).toBeGreaterThan(0);
     expect(screen.getByRole("button", { name: "Implantar app" })).toBeTruthy();
-    expect(screen.getByText("Todos os tipos")).toBeTruthy();
-    // Twenty workers make two pages: the pagination speaks Portuguese,
+    expect(screen.getByText("Aplicação")).toBeTruthy();
+    // Twenty apps make two pages: the pagination speaks Portuguese,
     // including the buttons' aria-labels.
     expect(await screen.findByText("Página 1 de 2")).toBeTruthy();
     for (const label of [
@@ -181,15 +205,9 @@ describe("Workers, Observability and Logs in Portuguese", () => {
     await user.click(screen.getByLabelText("Primeira página"));
     expect(await screen.findByText("Página 1 de 2")).toBeTruthy();
 
-    const card = await expandShop(user);
-    const headers = within(card)
-      .getAllByRole("columnheader")
-      .map((header) => header.textContent);
-    expect(headers).toEqual(
-      expect.arrayContaining(["Versão", "Caminho", "Roteamento", "Saúde", "Processos"]),
-    );
-    expect(within(card).getByText("Padrão")).toBeTruthy();
-    expect(within(card).getByText("Ativos: 2 · Ociosos: 5")).toBeTruthy();
+    // The page of the app carries the health and the version menu, in the
+    // same language.
+    const card = await openShop(user, "No ar agora", "Buscar aplicação");
     expect(within(card).getByText("Saudável")).toBeTruthy();
     await user.click(
       within(card).getByRole("button", { name: "Ações do worker" }),
@@ -198,14 +216,6 @@ describe("Workers, Observability and Logs in Portuguese", () => {
       await screen.findByRole("menuitem", { name: "Observabilidade" }),
     ).toBeTruthy();
     expect(screen.getByRole("menuitem", { name: "Ver logs" })).toBeTruthy();
-    // The only version is already the default: the item stays in the menu,
-    // disabled with its reason (EDG-221: what the version rule refuses is
-    // shown disabled, never hidden).
-    const setDefault = screen.getByRole("menuitem", {
-      name: "Definir como padrão",
-    });
-    expect(setDefault.getAttribute("aria-disabled")).toBe("true");
-    expect(setDefault.textContent).toContain("Já é o padrão");
     expect(
       screen.getByRole("menuitem", { name: "Desabilitar versão" }),
     ).toBeTruthy();
@@ -215,7 +225,7 @@ describe("Workers, Observability and Logs in Portuguese", () => {
 
     // Files of the version, in the same language.
     await user.click(
-      within(card).getByRole("button", { name: "Explorar arquivos" }),
+      await screen.findByRole("menuitem", { name: "Ver arquivos" }),
     );
     await screen.findByText("Esta pasta está vazia.");
     expect(screen.getAllByText("Nome").length).toBeGreaterThan(0);
@@ -224,8 +234,8 @@ describe("Workers, Observability and Logs in Portuguese", () => {
 
   it("shows Observability and the deploy dialog in Portuguese", async () => {
     const user = userEvent.setup();
-    await openWorkers(user);
-    const card = await expandShop(user);
+    await openWorkers(user, "Aplicações");
+    const card = await openShop(user, "No ar agora", "Buscar aplicação");
     await user.click(
       within(card).getByRole("button", { name: "Ações do worker" }),
     );
@@ -241,7 +251,7 @@ describe("Workers, Observability and Logs in Portuguese", () => {
       screen.getByText("Séries curtas e limitadas coletadas por esta instância do EdgeR."),
     ).toBeTruthy();
 
-    await user.click(screen.getByRole("button", { name: "Workers" }));
+    await user.click(screen.getByRole("button", { name: "Aplicações" }));
     await user.click(screen.getByRole("button", { name: "Implantar app" }));
     const dialog = await screen.findByRole("dialog");
     expect(
@@ -343,8 +353,8 @@ describe("Workers, Observability and Logs in Portuguese", () => {
       today.toLocaleString("es-ES"),
     );
 
-    await user.click(screen.getByRole("button", { name: "Workers" }));
-    expect(await screen.findByPlaceholderText("Buscar workers…")).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Aplicaciones" }));
+    expect(await screen.findByPlaceholderText("Buscar aplicación…")).toBeTruthy();
     expect(await screen.findByText("Página 1 de 2")).toBeTruthy();
     for (const label of [
       "Primera página",
@@ -364,7 +374,7 @@ describe("Workers, Observability and Logs in Portuguese", () => {
     expect(
       screen.getAllByRole("button", { name: "Actualizar" }).length,
     ).toBeGreaterThan(0);
-    const card = await expandShop(user);
+    const card = await openShop(user, "En vivo ahora", "Buscar aplicación");
     await user.click(
       within(card).getByRole("button", { name: "Acciones del worker" }),
     );
@@ -380,7 +390,7 @@ describe("Workers, Observability and Logs in Portuguese", () => {
     for (const label of ["Solicitudes", "Latencia p95", "Errores", "Procesos"]) {
       expect(screen.getByRole("group", { name: label })).toBeTruthy();
     }
-    await user.click(screen.getByRole("button", { name: "Workers" }));
+    await user.click(screen.getByRole("button", { name: "Aplicaciones" }));
     await user.click(
       await screen.findByRole("button", { name: "Desplegar app" }),
     );

@@ -697,6 +697,31 @@ export async function listDeployments(
   };
 }
 
+/** One entry of `GET /api/admin/deployments`: the row that put the version
+ * answering now in its place, under the app it belongs to (EDG-221). */
+export type LiveDeployment = DeploymentRow & { app: string };
+
+function parseLiveDeployment(value: unknown): LiveDeployment {
+  if (typeof value !== "object" || value === null)
+    throw new UnreadableAnswerError();
+  const entry = value as Record<string, unknown>;
+  if (typeof entry.app !== "string") throw new UnreadableAnswerError();
+  return { app: entry.app, ...parseDeploymentRow(value) };
+}
+
+/** The row that took each answering default in place, one per app that has
+ * one. An app whose default predates the history is simply not there. */
+export async function listLiveDeployments(
+  apiKey: string,
+): Promise<LiveDeployment[]> {
+  const data = await apiJson<unknown>(apiKey, "/api/admin/deployments");
+  if (typeof data !== "object" || data === null)
+    throw new UnreadableAnswerError();
+  const live = (data as Record<string, unknown>).live;
+  if (!Array.isArray(live)) throw new UnreadableAnswerError();
+  return live.map(parseLiveDeployment);
+}
+
 export function routingPolicyPath(name: string): string {
   return `/api/admin/routing-policy?name=${encodeURIComponent(name)}`;
 }

@@ -96,18 +96,18 @@ export const CHARTERS: Record<string, Charter> = {
   "publish-an-app": {
     goal: [
       `A person must be able to publish an app from a zip, and understand each refusal. The packages are in the folder ${PACKAGES}/publish-an-app: shop-1.0.0.zip, shop-1.1.0.zip, shop-2.0.0.zip and blog-1.0.0.zip are good; no-app.zip, not-a-zip.zip, broken-field.zip and missing-main-file.zip are not.`,
-      "In Workers, open Deploy app and try each bad package: the dialog must say why, and no app may appear.",
+      "In Applications, open Deploy app and try each bad package: the dialog must say why, and no app may appear.",
       "Change a bad package for a good one in the same dialog, cancel and open it again, and close it with Escape: nothing of the last try may stay.",
-      "Publish shop 1.0.0, then 1.1.0, and see which one is Default. Publish shop 1.1.0 again: the console must say that it exists, and what the options do.",
+      "Publish shop 1.0.0, then 1.1.0, and see which one answers the visits. Publish shop 1.1.0 again: the console must say that it exists, and what the options do.",
       "Open the app, see its files, and look at the list, at the search and at the details of an app after each step.",
     ].join(" "),
   },
   "switch-the-default-version": {
     goal: [
       "A person must be able to choose which version of an app answers its address, and see it at once.",
-      "In Workers, expand shop: see which version is Default. Set another one as default, and check the address of the app without a version (/shop/), which answers with the version, and the one with a version (/shop@1.0.0/).",
-      `Publish ${PACKAGES}/switch-the-default-version/shop-2.0.0.zip and see what happens with the older versions: which one is Default, which ones are Enabled or Disabled.`,
-      "Go back to an older version, also to one that is Disabled; set the default twice; delete the version that is Default, after cancelling it once.",
+      "In Applications, open shop: see which version is live now. Go back to the other one, and check the address of the app without a version (/shop/), which answers with the version, and the one with a version (/shop@1.0.0/).",
+      `Publish ${PACKAGES}/switch-the-default-version/shop-2.0.0.zip and see what happens with the older versions: which one answers, which ones stay on the page with their actions.`,
+      "Go back to an older version, also to one that is Disabled; go back twice; delete the version that answers, after cancelling it once.",
       "The list, the details of the app and the address must always say the same. Reload in the middle, and look at the texts of each confirmation.",
     ].join(" "),
     prepare: twoVersions,
@@ -115,10 +115,10 @@ export const CHARTERS: Record<string, Charter> = {
   "disable-and-enable-a-version": {
     goal: [
       "A person must be able to turn a version off and on, and always know what answers.",
-      "In Workers, expand shop and disable the version that is Default: see what /shop/, /shop@1.1.0/ and /shop@1.0.0/ answer, and what the list says.",
+      "In Applications, open shop and disable the version that answers the visits: see what /shop/, /shop@1.1.0/ and /shop@1.0.0/ answer, and what the list says.",
       "Enable it again. Disable all the versions, and look at the list, the details, Overview and the address of the app. Enable the older one first.",
       "Delete a disabled version: cancel once, then confirm. Delete the only version of the app blog.",
-      "Look at the filters and the search of the list with disabled versions, at which actions each state offers, and at Open URL when nothing answers. Reload in the middle: the state must stay.",
+      "Look at the filters and the search of the list with disabled versions, at which actions each state offers, and at Open this version when nothing answers. Reload in the middle: the state must stay.",
     ].join(" "),
     async prepare(edger) {
       await twoVersions(edger);

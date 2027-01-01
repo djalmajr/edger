@@ -45,6 +45,7 @@ kubectl -n edger exec deploy/edger -- edger admin state export > estado.zip
 | `workers install <file.zip\|-> [--force --expected-revision <rev>] [--staged]` | `POST /api/admin/workers/install` |
 | `workers rescan [--dry-run]` | `POST /api/admin/workers/rescan` (sem `--dry-run`: `dryRun: false`) |
 | `deployments list <app> [--limit <n>] [--before <id>]` | `GET /api/admin/workers/{app}/deployments` (histórico de quem publicou, por onde, quando — EDG-221) |
+| `deployments live` | `GET /api/admin/deployments` (a troca que pôs no ar a versão que atende agora, em cada app — EDG-221) |
 | `env list <app> <version>` | `GET /api/admin/workers/{app}/env?version=<v>` |
 | `env set <app> <version> <name> [--recycle]` | `PUT /api/admin/workers/{app}/env/{name}?version=<v>` (valor só na entrada padrão) |
 | `env delete <app> <version> <name> [--recycle] --yes` | `DELETE /api/admin/workers/{app}/env/{name}?version=<v>` |

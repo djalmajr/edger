@@ -159,6 +159,10 @@ pub fn router(state: OrchestratorState) -> Router<OrchestratorState> {
             get(list_worker_deployments).layer(axum::middleware::map_response(sqld_no_store)),
         )
         .route(
+            "/api/admin/deployments",
+            get(list_live_deployments).layer(axum::middleware::map_response(sqld_no_store)),
+        )
+        .route(
             "/api/admin/workers/{name}/env/{variable}",
             put(write_app_env).delete(remove_app_env),
         )
@@ -2202,6 +2206,62 @@ struct DeploymentsQuery {
     before: Option<i64>,
 }
 
+fn deployments_unavailable() -> CoreError {
+    CoreError::new(
+        "DEPLOYMENTS_UNAVAILABLE",
+        "the deployments store cannot be read right now",
+    )
+}
+
+/// (EDG-221) For each app that the credential sees, the change that put the
+/// version that answers now in its place: when and by whom, for the list of
+/// apps in one request. An app without a version that answers, or whose
+/// change is from before the history, is not in the answer.
+async fn list_live_deployments(
+    State(state): State<OrchestratorState>,
+    headers: HeaderMap,
+) -> Response {
+    let result = async {
+        let principal = authenticate(&state, &headers).await?;
+        require_permission(&principal, "workers:read")?;
+        let apps: std::collections::BTreeSet<String> = state
+            .index
+            .admin_workers_for_principal(&principal)
+            .into_iter()
+            .map(|worker| worker.name)
+            .collect();
+        let defaults = apps
+            .into_iter()
+            .filter_map(|app| {
+                let version = state.index.resolve_default_version(&app)?;
+                Some((app, version))
+            })
+            .collect();
+        let mut live = match state.server.deployments() {
+            Some(store) => store
+                .live(defaults)
+                .await
+                .map_err(|_| deployments_unavailable())?,
+            None => Vec::new(),
+        };
+        for deployment in &mut live {
+            // The version answers now, so it is in the installation.
+            deployment.row.installed = true;
+        }
+        hide_names_from_keys(
+            &principal,
+            credential_is_session(&headers),
+            live.iter_mut().map(|deployment| &mut deployment.row),
+        );
+        Ok(json!({ "live": live }))
+    }
+    .await;
+    match result {
+        Ok(body) => Json(body).into_response(),
+        Err(err) => admin_error(map_error_status(&err), &err, &headers),
+    }
+}
+
 /// (EDG-221) O histórico de mudanças de um app, da mais nova para a mais
 /// antiga: quem (pessoa, key ou root, pelo canal certo), quando e o que.
 /// Sem o arquivo do store: histórico vazio, não erro. O app que saiu da
@@ -2236,12 +2296,6 @@ async fn list_worker_deployments(
                 ))
             }
         };
-        let unavailable = || {
-            CoreError::new(
-                "DEPLOYMENTS_UNAVAILABLE",
-                "the deployments store cannot be read right now",
-            )
-        };
         let store = state.server.deployments().cloned();
         // A row more than the page: `next` only names a cursor when an older
         // row really exists, never when the last page is exactly full.
@@ -2249,11 +2303,14 @@ async fn list_worker_deployments(
             Some(store) => store
                 .page(&name, limit + 1, before)
                 .await
-                .map_err(|_| unavailable())?,
+                .map_err(|_| deployments_unavailable())?,
             None => None,
         };
         let has_history = match &store {
-            Some(store) => store.has_rows(&name).await.map_err(|_| unavailable())?,
+            Some(store) => store
+                .has_rows(&name)
+                .await
+                .map_err(|_| deployments_unavailable())?,
             None => false,
         };
         // As versões instaladas agora: o que decide `installed` de cada linha
@@ -2275,7 +2332,7 @@ async fn list_worker_deployments(
             Some(store) => store
                 .recorded_versions(&name)
                 .await
-                .map_err(|_| unavailable())?,
+                .map_err(|_| deployments_unavailable())?,
             None => Vec::new(),
         };
         let mut deployments = rows.unwrap_or_default();
