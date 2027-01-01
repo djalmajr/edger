@@ -4,7 +4,9 @@ All notable changes to EdgeR will be documented here.
 
 ## [Unreleased]
 
-Only for an installation with `EDGER_JS_RUNTIME=workerd`.
+## [0.9.1] - 2027-01-01
+
+Only for an installation with `EDGER_JS_RUNTIME=workerd`. For the others nothing changes. There is nothing to do before the update, and the data of the apps stay as they are.
 
 - `request.url` of an app on workerd begins with `https://` also in the container image, where the root is read-only. There 0.9.0 could not make the configuration that says the scheme, and started the apps as 0.8.0 did, with a `warn` and `http://` (EDG-230).
 
