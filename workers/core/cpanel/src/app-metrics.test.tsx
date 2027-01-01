@@ -337,12 +337,13 @@ describe("Metrics screen", () => {
   it("opens from the app name and from the menu of the version", async () => {
     await open("/cpanel/workers");
     await pass(500);
-    // The name of the app in the list leads to its Metrics screen, and says so.
+    // The name of the app in the list leads to its Deployments screen
+    // (EDG-221), and says so.
     await click(screen.getByRole("link", {
-      name: "Access statistics for shop",
+      name: "Deployments for shop",
     }));
-    expect(location.pathname).toBe("/cpanel/workers/shop/metrics");
-    expect(text()).toContain("Access statistics for shop");
+    expect(location.pathname).toBe("/cpanel/workers/shop/deployments");
+    expect(screen.getByRole("tab", { name: "Deployments" }).getAttribute("aria-selected")).toBe("true");
 
     // The menu of one version has the same entry.
     await open("/cpanel/workers");
@@ -359,7 +360,15 @@ describe("Metrics screen", () => {
     await open("/cpanel/workers/shop/metrics");
     await pass(500);
 
-    expect(text()).toContain("Access statistics for shop");
+    // The header has the way back and the app, and the menu stays on Workers.
+    const way = screen.getByRole("navigation", { name: "Application page" });
+    expect(way.textContent).toBe("Workers/shop");
+    expect(within(way).getByRole("link").getAttribute("href")).toBe(
+      "/cpanel/workers",
+    );
+    expect(
+      screen.getByRole("button", { name: "Workers" }).hasAttribute("data-active"),
+    ).toBe(true);
     expect(accessAsked.some((search) => search.includes("worker=shop"))).toBe(
       true,
     );

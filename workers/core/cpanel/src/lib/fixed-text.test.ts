@@ -11,7 +11,6 @@ import ts from "typescript";
 const SCOPED = new Set([
   "Workers",
   "WorkersBadgeTooltip",
-  "Health",
   "Observability",
   "Logs",
   "Files",
@@ -19,12 +18,15 @@ const SCOPED = new Set([
 ]);
 
 const SHARED = [
+  "app-deployments",
+  "app-frame",
   "column-visibility",
   "confirm-dialog",
   "data-table",
   "live-state",
   "metric-card",
   "pagination-controls",
+  "version-actions",
 ];
 
 // `confirmLabel`, `searchPlaceholder`, `rowsPerPage` and `pageSummary` too.

@@ -129,7 +129,7 @@ describe("review: Shell navigation matrix — root", () => {
     const user = userEvent.setup();
     await user.click(screen.getByRole("button", { name: "Workers" }));
     const link = await screen.findByRole("link", {
-      name: "Access statistics for webide",
+      name: "Deployments for webide",
     });
     const card = link.closest<HTMLElement>('[data-slot="card"]');
     if (!card) throw new Error("no card for webide");

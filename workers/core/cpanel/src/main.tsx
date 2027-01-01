@@ -113,34 +113,27 @@ import {
   CopyIcon,
   CpuIcon,
   DownloadIcon,
-  ExternalLinkIcon,
   FileArchiveIcon,
   FileIcon,
   FolderIcon,
   FolderOpenIcon,
   GaugeIcon,
-  HeartPulseIcon,
   KeyRoundIcon,
   Layers3Icon,
   LayoutDashboardIcon,
   LogOutIcon,
-  MoreVerticalIcon,
   PanelsTopLeftIcon,
-  PowerOffIcon,
   RefreshCwIcon,
   RocketIcon,
-  RotateCcwIcon,
   RouteIcon,
-  ScrollTextIcon,
   SearchIcon,
-  ShieldCheckIcon,
   SettingsIcon,
+  ShieldCheckIcon,
   Trash2Icon,
   UploadCloudIcon,
   UploadIcon,
   WebhookIcon,
 } from "@edger/ui/icons/lucide";
-import StarIcon from "~icons/lucide/star";
 import { ThemeProvider } from "@edger/ui/lib/theme";
 
 import "./app.css";
@@ -150,9 +143,7 @@ import {
   EnvFileResult,
   type ImportedEnv,
   type InstalledWorker,
-  RetiredVersions,
 } from "./components/deploy-result";
-import { ReasonedButton } from "./components/reasoned-button";
 import { SavedOutput } from "./components/saved-output";
 import {
   DataGrid,
@@ -204,7 +195,6 @@ import {
   type OperationalEvent,
   type Principal,
   type RuntimeData,
-  type RuntimeWorker,
   type Worker,
   workerBasePath,
   workerUrl,
@@ -220,10 +210,20 @@ import {
 } from "./lib/files";
 import {
   ActionError,
+  Health,
   LoadError,
   MissingPermission,
   StaleNotice,
 } from "./components/live-state";
+import { AppBreadcrumb, AppTabs } from "./components/app-frame";
+import { AppDeployments } from "./components/app-deployments";
+import {
+  ActionButton,
+  useVersionActions,
+  VersionActionDialogs,
+  VersionActionNotices,
+  VersionRowActions,
+} from "./components/version-actions";
 import { MetricCard } from "./components/metric-card";
 import {
   cpanelBasePath,
@@ -233,7 +233,7 @@ import {
   type Target,
   type View,
 } from "./lib/route";
-import { servingVersion, versionActions } from "./lib/versions";
+import { servingVersion } from "./lib/versions";
 
 // The mount comes from the runtime-injected <base href>; every SPA URL is
 // built under this prefix so navigation stays inside the proxy prefix.
@@ -336,46 +336,6 @@ function bytesBody(bytes: Uint8Array): ArrayBuffer {
   ) as ArrayBuffer;
 }
 
-function ActionButton({
-  label,
-  children,
-  reason,
-  ...props
-}: React.ComponentProps<typeof Button> & {
-  label: string;
-  /** Why the action is not available. With it, the button is off. */
-  reason?: string;
-}) {
-  if (reason)
-    return (
-      <ReasonedButton
-        aria-label={label}
-        reason={reason}
-        size="icon-sm"
-        variant="ghost"
-      >
-        {children}
-      </ReasonedButton>
-    );
-  return (
-    <Tooltip>
-      <TooltipTrigger
-        render={
-          <Button
-            aria-label={label}
-            size="icon-sm"
-            variant="ghost"
-            {...props}
-          />
-        }
-      >
-        {children}
-      </TooltipTrigger>
-      <TooltipContent>{label}</TooltipContent>
-    </Tooltip>
-  );
-}
-
 const PageActionsContext = React.createContext<HTMLElement | null>(null);
 
 function PageActions({ children }: { children: React.ReactNode }) {
@@ -415,29 +375,25 @@ function WorkersBadgeTooltip({
   );
 }
 
-type PromotedWorker = {
-  name: string;
-  retired?: string[];
-  retireError?: string;
-  version: string;
-};
-
 function Workers({
   apiKey,
   data,
   onMetrics,
   onOpen,
+  onOpenApp,
   onRefresh,
   staleSince,
 }: {
   apiKey: string;
   data: RuntimeData;
-  /** Opens the access statistics of one app (the name is the entry). */
+  /** Opens the access statistics of one app (the menu's Metrics item). */
   onMetrics(name: string): void;
   onOpen(
     worker: Target,
     view: "files" | "logs" | "observability" | "secrets",
   ): void;
+  /** Opens the Deployments screen of one app (the name is the entry). */
+  onOpenApp(name: string): void;
   onRefresh(): Promise<void>;
   staleSince?: number;
 }) {
@@ -447,13 +403,11 @@ function Workers({
   const [deployOpen, setDeployOpen] = React.useState(false);
   const [page, setPage] = React.useState(0);
   const [pageSize, setPageSize] = React.useState<number>(DEFAULT_PAGE_SIZE);
-  const [actionError, setActionError] = React.useState<Error | null>(null);
-  const [promoted, setPromoted] = React.useState<PromotedWorker | null>(null);
-  const [deleteTarget, setDeleteTarget] = React.useState<Worker | null>(null);
-  const [disableTarget, setDisableTarget] = React.useState<Worker | null>(null);
-  const queryClient = useQueryClient();
   const { locale, plural, t } = useI18n();
   const principal = data.principal;
+  // The shared version actions (EDG-221): the same mutations, notices and
+  // dialogs the Deployments screen mounts.
+  const api = useVersionActions({ apiKey, onChanged: onRefresh });
   // The routing policy section only exists while at least one runtime
   // routing feature is on: with both flags off the panel is not mounted at
   // all (no policy API call) and no disabled-policy message is shown. Each
@@ -462,11 +416,7 @@ function Workers({
     data.tenantRoutingEnabled === true ||
     data.weightedRoutingEnabled === true;
   const canDeploy = can(principal, "workers:install");
-  const canBrowseFiles = can(principal, "files:read");
-  const canReadSecrets = can(principal, "secrets:read");
   const canObserve = can(principal, "observability:read");
-  const canPromote = can(principal, "workers:promote");
-  const canDeleteVersion = can(principal, "workers:delete");
   const grouped = new Map<string, Worker[]>();
   data.workers.forEach((worker) =>
     grouped.set(worker.name, [...(grouped.get(worker.name) ?? []), worker]),
@@ -496,65 +446,6 @@ function Workers({
   const kinds = [
     ...new Set(groups.map((group) => kindLabel(group.versions[0].kind))),
   ].sort();
-  function clearNotices() {
-    setActionError(null);
-    setPromoted(null);
-  }
-  async function showChange() {
-    await onRefresh();
-    await queryClient.invalidateQueries({ queryKey: ["cpanel"] });
-  }
-  const toggleMutation = useMutation({
-    mutationFn: ({ enable, worker }: { enable: boolean; worker: Worker }) =>
-      apiJson(
-        apiKey,
-        `/api/admin/workers/${encodeURIComponent(worker.name)}/${enable ? "enable" : "disable"}?version=${encodeURIComponent(worker.version)}`,
-        { method: "POST" },
-      ),
-    onMutate: clearNotices,
-    onSuccess: showChange,
-    onError: setActionError,
-  });
-  const promoteMutation = useMutation({
-    mutationFn: (worker: Worker) =>
-      apiJson<PromotedWorker>(
-        apiKey,
-        `/api/admin/workers/${encodeURIComponent(worker.name)}/promote?version=${encodeURIComponent(worker.version)}`,
-        { method: "POST" },
-      ),
-    onMutate: clearNotices,
-    onSuccess: async (answer) => {
-      setPromoted(answer);
-      await showChange();
-    },
-    onError: setActionError,
-  });
-  const deleteVersions = deleteTarget
-    ? grouped.get(deleteTarget.name) ?? []
-    : [];
-  const deleteActions =
-    deleteTarget && deleteVersions.length
-      ? versionActions(deleteTarget, deleteVersions)
-      : undefined;
-  const deleteDescription = (() => {
-    if (!deleteTarget) return "";
-    const text = fill(t("workers.delete.description"), {
-      name: deleteTarget.name,
-      version: deleteTarget.version,
-    });
-    if (deleteActions?.isOnlyVersion)
-      return `${text} ${t("workers.delete.onlyVersion")}`;
-    if (deleteActions?.isDefault)
-      return deleteActions.nextDefault
-        ? `${text} ${fill(t("workers.delete.isDefaultNext"), {
-            name: deleteTarget.name,
-            nextDefault: deleteActions.nextDefault,
-          })}`
-        : `${text} ${fill(t("workers.delete.isDefaultNone"), {
-            name: deleteTarget.name,
-          })}`;
-    return text;
-  })();
   return (
     <div className="grid gap-4">
       <div className="flex flex-wrap items-center gap-2">
@@ -608,23 +499,7 @@ function Workers({
           )}
         </div>
       </div>
-      <ActionError className="rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-red-700 dark:text-destructive" error={actionError}>
-        {actionError?.message}
-      </ActionError>
-      {promoted && (
-        <div className="rounded-lg border p-3 text-sm" role="status">
-          <p>
-            {fill(t("workers.promoted"), {
-              name: promoted.name,
-              version: promoted.version,
-            })}
-          </p>
-          <RetiredVersions
-            retired={promoted.retired}
-            retireError={promoted.retireError}
-          />
-        </div>
-      )}
+      <VersionActionNotices api={api} />
       <StaleNotice
         since={oldest(
           staleSince,
@@ -669,7 +544,8 @@ function Workers({
             </>
           );
           // The chevron expands the version table; the app itself is the
-          // entry to its Metrics screen (the name is the link), so the
+          // entry to its Deployments screen (EDG-221: the name is the link,
+          // and the screen needs only what the list already needs), so the
           // disclosure and the entry are separate focusable elements and
           // neither nests inside the other.
           const headerButton = (
@@ -691,26 +567,20 @@ function Workers({
               >
                 {open ? <ChevronDownIcon /> : <ChevronRightIcon />}
               </button>
-              {canObserve ? (
-                <a
-                  aria-label={fill(t("metrics.appDescription"), {
-                    app: group.name,
-                  })}
-                  className="flex min-w-0 flex-1 items-center gap-3 text-left"
-                  href={`${cpanelBase}/workers/${encodeURIComponent(group.name)}/metrics`}
-                  onClick={(event) => {
-                    if (event.metaKey || event.ctrlKey) return;
-                    event.preventDefault();
-                    onMetrics(group.name);
-                  }}
-                >
-                  {identity}
-                </a>
-              ) : (
-                <span className="flex min-w-0 flex-1 items-center gap-3">
-                  {identity}
-                </span>
-              )}
+              <a
+                aria-label={fill(t("deployments.appDescription"), {
+                  app: group.name,
+                })}
+                className="flex min-w-0 flex-1 items-center gap-3 text-left"
+                href={`${cpanelBase}/workers/${encodeURIComponent(group.name)}/deployments`}
+                onClick={(event) => {
+                  if (event.metaKey || event.ctrlKey) return;
+                  event.preventDefault();
+                  onOpenApp(group.name);
+                }}
+              >
+                {identity}
+              </a>
             </>
           );
           // The attention badge lives outside the header as a sibling (a
@@ -765,34 +635,7 @@ function Workers({
                             candidate.name === worker.name &&
                             candidate.version === worker.version,
                         );
-                        const isCore = worker.origin !== "user";
-                        const actions = versionActions(worker, group.versions);
-                        // A menu item only renders when both the session
-                        // permission and the version rule allow it; with no
-                        // visible item the "..." trigger disappears entirely.
-                        const showObservability = canObserve;
-                        const showSetDefault = canPromote && actions.canSetDefault;
-                        const showToggle = canChangeApp(
-                          principal,
-                          "workers:toggle",
-                          worker.name,
-                        );
-                        const showDelete = canDeleteVersion && actions.canDelete;
-                        const showActionsMenu =
-                          showObservability ||
-                          canReadSecrets ||
-                          showSetDefault ||
-                          showToggle ||
-                          showDelete;
                         const url = workerUrl(worker, data.appsUrl);
-                        const noUrl =
-                          worker.name === "cpanel"
-                            ? t("workers.action.openUrl.console")
-                            : worker.status === "disabled"
-                              ? t("workers.action.openUrl.disabled")
-                              : url === null
-                                ? t("workers.action.openUrl.none")
-                                : undefined;
                         return (
                           <TableRow key={`${worker.name}@${worker.version}`}>
                             <TableCell>
@@ -836,150 +679,14 @@ function Workers({
                               </>
                             )}
                             <TableCell>
-                              <div className="flex justify-end">
-                                {canBrowseFiles && (
-                                  <ActionButton
-                                    label={t("workers.action.browseFiles")}
-                                    onClick={() => onOpen(worker, "files")}
-                                  >
-                                    <FolderOpenIcon />
-                                  </ActionButton>
-                                )}
-                                <ActionButton
-                                  label={t("workers.action.openUrl")}
-                                  reason={noUrl}
-                                  onClick={() =>
-                                    url &&
-                                    window.open(
-                                      url,
-                                      "_blank",
-                                      "noopener,noreferrer",
-                                    )
-                                  }
-                                >
-                                  <ExternalLinkIcon />
-                                </ActionButton>
-                                {showActionsMenu && (
-                                  <DropdownMenu>
-                                    <DropdownMenuTrigger
-                                      render={
-                                        <Button
-                                          aria-label={t("workers.actions.aria")}
-                                          size="icon-sm"
-                                          variant="ghost"
-                                        />
-                                      }
-                                    >
-                                      <MoreVerticalIcon />
-                                    </DropdownMenuTrigger>
-                                    <DropdownMenuContent
-                                      align="end"
-                                      className="min-w-44 whitespace-nowrap"
-                                    >
-                                      {showObservability && (
-                                        <>
-                                          <DropdownMenuItem
-                                            onClick={() =>
-                                              onOpen(worker, "observability")
-                                            }
-                                          >
-                                            <HeartPulseIcon />
-                                            {t("workers.menu.observability")}
-                                          </DropdownMenuItem>
-                                          <DropdownMenuItem
-                                            onClick={() =>
-                                              onOpen(worker, "logs")
-                                            }
-                                          >
-                                            <ScrollTextIcon />
-                                            {t("workers.menu.viewLogs")}
-                                          </DropdownMenuItem>
-                                          <DropdownMenuItem
-                                            onClick={() =>
-                                              onMetrics(worker.name)
-                                            }
-                                          >
-                                            <LayoutDashboardIcon />
-                                            {t("workers.menu.metrics")}
-                                          </DropdownMenuItem>
-                                        </>
-                                      )}
-                                      {canReadSecrets && (
-                                        <DropdownMenuItem
-                                          onClick={() =>
-                                            onOpen(worker, "secrets")
-                                          }
-                                        >
-                                          <KeyRoundIcon />
-                                          {t("secrets.tab")}
-                                        </DropdownMenuItem>
-                                      )}
-                                      {(showObservability || canReadSecrets) &&
-                                        (showSetDefault ||
-                                          showToggle ||
-                                          showDelete) && (
-                                          <DropdownMenuSeparator />
-                                        )}
-                                      {showSetDefault && (
-                                        <DropdownMenuItem
-                                          onClick={() =>
-                                            promoteMutation.mutate(worker)
-                                          }
-                                        >
-                                          <StarIcon />
-                                          {t("workers.menu.setDefault")}
-                                        </DropdownMenuItem>
-                                      )}
-                                      {showToggle &&
-                                        (worker.status === "disabled" ? (
-                                          <DropdownMenuItem
-                                            onClick={() =>
-                                              toggleMutation.mutate({
-                                                enable: true,
-                                                worker,
-                                              })
-                                            }
-                                          >
-                                            <RotateCcwIcon />
-                                            {t("workers.menu.enableVersion")}
-                                          </DropdownMenuItem>
-                                        ) : isCore && actions.stopsAnswering ? (
-                                          <DropdownMenuItem disabled>
-                                            <ShieldCheckIcon />
-                                            {t("workers.menu.defaultRequired")}
-                                          </DropdownMenuItem>
-                                        ) : (
-                                          <DropdownMenuItem
-                                            onClick={() =>
-                                              actions.stopsAnswering
-                                                ? setDisableTarget(worker)
-                                                : toggleMutation.mutate({
-                                                    enable: false,
-                                                    worker,
-                                                  })
-                                            }
-                                          >
-                                            <PowerOffIcon />
-                                            {t("workers.menu.disableVersion")}
-                                          </DropdownMenuItem>
-                                        ))}
-                                      {(showSetDefault || showToggle) &&
-                                        showDelete && (
-                                          <DropdownMenuSeparator />
-                                        )}
-                                      {showDelete && (
-                                        <DropdownMenuItem
-                                          variant="destructive"
-                                          onClick={() => setDeleteTarget(worker)}
-                                        >
-                                          <Trash2Icon />
-                                          {t("workers.menu.deleteVersion")}
-                                        </DropdownMenuItem>
-                                      )}
-                                    </DropdownMenuContent>
-                                  </DropdownMenu>
-                                )}
-                              </div>
+                              <VersionRowActions
+                                api={api}
+                                data={data}
+                                onOpen={onOpen}
+                                onMetrics={onMetrics}
+                                versions={group.versions}
+                                worker={worker}
+                              />
                             </TableCell>
                           </TableRow>
                         );
@@ -1048,7 +755,7 @@ function Workers({
         appsUrl={data.appsUrl}
         onDeployed={async () => {
           // The new version may be the default one now.
-          clearNotices();
+          api.clearNotices();
           await onRefresh();
         }}
         onOpen={onOpen}
@@ -1062,77 +769,8 @@ function Workers({
         onOpenChange={setDeployOpen}
         principal={principal}
       />
-      {deleteTarget && (
-        <ConfirmDialog
-          action={() =>
-            apiJson(
-              apiKey,
-              `/api/admin/workers/${encodeURIComponent(deleteTarget.name)}?version=${encodeURIComponent(deleteTarget.version)}`,
-              { method: "DELETE" },
-            )
-          }
-          cancelLabel={t("workers.confirm.cancel")}
-          confirmLabel={t("workers.confirm.delete")}
-          description={deleteDescription}
-          key={`${deleteTarget.name}@${deleteTarget.version}`}
-          onClose={() => setDeleteTarget(null)}
-          onDone={() => {
-            clearNotices();
-            void showChange();
-          }}
-          title={t("workers.delete.title")}
-        />
-      )}
-      {disableTarget && (
-        <ConfirmDialog
-          action={() =>
-            apiJson(
-              apiKey,
-              `/api/admin/workers/${encodeURIComponent(disableTarget.name)}/disable?version=${encodeURIComponent(disableTarget.version)}`,
-              { method: "POST" },
-            )
-          }
-          cancelLabel={t("workers.confirm.cancel")}
-          confirmLabel={t("workers.confirm.disable")}
-          description={fill(t("workers.disable.description"), {
-            name: disableTarget.name,
-            version: disableTarget.version,
-          })}
-          key={`${disableTarget.name}@${disableTarget.version}`}
-          onClose={() => setDisableTarget(null)}
-          onDone={() => {
-            clearNotices();
-            void showChange();
-          }}
-          title={t("workers.disable.title")}
-        />
-      )}
+      <VersionActionDialogs apiKey={apiKey} api={api} />
     </div>
-  );
-}
-
-function Health({ health }: { health?: RuntimeWorker["health"] }) {
-  const { t } = useI18n();
-  const status = health?.status ?? "unobserved";
-  const color =
-    status === "healthy"
-      ? "bg-emerald-500"
-      : status === "failing"
-        ? "bg-destructive"
-        : status === "degraded"
-          ? "bg-amber-500"
-          : "bg-muted-foreground/40";
-  return (
-    <span className="inline-flex items-center gap-2 text-sm capitalize">
-      <span className={`size-2 rounded-full ${color}`} />
-      {status === "healthy"
-        ? t("workers.health.healthy")
-        : status === "failing"
-          ? t("workers.health.failing")
-          : status === "degraded"
-            ? t("workers.health.degraded")
-            : t("workers.health.unobserved")}
-    </span>
   );
 }
 
@@ -2577,6 +2215,11 @@ function Shell({
   const hasTabs = route.target
     ? canReadFiles || canObserve || canReadSecrets
     : canObserve && ["observability", "logs"].includes(route.view);
+  // The screens of one app carry the shared frame (EDG-221): the breadcrumb
+  // in the header and the Metrics/Deployments tabs in place of the title.
+  const appScreen =
+    route.app !== undefined &&
+    (route.view === "metrics" || route.view === "deployments");
   // The permission that the open screen needs and the credential lacks. The
   // screen is then not mounted, so it asks the API for nothing.
   const missingPermission =
@@ -2588,7 +2231,7 @@ function Shell({
         ? "observability:read"
         : route.view === "metrics" && !canObserve
           ? "observability:read"
-          : ["overview", "workers"].includes(route.view) &&
+          : ["overview", "workers", "deployments"].includes(route.view) &&
             !can(data.principal, "workers:read")
           ? "workers:read"
           : undefined;
@@ -2609,7 +2252,7 @@ function Shell({
   const description = route.view === "missing"
     ? ""
     : route.app
-      ? fill(t("metrics.appDescription"), { app: route.app })
+      ? ""
       : route.target
       ? fill(t("shell.targetDescription"), {
           version: route.target.version,
@@ -2646,7 +2289,7 @@ function Shell({
                 <SidebarMenuItem key={entry.id}>
                   <SidebarMenuButton
                     isActive={
-                      route.target
+                      route.target || route.app
                         ? entry.id === "workers"
                         : route.view === entry.id ||
                           (route.view === "logs" &&
@@ -2666,9 +2309,8 @@ function Shell({
       </Sidebar>
       <SidebarInset className="min-w-0">
         <header className="flex min-h-16 items-center gap-3 border-b px-4">
-          {/* Back is for a screen of one app: a version target or the
-              Metrics screen of the app without a version. */}
-          {(route.target || route.app) && (
+          {/* In the page of an app, the breadcrumb is the way back. */}
+          {route.target && (
             <ActionButton
               label={t("shell.backToWorkers")}
               onClick={() => navigate({ path: "", view: "workers" })}
@@ -2677,22 +2319,34 @@ function Shell({
             </ActionButton>
           )}
           <div className="min-w-0">
-            <div className="flex min-w-0 items-center gap-1">
-              <h1 className="truncate font-heading text-lg font-medium">
-                {title}
-              </h1>
-              {(route.view === "keys" || route.view === "users") && (
-                <PageTitleHelp
-                  content={
-                    route.view === "keys" ? t("keys.lead") : t("users.lead")
-                  }
-                  label={t("keys.help")}
-                />
-              )}
-            </div>
-            <p className="truncate text-sm text-muted-foreground">
-              {description}
-            </p>
+            {/* The breadcrumb of an app screen replaces the title (EDG-221);
+                the app is not repeated as a title below it. */}
+            {route.app ? (
+              <AppBreadcrumb
+                appName={route.app}
+                href={routePath({ path: "", view: "workers" }, cpanelBase)}
+                onOpenWorkers={() => navigate({ path: "", view: "workers" })}
+              />
+            ) : (
+              <div className="flex min-w-0 items-center gap-1">
+                <h1 className="truncate font-heading text-lg font-medium">
+                  {title}
+                </h1>
+                {(route.view === "keys" || route.view === "users") && (
+                  <PageTitleHelp
+                    content={
+                      route.view === "keys" ? t("keys.lead") : t("users.lead")
+                    }
+                    label={t("keys.help")}
+                  />
+                )}
+              </div>
+            )}
+            {description && (
+              <p className="truncate text-sm text-muted-foreground">
+                {description}
+              </p>
+            )}
           </div>
           <div
             className="ml-auto flex items-center gap-1"
@@ -2716,11 +2370,20 @@ function Shell({
             <div
               className={
                 ["workers", "users", "keys", "sessions", "settings"].includes(route.view) ||
-                (!hasTabs && !can(data.principal, "workers:install"))
+                (!hasTabs && !appScreen && !can(data.principal, "workers:install"))
                   ? "hidden"
                   : "mb-4 flex min-h-8 flex-wrap items-center gap-3"
               }
             >
+              {appScreen && !route.target && (
+                <AppTabs
+                  onOpen={(view) =>
+                    navigate({ app: route.app, path: "", view })
+                  }
+                  principal={data.principal}
+                  view={route.view === "deployments" ? "deployments" : "metrics"}
+                />
+              )}
               {route.target && hasTabs && (
                 <Tabs
                   className="max-w-full overflow-x-auto"
@@ -2832,10 +2495,34 @@ function Shell({
                     view,
                   })
                 }
+                onOpenApp={(name) =>
+                  navigate({ app: name, path: "", view: "deployments" })
+                }
                 onRefresh={refresh}
                 staleSince={staleSince}
               />
             )}
+            {route.view === "deployments" &&
+              !missingPermission &&
+              route.app && (
+                <AppDeployments
+                  apiKey={apiKey}
+                  app={route.app}
+                  data={data}
+                  key={route.app}
+                  onOpenTarget={(worker, view) =>
+                    navigate({
+                      path: "",
+                      target: {
+                        name: worker.name,
+                        version: worker.version,
+                      },
+                      view,
+                    })
+                  }
+                  staleSince={staleSince}
+                />
+              )}
             {route.view === "metrics" && !missingPermission && (
               <AccessMetrics
                 apiKey={apiKey}

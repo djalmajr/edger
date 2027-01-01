@@ -28,3 +28,48 @@ export function formatCompact(locale: string | undefined, count: number) {
     maximumFractionDigits: 1,
   }).format(count);
 }
+
+// Local calendar day, as the console reads days: the word "today" only for
+// the day the person is living now, "yesterday" only for the one before it.
+function dayKey(date: Date): string {
+  return `${date.getFullYear()}-${date.getMonth()}-${date.getDate()}`;
+}
+
+/**
+ * A moment in the console's locale, with the day as a word when the day is
+ * today or yesterday: "today, 09:12", "29/12, 18:40". The words come from the
+ * caller because they are screen text; the full moment goes to the
+ * `formatFull` the line keeps in its tooltip.
+ */
+export function formatWhen(
+  locale: string | undefined,
+  at: string | number,
+  words: { today: string; yesterday: string },
+): string {
+  const date = new Date(at);
+  const time = new Intl.DateTimeFormat(locale, {
+    hour: "2-digit",
+    minute: "2-digit",
+  }).format(date);
+  const now = new Date();
+  const yesterday = new Date(now);
+  yesterday.setDate(now.getDate() - 1);
+  if (dayKey(date) === dayKey(now)) return `${words.today}, ${time}`;
+  if (dayKey(date) === dayKey(yesterday)) return `${words.yesterday}, ${time}`;
+  const day = new Intl.DateTimeFormat(locale, {
+    ...(date.getFullYear() === now.getFullYear()
+      ? {}
+      : { year: "numeric" }),
+    day: "numeric",
+    month: "numeric",
+  }).format(date);
+  return `${day}, ${time}`;
+}
+
+/** The whole moment, for the `title` or `aria-label` of a shortened one. */
+export function formatFull(locale: string | undefined, at: string | number) {
+  return new Intl.DateTimeFormat(locale, {
+    dateStyle: "full",
+    timeStyle: "medium",
+  }).format(new Date(at));
+}

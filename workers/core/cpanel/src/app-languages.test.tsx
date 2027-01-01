@@ -198,11 +198,14 @@ describe("Workers, Observability and Logs in Portuguese", () => {
       await screen.findByRole("menuitem", { name: "Observabilidade" }),
     ).toBeTruthy();
     expect(screen.getByRole("menuitem", { name: "Ver logs" })).toBeTruthy();
-    // The only version is already the default, so there is no
-    // "set as default" item for it.
-    expect(
-      screen.queryByRole("menuitem", { name: "Definir como padrão" }),
-    ).toBeNull();
+    // The only version is already the default: the item stays in the menu,
+    // disabled with its reason (EDG-221: what the version rule refuses is
+    // shown disabled, never hidden).
+    const setDefault = screen.getByRole("menuitem", {
+      name: "Definir como padrão",
+    });
+    expect(setDefault.getAttribute("aria-disabled")).toBe("true");
+    expect(setDefault.textContent).toContain("Já é o padrão");
     expect(
       screen.getByRole("menuitem", { name: "Desabilitar versão" }),
     ).toBeTruthy();
