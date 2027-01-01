@@ -58,6 +58,7 @@ let pageStatus = 200;
 let holdPage = false;
 let answerPage: ((body: unknown, status?: number) => void) | null = null;
 let asked: string[] = [];
+let answerOther: (() => void) | null = null;
 let holdPromote = false;
 let answerPromote: (() => void) | null = null;
 
@@ -135,6 +136,19 @@ globalThis.fetch = vi.fn(
         init,
       );
     }
+    if (url.pathname === "/api/admin/workers/other/deployments")
+      return new Promise<Response>((done) => {
+        answerOther = () =>
+          done(
+            json({
+              defaultVersion: "7.0.0",
+              deployments: [],
+              name: "other",
+              next: null,
+              unrecorded: ["7.0.0"],
+            })(init) as Response,
+          );
+      });
     const route = routes[url.pathname];
     return route ? route(init) : json({})(init);
   },
@@ -360,6 +374,25 @@ describe("Deployments screen", () => {
     // The focus stayed in the list, not on the button that moved away.
     const older = screen.getByText("0.8.0");
     expect(document.activeElement?.contains(older)).toBe(true);
+  }, 30000);
+
+  it("shows nothing of an app in the page of another one", async () => {
+    await openDeployments();
+    await reload();
+    // A dialog and the older pages are of this app too.
+    await click(screen.getByRole("button", { name: "Go back to 1.0.0" }));
+    expect(screen.getByRole("dialog")).toBeTruthy();
+    await open("/cpanel/workers/other/deployments");
+    expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("other");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(
+      screen.getByRole("status", { name: "Loading deployments…" }),
+    ).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /^Go back/ })).toBeNull();
+    expect(text()).not.toContain("hotfix");
+    answerOther?.();
+    await pass(200);
+    expect(cardNamed("Live now").textContent).toContain("7.0.0");
   }, 30000);
 
   it("says why nobody goes back to an internal version", async () => {

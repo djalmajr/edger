@@ -45,7 +45,9 @@ import {
 // The Deployments screen of one app (EDG-221): the version answering the
 // visits, and the other versions as its history, to go back to. The rows
 // come from the deployments store; the versions of the runtime list the
-// buttons that the unreadable history could not label.
+// buttons that the unreadable history could not label. Mount it with the app
+// as its `key`: what it keeps (the last answer, the open dialog, the older
+// pages, the notices) is of one app.
 
 export function AppDeployments({
   apiKey,
@@ -90,9 +92,6 @@ export function AppDeployments({
     },
     queryKey,
   });
-  // Another app is another history; another credential is another reader of
-  // the same one: the older pages start over.
-  React.useEffect(() => setOlderCount(0), [app, apiKey]);
   const pages = query.data ?? [];
   const last: DeploymentPage | undefined = pages[pages.length - 1];
   const rows: DeploymentRow[] = pages.flatMap((page) => page.deployments);

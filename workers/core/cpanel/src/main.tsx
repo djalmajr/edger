@@ -2509,6 +2509,7 @@ function Shell({
                   apiKey={apiKey}
                   app={route.app}
                   data={data}
+                  key={route.app}
                   onOpenTarget={(worker, view) =>
                     navigate({
                       path: "",
