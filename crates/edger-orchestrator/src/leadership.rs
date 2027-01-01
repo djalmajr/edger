@@ -256,6 +256,16 @@ where
     }
 }
 
+/// (EDG-222) Run `work` after the answer, as part of the change of the caller: the
+/// shutdown waits for it, and the lock stays until it ends.
+pub fn in_background(work: impl Future<Output = ()> + Send + 'static) {
+    let work = work.in_current_span();
+    match current_change() {
+        Some(change) => tokio::spawn(CURRENT_CHANGE.scope(change, work)),
+        None => tokio::spawn(work),
+    };
+}
+
 /// Outcome of one attempt to take the lock.
 #[derive(Debug)]
 pub enum LockAttempt {
@@ -505,6 +515,25 @@ mod tests {
 
     /// EDG-115 F2: without a limit (`EDGER_HTTP_DRAIN_MS=0`), a change somebody
     /// waits for has the time it takes; one nobody waits for does not.
+    #[tokio::test(start_paused = true)]
+    async fn what_goes_on_after_the_answer_is_still_the_change() {
+        let leadership = Leadership::default();
+        let permit = leadership.begin_change().unwrap();
+        let (end, ended) = tokio::sync::oneshot::channel::<()>();
+        permit
+            .cover(async {
+                in_background(async {
+                    let _ = ended.await;
+                });
+            })
+            .await;
+        let soon = Instant::now() + std::time::Duration::from_secs(1);
+        assert!(!leadership.changes_ended(Some(soon)).await);
+        end.send(()).unwrap();
+        let later = Instant::now() + std::time::Duration::from_secs(60);
+        assert!(leadership.changes_ended(Some(later)).await);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_change_nobody_waits_for_has_a_limit_of_its_own() {
         let leadership = Leadership::default();

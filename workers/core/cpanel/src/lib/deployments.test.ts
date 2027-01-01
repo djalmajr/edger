@@ -32,6 +32,7 @@ const labels: ByLabels = {
   actorOtherKey: "another key",
   actorPerson: "a user",
   api: "API",
+  cleanup: "automatic cleanup",
   console: "Console",
   mcp: "MCP",
   template: "by {name}, {way}",
@@ -234,5 +235,6 @@ describe("byLine", () => {
 
   it("shows a channel it does not know as it came", () => {
     expect(byLine(labels, row({ id: 1, via: "future" }))).toBe("by ana, future");
+    expect(byLine(labels, row({ id: 1, via: "cleanup" }))).toBe("by ana, automatic cleanup");
   });
 });

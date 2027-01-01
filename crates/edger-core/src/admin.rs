@@ -103,6 +103,10 @@ pub struct AdminWorkerInfo {
     /// so no limit.
     #[serde(default)]
     pub limits: Option<AdminWorkerLimits>,
+    /// (EDG-222) How many of the newest versions of the app stay when another one
+    /// starts to answer; zero keeps them all. `None` for a core app.
+    #[serde(default)]
+    pub keep_versions: Option<u32>,
     pub health_check: Option<AdminWorkerHealthCheckInfo>,
 }
 

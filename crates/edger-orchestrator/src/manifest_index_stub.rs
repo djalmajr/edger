@@ -301,6 +301,19 @@ pub(crate) struct VersionRetirementPlan {
     pub(crate) retired: Vec<WorkerRef>,
 }
 
+/// (EDG-222) Which versions stay when another one starts to answer.
+#[derive(Clone, Debug)]
+pub(crate) struct KeepRule {
+    /// How many of the newest, for an app whose manifest does not say; zero keeps
+    /// every version.
+    pub(crate) keep: u32,
+    /// The one that answered before the change.
+    pub(crate) previous: Option<String>,
+}
+
+/// The version is not old any more: it stays.
+pub(crate) const VERSION_KEPT: &str = "VERSION_KEPT";
+
 /// Two enable/disable plans move the same flags the same way (the disk
 /// half and the in-memory half must apply the identical change set; `prior`
 /// and `dir` may legitimately differ — the disk already carries the values
@@ -1578,8 +1591,101 @@ impl ManifestIndex {
     }
 
     /// Remove one `name@version` entry (rescan of a worker deleted on disk).
+    /// (EDG-222) The versions of `name` that nobody needs to go back, the oldest
+    /// first: installed by somebody, public, off, and not among the newest. An app
+    /// without a version that answers keeps them all, because nothing says which
+    /// one it would go back to.
+    pub(crate) fn old_versions(
+        &self,
+        name: &str,
+        rule: &KeepRule,
+    ) -> Result<Vec<WorkerRef>, CoreError> {
+        let state = self.inner.read().map_err(|_| lock_err())?;
+        let old = Self::old_versions_locked(&state, name, rule);
+        // Its next release may be the one that works. This reads the disk, where
+        // the files are not in their place when the version leaves, and only
+        // what has the mutation slot can change it.
+        Ok(old
+            .into_iter()
+            .filter(|worker| !crate::deploy::has_pending_release(worker))
+            .collect())
+    }
+
+    fn old_versions_locked(
+        state: &ManifestIndexState,
+        name: &str,
+        rule: &KeepRule,
+    ) -> Vec<WorkerRef> {
+        let Ok(current) = public_default_locked(state, name) else {
+            return Vec::new();
+        };
+        let bucket = state.entries.get(name).map(Vec::as_slice).unwrap_or(&[]);
+        let keep = bucket
+            .iter()
+            .find(|entry| entry.worker.version == current)
+            .and_then(|entry| entry.worker.config.keep_versions)
+            .unwrap_or(rule.keep);
+        if keep == 0 {
+            return Vec::new();
+        }
+        let mut public: Vec<&ManifestEntry> = bucket
+            .iter()
+            .filter(|entry| entry.origin == WorkerOrigin::User && !entry.staged)
+            .filter(|entry| entry.worker.config.visibility == WorkerVisibility::Public)
+            .collect();
+        public.sort_by_cached_key(|entry| {
+            let version = &entry.worker.version;
+            (semver::Version::parse(version).ok(), version.clone())
+        });
+        let policy = state.routing_policies.get(name);
+        let weighted = |version: &str| {
+            let traffic = policy.as_ref().and_then(|policy| policy.traffic.as_ref());
+            traffic.is_some_and(|traffic| traffic.versions.iter().any(|of| of.version == version))
+        };
+        let older = public.len().saturating_sub(keep as usize);
+        public
+            .into_iter()
+            .take(older)
+            .filter(|entry| {
+                let version = entry.worker.version.as_str();
+                // The one that answers is on. The one before it too, unless
+                // somebody turned it off meanwhile.
+                !entry.worker.config.enabled
+                    && rule.previous.as_deref() != Some(version)
+                    && !weighted(version)
+            })
+            .map(|entry| entry.worker.clone())
+            .collect()
+    }
+
+    /// (EDG-222) [`Self::remove_worker`], only while the version is old by `rule`.
+    pub(crate) fn remove_old_version(
+        &self,
+        name: &str,
+        version: &str,
+        rule: &KeepRule,
+    ) -> Result<(), CoreError> {
+        let mut state = self.inner.write().map_err(|_| lock_err())?;
+        let old = Self::old_versions_locked(&state, name, rule);
+        if !old.iter().any(|worker| worker.version == version) {
+            return Err(CoreError::new(
+                VERSION_KEPT,
+                format!("the version is in use again: {name}@{version}"),
+            ));
+        }
+        Self::remove_worker_locked(&mut state, name, version)
+    }
+
     pub fn remove_worker(&self, name: &str, version: &str) -> Result<(), CoreError> {
         let mut state = self.inner.write().map_err(|_| lock_err())?;
+        Self::remove_worker_locked(&mut state, name, version)
+    }
+
+    fn remove_worker_locked(
+        state: &mut ManifestIndexState,
+        name: &str,
+        version: &str,
+    ) -> Result<(), CoreError> {
         let bucket = state
             .entries
             .get_mut(name)
@@ -1626,8 +1732,8 @@ impl ManifestIndex {
         // A política permanece como foi gravada. A versão retirada continua
         // nomeada no snapshot; não há fallback para outra versão do nome.
         let removed_dir = removed.worker.dir.clone();
-        rebuild_host_routes(&mut state, name);
-        unregister_plugins(&mut state, name, &removed_dir);
+        rebuild_host_routes(state, name);
+        unregister_plugins(state, name, &removed_dir);
         Ok(())
     }
 
@@ -2460,6 +2566,7 @@ fn admin_worker_info(entry: &ManifestEntry) -> AdminWorkerInfo {
         default_version: None,
         address: None,
         limits: worker_limits(&entry.worker),
+        keep_versions: entry.worker.config.keep_versions,
         health_check: entry.worker.config.health_check.as_ref().map(|check| {
             AdminWorkerHealthCheckInfo {
                 path: check.path.clone(),

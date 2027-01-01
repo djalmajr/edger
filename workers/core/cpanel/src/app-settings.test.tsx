@@ -209,6 +209,17 @@ describe("Settings screen of an app", () => {
     expect(card.textContent).toContain("/shop/2.0.0");
     expect(card.textContent).not.toContain("Memory per process");
     expect(card.textContent).not.toContain("Max visit time");
+    // Nor how many versions stay, which only a newer server says.
+    expect(card.textContent).not.toContain("Versions kept");
+  }, 30000);
+
+  it.each([
+    [5, /Versions keptOlder ones leave.*stay\.5$/],
+    [0, /Versions keptNone leaves by itselfAll$/],
+  ])("says how many versions stay when it is %i", async (keepVersions, said) => {
+    workers = [worker("2.0.0", { defaultVersion: "2.0.0", keepVersions })];
+    await openSettings();
+    expect(cardNamed("General").textContent).toMatch(said);
   }, 30000);
 
   it("says the schedule in words with the next run and the path", async () => {

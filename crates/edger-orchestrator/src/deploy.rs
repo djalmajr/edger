@@ -24,7 +24,7 @@ use crate::app_env::ImportedEnv;
 use crate::interrupted_swaps::{confirm_swaps, rename_as, SwapIntent};
 use crate::js_engine::JsEngine;
 use crate::manifest_index_stub::{
-    is_core_app, is_routable_version, require_core_root, ManifestEntry, ManifestIndex,
+    is_core_app, is_routable_version, require_core_root, KeepRule, ManifestEntry, ManifestIndex,
     ManifestOwner,
 };
 use crate::manifest_loader::{
@@ -519,6 +519,8 @@ pub struct InstalledWorker {
     /// (EDG-98) Error code when that retention failed (the install stands).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retire_error: Option<String>,
+    /// (EDG-222) Old versions that leave the disk in the background.
+    pub removing: Vec<String>,
     /// (EDG-60) What happened to the `.env` of the package, when it has one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub env: Option<ImportedEnv>,
@@ -1237,6 +1239,7 @@ fn install_worker_from_zip_inner(
             staged,
             retired: Vec::new(),
             retire_error: None,
+            removing: Vec::new(),
             env,
         },
         replacement,
@@ -1369,6 +1372,7 @@ pub(crate) fn delete_worker_and(
     index: &ManifestIndex,
     name: &str,
     version: Option<&str>,
+    old: Option<&KeepRule>,
     removed: impl FnOnce(),
 ) -> Result<DeletedWorker, CoreError> {
     let mut candidates = index
@@ -1473,7 +1477,12 @@ pub(crate) fn delete_worker_and(
     }
 
     for (removed_count, candidate) in prepared.iter().enumerate() {
-        if let Err(error) = index.remove_worker(&candidate.info.name, &candidate.info.version) {
+        let (name, version) = (&candidate.info.name, &candidate.info.version);
+        let left = match old {
+            Some(rule) => index.remove_old_version(name, version, rule),
+            None => index.remove_worker(name, version),
+        };
+        if let Err(error) = left {
             put_files_back(&prepared);
             index_again(&prepared[..removed_count]);
             return Err(error);

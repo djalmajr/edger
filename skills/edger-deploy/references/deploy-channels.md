@@ -173,6 +173,11 @@ once.
   Staged versions, internal drafts, versions bundled in the image and versions
   with weight in the routing policy are kept.
   The operator can turn this off with `EDGER_AUTO_DISABLE_OLD_VERSIONS=off`.
+- **Old versions are deleted (0.7.0).** After the same change, the disabled
+  versions that are not among the 5 newest of the app leave the disk, files only,
+  and the response lists them in `removing`. The operator sets the number with
+  `EDGER_KEEP_VERSIONS` (`0` keeps all), and `keepVersions` in the manifest
+  decides for the app. Keep the packages you may need to publish again.
 - **Rollback.** The previous default is still enabled: promote it. For an
   older, disabled version, first
   `POST $EDGER_URL/api/admin/workers/<name>/enable?version=X`

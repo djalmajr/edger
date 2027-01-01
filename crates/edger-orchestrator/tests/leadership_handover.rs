@@ -481,6 +481,114 @@ fn interrupted_swaps_wait_for_the_leader() {
     assert!(second.get("/api/admin/workers").body.contains("loja"));
 }
 
+/// `name` in this version: a page with its number, and `more` files next to it.
+fn numbered(name: &str, version: &str, more: usize) -> Vec<u8> {
+    let manifest = page(name, "").replace("1.0.0", version);
+    let extra: Vec<_> = (0..more).map(|n| format!("assets/{n}.txt")).collect();
+    let mut files = vec![
+        ("manifest.yaml", manifest.as_str()),
+        ("index.html", version),
+    ];
+    files.extend(extra.iter().map(|path| (path.as_str(), "x")));
+    zip(&files)
+}
+
+/// The versions of `name` that the instance has, with every file of each one.
+fn versions_of(edger: &Edger, name: &str) -> Vec<String> {
+    let list = edger.get("/api/admin/workers").json();
+    let workers = list["workers"].as_array().unwrap().iter();
+    let mut versions: Vec<_> = workers
+        .filter(|worker| worker["name"] == name)
+        .map(|worker| {
+            let version = worker["version"].as_str().unwrap();
+            let dir = Path::new(worker["source"].as_str().unwrap());
+            assert_eq!(fs::read_to_string(dir.join("index.html")).unwrap(), version);
+            version.to_owned()
+        })
+        .collect();
+    versions.sort();
+    versions
+}
+
+/// EDG-222: only the leader removes the old versions, and the next one finds what
+/// stayed.
+#[test]
+fn old_versions_leave_only_through_the_leader() {
+    let volume = Volume::new();
+    let keep = [("EDGER_KEEP_VERSIONS", "2")];
+    let first = Edger::start_with(&volume, &keep);
+    assert_eq!(first.install(&numbered("shop", "1.0.0", 0)).status, 201);
+    assert_eq!(first.install(&numbered("shop", "2.0.0", 0)).status, 201);
+    let second = Edger::start_with(&volume, &keep);
+    assert_eq!(versions_of(&second, "shop"), ["1.0.0", "2.0.0"]);
+
+    let published = first.install(&numbered("shop", "3.0.0", 0));
+    assert_eq!(published.json()["removing"], json!(["1.0.0"]));
+    wait_until(
+        "the old version to leave",
+        || versions_of(&first, "shop") == ["2.0.0", "3.0.0"],
+        || first.log(),
+    );
+    // What it knows is from before, and it still serves and changes nothing.
+    second
+        .call("POST", "/api/admin/workers/cleanup?keep=1&apply=true", &[])
+        .is_standby();
+    assert_eq!(second.get("/shop/").body, "2.0.0");
+
+    first.signal("-TERM");
+    second.wait_leader();
+    assert_eq!(second.get("/shop/").body, "3.0.0");
+    assert_eq!(versions_of(&second, "shop"), ["2.0.0", "3.0.0"]);
+    let cleaned = second.call("POST", "/api/admin/workers/cleanup?keep=1", &[]);
+    // The one before is still on: nobody takes the way back away.
+    assert_eq!(cleaned.json()["versions"], json!([]), "{cleaned:?}");
+}
+
+/// EDG-222: killed at any moment of the removal, an instance leaves each version
+/// whole or out, and the ones that stay are all there.
+#[test]
+fn a_kill_during_the_removal_leaves_whole_versions() {
+    for wait in [0, 2, 5, 15, 40] {
+        let volume = Volume::new();
+        let keep = [("EDGER_KEEP_VERSIONS", "2")];
+        let mut first = Edger::start_with(&volume, &[("EDGER_KEEP_VERSIONS", "0")]);
+        for version in ["1.0.0", "1.1.0", "1.2.0", "2.0.0"] {
+            let installed = first.install(&numbered("shop", version, 800));
+            assert_eq!(installed.status, 201, "{installed:?}");
+        }
+        first.signal("-TERM");
+        first.wait_exit();
+        let mut first = Edger::start_with(&volume, &keep);
+        let published = first.install(&numbered("shop", "3.0.0", 0));
+        let removing = json!(["1.0.0", "1.1.0", "1.2.0"]);
+        assert_eq!(published.json()["removing"], removing, "{published:?}");
+        std::thread::sleep(Duration::from_millis(wait));
+        first.signal("-KILL");
+        first.wait_exit();
+
+        let next = Edger::start_with(&volume, &keep);
+        assert_eq!(next.get("/shop/").body, "3.0.0");
+        let versions = versions_of(&next, "shop");
+        assert!(
+            versions.ends_with(&["2.0.0".into(), "3.0.0".into()]),
+            "{versions:?}"
+        );
+        let list = next.get("/api/admin/workers").json();
+        for worker in list["workers"].as_array().unwrap() {
+            if worker["name"] == "shop" && worker["version"] != "3.0.0" {
+                let dir = Path::new(worker["source"].as_str().unwrap());
+                let assets = fs::read_dir(dir.join("assets")).unwrap().count();
+                assert_eq!(assets, 800, "{}", worker["version"]);
+            }
+        }
+        assert!(!volume.apps().join(".edger-swaps").exists());
+        // The next look finishes what the kill cut.
+        let uri = "/api/admin/workers/cleanup?apply=true";
+        assert_eq!(next.call("POST", uri, &[]).status, 200);
+        assert_eq!(versions_of(&next, "shop"), ["2.0.0", "3.0.0"]);
+    }
+}
+
 /// EDG-195: an upload left interrupted is undone only when an instance
 /// leads. On standby the new file stays; after the takeover the old one
 /// is back and no upload folder is left.

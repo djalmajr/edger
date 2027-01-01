@@ -86,6 +86,9 @@ pub struct WorkerConfig {
     pub queue_timeout_ms: u64,
     pub max_body_size_bytes: Option<u64>,
     pub low_memory: bool,
+    /// (EDG-222) How many versions of the app stay; `None` follows the
+    /// installation, and zero keeps them all.
+    pub keep_versions: Option<u32>,
     /// Hard RSS cap (MB); process killed above it. Falls back to a low/normal default.
     pub memory_mb: Option<u32>,
     /// Soft RSS threshold (MB) for preventive recycle. Below `memory_mb`.
@@ -992,6 +995,7 @@ pub fn parse_worker_config(manifest: &WorkerManifest) -> WorkerConfig {
         queue_timeout_ms,
         max_body_size_bytes,
         low_memory: manifest.low_memory.unwrap_or(false),
+        keep_versions: manifest.keep_versions,
         memory_mb: manifest.memory_mb,
         rss_soft_mb: manifest.rss_soft_mb,
         cpu_soft_ms: manifest.cpu_soft_ms,

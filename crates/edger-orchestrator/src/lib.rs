@@ -63,6 +63,7 @@ pub mod mcp_http;
 pub mod metrics;
 pub mod observability;
 pub mod oidc;
+pub mod old_versions;
 pub mod operational_log;
 pub mod pipeline;
 pub mod rate_limit;
