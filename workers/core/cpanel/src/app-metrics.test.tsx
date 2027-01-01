@@ -490,7 +490,7 @@ describe("Metrics screen", () => {
 
     accessAsked = [];
     await open("/cpanel/metrics");
-    expect(text()).toContain("does not have the observability:read permission");
+    expect(text()).toContain('does not have the "View metrics and logs" (observability:read) permission');
     expect(accessAsked).toEqual([]);
   });
 

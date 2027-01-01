@@ -8,6 +8,14 @@ import { zip } from "../lib/zip.ts";
 
 const test = journey("permissions-by-profile");
 
+// (EDG-221) The console names each permission with its text and the code
+// after it; the refusal message carries the same words the screen shows.
+const NAMES: Record<string, string> = {
+  "observability:read": "View metrics and logs",
+  "files:read": "View application files",
+  "keys:manage": "Manage API keys",
+};
+
 test("permissions-by-profile: root, an operator and a key for one app see and do only what they may", async ({
   app,
   browser,
@@ -68,8 +76,8 @@ test("permissions-by-profile: root, an operator and a key for one app see and do
     await screen.getByRole("button", "New user").tap();
     const dialog = screen.getByRole("dialog", "New user");
     await dialog.getByLabel("Username").fill("operator-01");
-    await expect(dialog.getByRole("checkbox", "workers:read")).toBeChecked();
-    await dialog.getByRole("checkbox", "workers:toggle").check();
+    await expect(dialog.getByRole("checkbox", "View")).toBeChecked();
+    await dialog.getByRole("checkbox", "Enable and disable").check();
     // EDG-221: the form has no password field.
     await expect(dialog.getByLabel("Password")).toHaveCount(0);
     await dialog.getByRole("button", "New user").tap();
@@ -278,7 +286,9 @@ test("permissions-by-profile: root, an operator and a key for one app see and do
       asked = [];
       await app.open(`${edger.url}/cpanel/${path}`);
       await expect(
-        screen.getByText(`This account does not have the ${permission} permission. An administrator can grant it.`),
+        screen.getByText(
+          `This account does not have the "${NAMES[permission as string]}" (${permission}) permission. An administrator can grant it.`,
+        ),
       ).toBeVisible();
       await expect(screen.getByRole("tab")).toHaveCount(0);
       await expect(screen.getByRole("alert")).toHaveCount(0);
@@ -312,7 +322,7 @@ test("permissions-by-profile: without workers:read the console opens, and says w
   await test.step("15. The console opens, and only Overview says that workers:read is missing", async () => {
     await signIn(app, screen, edger, body.rawKey);
     const missing = screen.getByText(
-      "This account does not have the workers:read permission. An administrator can grant it.",
+      'This account does not have the "View applications" (workers:read) permission. An administrator can grant it.',
     );
     await expect(missing).toBeVisible();
     await expect(section(screen, "Applications")).toHaveCount(0);

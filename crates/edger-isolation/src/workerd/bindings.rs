@@ -37,6 +37,7 @@ pub(super) struct DataBindings {
 /// (EDG-163) What the app says about the migrations of one database.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct DeclaredMigrations {
+    pub binding: String,
     pub database_id: String,
     pub directory: String,
     pub table: String,
@@ -120,6 +121,7 @@ impl DataBindings {
                     }
                     data.d1_migrations
                         .extend(directory.map(|directory| DeclaredMigrations {
+                            binding: binding.clone(),
                             database_id: store.clone(),
                             directory,
                             table,

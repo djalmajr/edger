@@ -134,7 +134,7 @@ describe("Overview localization", () => {
     expect(screen.getByText("Atividade recente")).toBeTruthy();
     expect(screen.getByText("Requisições · 5 min")).toBeTruthy();
     expect(screen.getByText("2 erros recentes · UPSTREAM_503")).toBeTruthy();
-    expect(screen.getAllByText("Não observado").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("Sem visitas recentes").length).toBeGreaterThan(0);
     expect(await screen.findByText(/há \d+ minutos?/)).toBeTruthy();
     expect(document.body.textContent).not.toMatch(/\bago\b|just now|\brecent\b/i);
     expect(screen.getByText("operator-1")).toBeTruthy();
@@ -147,7 +147,7 @@ describe("Overview localization", () => {
     );
     expect(await screen.findByText("Needs attention")).toBeTruthy();
     expect(screen.getByText("Runtime capacity")).toBeTruthy();
-    expect(screen.getAllByText("Unobserved").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("No recent visits").length).toBeGreaterThan(0);
     expect(screen.getByText("2 recent errors · UPSTREAM_503")).toBeTruthy();
     await waitFor(() => expect(screen.getByText(/ago/)).toBeTruthy());
   });

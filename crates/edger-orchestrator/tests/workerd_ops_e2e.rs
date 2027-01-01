@@ -1370,6 +1370,68 @@ async fn the_data_of_an_app_are_shown_to_root_only() {
     assert_eq!(show(app, "").await.0, 401);
 }
 
+/// A package with the files that [`add`] writes.
+fn package(name: &str, version: &str, config: &Value, files: &[(&str, &str)]) -> Vec<u8> {
+    let volume = Volume::new();
+    add(&volume, name, version, config, files);
+    let root = volume.path("apps").join(format!("{name}@{version}"));
+    let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let mut pending = vec![root.clone()];
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            let place = path.strip_prefix(&root).unwrap().to_str().unwrap();
+            let options = zip::write::SimpleFileOptions::default();
+            writer.start_file(place, options).unwrap();
+            std::io::Write::write_all(&mut writer, &fs::read(&path).unwrap()).unwrap();
+        }
+    }
+    writer.finish().unwrap().into_inner()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs workerd"]
+async fn an_inspection_says_what_a_version_changes_in_the_databases() {
+    let volume = Volume::new();
+    add(&volume, "w", "1.0.0", &stores(), &[LINES]);
+    let edger = Edger::start(&volume).await;
+    let more = ("migrations/0002.sql", "CREATE TABLE more (what TEXT)");
+    let changes = async |name: &str, config: &Value, files: &[(&str, &str)]| {
+        let request = edger.admin(Method::POST, "/workers/inspect");
+        let body = request.body(package(name, "2.0.0", config, files));
+        edger.admin_ok(body).await["databaseChanges"].clone()
+    };
+    let of_db = |files: &[&str]| json!([{ "database": "DB", "files": files }]);
+
+    // Nothing was applied yet, and an inspection applies nothing.
+    for _ in 0..2 {
+        assert_eq!(
+            changes("w", &stores(), &[more, LINES]).await,
+            of_db(&["0001.sql", "0002.sql"])
+        );
+    }
+    edger.text("/w/put?v=a-0").await;
+    assert_eq!(
+        changes("w", &stores(), &[LINES, more]).await,
+        of_db(&["0002.sql"])
+    );
+    assert_eq!(changes("w", &stores(), &[LINES]).await, Value::Null);
+    assert_eq!(changes("w", &wrangler(), &[]).await, Value::Null);
+    // Another app has its own databases.
+    assert_eq!(
+        changes("x", &stores(), &[LINES]).await,
+        of_db(&["0001.sql"])
+    );
+    // Another table knows nothing of what the first one has.
+    let mut other = stores();
+    other["d1_databases"][0]["migrations_table"] = json!("another");
+    assert_eq!(changes("w", &other, &[LINES]).await, of_db(&["0001.sql"]));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs workerd"]
 async fn the_data_leave_with_the_app_only_for_root() {

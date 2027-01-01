@@ -455,7 +455,7 @@ describe("an action of the page", () => {
     // version answering the visits, and an app with only a disabled
     // version says "Off" and has no version to show.
     // The name is the row header, the cells are Status, Live, Visits.
-    expect(cells("shop")[0]).toBe("unobserved");
+    expect(cells("shop")[0]).toBe("no recent visits");
     expect(cells("shop")[1]).toBe("1.1.0");
     expect(cells("blog")[0]).toBe("Off");
     expect(cells("blog")[1]).toBe("—");
