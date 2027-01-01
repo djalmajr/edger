@@ -45,6 +45,10 @@ const session = (id: string, username: string) => ({
 const worker = (version: string, status = "enabled") => ({
   address: { path: `/shop@${version}` }, kind: "fetch", name: "shop", origin: "user", source: "user", status, version,
 });
+const blog = {
+  address: { path: "/blog@2.0.0" }, kind: "fetch", name: "blog", origin: "user", source: "user",
+  status: "disabled", version: "2.0.0",
+};
 const good: Record<string, Answer> = {
   "GET /api/admin/login-options": json({ passwordEnabled: true, rootSeeded: true }),
   "GET /api/admin/session": json({
@@ -59,7 +63,18 @@ const good: Record<string, Answer> = {
     passwordMinLength: 8, runtimeVersion: "0.9.1", sessionTtlSeconds: 86_400,
     tenantRoutingEnabled: false, weightedRoutingEnabled: false,
   }),
-  "GET /api/admin/workers": json({ workers: [worker("1.0.0"), worker("1.1.0"), worker("1.2.0", "disabled")] }),
+  "GET /api/admin/deployments": json({ live: [] }),
+  "GET /api/admin/observability/access": json({ apps: [] }),
+  "GET /api/admin/workers": json({
+    workers: [worker("1.0.0"), worker("1.1.0"), worker("1.2.0", "disabled"), blog],
+  }),
+  "GET /api/admin/workers/shop/deployments": json({
+    defaultVersion: "1.1.0",
+    deployments: [],
+    name: "shop",
+    next: null,
+    unrecorded: ["1.0.0", "1.2.0"],
+  }),
   "GET /api/admin/workers/shop/files": json({
     entries: [{ kind: "file", name: "a.txt", size: 1 }, { kind: "file", name: "b.txt", size: 1 }],
   }),
@@ -137,15 +152,30 @@ const inRow = (name: string, label: string) => async () => {
   const row = screen.getAllByRole("row").find((row) => row.textContent?.includes(name))!;
   await click(within(row).getByRole("button", { name: label }));
 };
+const APP_PAGE = "/cpanel/workers/shop/deployments";
+/** The area of one version on the page of the app: its menu and, for an
+ * installed version that does not answer, the way back to it. */
+const line = async (version: string) => {
+  // The clock is simulated: waitFor would never run its first poll, so the
+  // screen is let to settle and the card is looked for directly.
+  await pass(500);
+  return screen.getByTestId(`deployment-line-${version}`);
+};
 const versionAction = (version: string, action: string) => async () => {
-  if (!screen.queryByRole("table")) {
-    const toggle = screen.getByRole("button", {
-      name: "shop: show versions",
-    });
-    await click(toggle);
-  }
-  await inRow(version, "Worker actions")();
+  await open(APP_PAGE);
+  const area = await line(version);
+  await click(within(area).getByRole("button", { name: "Worker actions" }));
   await click(screen.getByRole("menuitem", { name: action }));
+};
+/** Takes the app back to one version: the button of its line, then the
+ * dialog that says what leaves the air. */
+const goBackTo = (opened: boolean) => async () => {
+  if (opened || !dialog()) {
+    await pass(500);
+    const area = screen.getByTestId("deployment-line-1.0.0");
+    await click(within(area).getByRole("button", { name: "Go back to this one" }));
+  }
+  await click(inDialog("Go back"));
 };
 const CONFIRMED = [
   ["the deletion of a key", "/cpanel/keys", inRow("deployer", "Delete deployer"), inRow("reader", "Delete reader"),
@@ -156,7 +186,7 @@ const CONFIRMED = [
     "PATCH /api/admin/users/1", "Confirm", "store unavailable"],
   ["the end of a session", "/cpanel/sessions", inRow("olivia", "Revoke"), inRow("bruno", "Revoke"),
     "DELETE /api/admin/sessions/s1", "Revoke", "store unavailable"],
-  ["the deletion of a version", "/cpanel/workers", versionAction("1.0.0", "Delete version"), versionAction("1.1.0", "Delete version"),
+  ["the deletion of a version", APP_PAGE, versionAction("1.0.0", "Delete version"), versionAction("1.1.0", "Delete version"),
     "DELETE /api/admin/workers/shop", "Delete", "store unavailable"],
   ["the deletion of a file", "/cpanel/workers/shop/1.0.0/files", inRow("a.txt", "Delete a.txt"), inRow("b.txt", "Delete b.txt"),
     "POST /api/admin/workers/shop/files/delete", "Delete", "store unavailable"],
@@ -345,8 +375,8 @@ describe("an action of the page", () => {
   // The header and the screen have one each, and both do the same.
   const refresh = () => click(screen.getAllByRole("button", { name: "Refresh" })[0]);
   it.each([
-    ["a new default version", "/cpanel/workers", "POST /api/admin/workers/shop/promote", versionAction("1.0.0", "Set as default"), "store unavailable"],
-    ["a version turned off", "/cpanel/workers", "POST /api/admin/workers/shop/disable", versionAction("1.0.0", "Disable version"), "store unavailable"],
+    ["a new default version", APP_PAGE, "POST /api/admin/workers/shop/promote", goBackTo(false), "store unavailable"],
+    ["a version turned off", APP_PAGE, "POST /api/admin/workers/shop/disable", versionAction("1.0.0", "Disable version"), "store unavailable"],
     ["a user turned on", "/cpanel/users", "PATCH /api/admin/users/3", inRow("carla", "Enable"), "store unavailable"],
     ["files sent", FILES, "POST /api/admin/workers/shop/files", () => choose("c.txt"), "store unavailable"],
     ["a download", FILES, "GET /api/admin/workers/shop/files/download", inRow("a.txt", "Download a.txt"), "store unavailable"],
@@ -413,17 +443,22 @@ describe("an action of the page", () => {
     expect(alerts()).toEqual(["a.txt: reserved"]);
   });
 
-  it("shows a dash for the Health of a disabled version", async () => {
+  it("shows the health of the answering version, and an app that answers by no version", async () => {
     await open("/cpanel/workers");
-    if (!screen.queryByRole("table"))
-      await click(button(/^shop\b/));
-    const disabledRow = screen.getAllByRole("row").find((row) => row.textContent?.includes("1.2.0"))!;
-    const enabledRow = screen.getAllByRole("row").find((row) => row.textContent?.includes("1.0.0"))!;
-    const cells = (row: HTMLElement) =>
-      [...row.querySelectorAll("td")].map((cell) => cell.textContent);
-    // Version, Pathname, Routing, Health, Processes, Actions.
-    expect(cells(disabledRow)[3]).toBe("—");
-    expect(cells(enabledRow)[3]).toBe("unobserved");
+    const cells = (name: string) => {
+      const row = screen
+        .getByRole("link", { name: `Deployments for ${name}` })
+        .closest("tr")!;
+      return [...row.querySelectorAll("td")].map((cell) => cell.textContent);
+    };
+    // Application, Status, Live, Visits in 24h: the health is of the
+    // version answering the visits, and an app with only a disabled
+    // version says "Off" and has no version to show.
+    // The name is the row header, the cells are Status, Live, Visits.
+    expect(cells("shop")[0]).toBe("unobserved");
+    expect(cells("shop")[1]).toBe("1.1.0");
+    expect(cells("blog")[0]).toBe("Off");
+    expect(cells("blog")[1]).toBe("—");
   });
 
   it("does not take the focus from where the person writes", async () => {
@@ -704,10 +739,10 @@ describe("the deploy dialog checks the package first", () => {
     expect(dialog()!.querySelectorAll("dd svg")).toHaveLength(1);
     expect(answerOf("Address")).toMatch(/\/shop$/);
     expect(dialog()!.textContent).not.toContain("still");
-    await click(inDialog("Show in the list"));
+    await click(inDialog("See deployments"));
     expect(dialog()).toBeNull();
-    expect((screen.getByLabelText("Search workers") as HTMLInputElement).value).toBe("shop");
-    expect(screen.getByRole("table")).toBeTruthy();
+    expect(location.pathname).toBe(APP_PAGE);
+    expect(await line("1.0.0")).toBeTruthy();
   });
 
   it("says which version still answers, and which ones it disabled", async () => {
@@ -730,7 +765,7 @@ describe("the deploy dialog checks the package first", () => {
   it("shows the own host of the app, or that no address leads to the version", async () => {
     await deployShop(installed({ address: { host: "shop.example.com" } }));
     expect(answerOf("Address")).toBe(`${location.protocol}//shop.example.com${location.port && `:${location.port}`}/`);
-    await click(inDialog("Show in the list"));
+    await click(inDialog("See deployments"));
     await deployShop(installed({ address: null, staged: true }));
     expect(answerOf("Address")).toBe("—");
   });
@@ -752,12 +787,12 @@ describe("the deploy dialog checks the package first", () => {
   });
 
   it("forgets what the last change of default said after a deploy", async () => {
-    await open("/cpanel/workers");
+    await open(APP_PAGE);
     api["POST /api/admin/workers/shop/promote"] = json({ defaultVersion: "1.0.0", name: "shop", retired: [], version: "1.0.0" });
-    await versionAction("1.0.0", "Set as default")();
+    await goBackTo(false)();
     expect(text()).toContain("shop@1.0.0 is the default version now.");
     await deployShop(installed({ defaultVersion: "2.0.0" }));
-    await click(inDialog("Show in the list"));
+    await click(inDialog("See deployments"));
     expect(text()).not.toContain("is the default version now");
   });
 });
@@ -766,15 +801,17 @@ describe("what the screens say before and after a choice", () => {
   const PROMOTE = "POST /api/admin/workers/shop/promote";
 
   it("names the versions that the new default disabled, until the next action", async () => {
-    await open("/cpanel/workers");
+    await open(APP_PAGE);
     api[PROMOTE] = json({ defaultVersion: "1.0.0", name: "shop", retired: ["0.9.0"], version: "1.0.0" });
-    await versionAction("1.0.0", "Set as default")();
+    await goBackTo(false)();
     expect(text()).toContain("shop@1.0.0 is the default version now.");
     expect(text()).toContain("Older versions disabled: 0.9.0.");
     api[PROMOTE] = broken;
-    await versionAction("1.0.0", "Set as default")();
+    // The dialog of the way back stays open to say the failure itself.
+    await goBackTo(false)();
     expect(text()).not.toContain("is the default version now");
     expect(alerts()).toEqual(["store unavailable"]);
+    await click(inDialog("Cancel"));
   });
 
   it("shows no limit of processes while no app is in memory", async () => {
@@ -791,13 +828,17 @@ describe("what the screens say before and after a choice", () => {
   });
 
   it("says why a disabled version has no address to open", async () => {
-    await open("/cpanel/workers");
-    await click(button(/^shop\b/));
-    const link = (version: string) =>
-      within(screen.getAllByRole("row").find((row) => row.textContent?.includes(version))!)
-        .getByRole("button", { name: "Open URL" });
-    expect(link("1.1.0").getAttribute("aria-disabled")).not.toBe("true");
-    const off = link("1.2.0");
+    await open(APP_PAGE);
+    let area1 = await line("1.1.0");
+    const openItem = async (version: string) => {
+      const area = version === "1.1.0" ? area1 : await line(version);
+      await click(within(area).getByRole("button", { name: "Worker actions" }));
+      await pass(100);
+      return screen.getByRole("menuitem", { name: "Open this version" });
+    };
+    expect((await openItem("1.1.0")).getAttribute("aria-disabled")).not.toBe("true");
+    await click(within(area1).getByRole("button", { name: "Worker actions" })); // closes the menu
+    const off = await openItem("1.2.0");
     expect(off.getAttribute("aria-disabled")).toBe("true");
     expect(document.getElementById(off.getAttribute("aria-describedby")!)?.textContent).toBe(
       "A disabled version does not answer.",

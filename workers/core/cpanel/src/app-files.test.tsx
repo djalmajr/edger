@@ -89,8 +89,20 @@ function installFetch() {
         if (!answer) return jsonResponse({ message: "unauthorized" }, 401);
         return jsonResponse(answer);
       }
+      if (path === "/api/admin/deployments")
+        return jsonResponse({ live: [] });
       if (path === "/api/admin/workers/error-summary")
         return jsonResponse({ summary: {} });
+      if (path === "/api/admin/workers/hello/deployments")
+        return jsonResponse({
+          defaultVersion: "1.0.0",
+          deployments: [],
+          name: "hello",
+          next: null,
+          unrecorded: ["1.0.0"],
+        });
+      if (path.startsWith("/api/admin/observability/access"))
+        return jsonResponse({ apps: [] });
       if (path === "/api/admin/workers")
         return jsonResponse({ workers: app.workersByToken[token ?? ""] ?? [] });
       if (path === "/metrics/stats")
@@ -140,14 +152,18 @@ describe("root app: deleting a file updates the rendered listing", () => {
   it("removes a deleted file from the current listing after the server success", async () => {
     const user = userEvent.setup();
     await screen.findByRole("heading", { name: "Visão geral" });
-    await user.click(screen.getByRole("button", { name: "Workers" }));
-    const link = await screen.findByRole("link", {
-      name: "Implantações de hello",
-    });
-    const card = link.closest<HTMLElement>('[data-slot="card"]');
-    if (!card) throw new Error("no card for hello");
-    await user.click(within(card).getByRole("button", { expanded: false }));
-    await user.click(screen.getByRole("button", { name: "Explorar arquivos" }));
+    await user.click(screen.getByRole("button", { name: "Aplicações" }));
+    await user.click(
+      await screen.findByRole("link", { name: "Implantações de hello" }),
+    );
+    // The page of the app opens on its Deployments tab; the files of the
+    // answering version come from its row menu.
+    const live = (await screen.findByText("No ar agora")).closest<HTMLElement>(
+      '[data-slot="card"]',
+    );
+    if (!live) throw new Error("no card for the answering version");
+    await user.click(within(live).getByRole("button", { name: "Ações do worker" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Ver arquivos" }));
     await screen.findByText("old.txt");
     await user.click(screen.getByRole("button", { name: "Excluir old.txt" }));
     const dialog = await screen.findByRole("dialog");

@@ -47,13 +47,12 @@ require 'sessionStorage.setItem' "$SOURCE/main.tsx"
 require '/api/admin/observability/events' "$SOURCE/main.tsx"
 require '/api/admin/observability/series' "$SOURCE/main.tsx"
 require '/files/download' "$SOURCE/main.tsx"
-require 'PaginationControls' "$SOURCE/main.tsx"
-require 'Math\.min\(\(page \+ 1\) \* pageSize, visible\.length\)' "$SOURCE/main.tsx"
-require 't\("grid.rowsPerPage"\)' "$SOURCE/components/pagination-controls.tsx"
+# The tables paginate through the shared Data Table (EDG-225, EDG-221): the
+# seam is the only place the console knows the table, and the page text comes
+# from the dictionary.
+require '@edger/ui/components/data-table/data-table' "$SOURCE/components/data-table.tsx"
+require 'rowsPerPage: t\("grid.rowsPerPage"\)' "$SOURCE/components/data-table.tsx"
 require '"grid.rowsPerPage"' "$SOURCE/lib/i18n.tsx"
-require 'PAGE_SIZE_OPTIONS = \[15, 30, 60\]' "$SOURCE/components/pagination-controls.tsx"
-require 'contentClassName="w-max! min-w-max! max-w-none!"' "$SOURCE/components/pagination-controls.tsx"
-require 'triggerClassName="h-8 w-fit"' "$SOURCE/components/pagination-controls.tsx"
 require 'PageActionsContext' "$SOURCE/main.tsx"
 require 'createPortal' "$SOURCE/main.tsx"
 require 'ref=\{setPageActionsElement\}' "$SOURCE/main.tsx"

@@ -297,7 +297,7 @@ test("read-logs-and-metrics: Metrics counts the visits of each app, for the chos
 
   await test.step("13. The name of an app in Workers opens its deployments, and the Metrics tab its metrics", async () => {
     await signIn(app, screen, edger, edger.rootKey);
-    await section(screen, "Workers").tap();
+    await section(screen, "Applications").tap();
     await screen.getByRole("link", "Deployments for shop").tap();
     expect(await address()).toBe("/cpanel/workers/shop/deployments");
     await screen.getByRole("tab", "Metrics").tap();
@@ -354,7 +354,7 @@ test("read-logs-and-metrics: Metrics counts the visits of each app, for the chos
   });
 
   await test.step("17. An app without visits has zeros and an explanation, not an error", async () => {
-    await section(screen, "Workers").tap();
+    await section(screen, "Applications").tap();
     await screen.getByRole("link", "Deployments for quiet").tap();
     await screen.getByRole("tab", "Metrics").tap();
     await expect(card("Requests", "0")).toBeVisible();

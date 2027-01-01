@@ -3,9 +3,9 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 // Root-app test: importing ./main mounts the REAL app (router, query client,
 // providers) into the #root element app.dom.ts creates. Story: an admin
-// session that is not root, with every permission, opens the Workers list —
-// the version actions of a core app are not offered, the ones of a user app
-// are.
+// session that is not root, with every permission, opens the applications
+// list — the version actions of a core app are not offered, the ones of a
+// user app are.
 const { configure, screen } = await import("@testing-library/react");
 
 configure({ asyncUtilTimeout: 10000 });
@@ -61,6 +61,10 @@ function installFetch() {
       }
       if (path === "/api/admin/workers/error-summary")
         return jsonResponse({ summary: {} });
+      if (path === "/api/admin/deployments")
+        return jsonResponse({ live: [] });
+      if (path.startsWith("/api/admin/observability/access"))
+        return jsonResponse({ apps: [] });
       if (path === "/api/admin/workers")
         return jsonResponse({ workers: app.workersByToken[token ?? ""] ?? [] });
       if (path === "/metrics/stats") return jsonResponse({ pool: {}, workers: [] });
@@ -98,7 +102,7 @@ app.sessionByToken["ses-restored"] = {
 installFetch();
 await import("./main");
 
-describe("Workers list of an account that sees no app", () => {
+describe("applications list of an account that sees no app", () => {
   beforeAll(() => ensureAppDom());
   afterAll(() => {
     globalThis.fetch = originalFetch;
@@ -107,12 +111,12 @@ describe("Workers list of an account that sees no app", () => {
   it("does not blame the filters", async () => {
     const user = userEvent.setup();
     await screen.findByRole("heading", { name: "Overview" });
-    await user.click(screen.getByRole("button", { name: "Workers" }));
+    await user.click(screen.getByRole("button", { name: "Applications" }));
     expect(
       await screen.findByText(
         "This account sees no app: there is none in its namespaces and workers.",
       ),
     ).toBeTruthy();
-    expect(screen.queryByText("No workers match the current filters.")).toBeNull();
+    expect(screen.queryByText("No applications match the current filters.")).toBeNull();
   });
 });

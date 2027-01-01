@@ -340,7 +340,7 @@ describe("saveProject", () => {
 describe("an answer that takes long", () => {
   const MINUTE = 60_000;
   const NO_ANSWER =
-    /^No answer .*10 minutes.*may have been installed.*Workers in the console before deploying again/;
+    /^No answer .*10 minutes.*may have been installed.*Applications in the console before deploying again/;
 
   /** A publication on a simulated clock, with its package sent. */
   async function waitForAnswer() {
@@ -561,7 +561,7 @@ describe("a good status without the answer of an installation", () => {
       sent[1].respond(response());
       await second;
 
-      const message = `The answer (${status}) is not the one of the installation of app@1.0.1. The version may have been installed: check Workers in the console before deploying again.`;
+      const message = `The answer (${status}) is not the one of the installation of app@1.0.1. The version may have been installed: check Applications in the console before deploying again.`;
       expect(publish.getPublication()?.outcome).toEqual({ message, ok: false });
       expect(statuses()?.[2]).toBe("failed");
       for (const project of [screen.project, rows.get(id)!]) {

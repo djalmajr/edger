@@ -33,32 +33,41 @@ export async function signIn(app: App, screen: Screen, edger: Runtime, token: st
   await screen.getByRole("button", "Account").waitFor();
 }
 
-/** Opens Workers and expands one app. Its versions are then the only table of the page. */
+/** Opens Applications and enters the page of one app (EDG-221): its versions
+ * are the cards of the page, and the live card names the version answering. */
 export async function openApp(screen: Screen, name: string): Promise<void> {
-  await section(screen, "Workers").tap();
-  await appHeader(screen, name).tap();
-  await screen.getByRole("table").waitFor();
+  await section(screen, "Applications").tap();
+  await appLink(screen, name).tap();
+  await screen.getByText("Live now").waitFor();
 }
 
-/** The button that expands the versions of an app in Workers. */
-export function appHeader(screen: Screen, name: string) {
-  return screen.getByRole("button", new RegExp(`^${name}\\b`));
+/** The name of one app in the list: it opens the page of the app. */
+export function appLink(screen: Screen, name: string) {
+  return screen.getByRole("link", `Deployments for ${name}`);
 }
 
-/** The line of an app in Workers: its name, kind, number of versions and default version. It is one group with and without the entry link. */
+/** The line of one app in the Applications list: name, status, the version
+ * answering and its address, visits in 24h. */
 export function appRow(screen: Screen, name: string) {
-  return screen.getByRole("group", name);
+  return screen.getByRole("row").filter({ has: appLink(screen, name) });
 }
 
-/** The row of one version in the table of the expanded app. */
+/** The area of one version on the page of the app: the card of the version
+ * answering, or a line of the history. */
 export function versionRow(screen: Screen, version: string) {
-  return screen.getByRole("table").getByRole("row").filter({ has: screen.getByText(version) });
+  return screen.getByTestId(`deployment-line-${version}`);
 }
 
 /** Chooses an item of the "…" menu of one version. */
 export async function chooseAction(screen: Screen, version: string, action: string): Promise<void> {
-  // The menu of another row stays in the page while it fades out.
+  // The menu of another line stays in the page while it fades out.
   await expect(screen.getByRole("menu")).toHaveCount(0);
   await versionRow(screen, version).getByRole("button", "Worker actions").tap();
   await screen.getByRole("menu").getByRole("menuitem", action).tap();
+}
+
+/** The "…" menu of one version, open. */
+export async function openActions(screen: Screen, version: string): Promise<void> {
+  await expect(screen.getByRole("menu")).toHaveCount(0);
+  await versionRow(screen, version).getByRole("button", "Worker actions").tap();
 }

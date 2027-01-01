@@ -1,7 +1,7 @@
 import { expect } from "e2e";
 
 import { appPackage } from "../lib/apps.ts";
-import { appRow, section, signIn, versionRow } from "../lib/console.ts";
+import { appRow, chooseAction, openApp, section, signIn } from "../lib/console.ts";
 import { journey } from "../lib/journey.ts";
 import { zip } from "../lib/zip.ts";
 
@@ -24,7 +24,7 @@ test("publish-an-app: a valid package answers at its address and a refused one c
 
   await test.step("1. Deploy app opens the dialog, with nothing to deploy yet", async () => {
     await signIn(app, screen, edger, edger.rootKey);
-    await section(screen, "Workers").tap();
+    await section(screen, "Applications").tap();
     await screen.getByRole("button", "Deploy app").tap();
     await expect(dialog).toBeVisible();
     await expect(deploy).toBeDisabled();
@@ -74,16 +74,19 @@ test("publish-an-app: a valid package answers at its address and a refused one c
     await expect(result).toContainText(`${edger.url}/hello`);
   });
 
-  await test.step("5. Show in the list opens the new app, and not the refused one", async () => {
-    await result.getByRole("button", "Show in the list").tap();
+  await test.step("5. See deployments opens the page of the new app, and not of the refused one", async () => {
+    await result.getByRole("button", "See deployments").tap();
     await expect(result).toHaveCount(0);
-    await expect(appRow(screen, "hello")).toContainText("1 version");
+    await expect(screen.getByText("Live now")).toBeVisible();
+    await expect(screen.getByText("1.0.0")).toBeVisible();
+    // The refused package left no app in the list.
+    await section(screen, "Applications").tap();
     await expect(appRow(screen, "broken")).toHaveCount(0);
-    await expect(versionRow(screen, "1.0.0")).toContainText("Default");
+    await openApp(screen, "hello");
   });
 
-  await test.step("6. Open URL shows the answer of the app in a new tab", async () => {
-    await browser.waitForPopup(() => versionRow(screen, "1.0.0").getByRole("button", "Open URL").tap());
+  await test.step("6. Open this version shows the answer of the app in a new tab", async () => {
+    await browser.waitForPopup(() => chooseAction(screen, "1.0.0", "Open this version"));
     await expect(browser).toHaveURL(`${edger.url}/hello`);
     await expect(screen.getByText('{"app":"hello","version":"1.0.0"}')).toBeVisible();
     expect(await edger.call("/hello")).toEqual({ body: { app: "hello", version: "1.0.0" }, status: 200 });
@@ -99,7 +102,7 @@ test("publish-an-app: a package that declares a missing entrypoint file is refus
 }) => {
   const dialog = screen.getByRole("dialog", "Deploy an app");
   await signIn(app, screen, edger, edger.rootKey);
-  await section(screen, "Workers").tap();
+  await section(screen, "Applications").tap();
   await screen.getByRole("button", "Deploy app").tap();
   await dialog.getByRole("button", /Drop a zip package/).setInputFiles({
     buffer: zip({ "manifest.yaml": 'name: hollow\nversion: "1.0.0"\nentrypoint: missing.ts\nkind: fetch\n' }),

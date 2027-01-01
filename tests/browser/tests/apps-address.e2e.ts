@@ -1,7 +1,7 @@
 import { expect } from "e2e";
 
 import { install } from "../lib/apps.ts";
-import { openApp, signIn, versionRow } from "../lib/console.ts";
+import { appRow, chooseAction, openActions, openApp, section, signIn } from "../lib/console.ts";
 import { journey } from "../lib/journey.ts";
 import {
   createProject,
@@ -19,7 +19,7 @@ import {
 const separated = journey("apps-address", { appsHost: "apps.localhost" });
 const shared = journey("apps-address");
 
-separated("apps-address: Open URL opens an app at the address of the apps, and each side answers 404 for the other", async ({
+separated("apps-address: Open this version opens an app at the address of the apps, and each side answers 404 for the other", async ({
   app,
   browser,
   edger,
@@ -27,10 +27,12 @@ separated("apps-address: Open URL opens an app at the address of the apps, and e
 }) => {
   await install(edger, "hello", "1.0.0");
   await signIn(app, screen, edger, edger.rootKey);
+  await section(screen, "Applications").tap();
+  // The address line of the list is the same address, without the scheme.
+  await expect(appRow(screen, "hello")).toContainText(`${new URL(edger.appsUrl).host}/hello`);
   await openApp(screen, "hello");
-  await expect(versionRow(screen, "1.0.0")).toContainText(`${edger.appsUrl}/hello`);
   const opened = await browser.waitForPopup(() =>
-    versionRow(screen, "1.0.0").getByRole("button", "Open URL").tap(),
+    chooseAction(screen, "1.0.0", "Open this version"),
   );
   await expect(browser).toHaveURL(`${edger.appsUrl}/hello`);
   await expect(screen.getByText('{"app":"hello","version":"1.0.0"}')).toBeVisible();
@@ -42,7 +44,7 @@ separated("apps-address: Open URL opens an app at the address of the apps, and e
   await expect(screen.getByText(/worker not found: cpanel/)).toBeVisible();
 });
 
-separated("apps-address: Open URL opens an app with a host of its own at that host", async ({
+separated("apps-address: Open this version opens an app with a host of its own at that host", async ({
   app,
   browser,
   edger,
@@ -52,16 +54,19 @@ separated("apps-address: Open URL opens an app with a host of its own at that ho
   await install(edger, "shop", "1.0.0", ["shop.localhost"]);
   await install(edger, "shop", "1.1.0", ["shop.localhost"]);
   await signIn(app, screen, edger, edger.rootKey);
+  await section(screen, "Applications").tap();
+  const port = new URL(edger.url).port;
+  await expect(appRow(screen, "shop")).toContainText(`shop.localhost:${port}/`);
   await openApp(screen, "shop");
-  await expect(versionRow(screen, "1.0.0")).toContainText("—");
-  await expect(versionRow(screen, "1.0.0").getByRole("button", "Open URL")).toHaveAttribute(
-    "aria-disabled",
-    "true",
-  );
-  const own = `http://shop.localhost:${new URL(edger.url).port}/`;
-  await expect(versionRow(screen, "1.1.0")).toContainText(own);
+  await openActions(screen, "1.0.0");
+  // The refusal says why, in the item's own line.
+  const off = screen.getByRole("menuitem", "Open this version");
+  await expect(off).toHaveAttribute("aria-disabled", "true");
+  await expect(off).toContainText("No public address leads to this version.");
+  await browser.keyboard.press("Escape");
+  const own = `http://shop.localhost:${port}/`;
   await browser.waitForPopup(() =>
-    versionRow(screen, "1.1.0").getByRole("button", "Open URL").tap(),
+    chooseAction(screen, "1.1.0", "Open this version"),
   );
   await expect(browser).toHaveURL(own);
   await expect(screen.getByText('{"app":"shop","version":"1.1.0"}')).toBeVisible();
@@ -179,8 +184,9 @@ shared("apps-address: without the option the apps open at the address of the con
 }) => {
   await install(edger, "hello", "1.0.0");
   await signIn(app, screen, edger, edger.rootKey);
+  await section(screen, "Applications").tap();
+  await expect(appRow(screen, "hello")).toContainText(`${new URL(edger.url).host}/hello`);
   await openApp(screen, "hello");
-  await expect(versionRow(screen, "1.0.0")).toContainText(`${edger.url}/hello`);
   expect((await edger.call("/hello")).status).toBe(200);
   expect((await edger.call("/api/admin/session", { key: edger.rootKey })).body.appsUrl).toBeNull();
 });
