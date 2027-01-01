@@ -83,7 +83,8 @@ export function PermissionBadges({
     const gap =
       Number.parseFloat(getComputedStyle(container).columnGap) || 0;
     setLayout(chooseLayout(permissionWidths, overflowWidths, width, gap));
-  }, [permissions]);
+    // The names have another width in another language.
+  }, [locale, permissions]);
 
   React.useLayoutEffect(() => {
     measure();

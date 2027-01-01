@@ -3,7 +3,7 @@ import { createRequire } from "node:module";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { ApiKey, Principal } from "../lib/api";
-import { I18nProvider, type Locale } from "../lib/i18n";
+import { I18nProvider, type Locale, useI18n } from "../lib/i18n";
 // Registers the shared bun-only union mocks (icon barrel + dropdown-menu)
 // before any consumer loads; inert under the vite-backed runner.
 import "./bun-ui-mocks";
@@ -297,6 +297,34 @@ describe("PermissionBadges", () => {
         ),
       ).size,
     ).toBeLessThanOrEqual(2);
+  });
+
+  it("measures the names again when the language changes", async () => {
+    localStorage.setItem("edger.cpanel.locale", "en-US");
+    // The same list in every render, as the rows of the table have: a new one
+    // would be measured again by itself.
+    const permissions = [...PERMISSION_CATALOG];
+    function Badges() {
+      const { setLocale } = useI18n();
+      return (
+        <div data-width="410">
+          <PermissionBadges permissions={permissions} />
+          <button onClick={() => setLocale("es-ES")} type="button">
+            Español
+          </button>
+        </div>
+      );
+    }
+    const shown = () =>
+      screen.getAllByRole("listitem").map((item) => `${item.dataset.line} ${item.textContent}`);
+    const first = render(<I18nProvider><Badges /></I18nProvider>);
+    const english = shown();
+    await userEvent.setup().click(screen.getByRole("button", { name: "Español" }));
+    const switched = shown();
+    first.unmount();
+    render(<I18nProvider><Badges /></I18nProvider>);
+    expect(switched).toEqual(shown());
+    expect(switched.length).not.toBe(english.length);
   });
 });
 

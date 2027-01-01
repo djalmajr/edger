@@ -1058,4 +1058,70 @@ mod tests {
         );
         assert_eq!(written, expected);
     }
+
+    #[test]
+    fn a_database_is_named_by_its_binding_and_each_app_has_its_own_note() {
+        let version = tempfile::tempdir().unwrap();
+        let root = version.path().canonicalize().unwrap();
+        for (path, text) in [
+            ("worker.js", ""),
+            ("main/0001.sql", "SELECT 1"),
+            ("main/0002.sql", "SELECT 1"),
+            ("log/0001.sql", "SELECT 1"),
+        ] {
+            std::fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+            std::fs::write(root.join(path), text).unwrap();
+        }
+        let config = json!({
+            "main": "worker.js", "compatibility_date": "2026-12-01", "no_bundle": true,
+            "d1_databases": [
+                { "binding": "DB", "database_id": "one", "migrations_dir": "main" },
+                {
+                    "binding": "LOG", "database_id": "two",
+                    "migrations_dir": "log", "migrations_table": "t",
+                },
+            ],
+        });
+        std::fs::write(root.join("wrangler.json"), config.to_string()).unwrap();
+        let manifest: WorkerManifest = serde_json::from_value(json!({ "name": "app" })).unwrap();
+        let worker = create_worker_ref(root.clone(), manifest).unwrap();
+        let app = check_workerd_app(&root, &worker.kind, &worker.config, WorkerdFiles::Present)
+            .unwrap()
+            .unwrap();
+
+        let state = tempfile::tempdir().unwrap();
+        let data = state.path().join(".edger/workerd-data");
+        let changes = |namespace: Option<&str>, name: &str| {
+            let changes = app.database_changes(state.path(), namespace, name);
+            serde_json::to_value(changes).unwrap()
+        };
+        let all = json!([
+            { "database": "DB", "files": ["0001.sql", "0002.sql"] },
+            { "database": "LOG", "files": ["0001.sql"] },
+        ]);
+        assert_eq!(changes(None, "app"), all);
+        assert!(!data.exists(), "a look creates nothing");
+
+        let folder = data.join("app");
+        std::fs::create_dir_all(&folder).unwrap();
+        let note = folder.join(".edger-migrations");
+        // The second database has the file under another table.
+        let applied =
+            json!({ "one": { "d1_migrations": ["0001.sql"] }, "two": { "x": ["0001.sql"] } });
+        std::fs::write(&note, applied.to_string()).unwrap();
+        let rest = json!([
+            { "database": "DB", "files": ["0002.sql"] },
+            { "database": "LOG", "files": ["0001.sql"] },
+        ]);
+        assert_eq!(changes(None, "app"), rest);
+        assert_eq!(changes(None, "other"), all);
+        assert_eq!(changes(Some("@s"), "@s/app"), all);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&folder, data.join("linked")).unwrap();
+            assert_eq!(changes(None, "linked"), all);
+        }
+        std::fs::write(&note, "{").unwrap();
+        assert_eq!(changes(None, "app"), all);
+    }
 }

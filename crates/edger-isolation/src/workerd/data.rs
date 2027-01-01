@@ -267,6 +267,10 @@ pub fn has_workerd_data(state_root: &Path, namespace: Option<&str>, name: &str) 
 /// (EDG-221) What is noted of the migrations of an app, without its lock: the note
 /// changes by a rename. Empty without one, or when it cannot be read.
 pub(super) fn migrations_note(state_root: &Path, namespace: Option<&str>, name: &str) -> Vec<u8> {
+    // Neither the folder nor the note may be a link: it would be of another app.
+    if !has_workerd_data(state_root, namespace, name) {
+        return Vec::new();
+    }
     let folder = state_root.join(STATE_DIR).join(DATA_DIR);
     let note = folder.join(data_key(namespace, name)).join(NOTE_FILE);
     match note.symlink_metadata() {
