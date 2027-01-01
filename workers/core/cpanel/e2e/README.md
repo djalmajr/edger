@@ -16,6 +16,7 @@ Mudou a jornada, mude o teste. Como rodar: `tests/browser/README.md`.
 | `disable-and-enable-a-version` | Tirar uma versão do ar e colocá-la de volta | 5 |
 | `read-logs-and-metrics` | Achar as visitas de um app nos logs e nas métricas | 12 |
 | `variables-and-secrets` | Mudar o que um app recebe no ambiente, sem publicar de novo | 7 |
+| `application-settings` | Ver limites e tarefas do app e usar as ações da zona de risco | 6 |
 | `permissions-by-profile` | Ver e fazer só o que o perfil permite | 13 |
 
 `profiles` só aparece quando o perfil muda o que se vê, como em

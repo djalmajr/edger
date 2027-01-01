@@ -147,6 +147,9 @@ export type UpdateKeyRequest = {
 export type CreatedKey = { key: ApiKey; rawKey: string };
 /** Where a visit reaches one version of an app (EDG-204). */
 export type AppAddress = { host: string } | { path: string };
+/** (EDG-221) `GET /api/admin/workers` sends this per version. `memoryMb` is
+ * null for a kind whose limit is not of the app (WASM). */
+export type WorkerLimits = { memoryMb: number | null; timeoutMs: number };
 export type Worker = {
   /** Absent when no visit reaches this version. */
   address?: AppAddress | null;
@@ -158,6 +161,9 @@ export type Worker = {
     timeoutMs?: number;
   } | null;
   kind: unknown;
+  /** (EDG-221) What the version may use; `null` or absent when the server
+   * sends none (a site without a process, or an older server). */
+  limits?: WorkerLimits | null;
   name: string;
   namespace?: string | null;
   origin?: string;
@@ -720,6 +726,64 @@ export async function listLiveDeployments(
   const live = (data as Record<string, unknown>).live;
   if (!Array.isArray(live)) throw new UnreadableAnswerError();
   return live.map(parseLiveDeployment);
+}
+
+/**
+ * One job of `GET /api/admin/cron/jobs` (EDG-221): the identity the manifest
+ * declared, the version the unversioned route resolves to at query time
+ * (`null` when it does not), `active` or `draining`, and the next run in UTC
+ * (`null` while it is not waiting with a committed deadline).
+ */
+export type CronJob = {
+  method: string;
+  nextRunAt: string | null;
+  path: string;
+  schedule: string;
+  /** `active` or `draining`; a future state stays a string. */
+  state: string;
+  version: string | null;
+  worker: string;
+};
+
+export type CronJobs = { enabled: boolean; jobs: CronJob[] };
+
+/** The cron jobs the credential may see. The card keeps only its own app. */
+export async function listCronJobs(apiKey: string): Promise<CronJobs> {
+  const data = await apiJson<unknown>(apiKey, "/api/admin/cron/jobs");
+  if (typeof data !== "object" || data === null)
+    throw new UnreadableAnswerError();
+  const page = data as Record<string, unknown>;
+  if (typeof page.enabled !== "boolean" || !Array.isArray(page.jobs))
+    throw new UnreadableAnswerError();
+  return {
+    enabled: page.enabled,
+    jobs: page.jobs.map(parseCronJob),
+  };
+}
+
+function parseCronJob(value: unknown): CronJob {
+  if (typeof value !== "object" || value === null)
+    throw new UnreadableAnswerError();
+  const job = value as Record<string, unknown>;
+  if (
+    typeof job.worker !== "string" ||
+    typeof job.schedule !== "string" ||
+    typeof job.path !== "string" ||
+    typeof job.method !== "string" ||
+    typeof job.state !== "string" ||
+    optionalString(job.version) === undefined ||
+    optionalString(job.nextRunAt) === undefined
+  )
+    throw new UnreadableAnswerError();
+  return {
+    method: job.method,
+    nextRunAt: (job.nextRunAt as string | null) ?? null,
+    path: job.path,
+    schedule: job.schedule,
+    state: job.state,
+    version: (job.version as string | null) ?? null,
+    worker: job.worker,
+  };
 }
 
 export function routingPolicyPath(name: string): string {

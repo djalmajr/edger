@@ -36,11 +36,11 @@ kubectl -n edger exec deploy/edger -- edger admin state export > estado.zip
 |---|---|
 | `workers list` | `GET /api/admin/workers` |
 | `workers enable <app> [--version <v>]` | `POST /api/admin/workers/{app}/enable` |
-| `workers disable <app> [--version <v>]` | `POST /api/admin/workers/{app}/disable` |
+| `workers disable <app> [--version <v> \| --all-versions]` | `POST /api/admin/workers/{app}/disable` (`--all-versions`: `?all=true`, o app inteiro sai do ar de uma vez) |
 | `workers promote <app> <version>` | `POST /api/admin/workers/{app}/promote?version=<v>` |
 | `workers recycle <app> <version>` | `POST /api/admin/workers/{app}/recycle?version=<v>` |
 | `workers health <app> <version>` | `POST /api/admin/workers/{app}/health-check?version=<v>` |
-| `workers delete <app> (--version <v> \| --all-versions) --yes` | `DELETE /api/admin/workers/{app}` |
+| `workers delete <app> (--version <v> \| --all-versions [--purge]) --yes` | `DELETE /api/admin/workers/{app}` (`--purge`: `?purge=true`, apaga também os dados do app no workerd e os segredos; as cópias dos dados ficam) |
 | `workers inspect <file.zip\|-> [--staged]` | `POST /api/admin/workers/inspect` (confere e não instala; `address` diz onde a versão vai responder, ou `null`) |
 | `workers install <file.zip\|-> [--force --expected-revision <rev>] [--staged]` | `POST /api/admin/workers/install` |
 | `workers rescan [--dry-run]` | `POST /api/admin/workers/rescan` (sem `--dry-run`: `dryRun: false`) |

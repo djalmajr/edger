@@ -269,7 +269,9 @@ default exige `workers:promote`.
 
 | `POST`
 | `/api/admin/workers/{name}/disable?version=<versão>`
-| Desabilita a versão indicada; `version` é opcional. Permission `workers:toggle`.
+| Desabilita a versão indicada; `version` é opcional. Com `all=true`, sem
+  `version`, desabilita todas as versões de uma vez: o app para de responder e
+  nada é apagado. Permission `workers:toggle`.
 
 | `POST`
 | `/api/admin/workers/{name}/promote?version=<versão>`

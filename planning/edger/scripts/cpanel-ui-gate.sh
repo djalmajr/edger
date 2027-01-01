@@ -82,6 +82,14 @@ require 'keys:manage' "$SOURCE/lib/api.ts"
 require 'PERMISSION_CATALOG' "$SOURCE/lib/api.ts"
 require 'keys\.reveal\.description' "$SOURCE/components/api-keys.tsx"
 require 'will never be shown' "$SOURCE/lib/i18n.tsx"
+# The Settings screen of one app (EDG-221): the tab mounts it whatever the
+# routing flags say, the tasks card reads the running scheduler, the schedule
+# words are a pure function, and every card text comes from the dictionary.
+require 'components/app-settings' "$SOURCE/main.tsx"
+require '/api/admin/cron/jobs' "$SOURCE/lib/api.ts"
+require 'scheduleInWords' "$SOURCE/components/app-settings.tsx"
+require '"appSettings.tasksTitle"' "$SOURCE/lib/i18n.tsx"
+require '"appSettings.dangerTitle"' "$SOURCE/lib/i18n.tsx"
 reject '(lucide-react|iconify-icon|htm/preact|NativeSelect)' "$SOURCE"
 
 (cd "$ROOT/workers" && bun run --filter '@edger/cpanel' build)

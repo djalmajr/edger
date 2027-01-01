@@ -627,8 +627,14 @@ pub(crate) fn persist_worker_enabled(
     enabled: bool,
     held_slot: Option<&crate::deploy::WorkerMutationSlot>,
 ) -> Result<AdminWorkerInfo, CoreError> {
-    persist_worker_enabled_with_changes(index, name, version, enabled, held_slot)
-        .map(|plan| plan.info)
+    persist_worker_enabled_with_changes(
+        index,
+        name,
+        crate::manifest_index_stub::Toggled::One(version),
+        enabled,
+        held_slot,
+    )
+    .map(|plan| plan.info)
 }
 
 /// Return the exact applied change set so process cleanup follows only a
@@ -636,7 +642,7 @@ pub(crate) fn persist_worker_enabled(
 pub(crate) fn persist_worker_enabled_with_changes(
     index: &ManifestIndex,
     name: &str,
-    version: Option<&str>,
+    toggled: crate::manifest_index_stub::Toggled<'_>,
     enabled: bool,
     held_slot: Option<&crate::deploy::WorkerMutationSlot>,
 ) -> Result<crate::manifest_index_stub::WorkerEnabledPlan, CoreError> {
@@ -646,7 +652,7 @@ pub(crate) fn persist_worker_enabled_with_changes(
     // version of this worker must not interleave with the marker swap.
     let _slots = claim_all_version_slots(index, name, held_slot)?;
     // Snapshot for the disk half (read lock, released before the writes).
-    let plan = index.plan_worker_enabled(name, version, enabled)?;
+    let plan = index.plan_toggle(name, toggled, enabled)?;
     let mut ordered = plan.changes.clone();
     ordered.sort_by(|left, right| left.version.cmp(&right.version));
     let mut written: Vec<&crate::manifest_index_stub::WorkerEnabledChange> = Vec::new();
@@ -701,7 +707,7 @@ pub(crate) fn persist_worker_enabled_with_changes(
     // In-memory half: the apply re-plans under the write lock and proceeds
     // only when the fresh plan still matches the one written to disk.
     let result = match disk_result {
-        Ok(()) => index.apply_persisted_worker_enabled(name, version, enabled, &plan),
+        Ok(()) => index.apply_persisted_worker_enabled(name, toggled, enabled, &plan),
         Err(error) => Err(error),
     };
     if let Err(error) = &result {
@@ -713,7 +719,7 @@ pub(crate) fn persist_worker_enabled_with_changes(
         }
         tracing::warn!(
             worker = %name,
-            version = %version.unwrap_or("latest"),
+            version = %plan.target_version,
             error = %error,
             "enable/disable rolled back: the persisted toggle was not applied"
         );
@@ -2592,6 +2598,71 @@ mod tests {
             reloaded.resolve_worker("cpanel", None).unwrap().version,
             "1.0.0"
         );
+    }
+
+    /// (EDG-221) Three versions, with the middle one promoted.
+    fn whole_app(root: &Path) -> ManifestIndex {
+        for version in ["1.0.0", "2.0.0", "3.0.0"] {
+            static_worker(root, &format!("hello@{version}"), "hello", version);
+        }
+        let index = load_manifests_from_roots(&[], None, &[root.to_path_buf()]).unwrap();
+        persist_default_version(&index, "hello", "2.0.0").unwrap();
+        index
+    }
+
+    fn statuses(index: &ManifestIndex) -> Vec<String> {
+        let workers = index.admin_workers().into_iter();
+        workers.map(|worker| worker.status).collect()
+    }
+
+    #[test]
+    fn an_app_off_the_air_stays_off_after_a_restart() {
+        use crate::manifest_index_stub::Toggled;
+        let _plane_lock = crate::deploy::TEST_MUTATION_PLANE_LOCK.blocking_lock();
+        let user = tempfile::tempdir().unwrap();
+        let index = whole_app(user.path());
+        let off =
+            persist_worker_enabled_with_changes(&index, "hello", Toggled::EveryOff, false, None)
+                .unwrap();
+        assert_eq!(off.default_before.as_deref(), Some("2.0.0"));
+        assert_eq!(off.default_after, None);
+        assert_eq!(off.target_version, "2.0.0");
+        assert_eq!(statuses(&index), ["disabled"; 3]);
+
+        let reloaded = load_manifests_from_roots(&[], None, &[user.path().to_path_buf()]).unwrap();
+        assert_eq!(statuses(&reloaded), ["disabled"; 3]);
+        assert!(reloaded.resolve_worker("hello", None).is_err());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_app_that_cannot_leave_the_air_whole_stays_as_it_was() {
+        use crate::manifest_index_stub::Toggled;
+        use std::os::unix::fs::PermissionsExt;
+        let _plane_lock = crate::deploy::TEST_MUTATION_PLANE_LOCK.blocking_lock();
+        let user = tempfile::tempdir().unwrap();
+        let index = whole_app(user.path());
+        // The last one to be written, so that the others were already.
+        let last = user.path().join("hello@3.0.0");
+        fs::set_permissions(&last, fs::Permissions::from_mode(0o555)).unwrap();
+        if fs::write(last.join(".write-probe"), b"x").is_ok() {
+            eprintln!("skipped: this user writes where the permission says no");
+            return;
+        }
+        let refused =
+            persist_worker_enabled_with_changes(&index, "hello", Toggled::EveryOff, false, None);
+        fs::set_permissions(&last, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(refused.unwrap_err().code, "DEPLOY_IO");
+        assert_eq!(statuses(&index), ["loaded"; 3]);
+
+        let reloaded = load_manifests_from_roots(&[], None, &[user.path().to_path_buf()]).unwrap();
+        for index in [&index, &reloaded] {
+            assert_eq!(
+                index.resolve_worker("hello", None).unwrap().version,
+                "2.0.0"
+            );
+        }
+        assert_eq!(statuses(&reloaded), ["loaded"; 3]);
     }
 
     // EDG-21: disabling the version the persisted default pointer names

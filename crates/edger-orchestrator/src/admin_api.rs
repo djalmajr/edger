@@ -45,7 +45,7 @@ use crate::deployments::{
     actor_of, breaks_one_line, hide_names_from_keys, via_of, ActorKind, DeployAction,
     DeploymentRecord, ViaMarker, MAX_NOTE_CHARS,
 };
-use crate::manifest_index_stub::{is_core_app, require_core_root, ManifestOwner};
+use crate::manifest_index_stub::{is_core_app, require_core_root, ManifestOwner, Toggled};
 use crate::manifest_loader::{
     clear_persisted_routing_policy, holds_identity, is_root_manifest_name, manifest_after_removal,
     manifest_yaml_options, persist_routing_policy, refuse_upload_claims, removal_error, removes,
@@ -1810,7 +1810,7 @@ async fn install_worker(
             match persist_worker_enabled_with_changes(
                 &state.index,
                 &transaction.installed.name,
-                Some(&transaction.installed.version),
+                Toggled::One(Some(&transaction.installed.version)),
                 true,
                 Some(transaction.mutation_slot()),
             ) {
@@ -1961,18 +1961,186 @@ struct WorkerVersionQuery {
     version: Option<String>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DeleteWorkerQuery {
+    version: Option<String>,
+    /// (EDG-221) With the data and the secrets of the app.
+    #[serde(default)]
+    purge: bool,
+}
+
+/// What an app leaves behind when its versions go.
+struct Leftovers {
+    data: bool,
+    secrets: Vec<String>,
+}
+
+/// (EDG-221) Looks at everything that `purge` removes and refuses before
+/// anything leaves, so that an account never deletes half of an app.
+async fn purge_leftovers(
+    state: &OrchestratorState,
+    headers: &HeaderMap,
+    principal: &ApiKeyPrincipal,
+    name: &str,
+) -> Result<Leftovers, CoreError> {
+    let data = state
+        .server
+        .data_folders()
+        .is_some_and(|folders| folders.has_data(name));
+    if data {
+        sqld_require_real_root(state, headers)
+            .await
+            .map_err(|refused| refused.err)?;
+    }
+    let secrets = match state.server.app_secrets() {
+        Some(vault) if vault.is_available() => {
+            let app = name.to_owned();
+            let kept = vault.in_turn(move |vault| vault.list(&app)).await?;
+            // The database of a managed app stays, and so does its credential.
+            let managed = state.server.sqld_service().is_some();
+            kept.into_iter()
+                .map(|secret| secret.name)
+                .filter(|secret| !managed || secret != crate::sqld_provision::SQLD_TOKEN_SECRET)
+                .collect()
+        }
+        _ => Vec::new(),
+    };
+    if !secrets.is_empty() {
+        require_permission(principal, "secrets:write")?;
+        require_secret_worker_scope(principal, name)?;
+    }
+    Ok(Leftovers { data, secrets })
+}
+
+/// The versions are gone: a failure here is told next to what left, never as
+/// if nothing had happened. The same request again tries what stayed.
+async fn purge(
+    state: &OrchestratorState,
+    headers: &HeaderMap,
+    principal: &ApiKeyPrincipal,
+    name: &str,
+    leftovers: Leftovers,
+    body: &mut serde_json::Value,
+) {
+    let mut failures = Vec::new();
+    if leftovers.data {
+        let since = std::time::Instant::now();
+        let removed = match (state.server.data_folders(), state.server.workerd()) {
+            (Some(folders), Some(runtime)) => folders.remove(runtime, &state.index, name).await,
+            _ => Err(CoreError::new(
+                crate::workerd_data::DATA_UNAVAILABLE,
+                "this installation does not run apps on workerd",
+            )),
+        };
+        record_data_event(
+            &state.server.operational_events(),
+            "workerd.data_deleted",
+            name,
+            since.elapsed(),
+            &removed,
+            |removed| format!("{} bytes", removed.bytes),
+        );
+        match removed {
+            Ok(removed) => {
+                body["data"] = json!("deleted");
+                body["backups"] = json!(removed.backups);
+            }
+            Err(error) => {
+                body["data"] = json!("kept");
+                failures.push(error.message);
+            }
+        }
+    }
+    if leftovers.secrets.is_empty() {
+        if !failures.is_empty() {
+            body["failures"] = json!(failures);
+        }
+        return;
+    }
+    let (app, index) = (name.to_owned(), state.index.clone());
+    let vault = app_secrets_vault(state);
+    let (removed, error) = match vault {
+        Ok(vault) => vault
+            .in_turn(move |vault| {
+                let mut removed = Vec::new();
+                for secret in leftovers.secrets {
+                    // Somebody installed the app again in the meantime.
+                    if index.worker_refs().iter().any(|worker| worker.name == app) {
+                        let again =
+                            CoreError::new("DEPLOY_IN_PROGRESS", "the app is installed again");
+                        return Ok((removed, Some(again)));
+                    }
+                    match vault.delete(&app, &secret) {
+                        Ok(true) => removed.push(secret),
+                        Ok(false) => {}
+                        Err(error) => return Ok((removed, Some(error))),
+                    }
+                }
+                Ok((removed, None))
+            })
+            .await
+            .unwrap_or_else(|error| (Vec::new(), Some(error))),
+        Err(error) => (Vec::new(), Some(error)),
+    };
+    for secret in &removed {
+        state
+            .server
+            .operational_events()
+            .record(secret_operational_event(
+                "secret.deleted",
+                request_id_from_headers(headers),
+                principal,
+                name,
+                secret,
+            ));
+    }
+    body["secrets"] = json!(if error.is_none() { "deleted" } else { "kept" });
+    failures.extend(error.map(|error| error.message));
+    if !failures.is_empty() {
+        body["failures"] = json!(failures);
+    }
+}
+
 async fn delete_worker_route(
     State(state): State<OrchestratorState>,
     headers: HeaderMap,
     Path(name): Path<String>,
-    Query(query): Query<WorkerVersionQuery>,
+    Query(query): Query<DeleteWorkerQuery>,
     mcp: ViaMarker,
 ) -> Response {
     let result = async {
         let principal = authenticate(&state, &headers).await?;
         require_permission(&principal, "workers:delete")?;
         validate_admin_mutation_security("DELETE", &headers, &principal)?;
-        require_visible_worker(&state, &principal, &name, query.version.as_deref())?;
+        if query.purge && query.version.is_some() {
+            return Err(CoreError::new(
+                "VALIDATION_ERROR",
+                "version and purge cannot be used together",
+            ));
+        }
+        let visible = require_visible_worker(&state, &principal, &name, query.version.as_deref());
+        let leftovers = match query.purge {
+            // An app whose versions already left may still have the rest.
+            true if visible.is_ok()
+                || (state.index.worker_version_dirs(&name).is_err()
+                    && require_secret_worker_scope(&principal, &name).is_ok()) =>
+            {
+                Some(purge_leftovers(&state, &headers, &principal, &name).await?)
+            }
+            _ => None,
+        };
+        let leftovers = match (&visible, leftovers) {
+            (Err(_), Some(left)) if left.data || !left.secrets.is_empty() => {
+                let mut body = json!({
+                    "name": name, "versions": [], "recycledProcesses": 0, "status": "deleted",
+                });
+                purge(&state, &headers, &principal, &name, left, &mut body).await;
+                return Ok(body);
+            }
+            (_, leftovers) => leftovers,
+        };
+        visible?;
         let version = query.version.as_deref();
         // (EDG-221) O default antes da remoção, para a linha de histórico.
         let default_before = state
@@ -2030,6 +2198,9 @@ async fn delete_worker_route(
             .any(|worker| worker.name == name);
         if !left && folders.is_some_and(|data| data.has_data(&name)) {
             body["data"] = json!("kept");
+        }
+        if let Some(leftovers) = leftovers {
+            purge(&state, &headers, &principal, &name, leftovers, &mut body).await;
         }
         Ok(body)
     }
@@ -4671,17 +4842,21 @@ async fn enable_worker(
     Query(query): Query<WorkerVersionQuery>,
     mcp: ViaMarker,
 ) -> Response {
-    worker_mutation(state, headers, name, query.version, true, mcp.0).await
+    worker_mutation(state, headers, name, query.version, Turn::On, mcp.0).await
 }
 
 async fn disable_worker(
     State(state): State<OrchestratorState>,
     headers: HeaderMap,
     Path(name): Path<String>,
-    Query(query): Query<WorkerVersionQuery>,
+    Query(query): Query<DisableQuery>,
     mcp: ViaMarker,
 ) -> Response {
-    worker_mutation(state, headers, name, query.version, false, mcp.0).await
+    let turn = match query.all {
+        true => Turn::EveryOff,
+        false => Turn::Off,
+    };
+    worker_mutation(state, headers, name, query.version, turn, mcp.0).await
 }
 
 async fn recycle_worker_route(
@@ -4859,14 +5034,31 @@ async fn execute_worker_health_check(
     })
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DisableQuery {
+    version: Option<String>,
+    /// (EDG-221) Every version in one step: the app stops answering.
+    #[serde(default)]
+    all: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Turn {
+    On,
+    Off,
+    EveryOff,
+}
+
 async fn worker_mutation(
     state: OrchestratorState,
     headers: HeaderMap,
     name: String,
     version: Option<String>,
-    enabled: bool,
+    turn: Turn,
     mcp: bool,
 ) -> Response {
+    let enabled = turn == Turn::On;
     // workers:toggle, não root: ligar/desligar versões é decisão de tráfego
     // separada do promote (que escolhe a default).
     let auth = async {
@@ -4874,6 +5066,12 @@ async fn worker_mutation(
         require_permission(&principal, "workers:toggle")?;
         validate_admin_mutation_security("POST", &headers, &principal)?;
         require_visible_worker(&state, &principal, &name, version.as_deref())?;
+        if turn == Turn::EveryOff && version.is_some() {
+            return Err(CoreError::new(
+                "VALIDATION_ERROR",
+                "version and all cannot be used together",
+            ));
+        }
         Ok(principal)
     }
     .await;
@@ -4886,13 +5084,11 @@ async fn worker_mutation(
         Ok(principal) => principal,
         Err(err) => return admin_error(map_error_status(&err), &err, &headers),
     };
-    match persist_worker_enabled_with_changes(
-        &state.index,
-        &name,
-        version.as_deref(),
-        enabled,
-        None,
-    ) {
+    let toggled = match turn {
+        Turn::EveryOff => Toggled::EveryOff,
+        Turn::On | Turn::Off => Toggled::One(version.as_deref()),
+    };
+    match persist_worker_enabled_with_changes(&state.index, &name, toggled, enabled, None) {
         Ok(plan) => {
             let worker = plan.info;
             // (EDG-221) An enable or a disable that changed the version the
@@ -4936,6 +5132,10 @@ async fn worker_mutation(
                 state.pool.renew(&worker.name, Some(&worker.version));
             }
             let mut recycled = 0;
+            let mut body = json!({});
+            if turn == Turn::EveryOff {
+                body["versions"] = json!(disabled_versions);
+            }
             for version in disabled_versions {
                 recycled += state
                     .pool
@@ -4953,17 +5153,18 @@ async fn worker_mutation(
             // so the helper reports `not_configured`). The response never
             // waits for the prewarm.
             let prewarm = schedule_min_process_prewarm(&state, &worker.name, &worker.version);
-            Json(json!({
-                "code": "OK",
-                "message": format!(
+            body["code"] = json!("OK");
+            body["message"] = json!(match turn {
+                Turn::EveryOff => format!("every version of {} is disabled", worker.name),
+                Turn::On | Turn::Off => format!(
                     "worker {}@{} {}",
                     worker.name, worker.version, worker.status
                 ),
-                "status": worker.status,
-                "prewarm": prewarm,
-                "recycled": recycled,
-            }))
-            .into_response()
+            });
+            body["status"] = json!(worker.status);
+            body["prewarm"] = json!(prewarm);
+            body["recycled"] = json!(recycled);
+            Json(body).into_response()
         }
         Err(err) => admin_error(map_error_status(&err), &err, &headers),
     }
