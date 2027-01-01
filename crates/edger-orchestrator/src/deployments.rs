@@ -317,7 +317,7 @@ impl DeploymentStore {
                     params![record.app, RETAINED_ROWS_PER_APP],
                 )
                 .map_err(|_| StoreFailure::busy())?;
-            Ok(transaction.commit().map_err(|_| StoreFailure::busy())?)
+            transaction.commit().map_err(|_| StoreFailure::busy())
         })
         .await
         .map(|_| ())
