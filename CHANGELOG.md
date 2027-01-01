@@ -4,7 +4,13 @@ All notable changes to EdgeR will be documented here.
 
 ## [Unreleased]
 
-Only for an installation with `EDGER_JS_RUNTIME=workerd`.
+## [0.9.0] - 2027-01-01
+
+For an installation with `EDGER_JS_RUNTIME=workerd`. For the others only one thing changes: EdgeR asks an idle TCP connection after 60 s whether its client is still there, and closes the one that does not answer.
+
+There is nothing to do before you update from 0.8.0, and the data of the apps stay as they are. To go back to 0.8.0: an app that needs a WebSocket, or `https://` in `request.url`, does not work there.
+
+What changed since `v0.8.0`:
 
 - An app on workerd accepts WebSockets, in its module or in a Durable Object, which may sleep while they are open. An open WebSocket takes no slot of `maxProcesses` and has no time limit. At most 1024 are open at once, and 256 for one app (chart `websocket.maxConnections` and `websocket.maxConnectionsPerApp`). They end when the version is recycled or disabled and when EdgeR ends, so a client has to connect again (EDG-216).
 - `request.url` of an app on workerd begins with `https://` when the visitor came by HTTPS to a host of the app, as on Deno and on Cloudflare. It was always `http://`, so an app that compares the origin of a page with its own refused its visitors (EDG-230).
