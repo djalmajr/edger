@@ -17,9 +17,9 @@ O root cria usuários adicionais com username normalizado (`[a-z0-9._-]`, 2–32
 | Rota | Contrato |
 |---|---|
 | `GET /api/admin/users` | Root apenas. Lista metadados sem hash/senha/sessões. |
-| `POST /api/admin/users` | Root apenas. Cria com username, senha, permissões e escopos; 409 no username repetido. Nunca devolve a senha. |
+| `POST /api/admin/users` | Root apenas. Cria com username, permissões e escopos; `password` opcional (EDG-221): sem o campo o EdgeR gera a senha temporária e a devolve uma única vez como `temporaryPassword` (nunca em logs ou eventos); 409 no username repetido. Uma senha informada no corpo nunca é devolvida. |
 | `PATCH /api/admin/users/{id}` | Root apenas. Altera `disabled`, permissões e escopos de usuário não-root. Desativação ou redução de capacidades revoga suas sessões na mesma transação. |
-| `POST /api/admin/users/{id}/reset-password` | Root apenas. Define nova senha forte e revoga todas as sessões desse usuário na mesma transação. |
+| `POST /api/admin/users/{id}/reset-password` | Root apenas. Com `password` no corpo, define essa senha; sem o campo, o EdgeR gera a temporária e a devolve como `temporaryPassword` (EDG-221). Revoga todas as sessões desse usuário na mesma transação. |
 | `DELETE /api/admin/users/{id}` | Root apenas. Remove usuário não-root e sessões na mesma transação. |
 | `POST /api/admin/me/password` | Usuário de sessão troca a própria senha após validar a atual; recebe nova sessão ou precisa de novo login. Token API/root não é uma sessão de usuário. |
 

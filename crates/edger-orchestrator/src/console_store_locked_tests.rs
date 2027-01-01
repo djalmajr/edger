@@ -46,7 +46,7 @@ impl Fixture {
     ) -> Result<i64, CoreError> {
         let request = ConsoleUserCreate {
             username: username.into(),
-            password: String::new(),
+            password: None,
             role: Some(role.into()),
             permissions: vec!["workers:read".into()],
             namespaces: vec!["*".into()],

@@ -65,8 +65,8 @@ use crate::{
     auth::extract_api_key,
     console_auth::{
         ConsoleActor, ConsoleAuthError, ConsoleUserCreate, ConsoleUserInfo, ConsoleUserPatch,
-        RevokeSessionOutcome, LOGIN_MAX_FAILURES, LOGIN_WINDOW, PASSWORD_MAX_LEN, PASSWORD_MIN_LEN,
-        SESSION_PREFIX, SESSION_TTL,
+        IssuedConsoleUser, RevokeSessionOutcome, LOGIN_MAX_FAILURES, LOGIN_WINDOW,
+        PASSWORD_MAX_LEN, PASSWORD_MIN_LEN, SESSION_PREFIX, SESSION_TTL,
     },
 };
 
@@ -1047,7 +1047,9 @@ async fn list_users_route(State(state): State<OrchestratorState>, headers: Heade
 
 /// `POST /api/admin/users` — root ou console admin; cria com username normalizado,
 /// senha forte e permissões/escopos validados pelo catálogo. 409 no
-/// username duplicado; NUNCA devolve a senha.
+/// username duplicado; NUNCA devolve a senha dada. Com o campo `password`
+/// ausente, o EdgeR gera uma senha temporária e a devolve UMA vez em
+/// `temporaryPassword` (EDG-221); toda resposta é `no-store`.
 async fn create_user_route(
     State(state): State<OrchestratorState>,
     headers: HeaderMap,
@@ -1063,13 +1065,38 @@ async fn create_user_route(
     }
     .await;
     match result {
-        Ok(user) => (
-            StatusCode::CREATED,
-            Json(json!({ "user": admin_console_user(&user) })),
-        )
-            .into_response(),
-        Err(err) => admin_error(map_error_status(&err), &err, &headers),
+        Ok(issued) => issued_user_response(StatusCode::CREATED, issued),
+        Err(err) => issued_user_error(map_error_status(&err), &err, &headers),
     }
+}
+
+/// Answer of a creation or reset: `{"user":…}` and, only when EdgeR generated
+/// the password, `temporaryPassword` next to it (EDG-221). `Cache-Control:
+/// no-store` on every answer of both routes — the body carries a credential,
+/// generated or not, and errors answer `no-store` too.
+fn issued_user_response(status: StatusCode, issued: IssuedConsoleUser) -> Response {
+    let mut payload = json!({ "user": admin_console_user(&issued.user) });
+    if let Some(password) = issued.temporary_password.as_deref() {
+        payload
+            .as_object_mut()
+            .expect("user payload is an object")
+            .insert("temporaryPassword".to_string(), json!(password));
+    }
+    no_store((status, Json(payload)).into_response())
+}
+
+/// Error answer of the two password-carrying routes: as `admin_error`, plus
+/// the same `no-store` the success answers carry.
+fn issued_user_error(status: StatusCode, err: &CoreError, headers: &HeaderMap) -> Response {
+    no_store(admin_error(status, err, headers))
+}
+
+/// `Cache-Control: no-store` over an already-built response.
+fn no_store(mut response: Response) -> Response {
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1123,11 +1150,17 @@ async fn update_user_route(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ResetUserPasswordRequest {
-    password: String,
+    #[serde(
+        default,
+        deserialize_with = "crate::console_auth::deserialize_password_field"
+    )]
+    password: Option<String>,
 }
 
 /// `POST /api/admin/users/{id}/reset-password` — root ou console admin; define nova
-/// senha forte e revoga TODAS as sessões do alvo na mesma transação.
+/// senha forte e revoga TODAS as sessões do alvo na mesma transação. Corpo
+/// vazio ou sem `password` pede uma senha temporária gerada, devolvida UMA
+/// vez em `temporaryPassword` (EDG-221); toda resposta é `no-store`.
 async fn reset_user_password_route(
     State(state): State<OrchestratorState>,
     headers: HeaderMap,
@@ -1138,16 +1171,22 @@ async fn reset_user_password_route(
         let (principal, actor) = require_user_manager(&state, &headers).await?;
         validate_admin_mutation_security("POST", &headers, &principal)?;
         let service = console_store(&state)?;
-        let request: ResetUserPasswordRequest = serde_json::from_slice(&body)
-            .map_err(|err| CoreError::new("VALIDATION_ERROR", format!("invalid body: {err}")))?;
+        // An empty body says nothing about the password, which is exactly
+        // "absent": the generation path. A malformed body still fails.
+        let request: ResetUserPasswordRequest = if body.is_empty() {
+            ResetUserPasswordRequest { password: None }
+        } else {
+            serde_json::from_slice(&body)
+                .map_err(|err| CoreError::new("VALIDATION_ERROR", format!("invalid body: {err}")))?
+        };
         service
-            .reset_user_password(&actor, id, &request.password)
+            .reset_user_password(&actor, id, request.password.as_deref())
             .await
     }
     .await;
     match result {
-        Ok(user) => Json(json!({ "user": admin_console_user(&user) })).into_response(),
-        Err(err) => admin_error(map_error_status(&err), &err, &headers),
+        Ok(issued) => issued_user_response(StatusCode::OK, issued),
+        Err(err) => issued_user_error(map_error_status(&err), &err, &headers),
     }
 }
 

@@ -17,8 +17,10 @@ test("permissions-by-profile: root, an operator and a key for one app see and do
   await install(edger, "shop", "1.0.0");
   await install(edger, "shop", "1.1.0");
   await install(edger, "blog", "1.0.0");
-  const temporary = newSecret();
   const password = newSecret();
+  // EDG-221: EdgeR generates the temporary password; the test reads it from
+  // the one-time reveal dialog in step 2.
+  let temporary = "";
   const account = screen.getByRole("button", "Account");
   const deployButton = screen.getByRole("button", "Deploy app");
   const menu = screen.getByRole("menu");
@@ -62,11 +64,23 @@ test("permissions-by-profile: root, an operator and a key for one app see and do
     await screen.getByRole("button", "New user").tap();
     const dialog = screen.getByRole("dialog", "New user");
     await dialog.getByLabel("Username").fill("operator-01");
-    await dialog.getByLabel("Password").fill(temporary);
     await expect(dialog.getByRole("checkbox", "workers:read")).toBeChecked();
     await dialog.getByRole("checkbox", "workers:toggle").check();
+    // EDG-221: the form has no password field.
+    await expect(dialog.getByLabel("Password")).toHaveCount(0);
     await dialog.getByRole("button", "New user").tap();
     await expect(dialog).toHaveCount(0);
+    // EdgeR shows the generated password once, in a dialog of its own: read
+    // it here and close it, for nothing will show it again.
+    const revealed = screen.getByRole("dialog", "Temporary password of operator-01");
+    await expect(revealed).toBeVisible();
+    temporary =
+      (await revealed
+        .getByText(/^[A-Za-z0-9]{5}-[A-Za-z0-9]{5}-[A-Za-z0-9]{5}$/)
+        .textContent()) ?? "";
+    expect(temporary).not.toBe("");
+    await revealed.getByRole("button", "Done").tap();
+    await expect(revealed).toHaveCount(0);
     await expect(screen.getByRole("row").filter({ hasText: "operator-01" })).toContainText("Active");
     // EDG-227: the root row keeps its four actions, disabled, each saying
     // the true reason — never an empty cell.

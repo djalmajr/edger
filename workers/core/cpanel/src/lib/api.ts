@@ -762,7 +762,6 @@ export interface AdminUser {
 
 export interface CreateUserRequest {
   namespaces: string[];
-  password: string;
   permissions: string[];
   role?: "admin" | "operator";
   username: string;
@@ -775,6 +774,13 @@ export interface UpdateUserRequest {
   permissions?: string[];
   role?: "admin" | "operator";
   workers?: string[];
+}
+
+// The answer of a creation or of a reset. EdgeR generated the password, and it
+// is nowhere else: who shows it drops it when the dialog closes.
+export interface IssuedUser {
+  temporaryPassword?: string;
+  user: AdminUser;
 }
 
 function isStringArray(value: unknown): value is string[] {
@@ -819,13 +825,25 @@ function parseAdminUser(value: unknown): AdminUser {
 
 // Accepts the user record either wrapped as `{ user }` or bare, and rejects
 // anything else — the list and the mutation responses must stay trustworthy.
-function extractUser(data: unknown): AdminUser {
+// With the EDG-221 wrapper the answer may also carry `temporaryPassword`
+// (the generated value, shown once); anything non-string in that field is
+// malformed, never guessed away.
+function extractUser(data: unknown): IssuedUser {
   if (typeof data !== "object" || data === null)
     throw new Error("user response is malformed");
   const record = data as Record<string, unknown>;
   const candidate =
     typeof record.user === "object" && record.user !== null ? record.user : record;
-  return parseAdminUser(candidate);
+  const temporaryPassword = record.temporaryPassword;
+  if (
+    temporaryPassword !== undefined &&
+    typeof temporaryPassword !== "string"
+  )
+    throw new Error("user response is malformed");
+  return {
+    ...(typeof temporaryPassword === "string" ? { temporaryPassword } : {}),
+    user: parseAdminUser(candidate),
+  };
 }
 
 export async function listUsers(apiKey: string): Promise<AdminUser[]> {
@@ -842,7 +860,7 @@ export async function listUsers(apiKey: string): Promise<AdminUser[]> {
 export async function createUser(
   apiKey: string,
   request: CreateUserRequest,
-): Promise<AdminUser> {
+): Promise<IssuedUser> {
   const data = await apiJson<unknown>(apiKey, "/api/admin/users", {
     body: JSON.stringify(request),
     headers: { "content-type": "application/json" },
@@ -861,19 +879,25 @@ export async function updateUser(
     headers: { "content-type": "application/json" },
     method: "PATCH",
   });
-  return extractUser(data);
+  return extractUser(data).user;
 }
 
+// EdgeR generates the new password and answers it once, in
+// `temporaryPassword`.
 export async function resetUserPassword(
   apiKey: string,
   id: number,
-  password: string,
-): Promise<void> {
-  await apiJson(apiKey, `/api/admin/users/${id}/reset-password`, {
-    body: JSON.stringify({ password }),
-    headers: { "content-type": "application/json" },
-    method: "POST",
-  });
+): Promise<IssuedUser> {
+  const data = await apiJson<unknown>(
+    apiKey,
+    `/api/admin/users/${id}/reset-password`,
+    {
+      body: "{}",
+      headers: { "content-type": "application/json" },
+      method: "POST",
+    },
+  );
+  return extractUser(data);
 }
 
 export async function deleteUser(apiKey: string, id: number): Promise<void> {
