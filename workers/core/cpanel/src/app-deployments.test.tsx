@@ -96,6 +96,7 @@ const routes: Record<string, Answer> = {
   "/api/admin/login-options": json({ passwordEnabled: true, rootSeeded: true }),
   "/api/admin/observability/events": json({ events: [] }),
   "/api/admin/observability/series": json({ partialWindow: false, points: [] }),
+  "/api/admin/routing-policy": json({ policy: null }),
   "/api/admin/session": (init) =>
     json({
       mustChangePassword: false,
@@ -412,8 +413,17 @@ describe("Deployments screen", () => {
     expect(tab.getAttribute("aria-selected")).toBe("true");
     expect(screen.queryByText("Live now")).toBeNull();
     // The newest version first, as in the history.
-    expect(text().indexOf("1.10.0")).toBeGreaterThan(-1);
-    expect(text().indexOf("1.10.0")).toBeLessThan(text().indexOf("1.9.0"));
+    await click(
+      screen.getByRole("checkbox", {
+        name: /Distribute sessions across versions/,
+      }),
+    );
+    expect(
+      screen
+        .getAllByRole("checkbox")
+        .slice(1)
+        .map((box) => (box as HTMLInputElement).labels?.[0]?.textContent),
+    ).toEqual(["1.10.0", "1.9.0"]);
   }, 30000);
 
   it("says why nobody goes back to an internal version", async () => {
