@@ -273,6 +273,13 @@ mod tests {
         };
         let old = index.old_versions("hello", &rule).unwrap();
         assert_eq!(old.len(), 2);
+        let after = KeepRule {
+            keep: 1,
+            previous: Some("1.0.0".into()),
+        };
+        let old = index.old_versions("hello", &after).unwrap();
+        assert_eq!(old.len(), 1, "the one before stays, also when it is off");
+        assert_eq!(old[0].version, "2.0.0");
 
         persist_default_version(&index, "hello", "1.0.0").unwrap();
         let remove =

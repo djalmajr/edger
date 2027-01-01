@@ -1648,10 +1648,10 @@ impl ManifestIndex {
             .take(older)
             .filter(|entry| {
                 let version = entry.worker.version.as_str();
+                // The one that answers is on. The one before it too, unless
+                // somebody turned it off meanwhile.
                 !entry.worker.config.enabled
-                    && version != current
                     && rule.previous.as_deref() != Some(version)
-                    && state.default_versions.get(name).map(String::as_str) != Some(version)
                     && !weighted(version)
             })
             .map(|entry| entry.worker.clone())
