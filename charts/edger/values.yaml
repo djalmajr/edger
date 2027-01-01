@@ -205,6 +205,13 @@ spare:
 # A `base:` path that only a disabled version declares stops answering. false keeps every version enabled.
 autoDisableOldVersions: true
 
+# How many of the newest versions of each app stay on the volume when another one
+# starts to answer, the one that answers included. Older ones that are disabled
+# are DELETED, files only: never the data nor the secrets of the app. 0 keeps
+# every version. The manifest field `keepVersions` decides for its app.
+# See "Version retention" in the README before an upgrade to 0.7.0.
+keepVersions: 5
+
 # Keep what the apps write on their console on the volume of the user workers
 # (EDGER_CONSOLE_LOGS_PERSIST), so that a restart does not lose it. Each app has
 # its own quota, and a line leaves after `days` or when the quota is full. It

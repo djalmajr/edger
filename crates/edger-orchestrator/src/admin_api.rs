@@ -98,6 +98,7 @@ pub fn router(state: OrchestratorState) -> Router<OrchestratorState> {
             post(inspect_worker).layer(DefaultBodyLimit::max(MAX_DEPLOY_PACKAGE_BYTES)),
         )
         .route("/api/admin/workers/rescan", post(rescan_workers_route))
+        .route("/api/admin/workers/cleanup", post(remove_old_versions))
         .route(
             "/api/admin/workers/error-summary",
             get(worker_error_summary),
@@ -1347,10 +1348,14 @@ async fn list_workers(State(state): State<OrchestratorState>, headers: HeaderMap
         require_permission(&principal, "workers:read")?;
         Ok(principal)
     }) {
-        Ok(principal) => Json(AdminWorkersResponse {
-            workers: state.index.admin_workers_for_principal(&principal),
-        })
-        .into_response(),
+        Ok(principal) => {
+            let mut workers = state.index.admin_workers_for_principal(&principal);
+            for worker in &mut workers {
+                worker.keep_versions = (worker.origin == WorkerOrigin::User)
+                    .then(|| worker.keep_versions.unwrap_or(state.server.keep_versions()));
+            }
+            Json(AdminWorkersResponse { workers }).into_response()
+        }
         Err(err) => admin_error(map_error_status(&err), &err, &headers),
     }
 }
@@ -1521,7 +1526,8 @@ fn retire_superseded_versions(
     match persist_version_retirement(&state.index, name, current, previous) {
         Ok(workers) => {
             for worker in &workers {
-                events.record(version_retired_event_input(
+                events.record(version_event_input(
+                    "worker.version_retired",
                     name,
                     &worker.version,
                     crate::observability::OperationalEventLevel::Info,
@@ -1556,7 +1562,8 @@ fn retire_superseded_versions(
                 error = %error,
                 "failed to disable the older versions after a default change"
             );
-            events.record(version_retired_event_input(
+            events.record(version_event_input(
+                "worker.version_retired",
                 name,
                 current,
                 crate::observability::OperationalEventLevel::Warn,
@@ -1573,9 +1580,10 @@ fn retire_superseded_versions(
 }
 
 /// (EDG-98) Operational event of the retention, in the same envelope as
-/// `prewarm_event_input`. On success `version` is the retired version; on
-/// failure it is the new default whose retention failed.
-fn version_retired_event_input(
+/// `prewarm_event_input`. On success `version` is the one that was turned off or
+/// removed (EDG-222); when nothing could be turned off it is the new default.
+pub(crate) fn version_event_input(
+    kind: &str,
     name: &str,
     version: &str,
     level: crate::observability::OperationalEventLevel,
@@ -1585,7 +1593,7 @@ fn version_retired_event_input(
 ) -> crate::observability::OperationalEventInput {
     crate::observability::OperationalEventInput {
         source: crate::observability::OperationalEventSource::Orchestrator,
-        kind: "worker.version_retired".into(),
+        kind: kind.into(),
         level,
         namespace: edger_core::parse_namespaced_name(name).0,
         worker: Some(name.into()),
@@ -1878,6 +1886,7 @@ async fn install_worker(
             .resolve_public_worker(&installed.name, None)
             .ok()
             .map(|worker| worker.version);
+        let replaced = previous_default.clone();
         let previous_default = if installed.activation == "active" && !installed.staged {
             previous_default
         } else {
@@ -1896,6 +1905,12 @@ async fn install_worker(
             note,
         )
         .await;
+        installed.removing = crate::old_versions::remove_after_a_change(
+            &state,
+            &installed.name,
+            replaced.as_deref(),
+            crate::old_versions::Author::new(&principal, credential_is_session(&headers)),
+        );
         Ok((installed, replaced_existing))
     }
     .await;
@@ -1956,6 +1971,72 @@ async fn rescan_workers_route(
     .await;
     match result {
         Ok(report) => Json(report).into_response(),
+        Err(err) => admin_error(map_error_status(&err), &err, &headers),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CleanupQuery {
+    /// Of an app whose manifest does not say; without it, what the installation
+    /// keeps.
+    keep: Option<u32>,
+    #[serde(default)]
+    apply: bool,
+}
+
+/// (EDG-222) The old versions of every app that the credential sees: a list, and
+/// with `apply=true` they leave. It works with the removal turned off too, to look
+/// before it is turned on.
+async fn remove_old_versions(
+    State(state): State<OrchestratorState>,
+    headers: HeaderMap,
+    Query(query): Query<CleanupQuery>,
+) -> Response {
+    use crate::old_versions::{measure, remove, Author, DEFAULT_KEEP};
+    let result = async {
+        let principal = authenticate(&state, &headers).await?;
+        require_permission(&principal, "workers:delete")?;
+        validate_admin_mutation_security("POST", &headers, &principal)?;
+        let keep = match (query.keep, state.server.keep_versions()) {
+            (Some(0), _) => {
+                return Err(CoreError::new(
+                    "VALIDATION_ERROR",
+                    "keep has to be 1 or more",
+                ))
+            }
+            (Some(keep), _) => keep,
+            (None, 0) => DEFAULT_KEEP,
+            (None, keep) => keep,
+        };
+        let rule = crate::manifest_index_stub::KeepRule {
+            keep,
+            previous: None,
+        };
+        let visible = state.index.admin_workers_for_principal(&principal);
+        let apps: std::collections::BTreeSet<String> =
+            visible.into_iter().map(|worker| worker.name).collect();
+        let mut old = Vec::new();
+        for app in &apps {
+            old.extend(state.index.old_versions(app, &rule)?);
+        }
+        let (versions, failures) = match query.apply {
+            true => {
+                let author = Author::new(&principal, credential_is_session(&headers));
+                remove(&state, old, &rule, &author).await
+            }
+            false => (measure(old).await?, Vec::new()),
+        };
+        Ok(json!({
+            "keep": keep,
+            "applied": query.apply,
+            "bytes": versions.iter().map(|version| version.bytes).sum::<u64>(),
+            "versions": versions,
+            "failures": failures,
+        }))
+    }
+    .await;
+    match result {
+        Ok(body) => Json(body).into_response(),
         Err(err) => admin_error(map_error_status(&err), &err, &headers),
     }
 }
@@ -2155,7 +2236,7 @@ async fn delete_worker_route(
             .map(|worker| worker.version);
         let errors = state.server.worker_errors();
         let mut removed = false;
-        let deleted = delete_worker_and(&state.index, &name, version, || {
+        let deleted = delete_worker_and(&state.index, &name, version, None, || {
             errors.forget(&name, version);
             removed = true;
         });
@@ -2275,6 +2356,12 @@ async fn promote_worker(
             "status": "promoted",
             "prewarm": prewarm,
             "retired": retirement.retired,
+            "removing": crate::old_versions::remove_after_a_change(
+                &state,
+                &worker.name,
+                promoted.previous_default.as_deref(),
+                crate::old_versions::Author::new(&principal, credential_is_session(&headers)),
+            ),
         });
         if let Some(code) = retirement.error {
             body["retireError"] = json!(code);

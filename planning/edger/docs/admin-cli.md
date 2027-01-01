@@ -43,6 +43,7 @@ kubectl -n edger exec deploy/edger -- edger admin state export > estado.zip
 | `workers delete <app> (--version <v> \| --all-versions [--purge]) --yes` | `DELETE /api/admin/workers/{app}` (`--purge`: `?purge=true`, apaga também os dados do app no workerd e os segredos; as cópias dos dados ficam) |
 | `workers inspect <file.zip\|-> [--staged]` | `POST /api/admin/workers/inspect` (confere e não instala; `address` diz onde a versão vai responder, ou `null`; no workerd, `databaseChanges` diz quais migrações ela ainda vai aplicar, por banco) |
 | `workers install <file.zip\|-> [--force --expected-revision <rev>] [--staged]` | `POST /api/admin/workers/install` |
+| `workers cleanup [--keep <n>] [--yes]` | `POST /api/admin/workers/cleanup` (sem `--yes` só lista as versões antigas que sairiam; com `--yes` apaga, `apply=true`) |
 | `workers rescan [--dry-run]` | `POST /api/admin/workers/rescan` (sem `--dry-run`: `dryRun: false`) |
 | `deployments list <app> [--limit <n>] [--before <id>]` | `GET /api/admin/workers/{app}/deployments` (histórico de quem publicou, por onde, quando — EDG-221) |
 | `deployments live` | `GET /api/admin/deployments` (a troca que pôs no ar a versão que atende agora, em cada app — EDG-221) |

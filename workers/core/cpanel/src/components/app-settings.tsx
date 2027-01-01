@@ -205,7 +205,7 @@ function GeneralCard({
   versions: Worker[];
 }) {
   const { locale, t } = useI18n();
-  const limits = shownVersion(versions).limits;
+  const { keepVersions, limits } = shownVersion(versions);
   const timeout = limits ? limitDurationWords(limits.timeoutMs) : null;
   const address = shownAddress(versions, appsUrl);
   const noAddress =
@@ -247,6 +247,18 @@ function GeneralCard({
                 timeout.one,
                 timeout.other,
               )}
+        </Row>
+      )}
+      {keepVersions != null && (
+        <Row
+          note={t(
+            keepVersions === 0
+              ? "appSettings.rowKeepAllNote"
+              : "appSettings.rowKeepNote",
+          )}
+          title={t("appSettings.rowKeep")}
+        >
+          {keepVersions === 0 ? t("appSettings.rowKeepAll") : keepVersions}
         </Row>
       )}
     </SettingsCard>

@@ -362,6 +362,33 @@ pub const COMMANDS: &[Spec] = &[
     },
     Spec {
         group: "workers",
+        name: "cleanup",
+        usage: "workers cleanup [--keep <n>] [--yes] [--json]",
+        method: "POST",
+        path: "/api/admin/workers/cleanup",
+        args: &[
+            Arg {
+                name: "--keep",
+                takes_value: true,
+                required: false,
+                bindings: &[Binding::Query("keep")],
+            },
+            // Without it the answer is the list, and nothing leaves.
+            Arg {
+                name: "--yes",
+                takes_value: false,
+                required: false,
+                bindings: &[Binding::QueryTrue("apply")],
+            },
+        ],
+        destructive: false,
+        body: BodyKind::None,
+        output: OutputKind::Fields,
+        columns: &[],
+        list_key: None,
+    },
+    Spec {
+        group: "workers",
         name: "rescan",
         usage: "workers rescan [--dry-run] [--json]",
         method: "POST",

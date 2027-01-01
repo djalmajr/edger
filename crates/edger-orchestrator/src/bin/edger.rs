@@ -33,6 +33,8 @@
 //! - `EDGER_AUTO_DISABLE_OLD_VERSIONS` — `on` (default) | `off`: when the
 //!   default version of an app changes, keep enabled only the new default and
 //!   the previous one (EDG-98)
+//! - `EDGER_KEEP_VERSIONS` — how many of the newest versions of an app stay on
+//!   the disk when another one starts to answer (default 5, 0 for all; EDG-222)
 //! - `EDGER_RESERVED_HOSTS` — comma-separated hosts no app may declare in
 //!   `hosts` (default empty), such as the console host; an invalid item
 //!   aborts the boot (EDG-103)
@@ -109,6 +111,7 @@ use edger_orchestrator::log_writer;
 use edger_orchestrator::observability::{
     OperationalEventInput, OperationalEventLevel, OperationalEventSource, OperationalStore,
 };
+use edger_orchestrator::old_versions;
 use edger_orchestrator::spare::{self, SpareSetting};
 use edger_orchestrator::tenant_identity::TenantIdentityClient;
 use edger_orchestrator::workerd_data::{
@@ -635,6 +638,11 @@ async fn run(instance: Option<InstanceLink>, setting: SpareSetting) -> anyhow::R
     // mounted by `build_pipeline` (the first `set_compression_config` wins).
     server.set_compression_config(compression_config_from_env());
     server.set_auto_disable_old_versions(auto_disable_old_versions_from_env());
+    server.set_keep_versions(old_versions::keep_from(
+        std::env::var_os(old_versions::KEEP_VARIABLE)
+            .map(|value| value.to_string_lossy().into_owned())
+            .as_deref(),
+    ));
     if opt_in_flag("EDGER_TENANT_ROUTING_ENABLED")? {
         configure_tenant_identity(&server)?;
         server.enable_tenant_routing();

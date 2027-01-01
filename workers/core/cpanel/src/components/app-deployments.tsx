@@ -111,6 +111,7 @@ export function AppDeployments({
     actorOtherKey: t("deployments.actorOtherKey"),
     actorPerson: t("deployments.actorPerson"),
     api: "API",
+    cleanup: t("deployments.viaCleanup"),
     console: t("deployments.viaConsole"),
     mcp: "MCP",
     template: t("deployments.by"),

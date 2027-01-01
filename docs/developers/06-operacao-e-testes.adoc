@@ -1271,7 +1271,9 @@ isso, o deploy de uma nova versão é instalá-la com `staged=true`, testá-la e
 anterior. Quando a versão padrão muda, o EdgeR deixa habilitadas só a nova e a
 que era a padrão logo antes, e desabilita as demais
 (`EDGER_AUTO_DISABLE_OLD_VERSIONS`, ligada por padrão). Para voltar mais de uma
-versão, habilite a versão desejada antes do `promote`.
+versão, habilite a versão desejada antes do `promote`. As desabilitadas que não
+estão entre as 5 mais novas do app saem do disco (`EDGER_KEEP_VERSIONS`, `0` guarda
+todas; `keepVersions` no manifesto decide pelo app). Os dados e os segredos ficam.
 +
 [source,yaml]
 ----

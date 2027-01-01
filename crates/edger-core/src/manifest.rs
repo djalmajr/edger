@@ -301,6 +301,8 @@ pub struct WorkerManifest {
     pub queue_timeout: Option<DurationValue>,
     pub max_body_size: Option<String>,
     pub low_memory: Option<bool>,
+    #[serde(default, alias = "keep_versions")]
+    pub keep_versions: Option<u32>,
     #[serde(default, alias = "memory_mb")]
     pub memory_mb: Option<u32>,
     #[serde(default, alias = "rss_soft_mb")]
