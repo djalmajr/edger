@@ -229,9 +229,12 @@ pub fn router(state: OrchestratorState) -> Router<OrchestratorState> {
         )
         .route(
             "/api/admin/users",
+            // The answer of a creation has the password: never kept, the
+            // refusal of a body that is too big included.
             get(list_users_route)
                 .post(create_user_route)
-                .layer(DefaultBodyLimit::max(CONSOLE_BODY_LIMIT)),
+                .layer(DefaultBodyLimit::max(CONSOLE_BODY_LIMIT))
+                .layer(axum::middleware::map_response(sqld_no_store)),
         )
         .route(
             "/api/admin/users/{id}",
@@ -241,7 +244,9 @@ pub fn router(state: OrchestratorState) -> Router<OrchestratorState> {
         )
         .route(
             "/api/admin/users/{id}/reset-password",
-            post(reset_user_password_route).layer(DefaultBodyLimit::max(CONSOLE_BODY_LIMIT)),
+            post(reset_user_password_route)
+                .layer(DefaultBodyLimit::max(CONSOLE_BODY_LIMIT))
+                .layer(axum::middleware::map_response(sqld_no_store)),
         )
         .route("/api/admin/sessions", get(list_sessions_route))
         .route("/api/admin/sessions/{id}", delete(revoke_session_route))
@@ -1066,7 +1071,7 @@ async fn create_user_route(
     .await;
     match result {
         Ok(issued) => issued_user_response(StatusCode::CREATED, issued),
-        Err(err) => issued_user_error(map_error_status(&err), &err, &headers),
+        Err(err) => admin_error(map_error_status(&err), &err, &headers),
     }
 }
 
@@ -1082,21 +1087,7 @@ fn issued_user_response(status: StatusCode, issued: IssuedConsoleUser) -> Respon
             .expect("user payload is an object")
             .insert("temporaryPassword".to_string(), json!(password));
     }
-    no_store((status, Json(payload)).into_response())
-}
-
-/// Error answer of the two password-carrying routes: as `admin_error`, plus
-/// the same `no-store` the success answers carry.
-fn issued_user_error(status: StatusCode, err: &CoreError, headers: &HeaderMap) -> Response {
-    no_store(admin_error(status, err, headers))
-}
-
-/// `Cache-Control: no-store` over an already-built response.
-fn no_store(mut response: Response) -> Response {
-    response
-        .headers_mut()
-        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    response
+    (status, Json(payload)).into_response()
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1186,7 +1177,7 @@ async fn reset_user_password_route(
     .await;
     match result {
         Ok(issued) => issued_user_response(StatusCode::OK, issued),
-        Err(err) => issued_user_error(map_error_status(&err), &err, &headers),
+        Err(err) => admin_error(map_error_status(&err), &err, &headers),
     }
 }
 

@@ -1465,6 +1465,17 @@ async fn generated_password_refusals_answer_no_store_without_a_password() {
             assert!(json.get("temporaryPassword").is_none(), "{field}");
             assert!(no_store(&headers), "{field}");
         }
+        // Spaces are not an empty body, and a body that is too big is refused
+        // before the handler.
+        for (raw, refusal) in [
+            (vec![b' '; 10], StatusCode::BAD_REQUEST),
+            (vec![b' '; 64 * 1024], StatusCode::PAYLOAD_TOO_LARGE),
+        ] {
+            let (status, headers, _j, text) =
+                send(&app, IP_A, "POST", &uri, root_headers(), raw).await;
+            assert_eq!(status, refusal, "{text}");
+            assert!(no_store(&headers), "{uri} {status}");
+        }
     }
     let (_status, _h, json, _t) = send(
         &app,
