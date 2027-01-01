@@ -509,6 +509,20 @@ questions:
     default: ""
     group: Runtime
 
+  - variable: websocket.maxConnections
+    label: WebSocket Connections
+    description: Open WebSockets of the apps on workerd; empty retains the binary default.
+    type: string
+    default: ""
+    group: Runtime
+
+  - variable: websocket.maxConnectionsPerApp
+    label: WebSocket Connections per App
+    description: The same for one app; empty retains the binary default.
+    type: string
+    default: ""
+    group: Runtime
+
   - variable: httpDrainMs
     label: HTTP Drain (ms)
     description: HTTP shutdown budget; empty retains the binary default, zero is unbounded.

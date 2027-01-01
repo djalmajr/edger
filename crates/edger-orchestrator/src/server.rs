@@ -11,6 +11,7 @@ use axum::http::{header, HeaderValue, Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use axum::serve::ListenerExt;
 use axum::{Json, Router};
 use edger_worker::WorkerPool;
 use serde_json::json;
@@ -96,6 +97,8 @@ struct ServerStateInner {
     /// `SSE_UNAVAILABLE`, as rotas `publish` descartam as diretivas e o
     /// `/metrics` sai sem as linhas `edger_sse_*`.
     sse_broker: std::sync::OnceLock<std::sync::Arc<crate::sse_broker::SseBroker>>,
+    /// (EDG-216) The WebSockets of the apps, with the limits of the first use.
+    web_sockets: std::sync::OnceLock<std::sync::Arc<crate::websocket::WebSockets>>,
     /// (EDG-153) The data of the apps on workerd. `None` with another engine.
     data_folders: std::sync::OnceLock<crate::workerd_data::DataFolders>,
     /// (EDG-163) The engine itself, for the operations on those data.
@@ -143,6 +146,7 @@ impl ServerState {
                 sqld_managed: std::sync::OnceLock::new(),
                 egress_metrics: std::sync::OnceLock::new(),
                 sse_broker: std::sync::OnceLock::new(),
+                web_sockets: std::sync::OnceLock::new(),
                 data_folders: std::sync::OnceLock::new(),
                 workerd: std::sync::OnceLock::new(),
                 instance: std::sync::OnceLock::new(),
@@ -239,6 +243,12 @@ impl ServerState {
     /// O broker SSE registrado, ou `None` (broker desligado).
     pub fn sse_broker(&self) -> Option<std::sync::Arc<crate::sse_broker::SseBroker>> {
         self.inner.sse_broker.get().cloned()
+    }
+
+    pub fn web_sockets(&self) -> &std::sync::Arc<crate::websocket::WebSockets> {
+        self.inner.web_sockets.get_or_init(|| {
+            crate::websocket::WebSockets::new(crate::websocket::WebSocketLimits::from_env())
+        })
     }
 
     /// (EDG-218) Registra as estatísticas de acesso (uma vez; a segunda
@@ -503,6 +513,9 @@ async fn metrics(State(state): State<ServerState>) -> impl IntoResponse {
     if let Some(sse) = state.sse_metrics_prometheus() {
         body.push_str(&sse);
     }
+    body.push_str(&crate::metrics::websocket_metrics_prometheus(
+        &state.web_sockets().counts(),
+    ));
     (
         [(
             header::CONTENT_TYPE,
@@ -583,6 +596,11 @@ where
     serve_on(config.addr, listener, app, shutdown_signal).await
 }
 
+/// Silence after which the system asks whether the client is still there, and
+/// between two questions; how many go without an answer is of the system.
+const KEEPALIVE_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
+const KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
+
 /// [`serve`] on a port that is already open.
 pub async fn serve_on<S>(
     addr: SocketAddr,
@@ -595,6 +613,17 @@ where
 {
     info!(config.addr = %addr, "edger listening");
     let make_service = app.into_make_service_with_connect_info::<SocketAddr>();
+    // (EDG-216) A client that vanished without a word would hold its WebSocket
+    // for ever when the app has nothing to send.
+    let listener = listener.tap_io(|connection| {
+        let keepalive = socket2::TcpKeepalive::new()
+            .with_time(KEEPALIVE_AFTER)
+            .with_interval(KEEPALIVE_INTERVAL);
+        let socket = socket2::SockRef::from(&*connection);
+        if let Err(err) = socket.set_tcp_keepalive(&keepalive) {
+            tracing::debug!(error = %err, "TCP keepalive not set");
+        }
+    });
     axum::serve(listener, make_service)
         .with_graceful_shutdown(shutdown_signal)
         .await?;

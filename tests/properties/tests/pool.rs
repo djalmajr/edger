@@ -248,7 +248,7 @@ async fn visit(
             WorkerResponse::Buffered(response) => String::from_utf8_lossy(&response.body.unwrap())
                 .parse()
                 .unwrap(),
-            WorkerResponse::Streamed(_) => unreachable!("buffered process"),
+            other => unreachable!("buffered process: {other:?}"),
         });
         return (result, arrived.elapsed());
     }

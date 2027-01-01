@@ -663,6 +663,47 @@ pub fn egress_metrics_prometheus(metrics: &EgressMetrics) -> String {
     out
 }
 
+/// (EDG-216) The WebSockets of the apps, each one since its first.
+pub fn websocket_metrics_prometheus(
+    apps: &std::collections::BTreeMap<String, crate::websocket::WebSocketCounts>,
+) -> String {
+    use crate::websocket::WebSocketCounts;
+    type Value = fn(&WebSocketCounts) -> u64;
+    const LINES: [(&str, &str, &str, Value); 3] = [
+        (
+            "edger_websocket_connections",
+            "gauge",
+            "WebSockets open now, by worker",
+            |counts| counts.open as u64,
+        ),
+        (
+            "edger_websocket_accepted_total",
+            "counter",
+            "WebSockets that the app accepted, by worker",
+            |counts| counts.accepted,
+        ),
+        (
+            "edger_websocket_refused_total",
+            "counter",
+            "WebSockets refused for lack of room, by worker",
+            |counts| counts.refused,
+        ),
+    ];
+    let mut out = String::new();
+    if apps.is_empty() {
+        return out;
+    }
+    for (name, kind, help, value) in LINES {
+        push_metric_header(&mut out, name, kind, help);
+        for (worker, counts) in apps {
+            let (worker, value) = (escape_label_value(worker), value(counts));
+            out.push_str(&format!("{name}{{worker=\"{worker}\"}} {value}\n"));
+        }
+        out.push('\n');
+    }
+    out
+}
+
 /// Prometheus rendering of the SSE broker (EDG-55):
 /// `edger_sse_connections{worker}` (gauge),
 /// `edger_sse_events_published_total{worker}`,

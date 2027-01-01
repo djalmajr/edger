@@ -61,6 +61,8 @@ hyper.workspace = true
 # axum/reqwest); promoted to direct dependencies.
 http-body-util = "0.1"
 hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+# The TCP keepalive of the clients (EDG-216): the version that tokio uses.
+socket2 = { version = "0.6", features = ["all"] }
 # Provider-free: the process-level CryptoProvider comes from the graph
 # (ring, via reqwest's rustls-tls); enabling a second provider here would
 # make rustls's auto-detection panic. The `ring` feature is the SAME provider
@@ -125,4 +127,6 @@ opentelemetry_sdk = { version = "0.33.1", features = ["testing"] }
 # cron reconciliation tests (EDG-26); dev-only, not part of the product graph.
 tokio = { workspace = true, features = ["test-util"] }
 tower.workspace = true
-futures-util = { version = "0.3", default-features = false }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+# The client of the WebSocket tests (EDG-216), which is not ours.
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake"] }

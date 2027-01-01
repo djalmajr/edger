@@ -400,7 +400,7 @@ async fn fetch_worker_stream_readmits_evicted_identity() {
         .unwrap();
     match again {
         WorkerResponse::Buffered(buffered) => assert_eq!(buffered.status, 200),
-        WorkerResponse::Streamed(_) => panic!("test isolate only buffers"),
+        other => panic!("test isolate only buffers: {other:?}"),
     }
     assert_eq!(pool.len(), 3);
     assert_eq!(factory.prepares("s-1@latest"), 2);

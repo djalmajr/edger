@@ -352,6 +352,7 @@ impl Isolate for StreamedIsolate {
                     headers: streamed.headers,
                     body: None,
                 },
+                WorkerResponse::Upgraded(_) => unreachable!("no WebSocket here"),
             })
     }
 
