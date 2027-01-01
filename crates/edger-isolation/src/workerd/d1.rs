@@ -551,6 +551,8 @@ async fn apply_locked(
             memory_guard: runtime.memory_guard.clone(),
         },
         Some(data),
+        // A module of EdgeR, which calls nobody.
+        None,
         Instant::now() + START_LIMIT,
     );
     let lost = async {

@@ -198,11 +198,11 @@ async fn a_package_that_workerd_cannot_run_is_refused_before_any_write() {
             "a folder of their own",
         ),
         ("", changed(&long, json!(1)), "is not accepted"),
-        ("allowNet: []\n", Some(wrangler()), "allowNet"),
+        ("allowNet: [a/b]\n", Some(wrangler()), "allowNet"),
         (
             "allowNet: []\negress: { enabled: true }\n",
             Some(wrangler()),
-            "allowNet",
+            "egress",
         ),
         ("sse: { subscribe: [/events] }\n", Some(wrangler()), "sse"),
         ("kind: routes\n", Some(wrangler()), "kind"),
@@ -294,7 +294,7 @@ async fn a_version_on_disk_that_workerd_cannot_run_is_left_out_of_the_boot() {
         write(
             apps,
             "net",
-            &named("net", "allowNet: []\n", Some(wrangler())),
+            &named("net", "allowNet: [a/b]\n", Some(wrangler())),
         );
         // Its command may still write what is missing.
         write(apps, "later", &named("later", "release: make\n", None));

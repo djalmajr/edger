@@ -26,6 +26,7 @@ mod config;
 mod cron;
 mod d1;
 mod data;
+mod network;
 mod process;
 mod still;
 mod visit;
@@ -56,14 +57,17 @@ pub use data::{
     workerd_data_sizes, workerd_tree_bytes, DataAccess, DataOwner, WorkerdData, WorkerdDataSize,
     WORKERD_DATA_BUSY, WORKERD_DATA_OTHER_VERSION, WORKERD_NOT_DELIVERED,
 };
+use network::NetworkRules;
+pub use network::{AddressCheck, WorkerdNetwork};
 pub(crate) use process::spawn_tied_to_edger;
 pub use process::ProcessEnd;
-use process::{DataHeld, ProcessData, ProcessIdentity, WorkerdProcess};
+use process::{DataHeld, ProcessData, ProcessIdentity, ProcessNetwork, WorkerdProcess};
 pub use still::{DataRemoval, StillData};
 use tokio::sync::watch;
 use tokio::time::Instant;
 use visit::Begun;
 
+use crate::deno_network::say_closed_network_once;
 use crate::multiproc::{ConsoleLogContext, ConsoleLogSender, StreamDetachBudget};
 use crate::MemoryGuard;
 
@@ -151,6 +155,7 @@ pub struct WorkerdRuntime {
     console: Option<ConsoleLogSender>,
     secrets: Option<Arc<dyn AppSecretResolver>>,
     memory_guard: Option<Arc<MemoryGuard>>,
+    network: WorkerdNetwork,
     /// By name (with its namespace) and version. `Weak`: the slots own it.
     current: Mutex<HashMap<(String, String), Weak<SharedProcess>>>,
     warned: Mutex<HashSet<(String, String)>>,
@@ -175,6 +180,7 @@ impl WorkerdRuntime {
             console: None,
             secrets: None,
             memory_guard: None,
+            network: WorkerdNetwork::default(),
             current: Mutex::default(),
             warned: Mutex::default(),
             data: None,
@@ -188,6 +194,11 @@ impl WorkerdRuntime {
 
     pub fn with_data(mut self, data: WorkerdData) -> Self {
         self.data = Some(data);
+        self
+    }
+
+    pub fn with_network(mut self, network: WorkerdNetwork) -> Self {
+        self.network = network;
         self
     }
 
@@ -910,6 +921,7 @@ impl WorkerdIsolate {
         };
         let names: Vec<_> = secrets.iter().map(|(name, _)| name.as_str()).collect();
         let configuration = app.render(&names, crons);
+        let network = self.network(config)?;
         let started = WorkerdProcess::start(
             &self.runtime.binary,
             configuration,
@@ -921,6 +933,7 @@ impl WorkerdIsolate {
                 memory_guard: self.runtime.memory_guard.clone(),
             },
             data,
+            network,
             deadline,
         )
         .await;
@@ -972,6 +985,25 @@ impl WorkerdIsolate {
             }
             return Err(process.not_connected(&err));
         }
+    }
+
+    /// The limit of the process, `None` for an app that reaches every address.
+    fn network(&self, config: &WorkerConfig) -> Result<Option<ProcessNetwork>, IsolationError> {
+        let network = &self.runtime.network;
+        let allow_net = config.allow_net.as_deref();
+        let rules = network.of(allow_net).map_err(|reason| {
+            IsolationError::new(WORKERD_CONFIG_INVALID, format!("allowNet: {reason}"))
+        })?;
+        if network.closed_by_default(allow_net) {
+            say_closed_network_once(&self.worker.worker, &self.worker.version);
+        }
+        Ok(match rules {
+            NetworkRules::Open => None,
+            NetworkRules::Only(rules) => Some(ProcessNetwork {
+                rules,
+                check: network.check(),
+            }),
+        })
     }
 
     async fn resolve_secrets(

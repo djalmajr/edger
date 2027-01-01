@@ -92,7 +92,8 @@ use edger_core::ExecutionKind;
 use edger_isolation::cgroup::ContainerMemory;
 use edger_isolation::deno::{stop_bundling, BundleLimits};
 use edger_isolation::workerd::{
-    check_workerd_binary, workerd_slot_survives, WorkerdData, WorkerdRuntime, WorkerdStreams,
+    check_workerd_binary, workerd_slot_survives, WorkerdData, WorkerdNetwork, WorkerdRuntime,
+    WorkerdStreams,
 };
 use edger_isolation::{
     ConsoleLogContext, ConsoleLogSender, ConsoleStream, DenoIsolate, DenoProcessIsolate,
@@ -264,7 +265,11 @@ impl RuntimeIsolateFactory {
             let runtime = WorkerdRuntime::new(workerd_binary_from_env(), streams)
                 .with_console(console_sender.clone())
                 .with_app_secrets(app_secret_resolver.clone())
-                .with_memory_guard(Arc::clone(&memory_guard));
+                .with_memory_guard(Arc::clone(&memory_guard))
+                .with_network(WorkerdNetwork::new(
+                    std::env::var("EDGER_WORKERD_ALLOW_NET").ok().as_deref(),
+                    egress_guard.address_check(),
+                ));
             Arc::new(match workerd_data {
                 Some(data) => runtime.with_data(data),
                 None => runtime,
