@@ -8,10 +8,10 @@ import {
   DropdownMenuTrigger,
 } from "@edger/ui/components/ui/dropdown-menu";
 import {
+  BracesIcon,
   ExternalLinkIcon,
   FolderOpenIcon,
   HeartPulseIcon,
-  KeyRoundIcon,
   MoreVerticalIcon,
   PowerOffIcon,
   RotateCcwIcon,
@@ -398,7 +398,7 @@ export function VersionRowActions({
   /** Opens the screen of one version. */
   onOpen(
     worker: { name: string; version: string },
-    view: "files" | "logs" | "observability" | "secrets",
+    view: "env" | "files" | "logs" | "observability",
   ): void;
   /** Marks the card area of this version, where the screen has no row. */
   testId?: string;
@@ -408,7 +408,6 @@ export function VersionRowActions({
   const { t } = useI18n();
   const principal: Principal = data.principal;
   const canBrowseFiles = can(principal, "files:read");
-  const canReadSecrets = can(principal, "secrets:read");
   const canObserve = can(principal, "observability:read");
   const canDeletePermission = can(principal, "workers:delete");
   const actions = versionActions(worker, versions);
@@ -471,10 +470,10 @@ export function VersionRowActions({
               </DropdownMenuItem>
             </>
           )}
-          {canReadSecrets && (
-            <DropdownMenuItem onClick={() => onOpen(worker, "secrets")}>
-              <KeyRoundIcon />
-              {t("secrets.tab")}
+          {canBrowseFiles && (
+            <DropdownMenuItem onClick={() => onOpen(worker, "env")}>
+              <BracesIcon />
+              {t("env.tab")}
             </DropdownMenuItem>
           )}
           {(showToggle || showDelete) && <DropdownMenuSeparator />}

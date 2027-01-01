@@ -780,7 +780,8 @@ export function PublishDialog({
               // comes back here — only the vault keeps it.
               if (stage.file) void stageFile(stage.file);
             }}
-            recycleLabel={t("secrets.recycle")}
+            recycleHint={t("values.restartHint")}
+            recycleLabel={t("values.applyNow")}
             required
             save={(name, value) =>
               apiJson(

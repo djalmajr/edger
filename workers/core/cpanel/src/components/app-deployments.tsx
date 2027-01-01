@@ -62,7 +62,7 @@ export function AppDeployments({
   /** Opens the screen of one version. */
   onOpenTarget(
     worker: { name: string; version: string },
-    view: "files" | "logs" | "observability" | "secrets",
+    view: "env" | "files" | "logs" | "observability",
   ): void;
   /** When the runtime data was read, set only while it is not up to date. */
   staleSince?: number;

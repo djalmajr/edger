@@ -1,5 +1,14 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { Badge } from "@edger/ui/components/ui/badge";
 import { Button } from "@edger/ui/components/ui/button";
+import {
+  Card,
+  CardAction,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from "@edger/ui/components/ui/card";
 import {
   Dialog,
   DialogContent,
@@ -10,14 +19,15 @@ import {
 } from "@edger/ui/components/ui/dialog";
 import { Input } from "@edger/ui/components/ui/input";
 import {
-  PencilIcon,
+  ArrowLeftRightIcon,
+  HistoryIcon,
   PlusIcon,
-  RotateCcwIcon,
   Trash2Icon,
 } from "@edger/ui/icons/lucide";
 import * as React from "react";
 
 import { apiJson } from "../lib/api";
+import { formatFull, formatWhen } from "../lib/format";
 import { fill, type TranslationKey, useI18n } from "../lib/i18n";
 import { useLiveQuery } from "../lib/live-query";
 import { ConfirmDialog } from "./confirm-dialog";
@@ -25,6 +35,7 @@ import {
   DataGrid,
   DataGridColumnHeader,
   DEFAULT_PAGE_SIZE,
+  TABLE_CARD_CONTENT,
   useDataTable,
   type DataTableColumnDef,
 } from "./data-table";
@@ -54,8 +65,12 @@ export function isSecretName(name: string): boolean {
   return /^[A-Z_][A-Z0-9_]{0,63}$/.test(name) && !name.startsWith("EDGER_");
 }
 
-/** The secrets of an app, which all of its versions share. */
-export function WorkerSecrets({
+/**
+ * The Secrets card of the app's Data and secrets tab (EDG-221). The secrets
+ * are of the app and every version of it shares them; the app only receives
+ * the names that its manifest declares. Mount it with the app as its `key`.
+ */
+export function SecretsCard({
   apiKey,
   app,
   canRecycle,
@@ -77,13 +92,16 @@ export function WorkerSecrets({
   const secrets = query.data ?? [];
   const [search, setSearch] = React.useState("");
   const [editing, setEditing] = React.useState<AppSecret | "new">();
-  const [restoring, setRestoring] = React.useState<AppSecret>();
+  const [seeing, setSeeing] = React.useState<AppSecret>();
   const [deleting, setDeleting] = React.useState<AppSecret>();
   const [notice, setNotice] = React.useState("");
   const refresh = () => void queryClient.invalidateQueries({ queryKey });
-  const time = React.useCallback(
-    (seconds: number) => new Date(seconds * 1000).toLocaleString(locale),
-    [locale],
+  const today = t("format.today");
+  const yesterday = t("format.yesterday");
+  const changedTime = React.useCallback(
+    (seconds: number) =>
+      formatWhen(locale, seconds * 1000, { today, yesterday }),
+    [locale, today, yesterday],
   );
 
   function changed({ recycled, secret, version }: Changed) {
@@ -128,29 +146,17 @@ export function WorkerSecrets({
         size: 240,
       },
       {
-        accessorKey: "version",
+        accessorKey: "updatedAt",
         header: ({ column }) => (
-          <DataGridColumnHeader column={column} label={t("secrets.version")} />
+          <DataGridColumnHeader column={column} label={t("secrets.updatedAt")} />
         ),
-        size: 100,
+        cell: ({ row: { original } }) => (
+          <span title={formatFull(locale, original.updatedAt * 1000)}>
+            {changedTime(original.updatedAt)}
+          </span>
+        ),
+        size: 170,
       },
-      ...(["createdAt", "updatedAt"] as const).map(
-        (field): DataTableColumnDef<AppSecret> => ({
-          accessorKey: field,
-          header: ({ column }) => (
-            <DataGridColumnHeader
-              column={column}
-              label={t(`secrets.${field}`)}
-            />
-          ),
-          cell: ({ row }) => (
-            <span className="block truncate text-sm text-muted-foreground">
-              {time(row.original[field])}
-            </span>
-          ),
-          size: 210,
-        }),
-      ),
       {
         id: "actions",
         enableSorting: false,
@@ -160,36 +166,11 @@ export function WorkerSecrets({
         cell: ({ row: { original } }) => {
           const label = (key: TranslationKey) =>
             fill(t(key), { name: original.name });
-          // EDG-227: the actions of every visible row stay on the row,
-          // disabled with the true reason when they cannot be done. The
-          // permission comes first: the server would refuse on it before it
-          // ever looked at the secret's versions.
+          // The versions are only a read: the clock stays open even for who
+          // may not write, so nobody wonders whether the secret has more.
           const readOnly = !mutable ? t("secrets.reasonReadOnly") : "";
-          const restorable = mutable && original.versions.length > 1;
-          const restoreReason =
-            readOnly || t("secrets.reasonRestoreSingle");
           return (
             <div className="flex justify-end gap-1">
-              {restorable ? (
-                <Button
-                  aria-label={label("secrets.restore.accessible")}
-                  onClick={() => setRestoring(original)}
-                  size="icon-sm"
-                  title={label("secrets.restore.accessible")}
-                  variant="ghost"
-                >
-                  <RotateCcwIcon />
-                </Button>
-              ) : (
-                <ReasonedButton
-                  aria-label={label("secrets.restore.accessible")}
-                  reason={restoreReason}
-                  size="icon-sm"
-                  variant="ghost"
-                >
-                  <RotateCcwIcon />
-                </ReasonedButton>
-              )}
               {mutable ? (
                 <Button
                   aria-label={label("values.edit.accessible")}
@@ -198,7 +179,7 @@ export function WorkerSecrets({
                   title={label("values.edit.accessible")}
                   variant="ghost"
                 >
-                  <PencilIcon />
+                  <ArrowLeftRightIcon />
                 </Button>
               ) : (
                 <ReasonedButton
@@ -207,9 +188,22 @@ export function WorkerSecrets({
                   size="icon-sm"
                   variant="ghost"
                 >
-                  <PencilIcon />
+                  <ArrowLeftRightIcon />
                 </ReasonedButton>
               )}
+              <Button
+                aria-label={fill(t("secrets.versions.accessible"), {
+                  name: original.name,
+                })}
+                onClick={() => setSeeing(original)}
+                size="icon-sm"
+                title={fill(t("secrets.versions.accessible"), {
+                  name: original.name,
+                })}
+                variant="ghost"
+              >
+                <HistoryIcon />
+              </Button>
               {mutable ? (
                 <Button
                   aria-label={label("values.delete.accessible")}
@@ -236,7 +230,7 @@ export function WorkerSecrets({
         size: 120,
       },
     ],
-    [mutable, t, time],
+    [changedTime, locale, mutable, t],
   );
   const filtered = React.useMemo(() => {
     const term = search.trim().toLowerCase();
@@ -249,45 +243,53 @@ export function WorkerSecrets({
   });
   const edited = editing === "new" ? undefined : editing;
   return (
-    <div className="space-y-4">
-      <p className="max-w-3xl text-sm text-muted-foreground">
-        {t("secrets.lead")}
-      </p>
-      <div className="flex flex-wrap items-center gap-2">
-        <Input
-          aria-label={t("values.search")}
-          className="max-w-xs"
-          onChange={(event) => {
-            setSearch(event.target.value);
-            table.setPageIndex(0);
-          }}
-          placeholder={t("values.search")}
-          value={search}
+    <Card className="gap-0 py-0">
+      <CardHeader className="items-center border-b py-3">
+        <CardTitle className="text-sm">{t("secrets.tab")}</CardTitle>
+        <CardDescription className="col-start-1">
+          {t("secrets.card.note")}
+        </CardDescription>
+        <CardAction className="flex items-center gap-2">
+          {/* The search only earns its place once the list is long. */}
+          {secrets.length > 10 && (
+            <Input
+              aria-label={t("values.search")}
+              className="max-w-xs"
+              onChange={(event) => {
+                setSearch(event.target.value);
+                table.setPageIndex(0);
+              }}
+              placeholder={t("values.search")}
+              value={search}
+            />
+          )}
+          {mutable && query.data && (
+            <Button onClick={() => setEditing("new")} variant="outline">
+              <PlusIcon />
+              {t("secrets.new")}
+            </Button>
+          )}
+        </CardAction>
+      </CardHeader>
+      <CardContent className={TABLE_CARD_CONTENT}>
+        <p className="text-sm empty:hidden" role="status">
+          {query.loading ? t("secrets.loading") : notice}
+        </p>
+        <FailedRead
+          message={(error) =>
+            fill(t("secrets.loadError"), { reason: error.message })
+          }
+          query={query}
         />
-        {mutable && query.data && (
-          <Button className="ml-auto" onClick={() => setEditing("new")}>
-            <PlusIcon />
-            {t("secrets.new")}
-          </Button>
+        {query.data && (
+          <DataGrid
+            elasticColumnId="name"
+            emptyText={t(search.trim() ? "values.noResults" : "secrets.none")}
+            fixedLayout
+            table={table}
+          />
         )}
-      </div>
-      <p className="text-sm empty:hidden" role="status">
-        {query.loading ? t("secrets.loading") : notice}
-      </p>
-      <FailedRead
-        message={(error) =>
-          fill(t("secrets.loadError"), { reason: error.message })
-        }
-        query={query}
-      />
-      {query.data && (
-        <DataGrid
-          elasticColumnId="name"
-          emptyText={t(search.trim() ? "values.noResults" : "secrets.none")}
-          fixedLayout
-          table={table}
-        />
-      )}
+      </CardContent>
       {editing && (
         <ValueDialog<Changed>
           canRecycle={canRecycle}
@@ -311,7 +313,8 @@ export function WorkerSecrets({
             setEditing(undefined);
             changed(result);
           }}
-          recycleLabel={t("secrets.recycle")}
+          recycleHint={t("values.restartHint")}
+          recycleLabel={t("values.applyNow")}
           required
           save={(name, value, recycle) =>
             apiJson(
@@ -324,6 +327,7 @@ export function WorkerSecrets({
               },
             )
           }
+          submitLabel={edited ? t("values.change") : t("values.add")}
           title={
             edited
               ? fill(t("secrets.edit.title"), { name: edited.name })
@@ -331,19 +335,19 @@ export function WorkerSecrets({
           }
         />
       )}
-      {restoring && (
-        <RestoreDialog
+      {seeing && (
+        <VersionsDialog
           apiKey={apiKey}
           base={base}
           canRecycle={canRecycle}
-          key={restoring.name}
-          onClose={() => setRestoring(undefined)}
+          key={seeing.name}
+          mutable={mutable}
+          onClose={() => setSeeing(undefined)}
           onRestored={(result) => {
-            setRestoring(undefined);
+            setSeeing(undefined);
             changed(result);
           }}
-          secret={restoring}
-          time={time}
+          secret={seeing}
         />
       )}
       {deleting && (
@@ -354,7 +358,7 @@ export function WorkerSecrets({
             })
           }
           cancelLabel={t("values.cancel")}
-          confirmLabel={t("values.delete")}
+          confirmLabel={t("secrets.delete")}
           description={t("secrets.delete.description")}
           key={deleting.name}
           onClose={() => setDeleting(undefined)}
@@ -365,34 +369,41 @@ export function WorkerSecrets({
           title={fill(t("values.delete.accessible"), { name: deleting.name })}
         />
       )}
-    </div>
+    </Card>
   );
 }
 
-/** An earlier value in use again, without anybody knowing it. */
-function RestoreDialog({
+/**
+ * The versions of one secret, newest first: an earlier value in use again,
+ * without anybody knowing it. It opens also for who may not write and with
+ * one version only: the buttons are then off with the reason.
+ */
+function VersionsDialog({
   apiKey,
   base,
   canRecycle,
   onClose,
   onRestored,
   secret,
-  time,
+  mutable,
 }: {
   apiKey: string;
   base: string;
   canRecycle: boolean;
+  mutable: boolean;
   onClose(): void;
   onRestored(result: Changed): void;
   secret: AppSecret;
-  time(seconds: number): string;
 }) {
-  const { t } = useI18n();
-  const earlier = secret.versions.filter((it) => it.version !== secret.version);
-  const [version, setVersion] = React.useState(earlier[0]?.version);
+  const { locale, t } = useI18n();
+  const today = t("format.today");
+  const yesterday = t("format.yesterday");
+  const id = React.useId();
   const [recycle, setRecycle] = React.useState(false);
   const restore = useMutation({
-    mutationFn: () =>
+    // What the dialog chose does not stay in memory after it closes.
+    gcTime: 0,
+    mutationFn: (version: number) =>
       apiJson<Changed>(
         apiKey,
         `${base}/${encodeURIComponent(secret.name)}/restore?${new URLSearchParams({
@@ -403,53 +414,71 @@ function RestoreDialog({
       ),
     onSuccess: onRestored,
   });
+  // Newest first: the number only grows, so the last written is the highest.
+  const ordered = [...secret.versions].sort((a, b) => b.version - a.version);
   return (
     <Dialog onOpenChange={(open) => !open && !restore.isPending && onClose()} open>
       <DialogContent closeLabel={t("dialog.close")}>
         <DialogHeader>
           <DialogTitle>
-            {fill(t("secrets.restore.accessible"), { name: secret.name })}
+            {fill(t("secrets.versions.accessible"), { name: secret.name })}
           </DialogTitle>
-          <DialogDescription>
-            {fill(t("secrets.restore.description"), { version: secret.version })}
-          </DialogDescription>
+          <DialogDescription>{t("secrets.versions.description")}</DialogDescription>
         </DialogHeader>
-        <fieldset
-          className="grid max-h-60 gap-2 overflow-y-auto"
-          disabled={restore.isPending}
-        >
-          <legend className="mb-1.5 text-sm font-medium">
-            {t("secrets.version")}
-          </legend>
-          {earlier.map((it) => (
-            <label className="flex items-center gap-2 text-sm" key={it.version}>
-              <input
-                checked={it.version === version}
-                className="size-4 accent-primary"
-                name="version"
-                onChange={() => setVersion(it.version)}
-                type="radio"
-              />
-              <span>{it.version}</span>
-              <span className="text-muted-foreground">{time(it.createdAt)}</span>
-            </label>
+        <ul className="max-h-72 divide-y overflow-y-auto rounded-lg border">
+          {ordered.map((it) => (
+            <li
+              className="flex items-center justify-between gap-3 px-3 py-2 text-sm"
+              key={it.version}
+            >
+              <span className="grid" id={`${id}-${it.version}`}>
+                <span className="font-medium">
+                  {t("secrets.version")} {it.version}
+                </span>
+                <span
+                  className="text-xs text-muted-foreground"
+                  title={formatFull(locale, it.createdAt * 1000)}
+                >
+                  {formatWhen(locale, it.createdAt * 1000, { today, yesterday })}
+                </span>
+              </span>
+              {it.version === secret.version ? (
+                <Badge variant="secondary">{t("secrets.inUse")}</Badge>
+              ) : mutable ? (
+                <Button
+                  aria-describedby={`${id}-${it.version}`}
+                  disabled={restore.isPending}
+                  onClick={() => restore.mutate(it.version)}
+                  size="sm"
+                  variant="outline"
+                >
+                  {t("secrets.useThis")}
+                </Button>
+              ) : (
+                <ReasonedButton
+                  reason={t("secrets.reasonReadOnly")}
+                  size="sm"
+                  variant="outline"
+                >
+                  {t("secrets.useThis")}
+                </ReasonedButton>
+              )}
+            </li>
           ))}
-        </fieldset>
+        </ul>
         {canRecycle && (
           <RecycleChoice
             checked={recycle}
             disabled={restore.isPending}
-            label={t("secrets.recycle")}
+            hint={t("values.restartHint")}
+            label={t("values.applyNow")}
             onChange={setRecycle}
           />
         )}
         <ActionError error={restore.error}>{restore.error?.message}</ActionError>
         <DialogFooter>
           <Button disabled={restore.isPending} onClick={onClose} variant="outline">
-            {t("values.cancel")}
-          </Button>
-          <Button disabled={restore.isPending} onClick={() => restore.mutate()}>
-            {t("secrets.restore")}
+            {t("dialog.close")}
           </Button>
         </DialogFooter>
       </DialogContent>

@@ -135,7 +135,7 @@ import { Overview } from "./components/overview";
 import { PublishDialog } from "./components/publish-dialog";
 import { ReasonedButton } from "./components/reasoned-button";
 import { WorkerEnv } from "./components/worker-env";
-import { WorkerSecrets } from "./components/worker-secrets";
+import { AppData } from "./components/app-data";
 import { RoutingPolicyPanel } from "./components/routing-policy";
 import { ConfirmDialog } from "./components/confirm-dialog";
 import { FirstLoadError } from "./components/first-load-error";
@@ -1446,7 +1446,19 @@ function Shell({
   const route: RouteState =
     address.view === "settings" && address.app && !routingPolicyEnabled
       ? { ...address, view: "deployments" }
+      : // (EDG-221) The Secrets tab of one version left: the old address
+        // opens the app's Data and secrets tab, in place of the extra step.
+        address.view === "secrets" && address.target
+      ? { app: address.target.name, path: "", view: "data" }
       : address;
+  React.useEffect(() => {
+    if (address.view === "secrets" && address.target)
+      history.replaceState(
+        null,
+        "",
+        routePath({ app: address.target.name, path: "", view: "data" }, cpanelBase),
+      );
+  }, [address]);
   const active =
     NAVIGATION.find((entry) => entry.id === route.view) ??
     NAVIGATION.find(
@@ -1511,27 +1523,24 @@ function Shell({
   };
   const canObserve = can(data.principal, "observability:read");
   const canReadFiles = can(data.principal, "files:read");
-  const canReadSecrets = can(data.principal, "secrets:read");
   // The routing policy section only exists while at least one runtime
   // routing feature is on: with both flags off the Settings tab is not
   // drawn, the panel is not mounted at all (no policy API call) and no
   // disabled-policy message is shown.
   const hasTabs = route.target
-    ? canReadFiles || canObserve || canReadSecrets
+    ? canReadFiles || canObserve
     : canObserve && ["observability", "logs"].includes(route.view);
   // The screens of one app carry the shared frame (EDG-221): the breadcrumb
-  // in the header and the Metrics/Deployments/Settings tabs in place of the
-  // title.
+  // in the header and the Metrics/Deployments/Data/Settings tabs in place of
+  // the title.
   const appScreen =
     route.app !== undefined &&
-    ["metrics", "deployments", "settings"].includes(route.view);
+    ["data", "deployments", "metrics", "settings"].includes(route.view);
   // The permission that the open screen needs and the credential lacks. The
   // screen is then not mounted, so it asks the API for nothing.
   const missingPermission =
     ["files", "env"].includes(route.view) && !canReadFiles
       ? "files:read"
-      : route.view === "secrets" && !canReadSecrets
-        ? "secrets:read"
       : ["observability", "logs"].includes(route.view) && !canObserve
         ? "observability:read"
         : route.view === "metrics" && !canObserve
@@ -1567,11 +1576,9 @@ function Shell({
               ? t("files.tab")
               : route.view === "env"
                 ? t("env.tab")
-                : route.view === "secrets"
-                  ? t("secrets.tab")
-                  : route.view === "logs"
-                    ? t("logs.tab")
-                    : t("observability.tab"),
+                : route.view === "logs"
+                  ? t("logs.tab")
+                  : t("observability.tab"),
         })
       : active.descriptionKey
         ? t(active.descriptionKey)
@@ -1700,7 +1707,9 @@ function Shell({
                       ? "settings"
                       : route.view === "deployments"
                         ? "deployments"
-                        : "metrics"
+                        : route.view === "data"
+                          ? "data"
+                          : "metrics"
                   }
                 />
               )}
@@ -1730,11 +1739,6 @@ function Shell({
                     )}
                     {canReadFiles && (
                       <TabsTrigger value="env">{t("env.tab")}</TabsTrigger>
-                    )}
-                    {canReadSecrets && (
-                      <TabsTrigger value="secrets">
-                        {t("secrets.tab")}
-                      </TabsTrigger>
                     )}
                   </TabsList>
                 </Tabs>
@@ -1950,18 +1954,8 @@ function Shell({
                 target={route.target}
               />
             )}
-            {route.view === "secrets" && !missingPermission && route.target && (
-              <WorkerSecrets
-                apiKey={apiKey}
-                app={route.target.name}
-                canRecycle={can(data.principal, "workers:toggle")}
-                key={route.target.name}
-                mutable={canChangeApp(
-                  data.principal,
-                  "secrets:write",
-                  route.target.name,
-                )}
-              />
+            {route.view === "data" && route.app && (
+              <AppData apiKey={apiKey} app={route.app} data={data} key={route.app} />
             )}
             {route.view === "files" && !missingPermission && route.target &&
               // Without the list nothing says whether the app exists: the server does.

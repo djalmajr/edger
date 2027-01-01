@@ -52,9 +52,10 @@ export function AppBreadcrumb({
 /**
  * The tabs of the page of an app. One that the credential may not open is
  * there, disabled, and its reason is the description that a screen reader
- * says and the title that the pointer shows. The Settings tab exists only
- * while the installation has one of the two routing features on: with both
- * off there is nothing to configure, so the tab is not drawn at all.
+ * says and the title that the pointer shows. The Data tab opens with either
+ * of the two reads its cards need. The Settings tab exists only while the
+ * installation has one of the two routing features on: with both off there
+ * is nothing to configure, so the tab is not drawn at all.
  */
 export function AppTabs({
   onOpen,
@@ -62,47 +63,62 @@ export function AppTabs({
   routingEnabled,
   view,
 }: {
-  onOpen(view: "deployments" | "metrics" | "settings"): void;
+  onOpen(view: "data" | "deployments" | "metrics" | "settings"): void;
   principal: Principal;
   /** Whether the installation has tenant or weighted routing on. */
   routingEnabled: boolean;
-  view: "deployments" | "metrics" | "settings";
+  view: "data" | "deployments" | "metrics" | "settings";
 }) {
   const { t } = useI18n();
   const id = React.useId();
-  const tabs = [
+  const missing = (permission: string) =>
+    can(principal, permission)
+      ? undefined
+      : fill(t("access.missing"), { permission });
+  const tabs: {
+    label: string;
+    /** Why this account cannot open it. */
+    reason?: string;
+    view: "data" | "deployments" | "metrics" | "settings";
+  }[] = [
     {
       label: t("nav.metrics"),
-      permission: "observability:read",
+      reason: missing("observability:read"),
       view: "metrics",
     },
     {
       label: t("deployments.tab"),
-      permission: "workers:read",
+      reason: missing("workers:read"),
       view: "deployments",
+    },
+    {
+      label: t("data.tab"),
+      // The screen asks each card's permission itself: the tab is on when
+      // either of the two reads is open, and the card that lacks its own
+      // says so.
+      reason:
+        can(principal, "files:read") || can(principal, "secrets:read")
+          ? undefined
+          : t("data.tab.reason"),
+      view: "data",
     },
     ...(routingEnabled
       ? [
           {
             label: t("nav.settings"),
-            permission: "workers:read",
-            view: "settings",
+            reason: missing("workers:read"),
+            view: "settings" as const,
           },
         ]
       : []),
-  ].map((tab) => ({
-    ...tab,
-    reason: can(principal, tab.permission)
-      ? undefined
-      : fill(t("access.missing"), { permission: tab.permission }),
-  }));
+  ];
   return (
     <>
       <Tabs
         className="max-w-full overflow-x-auto"
         value={view}
         onValueChange={(value) =>
-          onOpen(value as "deployments" | "metrics" | "settings")
+          onOpen(value as "data" | "deployments" | "metrics" | "settings")
         }
       >
         <TabsList variant="segmented">

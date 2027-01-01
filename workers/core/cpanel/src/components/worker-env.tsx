@@ -1,6 +1,14 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { Badge } from "@edger/ui/components/ui/badge";
 import { Button } from "@edger/ui/components/ui/button";
+import {
+  Card,
+  CardAction,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from "@edger/ui/components/ui/card";
 import { Input } from "@edger/ui/components/ui/input";
 import {
   PencilIcon,
@@ -19,6 +27,7 @@ import {
   DataGrid,
   DataGridColumnHeader,
   DEFAULT_PAGE_SIZE,
+  TABLE_CARD_CONTENT,
   useDataTable,
   type DataTableColumnDef,
 } from "./data-table";
@@ -51,17 +60,27 @@ export function isEnvName(name: string): boolean {
   );
 }
 
-/** The variables of one version of an app. */
+/**
+ * The variables of one version of an app: the Environment tab of a version,
+ * or the Variables card of the app's Data and secrets tab (EDG-221). The
+ * card variant carries its own chrome and says which version it shows; the
+ * page variant keeps the layout of the version screen.
+ */
 export function WorkerEnv({
   apiKey,
   canRecycle,
   mutable,
+  note,
   target,
+  variant = "page",
 }: {
   apiKey: string;
   canRecycle: boolean;
   mutable: boolean;
+  /** The card note naming the version the variables are of. */
+  note?: string;
   target: Target;
+  variant?: "card" | "page";
 }) {
   const { t } = useI18n();
   const queryClient = useQueryClient();
@@ -118,7 +137,7 @@ export function WorkerEnv({
             {row.original.name}
           </span>
         ),
-        size: 220,
+        size: 150,
       },
       {
         accessorKey: "value",
@@ -137,7 +156,7 @@ export function WorkerEnv({
               {t(original.value === null ? "env.removed" : "env.empty")}
             </span>
           ),
-        size: 220,
+        size: 150,
       },
       {
         accessorKey: "source",
@@ -147,7 +166,7 @@ export function WorkerEnv({
         cell: ({ row }) => (
           <Badge variant="secondary">{t(SOURCES[row.original.source])}</Badge>
         ),
-        size: 130,
+        size: 115,
       },
       {
         id: "actions",
@@ -241,7 +260,7 @@ export function WorkerEnv({
             </div>
           );
         },
-        size: 120,
+        size: 116,
       },
     ],
     [mutable, t],
@@ -256,27 +275,32 @@ export function WorkerEnv({
     initialState: { pagination: { pageIndex: 0, pageSize: DEFAULT_PAGE_SIZE } },
   });
   const edited = editing === "new" ? undefined : editing;
-  return (
-    <div className="space-y-4">
-      <p className="max-w-3xl text-sm text-muted-foreground">{t("env.lead")}</p>
-      <div className="flex flex-wrap items-center gap-2">
-        <Input
-          aria-label={t("values.search")}
-          className="max-w-xs"
-          onChange={(event) => {
-            setSearch(event.target.value);
-            table.setPageIndex(0);
-          }}
-          placeholder={t("values.search")}
-          value={search}
-        />
-        {mutable && (
-          <Button className="ml-auto" onClick={() => setEditing("new")}>
-            <PlusIcon />
-            {t("env.new")}
-          </Button>
-        )}
-      </div>
+  // The card only shows the search once the list is long enough to need it.
+  const showSearch = variant === "page" || variables.length > 10;
+  const searchField = showSearch && (
+    <Input
+      aria-label={t("values.search")}
+      className="max-w-xs"
+      onChange={(event) => {
+        setSearch(event.target.value);
+        table.setPageIndex(0);
+      }}
+      placeholder={t("values.search")}
+      value={search}
+    />
+  );
+  const addButton = mutable && (
+    <Button
+      className="ml-auto"
+      onClick={() => setEditing("new")}
+      variant={variant === "card" ? "outline" : "default"}
+    >
+      <PlusIcon />
+      {t("env.new")}
+    </Button>
+  );
+  const body = (
+    <>
       <p className="text-sm empty:hidden" role="status">
         {query.loading ? t("env.loading") : notice}
       </p>
@@ -294,6 +318,10 @@ export function WorkerEnv({
           table={table}
         />
       )}
+    </>
+  );
+  const dialogs = (
+    <>
       {editing && (
         <ValueDialog<Changed>
           canRecycle={canRecycle}
@@ -313,13 +341,15 @@ export function WorkerEnv({
             setEditing(undefined);
             changed(result);
           }}
-          recycleLabel={t("env.recycle")}
+          recycleHint={t("values.restartHint")}
+          recycleLabel={t("values.applyNow")}
           save={(name, value, recycle) =>
             change("PUT", name, recycle ? "true" : "", {
               body: JSON.stringify({ value }),
               headers: { "content-type": "application/json" },
             })
           }
+          submitLabel={edited ? undefined : t("values.add")}
           title={
             edited ? fill(t("env.edit.title"), { name: edited.name }) : t("env.new")
           }
@@ -358,6 +388,37 @@ export function WorkerEnv({
           )}
         />
       )}
+    </>
+  );
+  if (variant === "card") {
+    return (
+      <Card className="gap-0 py-0">
+        <CardHeader className="items-center border-b py-3">
+          <CardTitle className="text-sm">{t("data.cardVariables")}</CardTitle>
+          {addButton && <CardAction>{addButton}</CardAction>}
+          {note && (
+            <CardDescription className="col-start-1">
+              {note}
+            </CardDescription>
+          )}
+        </CardHeader>
+        <CardContent className={TABLE_CARD_CONTENT}>
+          {searchField}
+          {body}
+        </CardContent>
+        {dialogs}
+      </Card>
+    );
+  }
+  return (
+    <div className="space-y-4">
+      <p className="max-w-3xl text-sm text-muted-foreground">{t("env.lead")}</p>
+      <div className="flex flex-wrap items-center gap-2">
+        {searchField}
+        {addButton}
+      </div>
+      {body}
+      {dialogs}
     </div>
   );
 }
