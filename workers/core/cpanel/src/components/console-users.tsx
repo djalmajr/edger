@@ -12,7 +12,7 @@ import {
 } from "@edger/ui/components/ui/dialog";
 import { Input } from "@edger/ui/components/ui/input";
 import { Label } from "@edger/ui/components/ui/label";
-import { PlusIcon, RefreshCwIcon } from "@edger/ui/icons/lucide";
+import { CheckIcon, CopyIcon, PlusIcon, RefreshCwIcon } from "@edger/ui/icons/lucide";
 import {
   Tooltip,
   TooltipContent,
@@ -44,9 +44,10 @@ import {
   updateUser,
   type AdminUser,
   type CreateUserRequest,
+  type IssuedUser,
   type Principal,
 } from "../lib/api";
-import { useI18n } from "../lib/i18n";
+import { fill, useI18n } from "../lib/i18n";
 import { useLiveQuery } from "../lib/live-query";
 import { captureFocus, restoreFocus, type FocusTarget } from "../lib/return-focus";
 import { csv, scopeProblem } from "../lib/scope";
@@ -226,6 +227,12 @@ function UsersPanel({
   );
   const [search, setSearch] = React.useState("");
   const [notice, setNotice] = React.useState<string | null>(null);
+  // EDG-221: the generated password lives ONLY here, while the reveal dialog
+  // is open; closing it drops the value (no state, cache or URL keeps it).
+  const [revealed, setRevealed] = React.useState<{
+    password: string;
+    username: string;
+  } | null>(null);
   const returnFocusRef = React.useRef<FocusTarget | null>(null);
   const openEdit = (user: AdminUser, trigger: HTMLElement) => {
     returnFocusRef.current = captureFocus(trigger);
@@ -490,7 +497,9 @@ function UsersPanel({
                 >
                   <KeyRound aria-hidden />
                 </TooltipTrigger>
-                <TooltipContent>{t("users.reset.title")}</TooltipContent>
+                {/* The dialog title carries the name ({user}); the row
+                    tooltip keeps the static label of the button. */}
+                <TooltipContent>{t("users.resetPassword")}</TooltipContent>
               </Tooltip>
               <Tooltip>
                 <TooltipTrigger
@@ -624,7 +633,14 @@ function UsersPanel({
       <CreateUserDialog
         apiKey={apiKey}
         onClose={() => setCreateOpen(false)}
-        onCreated={invalidate}
+        onCreated={(issued) => {
+          void invalidate();
+          if (issued.temporaryPassword)
+            setRevealed({
+              password: issued.temporaryPassword,
+              username: issued.user.username,
+            });
+        }}
         open={createOpen}
         principal={principal}
       />
@@ -641,11 +657,22 @@ function UsersPanel({
         <ResetPasswordDialog
           apiKey={apiKey}
           onClose={closeReset}
-          onReset={() => {
+          onReset={(issued) => {
             setNotice(t("users.reset.success"));
             void invalidate();
+            if (issued.temporaryPassword)
+              setRevealed({
+                password: issued.temporaryPassword,
+                username: issued.user.username,
+              });
           }}
           user={resetTarget}
+        />
+      )}
+      {revealed && (
+        <TemporaryPasswordDialog
+          issued={revealed}
+          onClose={() => setRevealed(null)}
         />
       )}
       {deleteTarget && (
@@ -688,14 +715,13 @@ function CreateUserDialog({
 }: {
   apiKey: string;
   onClose(): void;
-  onCreated(): void;
+  onCreated(issued: IssuedUser): void;
   open: boolean;
   principal: Principal;
 }) {
   const { t } = useI18n();
   const permissionOptions = permissionOptionsFor(principal);
   const [username, setUsername] = React.useState("");
-  const [password, setPassword] = React.useState("");
   const [permissions, setPermissions] = React.useState<string[]>(() =>
     permissionOptions.includes("workers:read") ? ["workers:read"] : [],
   );
@@ -707,11 +733,13 @@ function CreateUserDialog({
   );
   const [role, setRole] = React.useState<"admin" | "operator">("operator");
   const create = useMutation({
+    // The answer has a secret: the cache of the mutations drops it at once
+    // when the dialog closes, and not after its five minutes.
+    gcTime: 0,
     mutationFn: (request: CreateUserRequest) =>
       createUser(apiKey, request),
-    onSuccess: () => {
+    onSuccess: (issued) => {
       setUsername("");
-      setPassword("");
       setPermissions(
         permissionOptions.includes("workers:read") ? ["workers:read"] : [],
       );
@@ -719,31 +747,28 @@ function CreateUserDialog({
       setWorkers(scopeDefault(principal, principal.workers ?? []));
       setRole("operator");
       onClose();
-      onCreated();
+      // EDG-221: the generated password travels straight to the reveal
+      // dialog; the form never holds it.
+      onCreated(issued);
     },
   });
-  useForgetRefusal(create, [username, password, permissions, namespaces, workers, role]);
+  useForgetRefusal(create, [username, permissions, namespaces, workers, role]);
   const { reset: forgetError } = create;
   const [attempted, setAttempted] = React.useState(false);
   const usernameRef = React.useRef<HTMLInputElement>(null);
-  const passwordRef = React.useRef<HTMLInputElement>(null);
   const namespacesRef = React.useRef<HTMLInputElement>(null);
   const workersRef = React.useRef<HTMLInputElement>(null);
   const permissionsRef = React.useRef<HTMLFieldSetElement>(null);
   React.useEffect(() => {
     if (!open) {
-      // Close always clears the form: no password-shaped value outlives the
-      // dialog, whether it succeeded or was cancelled.
+      // Close always clears the form.
       setUsername("");
-      setPassword("");
       setAttempted(false);
       forgetError();
     }
   }, [forgetError, open]);
   const usernameOk = isValidUsername(username);
-  const passwordOk = passwordPolicyIssues(password).length === 0;
   const usernameError = !usernameOk && (username !== "" || attempted);
-  const passwordError = !passwordOk && (password !== "" || attempted);
   const permissionsError = attempted && permissions.length === 0;
   const namespacesProblem = scopeProblem(
     "namespaces",
@@ -769,10 +794,6 @@ function CreateUserDialog({
       usernameRef.current?.focus();
       return;
     }
-    if (!passwordOk) {
-      passwordRef.current?.focus();
-      return;
-    }
     if (!permissions.length) {
       permissionsRef.current
         ?.querySelector<HTMLInputElement>('input[type="checkbox"]')
@@ -787,9 +808,9 @@ function CreateUserDialog({
       workersRef.current?.focus();
       return;
     }
+    // No `password` (EDG-221): EdgeR generates the temporary one.
     create.mutate({
       namespaces: csv(namespaces),
-      password,
       permissions,
       // Only root may assign a role; an admin's create body omits it and the
       // server defaults to operator.
@@ -830,26 +851,11 @@ function CreateUserDialog({
               </p>
             )}
           </div>
-          <div className="space-y-1.5">
-            <Label htmlFor="user-password">{t("users.password")}</Label>
-            <Input
-              aria-describedby={passwordError ? "user-password-error" : undefined}
-              aria-invalid={passwordError || undefined}
-              autoComplete="new-password"
-              id="user-password"
-              onChange={(event) => setPassword(event.target.value)}
-              onKeyDown={onEnter}
-              ref={passwordRef}
-              type="password"
-              value={password}
-            />
-            <p className="text-xs text-muted-foreground">{t("users.passwordHint")}</p>
-            {passwordError && (
-              <p className="text-sm text-destructive" id="user-password-error" role="alert">
-                {t("users.invalidPassword")}
-              </p>
-            )}
-          </div>
+          {/* EDG-221: no password field — the server generates the
+              temporary one and reveals it once after the create. */}
+          <p className="text-sm text-muted-foreground">
+            {t("users.generatedHint")}
+          </p>
           {principal.isRoot === true && (
             <div className="space-y-1.5">
               <Label htmlFor="user-role">{t("users.role")}</Label>
@@ -1070,6 +1076,8 @@ function EditUserDialog({
   );
 }
 
+// EDG-221: reset is now a plain confirmation — the console never types a
+// password here; EdgeR generates the new one and reveals it once after.
 function ResetPasswordDialog({
   apiKey,
   user,
@@ -1078,34 +1086,21 @@ function ResetPasswordDialog({
 }: {
   apiKey: string;
   onClose(): void;
-  onReset(): void;
+  onReset(issued: IssuedUser): void;
   user: AdminUser;
 }) {
   const { t } = useI18n();
-  const [password, setPassword] = React.useState("");
-  const [attempted, setAttempted] = React.useState(false);
-  const passwordRef = React.useRef<HTMLInputElement>(null);
   const reset = useMutation({
-    mutationFn: () => resetUserPassword(apiKey, user.id, password),
-    onSuccess: () => {
-      setPassword("");
-      setAttempted(false);
+    // The answer has a secret: the cache of the mutations drops it at once
+    // when the dialog closes, and not after its five minutes.
+    gcTime: 0,
+    mutationFn: () => resetUserPassword(apiKey, user.id),
+    onSuccess: (issued) => {
       onClose();
-      onReset();
+      onReset(issued);
     },
   });
-  useForgetRefusal(reset, [password]);
-  const passwordOk = passwordPolicyIssues(password).length === 0;
-  const passwordError = !passwordOk && (password !== "" || attempted);
-  const submit = () => {
-    if (reset.isPending) return;
-    setAttempted(true);
-    if (!passwordOk) {
-      passwordRef.current?.focus();
-      return;
-    }
-    reset.mutate();
-  };
+  useForgetRefusal(reset, [user.id]);
   return (
     <Dialog
       onOpenChange={(open) => !open && !reset.isPending && onClose()}
@@ -1113,39 +1108,14 @@ function ResetPasswordDialog({
     >
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>{t("users.reset.title")}</DialogTitle>
+          <DialogTitle>
+            {fill(t("users.reset.title"), { user: user.username })}
+          </DialogTitle>
           <DialogDescription>{t("users.reset.description")}</DialogDescription>
         </DialogHeader>
-        <div className="space-y-4">
-          <div className="space-y-1.5">
-            <Label htmlFor="reset-password">{t("users.password")}</Label>
-            <Input
-              aria-describedby={passwordError ? "reset-password-error" : undefined}
-              aria-invalid={passwordError || undefined}
-              autoComplete="new-password"
-              id="reset-password"
-              onChange={(event) => setPassword(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key === "Enter") {
-                  event.preventDefault();
-                  submit();
-                }
-              }}
-              ref={passwordRef}
-              type="password"
-              value={password}
-            />
-            <p className="text-xs text-muted-foreground">{t("users.passwordHint")}</p>
-            {passwordError && (
-              <p className="text-sm text-destructive" id="reset-password-error" role="alert">
-                {t("users.invalidPassword")}
-              </p>
-            )}
-          </div>
-          <ActionError error={reset.error}>
-            {describeError(reset.error)}
-          </ActionError>
-        </div>
+        <ActionError error={reset.error}>
+          {describeError(reset.error)}
+        </ActionError>
         <DialogFooter>
           <Button
             disabled={reset.isPending}
@@ -1154,9 +1124,73 @@ function ResetPasswordDialog({
           >
             {t("users.cancel")}
           </Button>
-          <Button disabled={reset.isPending} onClick={submit}>
-            {reset.isPending ? t("users.resetting") : t("users.reset")}
+          <Button disabled={reset.isPending} onClick={() => reset.mutate()}>
+            {reset.isPending ? t("users.resetting") : t("users.reset.submit")}
           </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+// EDG-221: the one-time reveal of a generated temporary password, after a
+// create or a reset. Modeled on the API-key reveal dialog (same copy
+// affordance, its error surface and the announcement): a monospace value
+// selectable with the keyboard, a Copy button, Done. The value lives in the
+// parent's single `revealed` state — closing this dialog (button, Escape or
+// an outside click, exactly like the key's dialog) drops it, and nothing on
+// the page repeats it.
+function TemporaryPasswordDialog({
+  issued,
+  onClose,
+}: {
+  issued: { password: string; username: string };
+  onClose(): void;
+}) {
+  const { t } = useI18n();
+  const [copied, setCopied] = React.useState(false);
+  const [copyError, setCopyError] = React.useState<unknown>(null);
+  async function copy(secret: string) {
+    setCopyError(null);
+    try {
+      // The browser has no clipboard on an address without HTTPS.
+      await navigator.clipboard.writeText(secret);
+      setCopied(true);
+    } catch (reason) {
+      setCopyError(reason);
+    }
+  }
+  return (
+    <Dialog onOpenChange={(open) => !open && onClose()} open>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>
+            {fill(t("users.temporary.title"), { user: issued.username })}
+          </DialogTitle>
+          <DialogDescription>
+            {t("users.temporary.description")}
+          </DialogDescription>
+        </DialogHeader>
+        <div className="flex items-center gap-2">
+          <code className="min-w-0 flex-1 break-all rounded bg-muted px-2 py-1.5 text-xs">
+            {issued.password}
+          </code>
+          <Button
+            aria-label={t("users.temporary.copy")}
+            onClick={() => {
+              void copy(issued.password);
+            }}
+            size="icon"
+            variant="outline"
+          >
+            {copied ? <CheckIcon /> : <CopyIcon />}
+          </Button>
+        </div>
+        <ActionError error={copyError}>
+          {t("users.temporary.copyError")}
+        </ActionError>
+        <DialogFooter>
+          <Button onClick={onClose}>{t("users.temporary.done")}</Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>

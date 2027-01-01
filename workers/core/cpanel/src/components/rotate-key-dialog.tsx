@@ -36,6 +36,9 @@ export function RotateKeyDialog({
   const { t } = useI18n();
   const [grace, setGrace] = React.useState<number>(86_400);
   const rotate = useMutation({
+    // The answer has a secret: the cache of the mutations drops it at once
+    // when the dialog closes, and not after its five minutes.
+    gcTime: 0,
     mutationFn: () =>
       apiJson<CreatedKey>(apiKey, `/api/admin/keys/${keyInfo.id}/rotate`, {
         body: JSON.stringify({ graceSeconds: grace }),

@@ -50,7 +50,13 @@ do plano de controle ficam no PVC RWO; o Deployment tem uma réplica e usa
   cobertos, resetar a senha e revogar sessões; pode revogar as próprias
   sessões exceto a corrente (só o logout termina a corrente). Rebaixamento,
   desativação e redução de grants revogam as sessões do alvo na mesma
-  escrita. Criação/reset por outro usuário gera senha temporária: até o
+  escrita. Criação/reset por outro usuário gera senha temporária: o corpo sem
+  `password` faz o EdgeR gerar a senha (grupos de cinco caracteres sem os
+  ambíguos, juntados por `-`) e devolvê-la uma única vez como
+  `temporaryPassword`, que o cPanel mostra em uma tela de revelação; `null`,
+  `""`, tipo errado ou campo desconhecido no corpo é `400 VALIDATION_ERROR`
+  que nunca repete o valor; um `password` explícito (automação) continua
+  valendo e não devolve `temporaryPassword` (EDG-221). Até o
   usuário escolher uma nova diferente, toda rota de admin responde
   `403 PASSWORD_CHANGE_REQUIRED` exceto `GET /api/admin/session`,
   `POST /api/admin/logout` e `POST /api/admin/me/password`; a troca

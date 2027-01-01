@@ -194,13 +194,25 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
+let client: InstanceType<typeof QueryClient>;
+
+/** What the page still has of the answers, after the dialogs closed. */
+function kept() {
+  return JSON.stringify(
+    client
+      .getMutationCache()
+      .getAll()
+      .map((mutation) => mutation.state),
+  );
+}
+
 async function renderKeys(
   principal: Principal = rootPrincipal,
   locale: Locale = "en-US",
   renderPageAction?: (action: React.ReactNode) => React.ReactNode,
 ) {
   localStorage.setItem("edger.cpanel.locale", locale);
-  const client = new QueryClient({
+  client = new QueryClient({
     defaultOptions: { queries: { retry: false, refetchOnWindowFocus: false } },
   });
   render(
@@ -640,6 +652,8 @@ describe("ApiKeys rate limit", () => {
     await screen.findByText("egk_new_secret");
     const call = fetchMock.mock.calls.find(([, init]) => init?.method === "POST");
     expect(JSON.parse(String(call?.[1]?.body)).rateLimit).toEqual({ burst: 5, perMinute: 60 });
+    await user.click(screen.getByRole("button", { name: "Done" }));
+    await waitFor(() => expect(kept()).not.toContain("egk_new_secret"));
   });
 
   it("shows the limit of a key, and takes it away in the edit form", async () => {
@@ -720,6 +734,7 @@ describe("ApiKeys rotation", () => {
     expect(url).toBe("http://localhost/api/admin/keys/41/rotate");
     expect(JSON.parse(String(init?.body))).toEqual({ graceSeconds: 604_800 });
     await user.click(screen.getByRole("button", { name: "Done" }));
+    await waitFor(() => expect(kept()).not.toContain("egk_new_secret"));
     expect(screen.queryByText("egk_new_secret")).toBeNull();
     expect(await screen.findByText(/Previous secret until/)).toBeTruthy();
   });

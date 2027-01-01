@@ -96,9 +96,21 @@ function action(name: string) {
   return enabled[0];
 }
 
+let client: InstanceType<typeof QueryClient>;
+
+/** What the page still has of the answers, after the dialogs closed. */
+function kept() {
+  return JSON.stringify(
+    client
+      .getMutationCache()
+      .getAll()
+      .map((mutation) => mutation.state),
+  );
+}
+
 function renderUsers(principal: Principal = rootPrincipal) {
   localStorage.setItem("edger.cpanel.locale", "en-US");
-  const client = new QueryClient({
+  client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
   return render(
@@ -228,7 +240,7 @@ describe("ConsoleUsers", () => {
     expect(screen.getByRole("button", { name: "New user" })).toBeTruthy();
   });
 
-  it("creates a user with the requested grants and clears the form on success", async () => {
+  it("creates a user without a password and reveals the generated one once", async () => {
     globalThis.fetch = fetchMock;
     const createdUser = makeUser({
       id: 3,
@@ -237,14 +249,26 @@ describe("ConsoleUsers", () => {
     });
     fetchMock
       .mockResolvedValueOnce(jsonResponse(listBody))
-      .mockResolvedValueOnce(jsonResponse({ user: createdUser }, 201));
+      .mockResolvedValueOnce(
+        jsonResponse(
+          { user: createdUser, temporaryPassword: "tmp!newPass1-A" },
+          201,
+        ),
+      );
     stubJson(fetchMock, listBody);
     renderUsers();
     const user = userEvent.setup();
     await user.click(await screen.findByRole("button", { name: "New user" }));
     const dialog = await screen.findByRole("dialog");
+    // EDG-221: the form has no password field; the copy says EdgeR
+    // generates the temporary password.
+    expect(within(dialog).queryByLabelText("Password")).toBeNull();
+    expect(
+      within(dialog).getByText(
+        "EdgeR generates a temporary password. At the first access, the person chooses another.",
+      ),
+    ).toBeTruthy();
     await user.type(within(dialog).getByLabelText("Username"), "analyst-02");
-    await user.type(within(dialog).getByLabelText("Password"), "str0ng!passw0rd");
     await user.click(within(dialog).getByRole("checkbox", { name: "keys:manage" }));
     await user.click(within(dialog).getByRole("button", { name: "New user" }));
     await waitFor(() =>
@@ -259,16 +283,21 @@ describe("ConsoleUsers", () => {
     expect(new Headers(create[1].headers).get("x-api-key")).toBe("ses-root-abc");
     expect(JSON.parse(String(create[1].body))).toEqual({
       namespaces: ["*"],
-      password: "str0ng!passw0rd",
       permissions: ["workers:read", "keys:manage"],
       role: "operator",
       username: "analyst-02",
       workers: ["*"],
     });
-    // Success closes the dialog; the password-shaped value is gone from the
-    // document and the list refetches for the new user.
+    // The reveal dialog opens with the value named to the person; closing it
+    // with Done drops the value from the document for good, and the list
+    // refetches for the new user.
+    const reveal = await screen.findByRole("dialog");
+    expect(within(reveal).getByText("Temporary password of analyst-02")).toBeTruthy();
+    expect(within(reveal).getByText("tmp!newPass1-A")).toBeTruthy();
+    await user.click(within(reveal).getByRole("button", { name: "Done" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-    expect(document.body.textContent).not.toContain("str0ng!passw0rd");
+    expect(document.body.textContent).not.toContain("tmp!newPass1-A");
+    await waitFor(() => expect(kept()).not.toContain("tmp!newPass1-A"));
     await waitFor(() =>
       expect(
         fetchMock.mock.calls.filter(
@@ -289,23 +318,19 @@ describe("ConsoleUsers", () => {
     await user.click(await screen.findByRole("button", { name: "New user" }));
     const dialog = await screen.findByRole("dialog");
     await user.type(within(dialog).getByLabelText("Username"), "analyst-01");
-    await user.type(within(dialog).getByLabelText("Password"), "str0ng!passw0rd");
     await user.click(within(dialog).getByRole("button", { name: "New user" }));
-    // The error is visible and the form keeps both values.
+    // The error is visible and the form keeps its value.
     const alert = await screen.findByRole("alert");
     expect(alert.textContent).toBe("username already exists");
     expect(
       (within(screen.getByRole("dialog")).getByLabelText("Username") as HTMLInputElement).value,
     ).toBe("analyst-01");
-    expect(
-      (within(screen.getByRole("dialog")).getByLabelText("Password") as HTMLInputElement).value,
-    ).toBe("str0ng!passw0rd");
     // The refusal spoke of what was sent: another name takes it away.
     await user.type(within(dialog).getByLabelText("Username"), "2");
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
-  it("refuses an invalid username and a weak password before any request", async () => {
+  it("refuses an invalid username before any request", async () => {
     globalThis.fetch = fetchMock;
     stubJson(fetchMock, listBody);
     renderUsers();
@@ -318,12 +343,6 @@ describe("ConsoleUsers", () => {
         /Invalid name: use lowercase letters, digits, dot, underscore and hyphen/,
       ),
     ).toBeTruthy();
-    await user.type(within(dialog).getByLabelText("Password"), "weak");
-    expect(
-      within(dialog).getByText(
-        /must be 12 to 128 characters and include a letter, a digit and a symbol/,
-      ),
-    ).toBeTruthy();
     // The submit stays available so an attempt can say what is missing;
     // the attempt sends nothing and focuses the first problem.
     await user.click(within(dialog).getByRole("button", { name: "New user" }));
@@ -333,16 +352,13 @@ describe("ConsoleUsers", () => {
     expect(
       fetchMock.mock.calls.filter(([, init]) => init?.method === "POST").length,
     ).toBe(0);
-    // A valid pair clears the field errors without touching the network.
+    // A valid name clears the field error without touching the network.
     const usernameInput = within(dialog).getByLabelText("Username");
-    const passwordInput = within(dialog).getByLabelText("Password");
     await user.clear(usernameInput);
     await user.type(usernameInput, "analyst-02");
-    await user.clear(passwordInput);
-    await user.type(passwordInput, "tr0ng!passw0rd");
     expect(
       within(dialog).queryByText(
-        /must be 12 to 128 characters and include a letter, a digit and a symbol/,
+        /Invalid name: use lowercase letters, digits, dot, underscore and hyphen/,
       ),
     ).toBeNull();
     expect(
@@ -350,7 +366,7 @@ describe("ConsoleUsers", () => {
     ).toBe(0);
   });
 
-  it("shows what is missing beside each empty field and focuses the first", async () => {
+  it("shows what is missing beside the empty username and focuses it", async () => {
     globalThis.fetch = fetchMock;
     stubJson(fetchMock, listBody);
     renderUsers();
@@ -359,22 +375,24 @@ describe("ConsoleUsers", () => {
     const dialog = await screen.findByRole("dialog");
     await user.click(within(dialog).getByRole("button", { name: "New user" }));
     const username = within(dialog).getByLabelText("Username") as HTMLInputElement;
-    const password = within(dialog).getByLabelText("Password") as HTMLInputElement;
     expect(username.getAttribute("aria-invalid")).toBe("true");
     expect(username.getAttribute("aria-describedby")).toBe("user-username-error");
-    expect(password.getAttribute("aria-invalid")).toBe("true");
-    expect(password.getAttribute("aria-describedby")).toBe("user-password-error");
     expect(document.activeElement).toBe(username);
     expect(
       fetchMock.mock.calls.filter(([, init]) => init?.method === "POST").length,
     ).toBe(0);
-    // Enter in the field submits too, and the error clears once corrected.
+    // Enter in the field submits too: the remaining fields all have valid
+    // defaults, so the create goes out.
     await user.type(username, "analyst-02");
     await user.keyboard("{Enter}");
-    expect(document.activeElement).toBe(password);
+    await waitFor(() =>
+      expect(
+        fetchMock.mock.calls.some(([, init]) => init?.method === "POST"),
+      ).toBe(true),
+    );
   });
 
-  it("shows the reset error beside an empty password and focuses it", async () => {
+  it("confirms a reset by name, canceling sends nothing", async () => {
     globalThis.fetch = fetchMock;
     stubJson(fetchMock, listBody);
     renderUsers();
@@ -382,11 +400,21 @@ describe("ConsoleUsers", () => {
     await screen.findByText("analyst-01");
     await user.click(action("Reset password"));
     const dialog = await screen.findByRole("dialog");
-    await user.click(within(dialog).getByRole("button", { name: "Reset" }));
-    const password = within(dialog).getByLabelText("Password") as HTMLInputElement;
-    expect(password.getAttribute("aria-invalid")).toBe("true");
-    expect(password.getAttribute("aria-describedby")).toBe("reset-password-error");
-    expect(document.activeElement).toBe(password);
+    expect(within(dialog).getByText("Reset the password of analyst-01?")).toBeTruthy();
+    expect(
+      within(dialog).getByText(
+        "EdgeR generates a new password, and it revokes the open sessions.",
+      ),
+    ).toBeTruthy();
+    expect(
+      within(dialog).getByRole("button", { name: "Generate password" }),
+    ).toBeTruthy();
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(
+      fetchMock.mock.calls.filter(([, init]) => (init?.method ?? "GET") !== "GET")
+        .length,
+    ).toBe(0);
   });
 
   it("returns focus to the row button when Edit user closes", async () => {
@@ -412,14 +440,19 @@ describe("ConsoleUsers", () => {
 
   it("announces a reset password as done above the list", async () => {
     globalThis.fetch = fetchMock;
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse(listBody))
+      // The answer without `temporaryPassword` (an explicit-password reset,
+      // still answered by older servers) reveals no dialog.
+      .mockResolvedValueOnce(jsonResponse({ user: makeUser() }));
     stubJson(fetchMock, listBody);
     renderUsers();
     const user = userEvent.setup();
     await screen.findByText("analyst-01");
     await user.click(action("Reset password"));
     const dialog = await screen.findByRole("dialog");
-    await user.type(within(dialog).getByLabelText("Password"), "an0ther!strongPass");
-    await user.click(within(dialog).getByRole("button", { name: "Reset" }));
+    await user.click(within(dialog).getByRole("button", { name: "Generate password" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     // The shared table keeps its own row-count status region, so the notice
     // is pinned by its text and role instead of by the only status region.
     const notice = await screen.findByText("Password reset.");
@@ -434,14 +467,18 @@ describe("ConsoleUsers", () => {
     "takes the notice of a reset password away with %s",
     async (name) => {
       globalThis.fetch = fetchMock;
+      fetchMock
+        .mockResolvedValueOnce(
+          jsonResponse({ users: [makeUser({ disabled: name === "Enable" })] }),
+        )
+        .mockResolvedValueOnce(jsonResponse({ user: makeUser() }));
       stubJson(fetchMock, { users: [makeUser({ disabled: name === "Enable" })] });
       renderUsers();
       const user = userEvent.setup();
       await screen.findByText("analyst-01");
       await user.click(action("Reset password"));
       const dialog = await screen.findByRole("dialog");
-      await user.type(within(dialog).getByLabelText("Password"), "an0ther!strongPass");
-      await user.click(within(dialog).getByRole("button", { name: "Reset" }));
+      await user.click(within(dialog).getByRole("button", { name: "Generate password" }));
       await screen.findByText("Password reset.");
       await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
       await user.click(screen.getByRole("button", { name }));
@@ -449,7 +486,7 @@ describe("ConsoleUsers", () => {
     },
   );
 
-  it("sends the new password once, even with Enter pressed again meanwhile", async () => {
+  it("sends the generated reset once, even when confirmed twice", async () => {
     globalThis.fetch = fetchMock;
     stubJson(fetchMock, listBody);
     renderUsers();
@@ -458,14 +495,15 @@ describe("ConsoleUsers", () => {
     await user.click(action("Reset password"));
     const dialog = await screen.findByRole("dialog");
     fetchMock.mockImplementation(() => new Promise(() => {}));
-    await user.type(
-      within(dialog).getByLabelText("Password"),
-      "an0ther!strongPass{Enter}",
-    );
-    await within(dialog).findByRole("button", { name: /Resetting|Saving/ });
-    // A change meanwhile does not let go of the request in flight.
-    await user.type(within(dialog).getByLabelText("Password"), "{Enter}2{Enter}");
-    expect(within(dialog).getByRole("button", { name: /Resetting|Saving/ })).toBeTruthy();
+    const generate = within(dialog).getByRole("button", {
+      name: "Generate password",
+    });
+    await user.click(generate);
+    await within(dialog).findByRole("button", { name: /Resetting/ });
+    // A second click does not let go of another request in flight.
+    await user.click(generate);
+    await user.click(generate);
+    expect(within(dialog).getByRole("button", { name: /Resetting/ })).toBeTruthy();
     expect(
       fetchMock.mock.calls.filter(([, init]) => (init?.method ?? "GET") !== "GET").length,
     ).toBe(1);
@@ -584,8 +622,16 @@ describe("ConsoleUsers", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
-  it("resets the password after confirmation and clears the value", async () => {
+  it("resets after confirmation and reveals the generated password once", async () => {
     globalThis.fetch = fetchMock;
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse(listBody))
+      .mockResolvedValueOnce(
+        jsonResponse({
+          user: makeUser(),
+          temporaryPassword: "tmp!resetPw1-B",
+        }),
+      );
     stubJson(fetchMock, listBody);
     renderUsers();
     const user = userEvent.setup();
@@ -593,54 +639,99 @@ describe("ConsoleUsers", () => {
     await user.click(action("Reset password"));
     const dialog = await screen.findByRole("dialog");
     expect(dialog.textContent).toContain(
-      "revokes all of the user's active sessions immediately",
+      "EdgeR generates a new password, and it revokes the open sessions.",
     );
-    // The dialog has a single input; happy-dom maps type=password without
-    // the textbox role, so it is addressed by label.
-    await user.type(within(dialog).getByLabelText("Password"), "an0ther!strongPass");
-    await user.click(within(dialog).getByRole("button", { name: "Reset" }));
+    await user.click(within(dialog).getByRole("button", { name: "Generate password" }));
     await waitFor(() =>
       expect(
-        fetchMock.mock.calls.some(([, init]) => init?.method === "POST" &&
-          String(init.body).includes("an0ther!strongPass")),
+        fetchMock.mock.calls.some(
+          ([url, init]) =>
+            String(url).includes("/reset-password") && init?.method === "POST",
+        ),
       ).toBe(true),
     );
-    const reset = fetchMock.mock.calls.find(
-      ([url]) => String(url).includes("/reset-password"),
+    const reset = fetchMock.mock.calls.find(([url]) =>
+      String(url).includes("/reset-password"),
     ) as unknown as [string, RequestInit];
     expect(String(reset[0])).toContain("/api/admin/users/2/reset-password");
-    expect(JSON.parse(String(reset[1].body))).toEqual({
-      password: "an0ther!strongPass",
-    });
+    // The body says nothing about the password: the server generates it.
+    expect(JSON.parse(String(reset[1].body))).toEqual({});
+    const reveal = await screen.findByRole("dialog");
+    expect(within(reveal).getByText("Temporary password of analyst-01")).toBeTruthy();
+    expect(within(reveal).getByText("tmp!resetPw1-B")).toBeTruthy();
+    await user.click(within(reveal).getByRole("button", { name: "Done" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-    expect(document.body.textContent).not.toContain("an0ther!strongPass");
+    // The value leaves with the dialog.
+    expect(document.body.textContent).not.toContain("tmp!resetPw1-B");
+    await waitFor(() => expect(kept()).not.toContain("tmp!resetPw1-B"));
   });
 
-  it("keeps the reset form with its value when the server rejects", async () => {
+  it("reveals the copy failure and copies without leaving the value behind", async () => {
+    globalThis.fetch = fetchMock;
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse(listBody))
+      .mockResolvedValueOnce(
+        jsonResponse({
+          user: makeUser(),
+          temporaryPassword: "tmp!copyPw1-C",
+        }),
+      );
+    stubJson(fetchMock, listBody);
+    let copiedWith: string | null = null;
+    renderUsers();
+    const user = userEvent.setup();
+    // user-event installs its own clipboard on setup: replace it after, so
+    // the dialog's copy call reaches a browser that refuses.
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText: (text: string) => {
+          copiedWith = text;
+          return Promise.reject(new Error("clipboard blocked"));
+        },
+      },
+    });
+    await screen.findByText("analyst-01");
+    await user.click(action("Reset password"));
+    const dialog = await screen.findByRole("dialog");
+    await user.click(within(dialog).getByRole("button", { name: "Generate password" }));
+    const reveal = await screen.findByRole("dialog");
+    await user.click(within(reveal).getByRole("button", { name: "Copy" }));
+    // The browser refused: the dialog says so verbatim and keeps the value
+    // selectable, so the person can copy by hand.
+    const alert = await within(reveal).findByRole("alert");
+    expect(alert.textContent).toBe(
+      "The browser did not copy the password. Select the text and copy it.",
+    );
+    expect(copiedWith).toBe("tmp!copyPw1-C");
+    expect(within(reveal).getByText("tmp!copyPw1-C")).toBeTruthy();
+    await user.click(within(reveal).getByRole("button", { name: "Done" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(document.body.textContent).not.toContain("tmp!copyPw1-C");
+  });
+
+  it("keeps the reset confirmation when the server rejects", async () => {
     globalThis.fetch = fetchMock;
     fetchMock
       .mockResolvedValueOnce(jsonResponse(listBody))
       .mockResolvedValueOnce(
         jsonResponse(
-          { code: "VALIDATION_ERROR", message: "password too weak" },
-          400,
+          { code: "USER_IMMUTABLE", message: "the root account is immutable" },
+          403,
         ),
       );
     renderUsers();    const user = userEvent.setup();
     await screen.findByText("analyst-01");
     await user.click(action("Reset password"));
     const dialog = await screen.findByRole("dialog");
-    await user.type(within(dialog).getByLabelText("Password"), "an0ther!strongPass");
-    await user.click(within(dialog).getByRole("button", { name: "Reset" }));
+    await user.click(within(dialog).getByRole("button", { name: "Generate password" }));
     const alert = await screen.findByRole("alert");
-    expect(alert.textContent).toBe("password too weak");
+    expect(alert.textContent).toBe("the root account is immutable");
+    // The confirmation stays open with the error: nothing was generated.
+    expect(screen.getByRole("dialog")).toBeTruthy();
     expect(
-      (
-        within(screen.getByRole("dialog")).getByLabelText("Password") as HTMLInputElement
-      ).value,
-    ).toBe("an0ther!strongPass");
-    await user.type(within(dialog).getByLabelText("Password"), "2");
-    expect(screen.queryByRole("alert")).toBeNull();
+      fetchMock.mock.calls.filter(([, init]) => init?.method === "POST").length,
+    ).toBe(1);
   });
 
   it("forgets the refusal of an edit when the form changes", async () => {
@@ -702,7 +793,6 @@ describe("ConsoleUsers", () => {
     await user.click(await screen.findByRole("button", { name: "New user" }));
     const dialog = await screen.findByRole("dialog");
     await user.type(within(dialog).getByLabelText("Username"), "analyst-02");
-    await user.type(within(dialog).getByLabelText("Password"), "str0ng!passw0rd");
     const field = within(dialog).getByLabelText("Namespaces (CSV)");
     await user.clear(field);
     await user.click(within(dialog).getByRole("button", { name: "New user" }));
@@ -1157,7 +1247,6 @@ describe("ConsoleUsers", () => {
     const role = within(dialog).getByLabelText("Role") as HTMLSelectElement;
     expect(role.value).toBe("operator");
     await user.type(within(dialog).getByLabelText("Username"), "boss");
-    await user.type(within(dialog).getByLabelText("Password"), "str0ng!passw0rd");
     await user.selectOptions(role, "admin");
     await user.click(within(dialog).getByRole("button", { name: "New user" }));
     await waitFor(() =>
@@ -1170,7 +1259,6 @@ describe("ConsoleUsers", () => {
     ) as unknown as [string, RequestInit];
     expect(JSON.parse(String(create[1].body))).toEqual({
       namespaces: ["*"],
-      password: "str0ng!passw0rd",
       permissions: ["workers:read"],
       role: "admin",
       username: "boss",
@@ -1199,7 +1287,6 @@ describe("ConsoleUsers", () => {
     // No role selector for a console admin…
     expect(within(dialog).queryByLabelText("Role")).toBeNull();
     await te.type(within(dialog).getByLabelText("Username"), "analyst-02");
-    await te.type(within(dialog).getByLabelText("Password"), "str0ng!passw0rd");
     await te.click(within(dialog).getByRole("button", { name: "New user" }));
     await waitFor(() =>
       expect(fetchMock.mock.calls.some(([, init]) => init?.method === "POST")).toBe(
@@ -1271,7 +1358,6 @@ describe("ConsoleUsers", () => {
     ).toBe(0);
     // …and once the form is filled the create goes out.
     await te.type(within(dialog).getByLabelText("Username"), "analyst-02");
-    await te.type(within(dialog).getByLabelText("Password"), "str0ng!passw0rd");
     await te.click(within(dialog).getByRole("button", { name: "New user" }));
     // A successful create keeps the same rule on the reset: the dialog
     // closes and re-opens on the caller's own grantable scopes again.
@@ -1313,17 +1399,16 @@ describe("ConsoleUsers", () => {
       within(dialog).queryByRole("checkbox", { name: "keys:manage" }),
     ).toBeNull();
     // The default scopes sit INSIDE this caller's coverage: no alerts. The
-    // submit stays gated only by the (empty) username and password…
+    // submit stays gated only by the (empty) username…
     expect(within(dialog).queryAllByRole("alert")).toHaveLength(0);
     // …and values typed outside the coverage show the same validation
     // style, disabling the submit until brought back inside the coverage.
     await te.clear(within(dialog).getByLabelText(/Namespaces/));
     await te.type(within(dialog).getByLabelText(/Namespaces/), "platform-x");
     expect(within(dialog).queryAllByRole("alert")).toHaveLength(1);
-    // An attempt with covered username/password focuses the out-of-coverage
+    // An attempt with a covered username focuses the out-of-coverage
     // field and sends nothing.
     await te.type(within(dialog).getByLabelText("Username"), "analyst-02");
-    await te.type(within(dialog).getByLabelText("Password"), "str0ng!passw0rd");
     await te.click(within(dialog).getByRole("button", { name: "New user" }));
     expect(document.activeElement).toBe(
       within(dialog).getByLabelText(/Namespaces/),
@@ -1340,8 +1425,8 @@ describe("ConsoleUsers", () => {
     await te.type(within(dialog).getByLabelText(/Workers/), "hello");
     expect(within(dialog).queryAllByRole("alert")).toHaveLength(0);
     // Filled and covered, the create goes out with the covered values and
-    // no role (an admin never sends a role). Username and password were
-    // already filled by the attempt above.
+    // no role (an admin never sends a role). The username was already
+    // filled by the attempt above.
     await te.click(within(dialog).getByRole("button", { name: "New user" }));
     await waitFor(() =>
       expect(
@@ -1353,7 +1438,6 @@ describe("ConsoleUsers", () => {
     ) as unknown as [string, RequestInit];
     expect(JSON.parse(String(create[1].body))).toEqual({
       namespaces: ["@acme"],
-      password: "str0ng!passw0rd",
       permissions: ["workers:read"],
       username: "analyst-02",
       workers: ["hello"],
