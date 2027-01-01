@@ -17,7 +17,7 @@ const SHARED = [
   "column-visibility",
   "confirm-dialog",
   "data-table",
-  "deploy-dialog",
+  "publish-dialog",
   "live-state",
   "metric-card",
   "version-actions",

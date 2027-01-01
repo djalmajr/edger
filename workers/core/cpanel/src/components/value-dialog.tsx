@@ -85,6 +85,8 @@ export function ValueDialog<T>({
   const [recycle, setRecycle] = React.useState(false);
   const problem = fixedName === undefined && name ? nameProblem(name) : undefined;
   const saving = useMutation({
+    // What was typed does not stay in memory after the dialog closes.
+    gcTime: 0,
     mutationFn: () => save(name, value, recycle),
     onSuccess: onSaved,
   });

@@ -630,6 +630,9 @@ pub struct InspectedPackage {
     pub entrypoint: Option<String>,
     pub base: Option<String>,
     pub hosts: Vec<String>,
+    /// (EDG-221) Where a visit would reach the version, by the rule of
+    /// `address` in the list; `None` when none does.
+    pub address: Option<AppAddress>,
     pub visibility: WorkerVisibility,
     pub files: usize,
     pub expanded_bytes: u64,
@@ -888,7 +891,8 @@ fn inspect_package_inner(
             names: Some(env.imported.clone()),
         });
     }
-    if !staged_flag && index.would_be_public_default(&staged.worker) {
+    let served = !staged_flag && index.would_be_public_default(&staged.worker);
+    if served {
         warnings.push(InspectionWarning {
             code: "REPLACES_DEFAULT".into(),
             message: "this version becomes the one served at the unversioned address".into(),
@@ -909,6 +913,7 @@ fn inspect_package_inner(
         entrypoint: staged.worker.config.entrypoint.clone(),
         base: staged.manifest.base.clone(),
         hosts: staged.worker.config.hosts.clone(),
+        address: index.address_after_install(&staged.worker, &staged.manifest, served),
         visibility: staged.worker.config.visibility,
         files: staged.files,
         expanded_bytes: staged.expanded_bytes,

@@ -2033,6 +2033,20 @@ impl ManifestIndex {
             })
     }
 
+    /// (EDG-221) Where a visit would reach `worker` right after its install.
+    /// `served` is what [`Self::would_be_public_default`] says. The claims of
+    /// the package were checked before, so its hosts are free or its own.
+    pub(crate) fn address_after_install(
+        &self,
+        worker: &WorkerRef,
+        manifest: &WorkerManifest,
+        served: bool,
+    ) -> Option<AppAddress> {
+        let state = self.inner.read().ok()?;
+        let (hosts, _) = claimable_host_aliases(&state, manifest).ok()?;
+        address_at(worker, served, hosts.into_iter().next())
+    }
+
     pub fn clear_default_versions(&self) {
         if let Ok(mut state) = self.inner.write() {
             state.default_versions.clear();
@@ -2306,11 +2320,18 @@ fn served_entry<'a>(state: &'a ManifestIndexState, name: &str) -> Option<&'a Man
 /// only the version that the name serves.
 fn address_locked(state: &ManifestIndexState, entry: &ManifestEntry) -> Option<AppAddress> {
     let worker = &entry.worker;
+    let served = served_entry(state, &worker.name)
+        .is_some_and(|served| served.worker.version == worker.version);
+    let owned = |host: &&String| state.host_routes.get(*host) == Some(&worker.name);
+    address_at(worker, served, entry.hosts.iter().find(owned).cloned())
+}
+
+/// The rule of [`address_locked`], for a version that is in the index and for
+/// one that is still a package. `host` is the first one that it owns.
+fn address_at(worker: &WorkerRef, served: bool, host: Option<String>) -> Option<AppAddress> {
     if worker.config.visibility != WorkerVisibility::Public {
         return None;
     }
-    let served = served_entry(state, &worker.name)
-        .is_some_and(|served| served.worker.version == worker.version);
     if admitted_on_public_origin(worker) {
         return Some(AppAddress::Path(if served {
             format!("/{}", worker.name)
@@ -2318,9 +2339,7 @@ fn address_locked(state: &ManifestIndexState, entry: &ManifestEntry) -> Option<A
             format!("/{}@{}", worker.name, worker.version)
         }));
     }
-    let owned = |host: &&String| state.host_routes.get(*host) == Some(&worker.name);
-    let host = served.then(|| entry.hosts.iter().find(owned))??;
-    Some(AppAddress::Host(host.clone()))
+    host.filter(|_| served).map(AppAddress::Host)
 }
 
 /// Register the `base` of a version. `/` is not a prefix: `root_worker` reads

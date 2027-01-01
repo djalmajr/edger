@@ -173,11 +173,16 @@ async fn install(
     zip: Vec<u8>,
     staged: bool,
 ) -> (StatusCode, serde_json::Value, String) {
-    let uri = if staged {
-        "/api/admin/workers/install?staged=true"
-    } else {
-        "/api/admin/workers/install"
-    };
+    post_zip(app, "install", zip, staged).await
+}
+
+async fn post_zip(
+    app: &Router,
+    route: &str,
+    zip: Vec<u8>,
+    staged: bool,
+) -> (StatusCode, serde_json::Value, String) {
+    let uri = format!("/api/admin/workers/{route}?staged={staged}");
     let response = app
         .clone()
         .oneshot(
@@ -2178,6 +2183,10 @@ async fn the_address_of_each_version_is_where_that_version_answers() {
             "public"
         };
         let zip = worker_zip_with_visibility(name, version, label, visibility, manifest);
+        // The inspection says it before the install does (EDG-221).
+        let (status, inspected, text) = post_zip(&app, "inspect", zip.clone(), staged).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_eq!(inspected["address"], address(installed_at), "{label}");
         let (status, installed, text) = install(&app, zip, staged).await;
         assert_eq!(status, StatusCode::CREATED, "{text}");
         assert_eq!(installed["address"], address(installed_at), "{label}");

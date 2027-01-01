@@ -37,7 +37,7 @@ behind a prefix-stripping proxy it ends with that prefix, for example
    in `index.html`, and the manifest in `public/manifest.yaml`. The full
    static-SPA contract: [references/spa-contract.md](references/spa-contract.md).
 4. **Pick a channel and install.** All four land in the same admin API:
-   - cPanel: the "Deploy an app" dialog; choose the zip (64 MiB cap).
+   - cPanel: the "Publish a version" dialog (Publish app in the list, Publish in the page of the app); choose the zip (64 MiB cap).
    - REST: `POST $EDGER_URL/api/admin/workers/install` with the raw zip body.
    - MCP HTTP: `edger.install_worker` with `zipBase64` on `$EDGER_URL/api/mcp`.
    - MCP stdio: the `edger-mcp` binary with `zipPath` inside the workspace.

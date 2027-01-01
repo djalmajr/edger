@@ -6,8 +6,8 @@ import {
 } from "@edger/ui/components/ui/input-group";
 import {
   RefreshCwIcon,
-  RocketIcon,
   SearchIcon,
+  UploadIcon,
 } from "@edger/ui/icons/lucide";
 import * as React from "react";
 
@@ -26,10 +26,9 @@ import { actorLabel, byLine, type ByLabels } from "../lib/deployments";
 import { formatFull, formatWhen } from "../lib/format";
 import { fill, useI18n } from "../lib/i18n";
 import { oldest, useLiveQuery } from "../lib/live-query";
-import { cpanelBasePath, routePath, type Target } from "../lib/route";
+import { cpanelBasePath, routePath } from "../lib/route";
 import { servingVersion } from "../lib/versions";
 import type { AccessStats } from "./access-metrics";
-import { DeployDialog } from "./deploy-dialog";
 import {
   DataGrid,
   DataGridColumnHeader,
@@ -38,6 +37,7 @@ import {
   useDataTable,
 } from "./data-table";
 import { Health, LoadError, StaleNotice } from "./live-state";
+import { PublishDialog } from "./publish-dialog";
 
 // The list of applications (EDG-221): one row per app, as in Cloudflare. The
 // versions live in the page of the app; the row says what answers, when it
@@ -58,18 +58,12 @@ type AppRow = {
 export function AppList({
   apiKey,
   data,
-  onOpen,
   onOpenApp,
   onRefresh,
   staleSince,
 }: {
   apiKey: string;
   data: RuntimeData;
-  /** Opens the screen of one version (the deploy result's buttons). */
-  onOpen(
-    worker: Target,
-    view: "files" | "logs" | "observability" | "secrets",
-  ): void;
   /** Opens the Deployments screen of one app (the name and the result). */
   onOpenApp(name: string): void;
   onRefresh(): Promise<void>;
@@ -334,7 +328,7 @@ export function AppList({
     <div className="grid gap-4">
       <div className="flex flex-wrap items-center gap-2">
         {/* Without an app there is nothing to search, and the button to
-            deploy is in the middle of the page. */}
+            publish is in the middle of the page. */}
         {!noApps && (
           <InputGroup className="w-64">
             <InputGroupAddon>
@@ -360,7 +354,7 @@ export function AppList({
           )}
           {canDeploy && !noApps && (
             <Button onClick={() => setDeployOpen(true)}>
-              <RocketIcon />
+              <UploadIcon />
               {t("workers.deploy")}
             </Button>
           )}
@@ -390,7 +384,7 @@ export function AppList({
       {noApps ? (
         <div className="grid justify-items-center gap-3 py-16 text-center">
           <span className="grid size-14 place-items-center rounded-full bg-primary/15 text-primary">
-            <RocketIcon className="size-7" />
+            <UploadIcon className="size-7" />
           </span>
           <strong className="text-lg">{t("workers.empty.title")}</strong>
           <p className="max-w-prose text-sm text-muted-foreground">
@@ -398,7 +392,7 @@ export function AppList({
           </p>
           {canDeploy && (
             <Button onClick={() => setDeployOpen(true)}>
-              <RocketIcon />
+              <UploadIcon />
               {t("workers.deploy")}
             </Button>
           )}
@@ -433,12 +427,11 @@ export function AppList({
           table={table}
         />
       )}
-      <DeployDialog
+      <PublishDialog
         apiKey={apiKey}
         appsUrl={data.appsUrl}
+        onClosed={(name) => name !== undefined && onOpenApp(name)}
         onDeployed={() => onRefresh()}
-        onOpen={(worker, view) => onOpen(worker, view)}
-        onOpenApp={onOpenApp}
         onOpenChange={setDeployOpen}
         open={deployOpen}
         principal={principal}

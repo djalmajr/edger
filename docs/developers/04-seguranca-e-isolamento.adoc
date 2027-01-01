@@ -76,7 +76,7 @@ anti-escalada.
 | Listagem de workers, erros e error summary.
 
 | `workers:install`
-| Install de pacote e rescan do index; no cPanel, o Deploy app e o Refresh.
+| Install de pacote e rescan do index; no cPanel, o Publish app e o Refresh.
 
 | `workers:delete`
 | Remoção de worker (uma versão ou todas); no cPanel, o Delete version.
