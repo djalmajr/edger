@@ -144,6 +144,10 @@ runtime:
   # feitos para a Cloudflare Workers; ver planning/edger/docs/workerd.md).
   # Instale-o num release próprio: os apps feitos para o Deno não rodam nele.
   jsRuntime: "process"
+  # Só com workerd: os endereços dos apps que não declaram allowNet
+  # (EDGER_WORKERD_ALLOW_NET). Vazio: nenhum. "true": todos. Ou uma lista
+  # separada por vírgulas. Um app com a rede limitada precisa de Linux 6.7.
+  workerdAllowNet: ""
   coreWorkerDir: "/opt/edger/core-workers"
   coreWorkerOverlayDir: "/app/core-worker-overlays"
   # Com a persistência de workers ligada, o overlay usa o mesmo PVC em

@@ -527,7 +527,12 @@ async fn an_app_sees_only_what_it_declares() {
         // workerd sets this one itself, and starts again.
         .filter(|entry| !entry.starts_with("GLIBC_TUNABLES="))
         .collect();
-    assert_eq!(environ, ["TOKEN=the-token-value"]);
+    // The way out of its calls (EDG-231), which the app does not see above.
+    let (proxies, others): (Vec<_>, Vec<_>) = environ
+        .into_iter()
+        .partition(|entry| entry.contains("_PROXY=http://127.0.0.1:"));
+    assert_eq!(others, ["TOKEN=the-token-value"]);
+    assert_eq!(proxies.len(), 2, "{proxies:?}");
     let command = fs::read(format!("/proc/{pid}/cmdline")).unwrap();
     assert!(!String::from_utf8_lossy(&command).contains("the-token-value"));
     let workdir = fs::read_link(format!("/proc/{pid}/cwd")).unwrap();

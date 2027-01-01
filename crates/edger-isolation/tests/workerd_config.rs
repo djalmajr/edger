@@ -408,8 +408,7 @@ fn a_rule_of_the_manifest_that_does_not_apply_is_refused() {
         version.check(manifest, WorkerdFiles::Present)
     };
     for (field, value, name) in [
-        ("allowNet", json!([]), "allowNet"),
-        ("allowNet", json!(["example.com"]), "allowNet"),
+        ("allowNet", json!(["https://example.com"]), "allowNet"),
         (
             "sse",
             json!({ "subscribe": ["/events"], "publish": ["/publish"] }),
@@ -431,6 +430,8 @@ fn a_rule_of_the_manifest_that_does_not_apply_is_refused() {
     let message = version.check(fullstack, WorkerdFiles::Present).unwrap_err();
     assert!(message.contains("kind"), "{message}");
     check("egress", json!({ "enabled": false })).unwrap();
+    check("allowNet", json!([])).unwrap();
+    check("allowNet", json!(["example.com", "*.example.com:443"])).unwrap();
     check("kind", json!("fetch")).unwrap();
 }
 

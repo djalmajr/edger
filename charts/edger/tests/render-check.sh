@@ -29,6 +29,14 @@ require 'EDGER_KEEP_VERSIONS: "5"' "$tmp/default.yaml"
 require 'EDGER_JS_RUNTIME: "process"' "$tmp/default.yaml"
 render --set runtime.jsRuntime=workerd >"$tmp/workerd.yaml"
 require 'EDGER_JS_RUNTIME: "workerd"' "$tmp/workerd.yaml"
+if grep -q EDGER_WORKERD_ALLOW_NET "$tmp/workerd.yaml"; then
+  echo 'FAIL: EDGER_WORKERD_ALLOW_NET present without runtime.workerdAllowNet' >&2
+  exit 1
+fi
+render --set runtime.workerdAllowNet=true >"$tmp/workerd-net.yaml"
+require 'EDGER_WORKERD_ALLOW_NET: "true"' "$tmp/workerd-net.yaml"
+render --set-string 'runtime.workerdAllowNet=a.test\,*.b.test:443' >"$tmp/workerd-net.yaml"
+require 'EDGER_WORKERD_ALLOW_NET: "a.test,*.b.test:443"' "$tmp/workerd-net.yaml"
 if grep -F 'EDGER_DENO_CACHE_ROOT' "$tmp/default.yaml"; then
   echo 'FAIL: EDGER_DENO_CACHE_ROOT present without denoCache.persistent' >&2
   exit 1
