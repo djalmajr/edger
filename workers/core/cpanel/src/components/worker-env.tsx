@@ -395,7 +395,12 @@ export function WorkerEnv({
       <Card className="gap-0 py-0">
         <CardHeader className="items-center border-b py-3">
           <CardTitle className="text-sm">{t("data.cardVariables")}</CardTitle>
-          {addButton && <CardAction>{addButton}</CardAction>}
+          {(searchField || addButton) && (
+            <CardAction className="flex items-center gap-2">
+              {searchField}
+              {addButton}
+            </CardAction>
+          )}
           {note && (
             <CardDescription className="col-start-1">
               {note}
@@ -403,7 +408,6 @@ export function WorkerEnv({
           )}
         </CardHeader>
         <CardContent className={TABLE_CARD_CONTENT}>
-          {searchField}
           {body}
         </CardContent>
         {dialogs}

@@ -223,6 +223,8 @@ pub struct DataFolders {
     measures: Arc<Mutex<Vec<DataMeasure>>>,
     /// (EDG-163) One copy, restore or deletion at a time.
     turn: Arc<tokio::sync::Mutex<()>>,
+    /// (EDG-221) One walk of a whole folder at a time for whoever looks at it.
+    look: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl DataFolders {
@@ -231,6 +233,7 @@ impl DataFolders {
             state_root,
             measures: Arc::default(),
             turn: Arc::default(),
+            look: Arc::default(),
         }
     }
 
@@ -526,7 +529,10 @@ impl DataFolders {
         let copies = Copies::of(&root, &runtime.data_key(name));
         let (namespace, _) = edger_core::parse_namespaced_name(name);
         let app = name.to_owned();
+        // The wait holds no thread, and a request that left gives its place.
+        let look = Arc::clone(&self.look).lock_owned().await;
         let read = tokio::task::spawn_blocking(move || {
+            let _until_the_end = look;
             let stores = match version.filter(|version| runs_on_workerd(&version.kind)) {
                 None => Vec::new(),
                 Some(version) => check_workerd_app(
