@@ -236,6 +236,10 @@ pub struct WorkerEnabledPlan {
     /// (EDG-98) The version the public unversioned route served right before
     /// the operation (`None` when nothing resolved).
     pub default_before: Option<String>,
+    /// (EDG-221) The version it serves right after the operation, read under
+    /// the same write lock that applied it, so a change that comes next never
+    /// shows here. `None` in a plan that was not applied yet.
+    pub default_after: Option<String>,
 }
 
 /// (EDG-98) One indexed version as seen by the retention rule.
@@ -1649,9 +1653,9 @@ impl ManifestIndex {
         version: Option<&str>,
         enabled: bool,
         expected: &WorkerEnabledPlan,
-    ) -> Result<AdminWorkerInfo, CoreError> {
+    ) -> Result<WorkerEnabledPlan, CoreError> {
         let mut state = self.inner.write().map_err(|_| lock_err())?;
-        let fresh = self.worker_enabled_plan_locked(&state, name, version, enabled)?;
+        let mut fresh = self.worker_enabled_plan_locked(&state, name, version, enabled)?;
         if !plan_effects_match(expected, &fresh) {
             return Err(CoreError::new(
                 "DEPLOY_IN_PROGRESS",
@@ -1659,7 +1663,8 @@ impl ManifestIndex {
             ));
         }
         Self::apply_plan_locked(&mut state, &fresh);
-        Ok(fresh.info)
+        fresh.default_after = public_default_locked(&state, name).ok();
+        Ok(fresh)
     }
 
     /// The in-memory half of an enable/disable operation: assign every flag
@@ -1819,6 +1824,7 @@ impl ManifestIndex {
             changes,
             removes_default,
             default_before: public_default_locked(state, name).ok(),
+            default_after: None,
         })
     }
 

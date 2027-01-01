@@ -517,6 +517,13 @@ fn install_worker_properties(local: bool) -> Vec<(&'static str, Value)> {
                 "description": "Revision the caller last saw for this draft (returned by install/list). Mandatory with force: prevents two overlapping autosaves from publishing older code last."
             }),
         ),
+        (
+            "note",
+            json!({
+                "type": "string",
+                "description": "One line about what was published, for the app's deployment history (EDG-221). At most 200 characters; a private value that EdgeR knows is stored as [redacted]."
+            }),
+        ),
     ]);
     properties
 }

@@ -125,7 +125,11 @@ pub fn launch(command: &mut Command, port: &mut Port, log: &Path, limit: Duratio
         port,
         limit,
         |port| {
-            let output = fs::File::create(log).unwrap();
+            // Empty, and then each writer adds at the end: with two instances on
+            // one log, a place of its own would let the first one write over
+            // the `edger listening` line of the second.
+            fs::write(log, "").unwrap();
+            let output = fs::File::options().append(true).open(log).unwrap();
             command
                 .env("PORT", port.number().to_string())
                 .stdout(output.try_clone().unwrap())

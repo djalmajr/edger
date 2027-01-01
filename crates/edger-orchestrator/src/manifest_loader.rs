@@ -700,7 +700,7 @@ pub(crate) fn persist_worker_enabled_with_changes(
     run_persist_worker_enabled_before_apply_for_test(index);
     // In-memory half: the apply re-plans under the write lock and proceeds
     // only when the fresh plan still matches the one written to disk.
-    let result: Result<AdminWorkerInfo, CoreError> = match disk_result {
+    let result = match disk_result {
         Ok(()) => index.apply_persisted_worker_enabled(name, version, enabled, &plan),
         Err(error) => Err(error),
     };
@@ -718,7 +718,12 @@ pub(crate) fn persist_worker_enabled_with_changes(
             "enable/disable rolled back: the persisted toggle was not applied"
         );
     }
-    result.map(|info| crate::manifest_index_stub::WorkerEnabledPlan { info, ..plan })
+    // `changes` stays the one of the snapshot: its `prior` is from before the
+    // markers were written.
+    result.map(|applied| crate::manifest_index_stub::WorkerEnabledPlan {
+        changes: plan.changes,
+        ..applied
+    })
 }
 
 /// Best-effort rollback of a cleared default-version pointer: temp file,

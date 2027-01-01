@@ -77,6 +77,11 @@ struct ServerStateInner {
     /// `EDGER_SECRETS_KEY_FILE` (as rotas respondem 503
     /// `SECRETS_UNAVAILABLE`).
     app_secrets: std::sync::OnceLock<std::sync::Arc<crate::app_secrets::AppSecretVault>>,
+    /// (EDG-221) Histórico de mudanças de cada app: registro no boot (uma
+    /// vez). O arquivo nasce com a primeira escrita, não no boot. `None` =
+    /// instância de biblioteca sem binário: as rotas de leitura respondem o
+    /// histórico vazio e as de escrita nada registram (a mudança acontece).
+    deployments: std::sync::OnceLock<std::sync::Arc<crate::deployments::DeploymentStore>>,
     /// Serviço host de banco SQLD gerenciado (EDG-54) e a origem de dados
     /// normalizada do host: registro no boot (uma vez). `None` = serviço
     /// desconfigurado (as rotas de banco respondem 503 `SQLD_UNAVAILABLE`).
@@ -132,6 +137,7 @@ impl ServerState {
                 worker_errors: crate::worker_errors::WorkerErrorLog::default(),
                 detach_budget: std::sync::OnceLock::new(),
                 app_secrets: std::sync::OnceLock::new(),
+                deployments: std::sync::OnceLock::new(),
                 sqld_managed: std::sync::OnceLock::new(),
                 egress_metrics: std::sync::OnceLock::new(),
                 sse_broker: std::sync::OnceLock::new(),
@@ -264,6 +270,19 @@ impl ServerState {
     /// o resolvedor de injeção no spawn leem por aqui.
     pub fn app_secrets(&self) -> Option<&std::sync::Arc<crate::app_secrets::AppSecretVault>> {
         self.inner.app_secrets.get()
+    }
+
+    /// Registra o store do histórico de deploy (EDG-221). Definido no boot,
+    /// uma vez; definir duas vezes é no-op (a primeira chamada vence).
+    pub fn set_deployments(&self, store: std::sync::Arc<crate::deployments::DeploymentStore>) {
+        let _ = self.inner.deployments.set(store);
+    }
+
+    /// O store do histórico de deploy, quando registrado (EDG-221). As
+    /// rotas de escrita registram a mudança aqui; as de leitura página por
+    /// aqui. `None` responde histórico vazio, nunca erro.
+    pub fn deployments(&self) -> Option<&std::sync::Arc<crate::deployments::DeploymentStore>> {
+        self.inner.deployments.get()
     }
 
     /// Registra o serviço SQLD gerenciado (EDG-54) e a origem de dados

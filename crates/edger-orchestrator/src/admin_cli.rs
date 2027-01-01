@@ -434,6 +434,24 @@ pub const COMMANDS: &[Spec] = &[
         columns: &[],
         list_key: None,
     },
+    // (EDG-221) O histórico de mudanças do app: quem, por onde, quando.
+    Spec {
+        group: "deployments",
+        name: "list",
+        usage: "deployments list <app> [--limit <n>] [--before <id>] [--json]",
+        method: "GET",
+        path: "/api/admin/workers/{name}/deployments",
+        args: &[
+            APP,
+            query_option!("--limit", "limit"),
+            query_option!("--before", "before"),
+        ],
+        destructive: false,
+        body: BodyKind::None,
+        output: OutputKind::Table,
+        columns: &["id", "version", "action", "at", "via", "note"],
+        list_key: Some("deployments"),
+    },
     Spec {
         group: "secrets",
         name: "list",
@@ -931,10 +949,18 @@ pub fn percent_encode(value: &str) -> String {
     out
 }
 
+/// Drops what would break one line or hide text, so one row of JSON prints as
+/// one line here (EDG-188). What counts is the SAME rule the note of the
+/// history is validated by (EDG-221 F1, [`crate::deployments::breaks_one_line`]):
+/// controls and the invisible direction and format characters go (the tab and
+/// the newline of the CLI's own layout stay, the joiners U+200C/U+200D pass),
+/// so a stored note and a printed row never disagree about what one line is.
+/// The credential of the caller is also a secret in the caller's own command
+/// line, so it never appears on the output either.
 fn sanitize(text: &str, credential: Option<&Credential>) -> String {
     let mut out: String = text
         .chars()
-        .filter(|ch| !ch.is_control() || *ch == '\n' || *ch == '\t')
+        .filter(|ch| *ch == '\n' || *ch == '\t' || !crate::deployments::breaks_one_line(*ch))
         .collect();
     if let Some(credential) = credential {
         if !credential.0.is_empty() {
