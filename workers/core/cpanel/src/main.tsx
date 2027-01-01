@@ -151,6 +151,7 @@ import {
   apiDownload,
   apiJson,
   can,
+  compareSemver,
   canChangeApp,
   canManageKeys,
   clearSession,
@@ -1308,7 +1309,9 @@ function AppSettings({
   app: string;
   data: RuntimeData;
 }) {
-  const versions = data.workers.filter((worker) => worker.name === app);
+  const versions = data.workers
+    .filter((worker) => worker.name === app)
+    .sort((left, right) => compareSemver(right.version, left.version));
   if (versions.length === 0) return null;
   return (
     <RoutingPolicyPanel
@@ -1347,9 +1350,18 @@ function Shell({
   const [pageActionsElement, setPageActionsElement] =
     React.useState<HTMLDivElement | null>(null);
   const [openedEvent, setOpenedEvent] = React.useState<OperationalEvent>();
-  const [route, setRoute] = React.useState(() =>
+  const [address, setRoute] = React.useState(() =>
     readRoute(location.pathname, cpanelBase, location.search),
   );
+  const routingPolicyEnabled =
+    data.tenantRoutingEnabled === true ||
+    data.weightedRoutingEnabled === true;
+  // The Settings of an app exist only while a routing feature is on: an
+  // address kept from before opens the page of the app.
+  const route: RouteState =
+    address.view === "settings" && address.app && !routingPolicyEnabled
+      ? { ...address, view: "deployments" }
+      : address;
   const active =
     NAVIGATION.find((entry) => entry.id === route.view) ??
     NAVIGATION.find(
@@ -1419,9 +1431,6 @@ function Shell({
   // routing feature is on: with both flags off the Settings tab is not
   // drawn, the panel is not mounted at all (no policy API call) and no
   // disabled-policy message is shown.
-  const routingPolicyEnabled =
-    data.tenantRoutingEnabled === true ||
-    data.weightedRoutingEnabled === true;
   const hasTabs = route.target
     ? canReadFiles || canObserve || canReadSecrets
     : canObserve && ["observability", "logs"].includes(route.view);
@@ -1786,16 +1795,12 @@ function Shell({
             {route.view === "settings" &&
               !missingPermission &&
               (route.app ? (
-                // The Settings tab of an app exists only while a routing
-                // feature is on; an address kept from before answers nothing.
-                routingPolicyEnabled && (
-                  <AppSettings
-                    apiKey={apiKey}
-                    app={route.app}
-                    data={data}
-                    key={route.app}
-                  />
-                )
+                <AppSettings
+                  apiKey={apiKey}
+                  app={route.app}
+                  data={data}
+                  key={route.app}
+                />
               ) : (
                 <ConsoleSettings
                   apiKey={apiKey}

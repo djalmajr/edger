@@ -4,10 +4,9 @@ import * as React from "react";
 import { can, type Principal } from "../lib/api";
 import { fill, useI18n } from "../lib/i18n";
 
-// The frame of the two screens of one app (EDG-221): the breadcrumb that
-// replaces the title in the header and the segmented tabs Metrics and
-// Deployments. One component for both screens, so the frame is the same in
-// each and the permission rule for Metrics lives in one place.
+// The frame of the screens of one app (EDG-221): the breadcrumb that replaces
+// the title in the header, and the tabs. One component for all of them, so the
+// frame is the same and the rule of each tab is in one place.
 
 export function AppBreadcrumb({
   appName,

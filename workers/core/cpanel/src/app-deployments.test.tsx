@@ -60,6 +60,7 @@ let answerPage: ((body: unknown, status?: number) => void) | null = null;
 let asked: string[] = [];
 let answerOther: (() => void) | null = null;
 let holdPromote = false;
+let weighted = false;
 let answerPromote: (() => void) | null = null;
 
 const pageNow = () => ({
@@ -100,7 +101,7 @@ const routes: Record<string, Answer> = {
       mustChangePassword: false,
       principal,
       tenantRoutingEnabled: false,
-      weightedRoutingEnabled: false,
+      weightedRoutingEnabled: weighted,
     })(init),
   "/api/admin/workers": (init) => json({ workers })(init),
   "/api/admin/workers/error-summary": json({ summary: {} }),
@@ -211,6 +212,7 @@ describe("Deployments screen", () => {
     answerPage = null;
     asked = [];
     holdPromote = false;
+    weighted = false;
     answerPromote = null;
   });
 
@@ -393,6 +395,25 @@ describe("Deployments screen", () => {
     answerOther?.();
     await pass(200);
     expect(cardNamed("Live now").textContent).toContain("7.0.0");
+  }, 30000);
+
+  it("has the Settings of the app only while a routing feature is on", async () => {
+    await open("/cpanel/workers/shop/settings");
+    await reload();
+    // Off: no tab, and the address opens the page of the app.
+    expect(screen.queryByRole("tab", { name: "Settings" })).toBeNull();
+    expect(cardNamed("Live now").textContent).toContain("2.0.0");
+
+    weighted = true;
+    workers = [worker("1.9.0"), worker("1.10.0")];
+    await pass(6000);
+    await reload();
+    const tab = screen.getByRole("tab", { name: "Settings" });
+    expect(tab.getAttribute("aria-selected")).toBe("true");
+    expect(screen.queryByText("Live now")).toBeNull();
+    // The newest version first, as in the history.
+    expect(text().indexOf("1.10.0")).toBeGreaterThan(-1);
+    expect(text().indexOf("1.10.0")).toBeLessThan(text().indexOf("1.9.0"));
   }, 30000);
 
   it("says why nobody goes back to an internal version", async () => {

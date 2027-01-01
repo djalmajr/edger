@@ -117,6 +117,6 @@ describe("applications list of an account that sees no app", () => {
         "This account sees no app: there is none in its namespaces and workers.",
       ),
     ).toBeTruthy();
-    expect(screen.queryByText("No applications match the current filters.")).toBeNull();
+    expect(screen.queryByText("No application matches the search.")).toBeNull();
   });
 });
