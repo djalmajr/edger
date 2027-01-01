@@ -42,7 +42,42 @@ pub(super) struct DeclaredMigrations {
     pub table: String,
 }
 
+/// (EDG-221) One place where an app keeps data.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WorkerdStore {
+    /// `d1`, `r2`, `kv`, `durable_object` or `queue`.
+    pub kind: &'static str,
+    /// The binding.
+    pub name: String,
+}
+
 impl DataBindings {
+    pub(super) fn stores(&self) -> Vec<WorkerdStore> {
+        [
+            ("d1", "/d1_databases", "binding"),
+            ("r2", "/r2_buckets", "binding"),
+            ("kv", "/kv_namespaces", "binding"),
+            ("durable_object", "/durable_objects/bindings", "name"),
+            ("queue", "/queues/producers", "binding"),
+        ]
+        .into_iter()
+        .flat_map(|(kind, place, name)| {
+            let fields = place[1..].split_once('/');
+            let list = match fields {
+                Some((field, inner)) => self.fields.get(field).and_then(|it| it.get(inner)),
+                None => self.fields.get(&place[1..]),
+            };
+            let items = list.and_then(Value::as_array).into_iter().flatten();
+            items.filter_map(move |item| {
+                Some(WorkerdStore {
+                    kind,
+                    name: item.get(name)?.as_str()?.to_owned(),
+                })
+            })
+        })
+        .collect()
+    }
+
     /// Take the fields out of `declared`.
     pub(super) fn take(declared: &mut Fields) -> Result<Self, IsolationError> {
         let mut data = Self::default();

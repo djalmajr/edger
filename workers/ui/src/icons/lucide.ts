@@ -8,6 +8,7 @@ import ChevronsLeft from "~icons/lucide/chevrons-left";
 import ChevronsRight from "~icons/lucide/chevrons-right";
 import CircleCheck from "~icons/lucide/circle-check";
 import Info from "~icons/lucide/info";
+import History from "~icons/lucide/history";
 import LoaderCircle from "~icons/lucide/loader-circle";
 import OctagonX from "~icons/lucide/octagon-x";
 import PanelLeft from "~icons/lucide/panel-left";
@@ -18,6 +19,7 @@ import Trash2 from "~icons/lucide/trash-2";
 import TriangleAlert from "~icons/lucide/triangle-alert";
 import X from "~icons/lucide/x";
 import Asterisk from "~icons/lucide/asterisk";
+import ArrowLeftRight from "~icons/lucide/arrow-left-right";
 import Atom from "~icons/lucide/atom";
 import Ban from "~icons/lucide/ban";
 import Boxes from "~icons/lucide/boxes";
@@ -133,10 +135,12 @@ export {
   Upload as UploadIcon,
   Activity as ActivityIcon,
   ArrowLeft as ArrowLeftIcon,
+  ArrowLeftRight as ArrowLeftRightIcon,
   Box as BoxIcon,
   Cpu as CpuIcon,
   EyeOff as EyeOffIcon,
   HeartPulse as HeartPulseIcon,
+  History as HistoryIcon,
   KeyRound as KeyRoundIcon,
   LogIn as LogInIcon,
   LogOut as LogOutIcon,

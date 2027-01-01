@@ -965,7 +965,9 @@ describe("screens that read the API every 5 s", () => {
   it.each([
     [["files:read", "observability:read"], ["Files", "Observability", "Logs", "Environment"]],
     [["files:read"], ["Files", "Environment"]],
-    [["secrets:read"], ["Secrets"]],
+    // (EDG-221) The Secrets tab left the version: reading secrets belongs to
+    // the app, so a secrets-only credential has no tab of a version.
+    [["secrets:read"], []],
     [["observability:read"], ["Observability", "Logs"]],
     [[], []],
   ])("missing permission: with %j an app has the tabs %j", async (permissions, names) => {
@@ -974,6 +976,45 @@ describe("screens that read the API every 5 s", () => {
     await open("/cpanel/workers/shop/1.0.0/logs");
     expect(screen.getByRole("heading", { name: "shop" })).toBeTruthy();
     expect(tabs()).toEqual(names);
+  });
+
+  // (EDG-221) The old address of the Secrets tab of a version opens the
+  // app's Data and secrets tab, and the address in the bar says so.
+  it("the old address of a version's Secrets opens the app's Data tab", async () => {
+    allow("workers:read", "secrets:read");
+    api["/api/admin/workers/shop/secrets"] = json([]);
+    await signIn();
+    await open("/cpanel/workers/shop/1.0.0/secrets");
+    await pass(500);
+    expect(window.location.pathname).toBe("/cpanel/workers/shop/data");
+    expect(tabs()).toContain("Data and secrets");
+    await pass(500);
+    expect(text()).toContain("This app has no secrets.");
+  });
+
+  // (EDG-221) The Data tab opens with either of the two reads its cards
+  // need: without both, it is there, off, and says which ones.
+  it("keeps the Data tab off for a credential that can read neither card", async () => {
+    allow("workers:read");
+    await signIn();
+    await open("/cpanel/workers/shop/deployments");
+    await pass(500);
+    const tab = screen.getByRole("tab", { name: "Data and secrets" });
+    expect(
+      tab.hasAttribute("disabled") || tab.getAttribute("aria-disabled") === "true",
+    ).toBe(true);
+    expect(text()).toContain("Needs files:read or secrets:read.");
+  });
+
+  it.each(["files:read", "secrets:read"])("opens the Data tab with %s alone", async (permission) => {
+    allow("workers:read", permission);
+    await signIn();
+    await open("/cpanel/workers/shop/deployments");
+    await pass(500);
+    const tab = screen.getByRole("tab", { name: "Data and secrets" });
+    expect(tab.getAttribute("aria-disabled")).not.toBe("true");
+    expect(tab.hasAttribute("disabled")).toBe(false);
+    expect(tab.getAttribute("title")).toBeNull();
   });
 
   const USERS = "/api/admin/users";

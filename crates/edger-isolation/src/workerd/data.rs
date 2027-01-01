@@ -264,6 +264,13 @@ pub fn has_workerd_data(state_root: &Path, namespace: Option<&str>, name: &str) 
         .is_ok_and(|found| found.is_dir())
 }
 
+/// (EDG-221) The space that the data of one app take; zero without a folder. It
+/// blocks, as [`workerd_data_sizes`] does.
+pub fn workerd_data_bytes(state_root: &Path, namespace: Option<&str>, name: &str) -> u64 {
+    let root = state_root.join(STATE_DIR).join(DATA_DIR);
+    tree_bytes(root.join(data_key(namespace, name)))
+}
+
 /// The space that the data of one app takes on the disk.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WorkerdDataSize {

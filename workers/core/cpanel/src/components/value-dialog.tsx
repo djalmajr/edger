@@ -9,6 +9,7 @@ import {
   DialogTitle,
 } from "@edger/ui/components/ui/dialog";
 import { Input } from "@edger/ui/components/ui/input";
+import { EyeIcon, EyeOffIcon } from "@edger/ui/icons/lucide";
 import { Textarea } from "@edger/ui/components/ui/textarea";
 import * as React from "react";
 
@@ -22,25 +23,31 @@ export type NameProblem = (name: string) => string | undefined;
 export function RecycleChoice({
   checked,
   disabled,
+  hint,
   label,
   onChange,
 }: {
   checked: boolean;
   disabled: boolean;
+  /** A second line under the choice, for what "later" means. */
+  hint?: string;
   label: string;
   onChange(checked: boolean): void;
 }) {
   return (
-    <label className="flex items-start gap-2 text-sm">
-      <input
-        checked={checked}
-        className="mt-0.5 size-4 accent-primary"
-        disabled={disabled}
-        onChange={(event) => onChange(event.currentTarget.checked)}
-        type="checkbox"
-      />
-      <span>{label}</span>
-    </label>
+    <div className="grid gap-1">
+      <label className="flex items-start gap-2 text-sm">
+        <input
+          checked={checked}
+          className="mt-0.5 size-4 accent-primary"
+          disabled={disabled}
+          onChange={(event) => onChange(event.currentTarget.checked)}
+          type="checkbox"
+        />
+        <span>{label}</span>
+      </label>
+      {hint && <p className="pl-6 text-xs text-muted-foreground">{hint}</p>}
+    </div>
   );
 }
 
@@ -57,9 +64,11 @@ export function ValueDialog<T>({
   nameProblem,
   onClose,
   onSaved,
+  recycleHint,
   recycleLabel,
   required = false,
   save,
+  submitLabel,
   title,
 }: {
   canRecycle: boolean;
@@ -71,10 +80,14 @@ export function ValueDialog<T>({
   nameProblem: NameProblem;
   onClose(): void;
   onSaved(result: T): void;
+  /** A second line under the Apply-now choice. */
+  recycleHint?: string;
   recycleLabel: string;
   /** An empty value is not a value. */
   required?: boolean;
   save(name: string, value: string, recycle: boolean): Promise<T>;
+  /** What the submit button says: adding, changing, or saving. */
+  submitLabel?: string;
   title: string;
 }) {
   const { t } = useI18n();
@@ -83,6 +96,8 @@ export function ValueDialog<T>({
   const [name, setName] = React.useState(fixedName ?? "");
   const [value, setValue] = React.useState(initialValue);
   const [recycle, setRecycle] = React.useState(false);
+  // A masked value opens hidden; the eye shows it only while it is on.
+  const [shown, setShown] = React.useState(false);
   const problem = fixedName === undefined && name ? nameProblem(name) : undefined;
   const saving = useMutation({
     // What was typed does not stay in memory after the dialog closes.
@@ -133,14 +148,31 @@ export function ValueDialog<T>({
             )}
           </div>
           <div className="grid gap-1.5">
-            <label className="text-sm font-medium" htmlFor={`${id}-value`}>
-              {t("values.value")}
-            </label>
+            <div className="flex items-center justify-between">
+              <label className="text-sm font-medium" htmlFor={`${id}-value`}>
+                {t("values.value")}
+              </label>
+              {masked && (
+                <button
+                  aria-pressed={shown}
+                  className="flex items-center gap-1.5 text-xs text-muted-foreground hover:text-foreground"
+                  onClick={() => setShown((was) => !was)}
+                  type="button"
+                >
+                  {shown ? (
+                    <EyeOffIcon className="size-3.5" />
+                  ) : (
+                    <EyeIcon className="size-3.5" />
+                  )}
+                  {shown ? t("values.hide") : t("values.show")}
+                </button>
+              )}
+            </div>
             {/* Not a password field, which would lose the lines of a key. */}
             <Textarea
               autoCapitalize="none"
               autoComplete="off"
-              className={`max-h-60 font-mono break-all ${masked ? "[-webkit-text-security:disc]" : ""}`}
+              className={`max-h-60 font-mono break-all ${masked && !shown ? "[-webkit-text-security:disc]" : ""}`}
               disabled={saving.isPending}
               id={`${id}-value`}
               onChange={(event) => setValue(event.target.value)}
@@ -153,6 +185,7 @@ export function ValueDialog<T>({
             <RecycleChoice
               checked={recycle}
               disabled={saving.isPending}
+              hint={recycleHint}
               label={recycleLabel}
               onChange={setRecycle}
             />
@@ -168,7 +201,7 @@ export function ValueDialog<T>({
               {t("values.cancel")}
             </Button>
             <Button disabled={!ready || saving.isPending} type="submit">
-              {saving.isPending ? t("values.saving") : t("values.save")}
+              {saving.isPending ? t("values.saving") : (submitLabel ?? t("values.save"))}
             </Button>
           </DialogFooter>
         </form>

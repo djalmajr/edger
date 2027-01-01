@@ -35,6 +35,11 @@ type DataTableHandle<TData extends RowData> = ReactTable<
   unknown
 >;
 
+/** The content of a card whose table goes from side to side: the table gives its
+ * frame to the card, and everything else keeps the space of a card. */
+export const TABLE_CARD_CONTENT =
+  "space-y-3 px-0 [&>:not([data-slot=data-grid])]:px-4 [&>:not([data-slot=data-grid])]:pt-3 [&>:not([data-slot=data-grid]):last-child]:pb-3 [&_[data-slot=data-table-frame]]:rounded-none [&_[data-slot=data-table-frame]]:border-0 [&_[data-slot=data-grid]]:gap-0 [&_[data-slot=data-table-pagination]]:border-t [&_[data-slot=data-table-pagination]]:px-4 [&_[data-slot=data-table-pagination]]:py-3 [&_td:first-child]:pl-4 [&_td:last-child]:pr-4 [&_th:first-child]:pl-4 [&_th:last-child]:pr-4";
+
 interface DataGridProps<TData extends RowData> {
   /** Column that absorbs the leftover width under `fixedLayout` (old grid). */
   elasticColumnId?: string;

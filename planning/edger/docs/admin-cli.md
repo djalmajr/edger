@@ -65,6 +65,7 @@ kubectl -n edger exec deploy/edger -- edger admin state export > estado.zip
 | `database create <app> --quota-bytes <bytes>` | `PUT /api/admin/workers/{app}/database` |
 | `database backup <app>` | `POST /api/admin/workers/{app}/database/backup` |
 | `data backup <app>` | `POST /api/admin/workers/{app}/data/backup` |
+| `data show <app>` | `GET /api/admin/workers/{app}/data` (onde a versão no ar guarda os dados, o tamanho e a última cópia) |
 | `data backups <app>` | `GET /api/admin/workers/{app}/data/backups` |
 | `data restore <app> <copy> --yes` | `POST /api/admin/workers/{app}/data/restore` |
 | `data delete <app> --yes` | `DELETE /api/admin/workers/{app}/data?confirm=<app>` |
