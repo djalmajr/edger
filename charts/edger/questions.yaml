@@ -70,6 +70,14 @@ questions:
     default: true
     group: Runtime
 
+  - variable: keepVersions
+    label: Versions Kept per App
+    description: How many of the newest versions of each app stay when another one starts to answer. Older disabled versions are deleted, never the data nor the secrets of the app. 0 keeps every version.
+    type: int
+    min: 0
+    default: 5
+    group: Runtime
+
   - variable: consoleLogs.persistent
     label: Keep the Console of the Apps on the Volume
     description: What the apps write on their console survives a restart, up to a size and a number of days for each app. Needs the persistence of the user workers.

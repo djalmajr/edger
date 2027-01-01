@@ -62,6 +62,7 @@ struct ServerStateInner {
     compression_config: std::sync::OnceLock<CompressionConfig>,
     /// (EDG-98) Turn off older versions when the default changes.
     auto_disable_old_versions: std::sync::OnceLock<bool>,
+    keep_versions: std::sync::OnceLock<u32>,
     /// Compression byte counters (EDG-6): shared by the pipeline layers and
     /// rendered by `/metrics`.
     compression_metrics: CompressionMetrics,
@@ -132,6 +133,7 @@ impl ServerState {
                 tenant_routing_metrics: TenantRoutingMetrics::default(),
                 compression_config: std::sync::OnceLock::new(),
                 auto_disable_old_versions: std::sync::OnceLock::new(),
+                keep_versions: std::sync::OnceLock::new(),
                 compression_metrics: CompressionMetrics::default(),
                 operational_events: crate::observability::OperationalStore::default(),
                 worker_errors: crate::worker_errors::WorkerErrorLog::default(),
@@ -410,6 +412,17 @@ impl ServerState {
             .get()
             .copied()
             .unwrap_or(true)
+    }
+
+    /// (EDG-222) How many of the newest versions of an app stay when another one
+    /// starts to answer. Set once at boot; the first call wins.
+    pub fn set_keep_versions(&self, keep: u32) {
+        let _ = self.inner.keep_versions.set(keep);
+    }
+
+    /// Zero, which keeps every version, unless `set_keep_versions` said more.
+    pub fn keep_versions(&self) -> u32 {
+        self.inner.keep_versions.get().copied().unwrap_or(0)
     }
 
     pub fn compression_metrics(&self) -> CompressionMetrics {

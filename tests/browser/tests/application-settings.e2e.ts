@@ -76,6 +76,9 @@ test("application-settings: the General card, the tasks of the manifest, and the
     // What the installation gives the app, from the server: memory of the
     // process and the visit time, this one said in words.
     await expect(screen.getByText("Memory per process")).toBeVisible();
+    // The default of the server, because neither the manifest nor the environment says.
+    await expect(screen.getByText(/^Versions kept/)).toBeVisible();
+    await expect(screen.getByText("5", { exact: true })).toBeVisible();
     await expect(screen.getByText(/MB/)).toBeVisible();
     await expect(screen.getByText("Max visit time")).toBeVisible();
     await expect(screen.getByText(/second/)).toBeVisible();

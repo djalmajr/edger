@@ -125,6 +125,8 @@ export type ByLabels = {
   /** `a user`: a person whose name the server hid from this reader. */
   actorPerson: string;
   api: string;
+  /** An old version that left by itself after the change of this person. */
+  cleanup: string;
   console: string;
   mcp: string;
   /** `by {name}, {way}`. */
@@ -160,6 +162,8 @@ export function byLine(
         ? labels.mcp
         : row.via === "api"
           ? labels.api
-          : row.via;
+          : row.via === "cleanup"
+            ? labels.cleanup
+            : row.via;
   return fill(labels.template, { name: actorLabel(labels, row), way });
 }

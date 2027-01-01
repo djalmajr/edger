@@ -164,6 +164,10 @@ export type Worker = {
   /** (EDG-221) What the version may use; `null` or absent when the server
    * sends none (a site without a process, or an older server). */
   limits?: WorkerLimits | null;
+  /** (EDG-222) How many of the newest versions of the app stay when another one
+   * starts to answer; zero is all. `null` for a core app, absent in an older
+   * server. */
+  keepVersions?: number | null;
   name: string;
   namespace?: string | null;
   origin?: string;

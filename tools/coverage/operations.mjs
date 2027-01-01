@@ -37,9 +37,10 @@ export const AREAS = [
   [/^\/(?:session|login|login-options|logout|me\/password|settings)$/, server("apps_origin.rs", "tenant_identity.rs")],
   [/^\/(?:keys(?:\/\{id\}(?:\/(?:revoke|rotate))?)?|users(?:\/\{id\}(?:\/reset-password)?)?|sessions(?:\/\{id\})?)$/, []],
   [/^\/(?:catalog|workers|routing-policy)$/, VERSIONS],
-  [/^\/workers\/(?:install|inspect|rescan|\{name\}\/(?:enable|disable|promote|recycle))$/, [...VERSIONS, ...PROCESSES, ...SECRETS]],
-  // It takes the data and the errors of the app with it.
-  [/^\/workers\/\{name\}$/, [...VERSIONS, ...PROCESSES, ...WORKERD_DATA, ...server("worker_errors.rs")]],
+  [/^\/workers\/(?:install|inspect|rescan|\{name\}\/(?:enable|disable|promote|recycle))$/, [...VERSIONS, ...PROCESSES, ...SECRETS, ...server("old_versions.rs")]],
+  [/^\/workers\/cleanup$/, [...VERSIONS, ...PROCESSES, ...server("old_versions.rs", "worker_errors.rs")]],
+  // It takes the data, the secrets and the errors of the app with it.
+  [/^\/workers\/\{name\}$/, [...VERSIONS, ...PROCESSES, ...SECRETS, ...WORKERD_DATA, ...server("worker_errors.rs")]],
   [/^\/workers\/(?:error-summary|\{name\}\/errors)$/, [...VERSIONS, ...server("worker_errors.rs")]],
   [/^\/workers\/\{name\}\/(?:invoke(?:\/\{\*path\})?|health-check)$/, [...VERSIONS, ...PROCESSES, ...SECRETS, ...VISIT]],
   // A write can start the versions that use the secret again.

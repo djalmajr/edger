@@ -400,6 +400,37 @@ deleted.
 Set `autoDisableOldVersions: false` to keep every version enabled. An invalid
 value of the variable logs a warning and falls back to `on`.
 
+### Old versions leave the volume
+
+Since 0.7.0, after the same change of version, the disabled versions that are not
+among the newest ones of the app are **deleted**. `keepVersions: 5` (the default,
+mapped to `EDGER_KEEP_VERSIONS`) says how many of the newest stay, the one that
+answers included; `0` keeps every version, and so does a value that cannot be
+read, with a warning. `keepVersions` in the manifest of the version that answers
+decides for its app.
+
+- Never deleted: the version that answers, the one before it, any enabled
+  version, the ones with weight in the routing policy, staged versions, internal
+  drafts, the ones with a `release` still to run, and the core apps. An app that
+  is off the air keeps every version.
+- Only the files of the version leave. The data, the variables of the other
+  versions and the secrets of the app stay. A version of a secret that only the
+  deleted version asked for is forgotten when that secret is written again.
+- The promote and install responses list them in `removing`; they leave in the
+  background. Each one records a `worker.version_removed` event with the bytes it
+  gave back, and a line in the history of the app. A version that cannot be
+  deleted stays, with a `warn`, and the next change tries again.
+
+**Before the upgrade to 0.7.0**, to choose what leaves, install it with
+`keepVersions: 0` and look at the list, which deletes nothing:
+
+```bash
+edger admin workers cleanup --keep 5
+```
+
+Then run it again with `--yes` to delete them now, or set `keepVersions: 5` and
+let each app do it at its next change of version.
+
 ## Console of the apps on the volume
 
 EdgeR keeps the last events of all the apps in memory: 2,000 in all and 200 for

@@ -25,6 +25,7 @@ if grep -E 'EDGER_SQLD_|EDGER_SSE_|EDGER_HTTP_DRAIN_MS|EDGER_BUNDLE_' "$tmp/defa
 fi
 require 'terminationGracePeriodSeconds: 45' "$tmp/default.yaml"
 require 'EDGER_AUTO_DISABLE_OLD_VERSIONS: "on"' "$tmp/default.yaml"
+require 'EDGER_KEEP_VERSIONS: "5"' "$tmp/default.yaml"
 require 'EDGER_JS_RUNTIME: "process"' "$tmp/default.yaml"
 render --set runtime.jsRuntime=workerd >"$tmp/workerd.yaml"
 require 'EDGER_JS_RUNTIME: "workerd"' "$tmp/workerd.yaml"
@@ -76,7 +77,8 @@ for every in 6 0h 1d 30s "6h "; do
     exit 1
   fi
 done
-render --set autoDisableOldVersions=false >"$tmp/keep-versions.yaml"
+render --set autoDisableOldVersions=false --set keepVersions=0 >"$tmp/keep-versions.yaml"
+require 'EDGER_KEEP_VERSIONS: "0"' "$tmp/keep-versions.yaml"
 require 'EDGER_AUTO_DISABLE_OLD_VERSIONS: "off"' "$tmp/keep-versions.yaml"
 if grep -F 'EDGER_ROOT_USERNAME' "$tmp/default.yaml"; then
   echo 'FAIL: EDGER_ROOT_USERNAME present without rootUsername' >&2

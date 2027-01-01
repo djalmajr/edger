@@ -49,6 +49,7 @@ data:
   EDGER_SPARE: "on"
   {{- end }}
   EDGER_AUTO_DISABLE_OLD_VERSIONS: {{ if .Values.autoDisableOldVersions }}"on"{{ else }}"off"{{ end }}
+  EDGER_KEEP_VERSIONS: {{ int .Values.keepVersions | quote }}
   {{- if .Values.consoleLogs.persistent }}
   # Console of the apps on the volume (EDG-43).
   EDGER_CONSOLE_LOGS_PERSIST: "on"

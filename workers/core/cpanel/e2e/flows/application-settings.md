@@ -34,8 +34,8 @@ e tirar o app do ar, colocá-lo de volta ou apagá-lo pela tela de Configuraçõ
    desligados) → a aba existe e está aberta; dentro dela há os cartões
    "General", "Scheduled tasks" e "Danger zone", e não há cartão de política
    de roteamento nenhum.
-2. **leia o cartão General** → a linha "Address" traz o endereço do app, e as linhas "Memory per process" e "Max visit time" dizem o que a
-   instalação dá ao app (o servidor manda os dois limites; a linha que ele não
+2. **leia o cartão General** → a linha "Address" traz o endereço do app, e as linhas "Memory per process", "Max visit time" e "Versions kept" (5) dizem o que a
+   instalação dá ao app (o servidor manda os três valores; a linha que ele não
    manda não aparece, como prova o teste de unidade).
 3. **leia o cartão Scheduled tasks** → a tarefa do manifesto está dita em
    palavras ("Every 1 minute"), com o caminho `/tick` em monoespaçado e a
