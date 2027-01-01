@@ -1293,3 +1293,25 @@ async fn destructive_messages_name_what_would_be_deleted() {
     .await;
     assert!(err.contains("all versions"), "{err}");
 }
+
+/// A note from before the rule can have a mark that turns the text around or
+/// that nobody sees: the row stays one line, and what joins letters stays.
+#[tokio::test]
+async fn the_history_prints_each_row_in_one_line_without_invisible_marks() {
+    let body = serde_json::json!({ "deployments": [{
+        "id": 7,
+        "version": "1.0.0",
+        "action": "published",
+        "at": "2027-01-01T00:00:00Z",
+        "via": "console",
+        "note": "a\u{202E}b\u{200B}c\u{2028}d\ne\u{200D}f",
+    }], "next": null });
+    let server = FakeServer::start(vec![Reply::Json(200, body.to_string())]).await;
+    let (code, out, _) = run(&server, &["deployments", "list", "app"], &[]).await;
+    assert!(is(code, 0));
+    assert!(
+        out.lines().nth(1).unwrap().ends_with("abcd e\u{200D}f"),
+        "{out:?}"
+    );
+    assert_eq!(out.lines().count(), 2, "{out:?}");
+}

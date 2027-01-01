@@ -311,6 +311,8 @@ struct HttpInstallArgs {
     #[serde(default)]
     staged: bool,
     expected_revision: Option<String>,
+    /// (EDG-221) Linha curta do que foi publicado, para o histórico.
+    note: Option<String>,
 }
 
 async fn install_worker(
@@ -342,6 +344,11 @@ async fn install_worker(
     }
     if args.staged {
         query.push(("staged".into(), "true".into()));
+    }
+    // (EDG-221) A nota viaja como o query da rota HTTP: a validação e o
+    // corte são da rota, única dona do que o histórico guarda.
+    if let Some(note) = args.note {
+        query.push(("note".into(), note));
     }
     let mut extra = Vec::new();
     if let Some(package_name) = args.package_name {
@@ -790,6 +797,10 @@ async fn admin_dispatch(
         builder = builder.header(name, value);
     }
 
+    // (EDG-221) A marca do self-dispatch: uma requisição de fora não pode
+    // trazê-la (extensões só existem dentro do processo), então o canal do
+    // histórico é a verdade e nenhum header a forja.
+    let builder = builder.extension(crate::deployments::McpDispatch);
     let request = builder
         .body(body.unwrap_or_else(Body::empty))
         .map_err(|err| ToolError::bad_request(format!("invalid tool request: {err}")))?;

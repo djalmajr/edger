@@ -304,16 +304,22 @@ test("read-logs-and-metrics: Metrics counts the visits of each app, for the chos
     expect(await address()).toBe("/cpanel/workers/shop/metrics");
     // All the visits are in one or two hours, and the line of the p95 needs
     // two points: the lone one has a mark of its own.
-    const seen = await browser.evaluate(() => ({
-      bars: Array.from(document.querySelectorAll(".recharts-bar-rectangle path")).filter(
-        (bar) => bar.getBoundingClientRect().height > 0,
-      ).length,
-      p95:
-        document.querySelectorAll("circle[data-alone]").length > 0 ||
-        (document.querySelector(".recharts-line-curve")?.getBoundingClientRect().width ?? 0) > 0,
-    }));
-    expect(seen.bars).toBeGreaterThan(0);
-    expect(seen.p95).toBe(true);
+    // The bars grow from nothing, so the first look can find none.
+    const bars = () =>
+      browser.evaluate(
+        () =>
+          Array.from(document.querySelectorAll(".recharts-bar-rectangle path")).filter(
+            (bar) => bar.getBoundingClientRect().height > 0,
+          ).length,
+      );
+    const p95 = () =>
+      browser.evaluate(
+        () =>
+          document.querySelectorAll("circle[data-alone]").length > 0 ||
+          (document.querySelector(".recharts-line-curve")?.getBoundingClientRect().width ?? 0) > 0,
+      );
+    await expect.poll(bars).toBeGreaterThan(0);
+    await expect.poll(p95).toBe(true);
   });
 
   await test.step("14. The period goes to the address, and the address gives the period", async () => {

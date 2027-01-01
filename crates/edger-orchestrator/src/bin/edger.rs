@@ -792,6 +792,18 @@ async fn run(instance: Option<InstanceLink>, setting: SpareSetting) -> anyhow::R
     if let Some(vault) = &app_secrets {
         server.set_app_secrets(std::sync::Arc::clone(vault));
     }
+    // (EDG-221) Histórico de mudanças de cada app: o arquivo vive sempre em
+    // `<primeiro diretório de workers>/.edger/deployments.db`. Sem chave
+    // mestra para configurar: o store é sempre ligado, e o arquivo nasce na
+    // primeira mudança registrada, não no boot.
+    let deployments_db = worker_dirs
+        .first()
+        .cloned()
+        .unwrap_or_else(|| PathBuf::from("workers/examples"))
+        .join(".edger/deployments.db");
+    server.set_deployments(edger_orchestrator::deployments::DeploymentStore::new_at(
+        deployments_db,
+    ));
     let core_overlay_dir = core_overlay_dir_from_env();
     let index = load_manifests_at_boot_with_engine(
         std::slice::from_ref(&core_worker_dir),
