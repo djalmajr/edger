@@ -502,19 +502,18 @@ describe("console user management client", () => {
     await expect(listUsers("ses-root")).rejects.toThrow(/malformed/);
   });
 
-  it("creates a user and reads the metadata back, never the password", async () => {
+  it("creates a user and gives the password that EdgeR generated", async () => {
     const fetchMock = vi.fn(async () =>
-      Response.json({ user: extraUser }, { status: 201 }),
+      Response.json({ temporaryPassword: "fixture-value", user: extraUser }, { status: 201 }),
     );
     globalThis.fetch = fetchMock;
     const created = await createUser("ses-root", {
       namespaces: ["acme"],
-      password: "str0ng!passw0rd",
       permissions: ["workers:read"],
       username: "analyst-01",
       workers: ["p-abc*"],
     });
-    expect(created).toEqual(extraUser);
+    expect(created).toEqual({ temporaryPassword: "fixture-value", user: extraUser });
     const [url, init] = fetchMock.mock.calls[0] as unknown as [
       string,
       RequestInit,
@@ -523,7 +522,6 @@ describe("console user management client", () => {
     expect(init.method).toBe("POST");
     expect(JSON.parse(String(init.body))).toEqual({
       namespaces: ["acme"],
-      password: "str0ng!passw0rd",
       permissions: ["workers:read"],
       username: "analyst-01",
       workers: ["p-abc*"],
@@ -534,7 +532,6 @@ describe("console user management client", () => {
     );
     const error = await createUser("ses-root", {
       namespaces: ["*"],
-      password: "str0ng!passw0rd",
       permissions: ["workers:read"],
       username: "analyst-01",
       workers: ["*"],
@@ -561,19 +558,23 @@ describe("console user management client", () => {
     expect(JSON.parse(String(init.body))).toEqual({ disabled: true });
   });
 
-  it("resets a password and deletes a user without keeping the secret", async () => {
+  it("asks for a new password without sending one, and deletes a user", async () => {
     const fetchMock = vi.fn(async () => new Response(null, { status: 204 }));
+    fetchMock.mockResolvedValueOnce(
+      Response.json({ temporaryPassword: "fixture-value", user: extraUser }),
+    );
     globalThis.fetch = fetchMock;
-    await expect(resetUserPassword("ses-root", 2, "an0ther!strong")).resolves.toBeUndefined();
+    await expect(resetUserPassword("ses-root", 2)).resolves.toEqual({
+      temporaryPassword: "fixture-value",
+      user: extraUser,
+    });
     const [resetUrl, resetInit] = fetchMock.mock.calls[0] as unknown as [
       string,
       RequestInit,
     ];
     expect(resetUrl).toBe("http://localhost/api/admin/users/2/reset-password");
     expect(resetInit.method).toBe("POST");
-    expect(JSON.parse(String(resetInit.body))).toEqual({
-      password: "an0ther!strong",
-    });
+    expect(JSON.parse(String(resetInit.body))).toEqual({});
 
     await expect(deleteUser("ses-root", 2)).resolves.toBeUndefined();
     const [deleteUrl, deleteInit] = fetchMock.mock.calls[1] as unknown as [

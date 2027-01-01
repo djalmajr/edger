@@ -130,15 +130,87 @@ pub struct ConsoleUserPatch {
     pub workers: Option<Vec<String>>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+/// Body of a console-user creation (EDG-221): `password` is optional. Absent
+/// => EdgeR generates a temporary password and returns it ONCE next to
+/// `user` as `temporaryPassword`; present => everything as before. `null` and
+/// `""` are NOT "absent": 400 `VALIDATION_ERROR`, as today. The `Debug` impl
+/// masks the value, so a printed request never leaks the password into a log.
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConsoleUserCreate {
     pub username: String,
-    pub password: String,
+    #[serde(default, deserialize_with = "deserialize_password_field")]
+    pub password: Option<String>,
     pub role: Option<String>,
     pub permissions: Vec<String>,
     pub namespaces: Vec<String>,
     pub workers: Vec<String>,
+}
+
+impl std::fmt::Debug for ConsoleUserCreate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConsoleUserCreate")
+            .field("username", &self.username)
+            .field(
+                "password",
+                &match &self.password {
+                    Some(_) => "[set]",
+                    None => "[absent]",
+                },
+            )
+            .field("role", &self.role)
+            .field("permissions", &self.permissions)
+            .field("namespaces", &self.namespaces)
+            .field("workers", &self.workers)
+            .finish()
+    }
+}
+
+/// Optional `password` field of the user bodies (create and reset): a string
+/// enters as `Some`; `null` and any other JSON type is a body error (the
+/// caller said something that is not a password) — never "absent", which is
+/// the `default`. The refusal names the shape, never the value, so a wrong
+/// type can not echo a password back into a log or a response.
+pub(crate) fn deserialize_password_field<'de, D>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    const EXPECTED: &str = "a string password, or the field absent";
+    match Option::<String>::deserialize(deserializer) {
+        Ok(Some(password)) => Ok(Some(password)),
+        // `null`: the caller wrote a value that is not a password.
+        Ok(None) => Err(serde::de::Error::invalid_type(
+            serde::de::Unexpected::Unit,
+            &EXPECTED,
+        )),
+        Err(_) => Err(serde::de::Error::invalid_type(
+            serde::de::Unexpected::Other("not a string"),
+            &EXPECTED,
+        )),
+    }
+}
+
+/// Outcome of a creation or reset: the metadata and, when EdgeR generated the
+/// password, the value to show ONCE next to the `user`. It goes to no log,
+/// event, error or store (the store keeps only the hash, through
+/// `hash_password_limited`).
+pub struct IssuedConsoleUser {
+    pub user: ConsoleUserInfo,
+    pub temporary_password: Option<String>,
+}
+
+impl std::fmt::Debug for IssuedConsoleUser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IssuedConsoleUser")
+            .field("user", &self.user)
+            .field(
+                "temporary_password",
+                &self.temporary_password.as_ref().map(|_| "[set]"),
+            )
+            .finish()
+    }
 }
 
 /// Ator autenticado pelo controle HTTP; a sessão e o usuário são relidos
@@ -604,6 +676,86 @@ fn new_session_token() -> Result<String, CoreError> {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).map_err(|err| store_err(err.to_string()))?;
     Ok(format!("{SESSION_PREFIX}{}", URL_SAFE_NO_PAD.encode(bytes)))
+}
+
+/// Alphabet of the generated temporary password (EDG-221): letters and digits
+/// without the characters that blur on screen (`0 O 1 l I`), so the value the
+/// dialog shows can be typed. 24 uppercase + 25 lowercase + 8 digits = 57.
+const TEMPORARY_PASSWORD_ALPHABET: &[u8] =
+    b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+
+/// Largest multiple of the alphabet size that fits in a byte: above it the
+/// byte is drawn again (unbiased rejection — never `byte % 57`).
+const TEMPORARY_PASSWORD_REJECT_LIMIT: u8 = (256 - (256 % TEMPORARY_PASSWORD_ALPHABET.len())) as u8;
+
+/// Hard bound on whole-password redraws. With the real alphabet the redraw
+/// branch fires when all 15 characters land on letters (about one draw in
+/// seven — digits-only is negligible), so 100 in a row is on the order of
+/// 10^-82: never reached. The bound exists so a broken RNG or alphabet ENDS
+/// with a request error instead of drawing forever.
+const TEMPORARY_PASSWORD_MAX_REDRAWS: usize = 100;
+
+/// Temporary password EdgeR generates and shows ONCE (EDG-221 decision 2):
+/// three groups of five characters separated by `-` (e.g. `k7Hqm-2vRtx-Wp9Ld`),
+/// drawn uniformly from the CSPRNG, redrawn whole until it carries one letter
+/// and one digit, then passed through the SAME `validate_password_policy` that
+/// governs a hand-chosen password (the `-` is the required symbol). A
+/// `getrandom` failure is a request error — never a weak password instead,
+/// and so is exhausting the redraw bound: the loop always ENDS.
+fn generate_temporary_password() -> Result<String, CoreError> {
+    let mut bytes = [0u8; 32];
+    let mut next = bytes.len();
+    let mut draw = || -> Result<char, CoreError> {
+        loop {
+            if next == bytes.len() {
+                getrandom::fill(&mut bytes).map_err(|err| store_err(err.to_string()))?;
+                next = 0;
+            }
+            let byte = bytes[next];
+            next += 1;
+            if byte < TEMPORARY_PASSWORD_REJECT_LIMIT {
+                // 228 = 4×57: every accepted byte maps to exactly four raw
+                // values, so the modulo is unbiased.
+                return Ok(TEMPORARY_PASSWORD_ALPHABET
+                    [byte as usize % TEMPORARY_PASSWORD_ALPHABET.len()]
+                    as char);
+            }
+        }
+    };
+    for _ in 0..TEMPORARY_PASSWORD_MAX_REDRAWS {
+        let mut password = String::with_capacity(17);
+        for group in 0..3 {
+            if group > 0 {
+                password.push('-');
+            }
+            for _ in 0..5 {
+                password.push(draw()?);
+            }
+        }
+        // The draw can land on letters only or digits only; the whole value is
+        // redrawn until it satisfies the policy, never patched afterwards.
+        let has_letter = password.chars().any(char::is_alphabetic);
+        let has_digit = password.chars().any(|c| c.is_ascii_digit());
+        if has_letter && has_digit {
+            validate_password_policy(&password)?;
+            return Ok(password);
+        }
+    }
+    Err(store_err("temporary password generation did not settle"))
+}
+
+/// The password a creation/reset goes on with: the caller's (validated by the
+/// policy, as before) or a fresh generated one — decided after the actor,
+/// grant and target refusals (decision 4), and before any hash is spent.
+/// The flag says EdgeR generated it.
+fn password_for_request(given: Option<&str>) -> Result<(String, bool), CoreError> {
+    match given {
+        Some(password) => {
+            validate_password_policy(password)?;
+            Ok((password.to_string(), false))
+        }
+        None => Ok((generate_temporary_password()?, true)),
+    }
 }
 
 pub struct SqliteConsoleStore {
@@ -2231,14 +2383,17 @@ impl ConsoleAuthService {
         self.store.list_users(actor)
     }
 
-    /// Criação: valida nome/senha/permissões (falha 400 sem gastar hash),
-    /// faz o hash sob o limite compartilhado e insere; username duplicado é
-    /// `USERNAME_TAKEN` (409). O papel padrão é `operator`.
+    /// Creation: validates name/password/permissions (400 before any hash is
+    /// spent), hashes under the shared cap and inserts; a duplicate username
+    /// is `USERNAME_TAKEN` (409). The default role is `operator`. With the
+    /// password absent from the request, EdgeR generates a temporary one
+    /// (after the refusals above, before the hash) and returns it once in
+    /// `temporary_password` (EDG-221).
     pub async fn create_user(
         self: &Arc<Self>,
         actor: &ConsoleActor,
         request: &ConsoleUserCreate,
-    ) -> Result<ConsoleUserInfo, CoreError> {
+    ) -> Result<IssuedConsoleUser, CoreError> {
         let (actor, request) = (actor.clone(), request.clone());
         let (by, asked) = (actor.clone(), request.clone());
         self.reading(move |console| {
@@ -2256,15 +2411,20 @@ impl ConsoleAuthService {
             )
         })
         .await?;
-        validate_password_policy(&request.password)?;
-        let password_hash = self.hash_password_limited(&request.password).await?;
+        let (password, generated) = password_for_request(request.password.as_deref())?;
+        let password_hash = self.hash_password_limited(&password).await?;
         let now = now_epoch()? as i64;
-        self.writing(move |console| {
-            console
-                .store
-                .create_user_record(&actor, &request, &password_hash, now)
+        let user = self
+            .writing(move |console| {
+                console
+                    .store
+                    .create_user_record(&actor, &request, &password_hash, now)
+            })
+            .await?;
+        Ok(IssuedConsoleUser {
+            user,
+            temporary_password: generated.then_some(password),
         })
-        .await
     }
 
     pub fn update_user(
@@ -2277,12 +2437,16 @@ impl ConsoleAuthService {
         self.store.update_user_tx(actor, id, patch, now)
     }
 
+    /// Reset: the caller's password goes through the policy as before; with
+    /// no password in the body EdgeR generates a temporary one (after the
+    /// actor/target refusals, before the hash) and returns it once in
+    /// `temporary_password` (EDG-221).
     pub async fn reset_user_password(
         self: &Arc<Self>,
         actor: &ConsoleActor,
         id: i64,
-        password: &str,
-    ) -> Result<ConsoleUserInfo, CoreError> {
+        password: Option<&str>,
+    ) -> Result<IssuedConsoleUser, CoreError> {
         let actor = actor.clone();
         let by = actor.clone();
         self.reading(move |console| {
@@ -2293,15 +2457,20 @@ impl ConsoleAuthService {
                 .map(drop)
         })
         .await?;
-        validate_password_policy(password)?;
-        let new_hash = self.hash_password_limited(password).await?;
+        let (password, generated) = password_for_request(password)?;
+        let new_hash = self.hash_password_limited(&password).await?;
         let now = now_epoch()? as i64;
-        self.writing(move |console| {
-            console
-                .store
-                .reset_user_password_tx(&actor, id, &new_hash, now)
+        let user = self
+            .writing(move |console| {
+                console
+                    .store
+                    .reset_user_password_tx(&actor, id, &new_hash, now)
+            })
+            .await?;
+        Ok(IssuedConsoleUser {
+            user,
+            temporary_password: generated.then_some(password),
         })
-        .await
     }
 
     pub fn delete_user(&self, actor: &ConsoleActor, id: i64) -> Result<(), CoreError> {
@@ -2524,13 +2693,13 @@ mod tests {
         let root = root_actor();
         let request = ConsoleUserCreate {
             username: "manager".into(),
-            password: OP_PASSWORD.into(),
+            password: Some(OP_PASSWORD.into()),
             role: Some("admin".into()),
             permissions: vec!["workers:read".into()],
             namespaces: vec!["@acme".into()],
             workers: vec!["hello".into()],
         };
-        let manager = service.create_user(&root, &request).await.unwrap();
+        let manager = service.create_user(&root, &request).await.unwrap().user;
         assert!(manager.must_change_password);
         let pending = service.login(ip_a(), "manager", OP_PASSWORD).unwrap();
         let principal = service.authenticate_session(&pending).unwrap();
@@ -2556,7 +2725,8 @@ mod tests {
                 },
             )
             .await
-            .unwrap();
+            .unwrap()
+            .user;
         assert!(target.manageable);
         // A prova do ator fica obsoleta no limite entre hash e escrita.
         service.logout(&token).unwrap();
@@ -2708,13 +2878,17 @@ mod tests {
             let service = Arc::new(seeded().with_hash_concurrency(1));
             let request = ConsoleUserCreate {
                 username: "manager".into(),
-                password: OP_PASSWORD.into(),
+                password: Some(OP_PASSWORD.into()),
                 role: Some("admin".into()),
                 permissions: vec!["workers:read".into()],
                 namespaces: vec!["@acme".into()],
                 workers: vec!["hello".into()],
             };
-            let manager = service.create_user(&root_actor(), &request).await.unwrap();
+            let manager = service
+                .create_user(&root_actor(), &request)
+                .await
+                .unwrap()
+                .user;
             let pending = service.login(ip_a(), "manager", OP_PASSWORD).unwrap();
             let token = service
                 .change_password(ip_a(), &pending, OP_PASSWORD, STRONG_2)
@@ -2732,10 +2906,11 @@ mod tests {
                     },
                 )
                 .await
-                .unwrap();
+                .unwrap()
+                .user;
             let old_hash = service.store.user_by_username("target").unwrap().unwrap().1;
             let permit = service.hash_slots.clone().acquire_owned().await.unwrap();
-            let reset = service.reset_user_password(&actor, target.id, STRONG);
+            let reset = service.reset_user_password(&actor, target.id, Some(STRONG));
             let mut reset = std::pin::pin!(reset);
             // A chamada já leu ator/alvo e parou no slot, antes do hash.
             let early = tokio::time::timeout(READ_AND_WAITING, reset.as_mut()).await;
@@ -2833,7 +3008,7 @@ mod tests {
             let service = Arc::new(seeded().with_hash_concurrency(1));
             let request = ConsoleUserCreate {
                 username: "manager".into(),
-                password: OP_PASSWORD.into(),
+                password: Some(OP_PASSWORD.into()),
                 role: Some("admin".into()),
                 permissions: vec!["workers:read".into()],
                 namespaces: vec!["@acme".into()],
@@ -2878,7 +3053,7 @@ mod tests {
                 &root_actor(),
                 &ConsoleUserCreate {
                     username: "alice".to_string(),
-                    password: String::new(),
+                    password: None,
                     role: None,
                     permissions: vec!["workers:read".to_string(), "keys:manage".to_string()],
                     namespaces: vec!["*".to_string()],
@@ -2913,6 +3088,139 @@ mod tests {
         let at_cap = format!("a{}!{}", "a".repeat(125), 1);
         assert_eq!(at_cap.chars().count(), 128);
         assert!(validate_password_policy(&at_cap).is_ok());
+    }
+
+    // EDG-221: the generated temporary password and the optional body field.
+
+    #[test]
+    fn temporary_password_matches_the_documented_shape_and_policy() {
+        // Three groups of five alphabet characters joined by `-` (17 chars),
+        // with at least one letter and one digit, passing the same policy a
+        // hand-chosen password must pass.
+        for _ in 0..500 {
+            let password = generate_temporary_password().unwrap();
+            let groups: Vec<&str> = password.split('-').collect();
+            assert_eq!(groups.len(), 3, "{password}");
+            for group in &groups {
+                assert_eq!(group.len(), 5, "{password}");
+                assert!(
+                    group
+                        .bytes()
+                        .all(|b| TEMPORARY_PASSWORD_ALPHABET.contains(&b)),
+                    "{password}"
+                );
+            }
+            assert!(
+                password.chars().any(char::is_alphabetic),
+                "{password}: no letter"
+            );
+            assert!(
+                password.chars().any(|c| c.is_ascii_digit()),
+                "{password}: no digit"
+            );
+            assert!(validate_password_policy(&password).is_ok(), "{password}");
+        }
+    }
+
+    #[test]
+    fn temporary_password_alphabet_is_unique_and_excludes_blurring_glyphs() {
+        assert_eq!(TEMPORARY_PASSWORD_ALPHABET.len(), 57);
+        let mut sorted = TEMPORARY_PASSWORD_ALPHABET.to_vec();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(sorted.len(), TEMPORARY_PASSWORD_ALPHABET.len());
+        for blurred in "0O1lI".bytes() {
+            assert!(!TEMPORARY_PASSWORD_ALPHABET.contains(&blurred));
+        }
+        // Unbiased rejection: the largest multiple of the alphabet size that
+        // fits in a byte, so every drawn character has the same probability.
+        assert_eq!(TEMPORARY_PASSWORD_REJECT_LIMIT, 228);
+    }
+
+    #[test]
+    fn temporary_passwords_do_not_repeat() {
+        // 57^15 space: 1000 draws colliding would mean a broken generator.
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..1000 {
+            assert!(seen.insert(generate_temporary_password().unwrap()));
+        }
+    }
+
+    #[test]
+    fn password_for_request_keeps_the_given_password_and_generates_only_when_absent() {
+        let (password, generated) = password_for_request(Some(STRONG)).unwrap();
+        assert_eq!(password, STRONG);
+        assert!(!generated);
+        // A hand-chosen password out of policy stays a refusal: it never
+        // silently falls back to a generated one.
+        assert_eq!(
+            password_for_request(Some("weak")).unwrap_err().code,
+            "VALIDATION_ERROR"
+        );
+        assert_eq!(
+            password_for_request(Some("")).unwrap_err().code,
+            "VALIDATION_ERROR"
+        );
+        let (password, generated) = password_for_request(None).unwrap();
+        assert!(generated);
+        assert!(validate_password_policy(&password).is_ok());
+    }
+
+    #[test]
+    fn create_body_password_absent_null_and_wrong_type_are_told_apart() {
+        let base = r#"{"username":"a","permissions":[],"namespaces":[],"workers":[]"#;
+        let absent: ConsoleUserCreate = serde_json::from_str(&format!("{base}}}")).unwrap();
+        assert!(absent.password.is_none());
+        let given_body = base.to_string() + r#","password":""# + STRONG + r#""}"#;
+        let given: ConsoleUserCreate = serde_json::from_str(&given_body).unwrap();
+        assert_eq!(given.password.as_deref(), Some(STRONG));
+        // Not "absent": every non-string value is a body error naming the
+        // shape, never the value (a password is a string, so the only values
+        // reaching this error are ones that were never a password candidate).
+        for value in ["null", "42", "true", "[]", "{}"] {
+            let err = serde_json::from_str::<ConsoleUserCreate>(&format!(
+                "{base},\"password\":{value}}}"
+            ))
+            .err()
+            .unwrap_or_else(|| panic!("password:{value} parsed"));
+            assert!(err.to_string().contains("a string password"), "{err}");
+        }
+        // Empty string parses (it is a string) and fails on the policy, not on
+        // the body: it must never be taken as "absent" and generate instead.
+        let empty: ConsoleUserCreate =
+            serde_json::from_str(&format!("{base},\"password\":\"\"}}")).unwrap();
+        assert_eq!(empty.password.as_deref(), Some(""));
+        assert_eq!(
+            password_for_request(empty.password.as_deref())
+                .unwrap_err()
+                .code,
+            "VALIDATION_ERROR"
+        );
+    }
+
+    #[test]
+    fn printed_request_and_outcome_never_carry_the_password() {
+        let service = seeded();
+        let request = ConsoleUserCreate {
+            username: "alice".into(),
+            password: Some(STRONG.into()),
+            role: None,
+            permissions: vec!["workers:read".into()],
+            namespaces: vec!["*".into()],
+            workers: vec!["*".into()],
+        };
+        let printed = format!("{request:?}");
+        assert!(printed.contains("alice"));
+        assert!(!printed.contains(STRONG), "{printed}");
+        let info = service
+            .store
+            .create_user_record(&root_actor(), &request, "hash", 1_700_000_000)
+            .unwrap();
+        let issued = IssuedConsoleUser {
+            user: info,
+            temporary_password: Some(STRONG.into()),
+        };
+        assert!(!format!("{issued:?}").contains(STRONG));
     }
 
     #[test]
@@ -2974,7 +3282,7 @@ mod tests {
                 &root_actor(),
                 &ConsoleUserCreate {
                     username: "alice".to_string(),
-                    password: String::new(),
+                    password: None,
                     role: None,
                     permissions: vec!["workers:read".to_string()],
                     namespaces: vec!["*".to_string()],
@@ -3095,7 +3403,7 @@ mod tests {
                 &root_actor(),
                 &ConsoleUserCreate {
                     username: "alice".to_string(),
-                    password: String::new(),
+                    password: None,
                     role: None,
                     permissions: vec!["workers:read".to_string()],
                     namespaces: vec!["*".to_string()],
@@ -3153,7 +3461,7 @@ mod tests {
                     &root_actor(),
                     &ConsoleUserCreate {
                         username: username.to_string(),
-                        password: String::new(),
+                        password: None,
                         role: None,
                         permissions: vec!["workers:read".to_string()],
                         namespaces: vec!["*".to_string()],
@@ -3788,7 +4096,7 @@ mod tests {
                 &root_actor(),
                 &ConsoleUserCreate {
                     username: "alice".to_string(),
-                    password: String::new(),
+                    password: None,
                     role: None,
                     permissions: vec!["workers:read".to_string()],
                     namespaces: vec!["*".to_string()],
@@ -4283,7 +4591,7 @@ mod tests {
                 &root_actor(),
                 &ConsoleUserCreate {
                     username: "boss".to_string(),
-                    password: String::new(),
+                    password: None,
                     role: None,
                     permissions: vec!["workers:read".to_string()],
                     namespaces: vec!["@acme".to_string()],

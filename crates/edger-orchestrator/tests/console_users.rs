@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
+use axum::http::header::CACHE_CONTROL;
 use axum::http::{HeaderMap, Request, StatusCode};
 use axum::Router;
 use edger_core::WorkerManifest;
@@ -1249,6 +1250,308 @@ async fn user_lifecycle_over_http_with_exact_cpanel_shape() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// EDG-221: shape of a generated temporary password: three groups of five
+/// alphanumeric characters joined by `-` (the `-` is the policy symbol). The
+/// full alphabet is checked in the unit tests of `console_auth`.
+fn assert_generated_password_shape(password: &str) {
+    assert_eq!(password.len(), 17, "{password}");
+    let groups: Vec<&str> = password.split('-').collect();
+    assert_eq!(groups.len(), 3, "{password}");
+    assert!(groups.iter().all(|g| g.len() == 5), "{password}");
+    assert!(
+        password
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-'),
+        "{password}"
+    );
+    assert!(password.chars().any(char::is_alphabetic), "{password}");
+    assert!(password.chars().any(|c| c.is_ascii_digit()), "{password}");
+}
+
+fn no_store(headers: &HeaderMap) -> bool {
+    headers.get(CACHE_CONTROL).and_then(|v| v.to_str().ok()) == Some("no-store")
+}
+
+/// EDG-221: `password` absent on creation or reset => EdgeR generates one and
+/// returns it ONCE next to `user`, the answer is `no-store`, and the value
+/// returned is exactly the one that signs in. A body that does say the
+/// password (`string`, `null`, `""`) keeps the old contract.
+#[tokio::test]
+async fn generated_temporary_password_is_returned_once_on_both_routes_with_no_store() {
+    let _plane_lock = MUTATION_PLANE_LOCK.lock().await;
+    let service = seeded_console();
+    let app = build_pipeline(state_with_console(service));
+
+    // Explicit password: the answer stays `{user}` (no generated field), but
+    // it is still `no-store`: the request carried a credential.
+    let (status, headers, json, text) = send(
+        &app,
+        IP_A,
+        "POST",
+        "/api/admin/users",
+        root_headers(),
+        json_body(&json!({"username":"alice","password":OP_PASSWORD,
+            "permissions":["workers:read"],"namespaces":["*"],"workers":["*"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{text}");
+    assert!(no_store(&headers));
+    assert!(json.get("temporaryPassword").is_none(), "{json}");
+    assert_admin_user_shape(&json["user"]);
+    let (status, _) = login(&app, IP_A, "alice", OP_PASSWORD).await;
+    assert_eq!(status, StatusCode::OK, "the chosen password signs in");
+
+    // Password absent: `{user, temporaryPassword}`, the value once.
+    let (status, headers, json, text) = send(
+        &app,
+        IP_A,
+        "POST",
+        "/api/admin/users",
+        root_headers(),
+        json_body(&json!({"username":"bob",
+            "permissions":["workers:read"],"namespaces":["*"],"workers":["*"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{text}");
+    assert!(no_store(&headers));
+    let generated = json["temporaryPassword"].as_str().expect("generated");
+    assert_generated_password_shape(generated);
+    assert_admin_user_shape(&json["user"]);
+    assert_eq!(json["user"]["mustChangePassword"], true);
+    // The value shown is the value that signs in (the store holds its hash,
+    // not a different one), and the mandatory first change is pending.
+    let (status, payload) = login(&app, IP_A, "bob", generated).await;
+    assert_eq!(status, StatusCode::OK, "{payload}");
+    assert_eq!(payload["mustChangePassword"], true);
+    let bob_token = payload["token"].as_str().unwrap().to_string();
+    let (status, _) = login(&app, IP_A, "bob", OP_PASSWORD).await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "the stored hash is not another password"
+    );
+
+    // Reset with a truly EMPTY body: same generation (the body says nothing
+    // about the password), a NEW value, and the old session revoked like any
+    // other reset.
+    let bob_id = json["user"]["id"].as_i64().unwrap();
+    let reset_uri = format!("/api/admin/users/{bob_id}/reset-password");
+    let (status, headers, reset, text) =
+        send(&app, IP_A, "POST", &reset_uri, root_headers(), vec![]).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(no_store(&headers));
+    let second = reset["temporaryPassword"].as_str().expect("generated");
+    assert_generated_password_shape(second);
+    assert_ne!(second, generated, "a reset generates a new password");
+    assert_eq!(reset["user"]["mustChangePassword"], true);
+    let (status, _h, _j, _t) = send(
+        &app,
+        IP_A,
+        "GET",
+        "/api/admin/session",
+        vec![bearer(&bob_token)],
+        vec![],
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "old session revoked");
+    let (status, _) = login(&app, IP_A, "bob", second).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Reset with `{}`: the empty object says the same as the empty body.
+    let (status, headers, reset, text) = send(
+        &app,
+        IP_A,
+        "POST",
+        &reset_uri,
+        root_headers(),
+        json_body(&json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(no_store(&headers));
+    assert_generated_password_shape(
+        reset["temporaryPassword"]
+            .as_str()
+            .expect("generated from empty object"),
+    );
+
+    // Reset with an explicit password: no generated field, password applied.
+    let (status, headers, reset, text) = send(
+        &app,
+        IP_A,
+        "POST",
+        &reset_uri,
+        root_headers(),
+        json_body(&json!({"password": OP_PASSWORD_2})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(no_store(&headers));
+    assert!(reset.get("temporaryPassword").is_none(), "{reset}");
+    let (status, _) = login(&app, IP_A, "bob", OP_PASSWORD_2).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+/// EDG-221: what is NOT "absent" (`null`, `""`, unknown field) stays a body
+/// refusal, and every refusal — including the ones before any generation —
+/// answers `no-store` without a `temporaryPassword`.
+#[tokio::test]
+async fn generated_password_refusals_answer_no_store_without_a_password() {
+    let _plane_lock = MUTATION_PLANE_LOCK.lock().await;
+    let service = seeded_console();
+    let app = build_pipeline(state_with_console(service));
+    let (status, _h, json, _t) = send(
+        &app,
+        IP_A,
+        "GET",
+        "/api/admin/users",
+        root_headers(),
+        vec![],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let root_id = json["users"][0]["id"].as_i64().unwrap();
+
+    let create_body = || {
+        json!({"username":"carol","permissions":["workers:read"],
+            "namespaces":["*"],"workers":["*"]})
+    };
+    // The reset rejections need a target that CAN be reset: root answers
+    // 403 USER_IMMUTABLE before the body is judged (proved at the end).
+    let (status, _h, created, _t) = send(
+        &app,
+        IP_A,
+        "POST",
+        "/api/admin/users",
+        root_headers(),
+        json_body(&json!({"username":"dave","password":OP_PASSWORD,
+            "permissions":["workers:read"],"namespaces":["*"],"workers":["*"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "the reset target exists");
+    let dave_id = created["user"]["id"].as_i64().unwrap();
+    for (uri, base) in [
+        ("/api/admin/users".to_string(), create_body()),
+        (
+            format!("/api/admin/users/{dave_id}/reset-password"),
+            json!({}),
+        ),
+    ] {
+        for (field, extra) in [
+            ("null", json!({"password": Value::Null})),
+            ("empty string", json!({"password": ""})),
+            ("weak", json!({"password": "short1"})),
+            ("wrong type", json!({"password": 42})),
+            ("unknown field", json!({"nope": 1})),
+        ] {
+            let mut hostile = base.clone();
+            hostile
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let (status, headers, json, text) = send(
+                &app,
+                IP_A,
+                "POST",
+                &uri,
+                root_headers(),
+                json_body(&hostile),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{field}: {text}");
+            assert_eq!(json["code"], "VALIDATION_ERROR", "{field}: {json}");
+            assert!(json.get("temporaryPassword").is_none(), "{field}");
+            assert!(no_store(&headers), "{field}");
+        }
+        // Spaces are not an empty body, and a body that is too big is refused
+        // before the handler.
+        for (raw, refusal) in [
+            (vec![b' '; 10], StatusCode::BAD_REQUEST),
+            (vec![b' '; 64 * 1024], StatusCode::PAYLOAD_TOO_LARGE),
+        ] {
+            let (status, headers, _j, text) =
+                send(&app, IP_A, "POST", &uri, root_headers(), raw).await;
+            assert_eq!(status, refusal, "{text}");
+            assert!(no_store(&headers), "{uri} {status}");
+        }
+    }
+    let (_status, _h, json, _t) = send(
+        &app,
+        IP_A,
+        "GET",
+        "/api/admin/users",
+        root_headers(),
+        vec![],
+    )
+    .await;
+    assert!(
+        json["users"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|user| user["username"] != "carol"),
+        "{json}"
+    );
+
+    // Refusal before any generation: the root has no password to reset —
+    // the answer is `no-store` and carries no value.
+    let (status, headers, json, text) = send(
+        &app,
+        IP_A,
+        "POST",
+        &format!("/api/admin/users/{root_id}/reset-password"),
+        root_headers(),
+        json_body(&json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{text}");
+    assert_eq!(json["code"], "USER_IMMUTABLE");
+    assert!(json.get("temporaryPassword").is_none(), "{json}");
+    assert!(no_store(&headers));
+
+    // A plain creation with no password over HTTP: generated, once.
+    let (status, headers, json, text) = send(
+        &app,
+        IP_A,
+        "POST",
+        "/api/admin/users",
+        root_headers(),
+        json_body(&create_body()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{text}");
+    assert!(no_store(&headers));
+    assert_generated_password_shape(
+        json["temporaryPassword"]
+            .as_str()
+            .expect("generated on create"),
+    );
+
+    // A plain operator may not ask for a password to be generated either.
+    let carol_generated = json["temporaryPassword"].as_str().unwrap().to_string();
+    let (status, payload) = ready_login(&app, IP_A, "carol", &carol_generated).await;
+    assert_eq!(status, StatusCode::OK, "{payload}");
+    let carol_token = payload["token"].as_str().unwrap().to_string();
+    for (method, uri) in [
+        ("POST", "/api/admin/users".to_string()),
+        ("POST", format!("/api/admin/users/{root_id}/reset-password")),
+    ] {
+        let (status, headers, json, _t) = send(
+            &app,
+            IP_A,
+            method,
+            &uri,
+            vec![bearer(&carol_token)],
+            json_body(&json!({"username":"dave","permissions":[],
+                "namespaces":["*"],"workers":["*"]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
+        assert!(json.get("temporaryPassword").is_none(), "{json}");
+        assert!(no_store(&headers));
+    }
 }
 
 #[tokio::test]

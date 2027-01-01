@@ -651,6 +651,9 @@ function CreateKeyDialog({
   const rateLimit = readRateLimit(rate);
 
   const create = useMutation({
+    // The answer has a secret: the cache of the mutations drops it at once
+    // when the dialog closes, and not after its five minutes.
+    gcTime: 0,
     mutationFn: (request: CreateKeyRequest) =>
       apiJson<CreatedKey>(apiKey, "/api/admin/keys", {
         body: JSON.stringify(request),
