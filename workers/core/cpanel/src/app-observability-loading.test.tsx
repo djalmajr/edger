@@ -48,6 +48,16 @@ globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
       tenantRoutingEnabled: false,
       weightedRoutingEnabled: false,
     });
+  if (pathname === "/api/admin/deployments")
+    return jsonResponse({ live: [] });
+  if (/^\/api\/admin\/workers\/[^/]+\/deployments$/.test(pathname))
+    return jsonResponse({
+      deployments: [],
+      next: null,
+      unrecorded: searchParams ? ["1.0.0"] : [],
+    });
+  if (pathname.startsWith("/api/admin/observability/access"))
+    return jsonResponse({ apps: [] });
   if (pathname === "/api/admin/workers/error-summary")
     return jsonResponse({ summary: {} });
   if (pathname === "/api/admin/workers")
@@ -89,14 +99,17 @@ async function openObservability(
   user: ReturnType<typeof userEvent.setup>,
   name: string,
 ) {
-  await user.click(await screen.findByRole("button", { name: "Workers" }));
-  const link = await screen.findByRole("link", {
-    name: `Deployments for ${name}`,
-  });
-  const app = link.closest<HTMLElement>('[data-slot="card"]');
-  if (!app) throw new Error(`no card for ${name}`);
-  await user.click(within(app).getByRole("button", { expanded: false }));
-  await user.click(within(app).getByRole("button", { name: "Worker actions" }));
+  await user.click(await screen.findByRole("button", { name: "Applications" }));
+  await user.click(
+    await screen.findByRole("link", { name: `Deployments for ${name}` }),
+  );
+  // The page of the app opens on its Deployments tab; Observability comes
+  // from the menu of the version that answers.
+  const live = (await screen.findByText("Live now")).closest<HTMLElement>(
+    '[data-slot="card"]',
+  );
+  if (!live) throw new Error(`no card for ${name}`);
+  await user.click(within(live).getByRole("button", { name: "Worker actions" }));
   await user.click(await screen.findByRole("menuitem", { name: "Observability" }));
 }
 

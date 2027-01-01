@@ -2,30 +2,24 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import ts from "typescript";
 
-// The Workers, Observability, Logs, Files and Deploy screens must say
-// everything through useI18n. This guard parses main.tsx, and the files of the
-// components that those screens share, and fails on fixed screen text, so a
-// new hard-coded string cannot slip in without a key in all three locales. It
-// does not see a text given to a function, nor one in a variable that starts
-// in lower case: those look like a key or a class.
-const SCOPED = new Set([
-  "Workers",
-  "WorkersBadgeTooltip",
-  "Observability",
-  "Logs",
-  "Files",
-  "DeployDialog",
-]);
+// The Observability, Logs and Files screens of main.tsx, and the components
+// of the applications list (EDG-221), must say everything through useI18n.
+// This guard parses main.tsx, and the files named below, and fails on fixed
+// screen text, so a new hard-coded string cannot slip in without a key in
+// all three locales. It does not see a text given to a function, nor one in a
+// variable that starts in lower case: those look like a key or a class.
+const SCOPED = new Set(["Observability", "Logs", "Files"]);
 
 const SHARED = [
   "app-deployments",
   "app-frame",
+  "app-list",
   "column-visibility",
   "confirm-dialog",
   "data-table",
+  "deploy-dialog",
   "live-state",
   "metric-card",
-  "pagination-controls",
   "version-actions",
 ];
 

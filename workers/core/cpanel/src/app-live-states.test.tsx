@@ -17,6 +17,8 @@ const SUMMARY = "/api/admin/workers/error-summary";
 const STATS = "/metrics/stats";
 const FILES = "/api/admin/workers/shop/files";
 const KEYS = "/api/admin/keys";
+const DEPLOYMENTS = "/api/admin/deployments";
+const ACCESS = "/api/admin/observability/access";
 const NO_ANSWER = "No answer from EdgeR after 30 seconds.";
 
 type Answer = () => Promise<Response> | Response;
@@ -48,8 +50,10 @@ const good: Record<string, Answer> = {
   }),
   [STATS]: json({
     pool: { spawnLatencyMsP50: 14 },
-    workers: [{ activeProcesses: 2, idleProcesses: 5, name: "shop", version: "1.0.0" }],
+    workers: [{ activeProcesses: 2, health: { status: "healthy" }, idleProcesses: 5, name: "shop", version: "1.0.0" }],
   }),
+  [DEPLOYMENTS]: json({ live: [] }),
+  [ACCESS]: json({ apps: [] }),
   [SUMMARY]: json({ summary: { shop: { count: 7, latest: { code: "UPSTREAM_503" } } } }),
   [WORKERS]: json({
     workers: [
@@ -109,7 +113,7 @@ const SCREENS = {
   },
   Observability: () => click(screen.getByRole("button", { name: "Observability" })),
   Overview: () => click(screen.getByRole("button", { name: "Overview" })),
-  Workers: () => click(screen.getByRole("button", { name: "Workers" })),
+  Workers: () => click(screen.getByRole("button", { name: "Applications" })),
 };
 
 /** Signs in. The console opens on Overview. */
@@ -392,26 +396,23 @@ describe("screens that read the API every 5 s", () => {
 
     // The row leads to a screen that this profile has.
     await click(screen.getByText("shop@1.0.0"));
-    expect(screen.getByRole("heading", { name: "Workers" })).toBeTruthy();
-    await click(
-      screen.getByRole("button", { name: "shop: show versions" }),
-    );
-    expect(headers()).toEqual(["Version", "Pathname", "Routing", "Actions"]);
+    expect(screen.getByRole("heading", { name: "Applications" })).toBeTruthy();
+    // Without observability:read the table keeps its three columns the
+    // profile can fill; the runtime columns are not even there.
+    expect(headers()).toEqual(["Application", "Status", "Live"]);
     for (const row of screen.getAllByRole("row"))
-      expect(row.querySelectorAll("th, td")).toHaveLength(4);
-    expect(text()).not.toMatch(/—|Unobserved/i);
-    // The recent errors need only workers:read.
-    expect(
-      screen
-        .getByRole("button", { name: "shop: show versions" })
-        .parentElement?.textContent,
-    ).toMatch(/7$/);
+      expect(row.querySelectorAll("th, td")).toHaveLength(3);
+    expect(text()).not.toMatch(/Unobserved|Visits/i);
     await pass(12_000);
 
     expect(alerts()).toEqual([]);
     const paths = asked.mock.calls.map(([input]) => new URL(String(input)).pathname);
     expect(paths.filter((path) => path === WORKERS).length).toBeGreaterThan(3);
-    expect(paths.filter((path) => [EVENTS, SERIES, STATS].includes(path))).toEqual([]);
+    expect(
+      paths.filter((path) =>
+        [EVENTS, SERIES, STATS, ACCESS].includes(path),
+      ),
+    ).toEqual([]);
   });
 
   it("without observability:read, the items of Needs attention come and go, and lead to Workers", async () => {
@@ -433,7 +434,7 @@ describe("screens that read the API every 5 s", () => {
       const found = screen.getAllByRole("button").find((button) =>
         button.querySelector("strong")?.textContent === item);
       await click(found as HTMLElement);
-      expect(screen.getByRole("heading", { name: "Workers" })).toBeTruthy();
+      expect(screen.getByRole("heading", { name: "Applications" })).toBeTruthy();
     }
 
     await SCREENS.Overview();
@@ -526,16 +527,12 @@ describe("screens that read the API every 5 s", () => {
     ["Observability", SERIES, "41"],
     ["Observability", STATS, "2 active"],
     ["Logs", EVENTS, "worker.deploy"],
-    ["Workers", STATS, "2 active"],
+    ["Workers", STATS, "healthy"],
   ] as const)(
     "%s drops the data of %s and says why when the server refuses it",
     async (name, path, data) => {
       await signIn();
       await SCREENS[name]();
-      if (name === "Workers")
-        await click(
-          screen.getByRole("button", { name: "shop: show versions" }),
-        );
       expect(text()).toContain(data);
       for (const status of [401, 403]) {
         api[path] = json({ message: `refused ${status}` }, status);
@@ -944,7 +941,7 @@ describe("screens that read the API every 5 s", () => {
     expect(sessionStorage.getItem(SESSION_KEY)).toBe("root-key");
     expect(text()).toContain(missing("workers:read"));
     expect(alerts()).toEqual([]);
-    expect(screen.queryByRole("button", { name: "Workers" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Applications" })).toBeNull();
     expect(
       asked.mock.calls.filter(([input]) => new URL(String(input)).pathname.startsWith(WORKERS)),
     ).toEqual([]);

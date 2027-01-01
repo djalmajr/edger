@@ -54,6 +54,18 @@ function installFetch() {
       }
       if (path === "/api/admin/workers/error-summary")
         return jsonResponse({ summary: {} });
+      if (path === "/api/admin/deployments")
+        return jsonResponse({ live: [] });
+      if (path === "/api/admin/workers/webide/deployments")
+        return jsonResponse({
+          defaultVersion: "1.0.0",
+          deployments: [],
+          name: "webide",
+          next: null,
+          unrecorded: ["1.0.0", "2.0.0"],
+        });
+      if (path.startsWith("/api/admin/observability/access"))
+        return jsonResponse({ apps: [] });
       if (path === "/api/admin/workers")
         return jsonResponse({ workers: app.workersByToken[token ?? ""] ?? [] });
       if (path === "/metrics/stats") return jsonResponse({ pool: {}, workers: [] });
@@ -127,16 +139,18 @@ describe("review: Shell navigation matrix — root", () => {
 
   it("does not offer to turn off the core version that answers, with a staged one next to it", async () => {
     const user = userEvent.setup();
-    await user.click(screen.getByRole("button", { name: "Workers" }));
-    const link = await screen.findByRole("link", {
-      name: "Deployments for webide",
-    });
-    const card = link.closest<HTMLElement>('[data-slot="card"]');
-    if (!card) throw new Error("no card for webide");
-    await user.click(within(card).getByRole("button", { expanded: false }));
-    const row = within(card).getByText(/\/webide$/).closest("tr");
-    if (!row) throw new Error("no row for webide@1.0.0");
-    await user.click(within(row).getByRole("button", { name: "Worker actions" }));
+    await user.click(screen.getByRole("button", { name: "Applications" }));
+    await user.click(
+      await screen.findByRole("link", { name: "Deployments for webide" }),
+    );
+    // The page of the app opens on its Deployments tab; the version that
+    // answers is the Live card, and its menu says the core default cannot
+    // be turned off.
+    const live = screen.getByText("Live now").closest<HTMLElement>(
+      '[data-slot="card"]',
+    );
+    if (!live) throw new Error("no card for the answering version");
+    await user.click(within(live).getByRole("button", { name: "Worker actions" }));
     await screen.findByRole("menuitem", { name: "Default required" });
     expect(screen.queryByRole("menuitem", { name: "Disable version" })).toBeNull();
   }, 30000);

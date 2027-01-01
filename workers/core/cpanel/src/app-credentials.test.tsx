@@ -87,8 +87,12 @@ function installFetch() {
           );
         return jsonResponse(answer);
       }
+      if (path === "/api/admin/deployments")
+        return jsonResponse({ live: [] });
       if (path === "/api/admin/workers/error-summary")
         return jsonResponse({ summary: {} });
+      if (path.startsWith("/api/admin/observability/access"))
+        return jsonResponse({ apps: [] });
       if (path === "/api/admin/workers")
         return jsonResponse({ workers: app.workersByToken[token ?? ""] ?? [] });
       if (path === "/metrics/stats") return jsonResponse({ pool: {}, workers: [] });
@@ -168,7 +172,7 @@ describe("root app: no credential renders another credential's cached data", () 
 
     await screen.findByRole("heading", { name: "Visão geral" });
     expect(sessionStorage.getItem(SESSION_KEY)).toBe("ses-cred-a");
-    await user.click(screen.getByRole("button", { name: "Workers" }));
+    await user.click(screen.getByRole("button", { name: "Aplicações" }));
     await screen.findByText("alpha-worker");
     expect(
       app.calls.filter(
@@ -183,7 +187,7 @@ describe("root app: no credential renders another credential's cached data", () 
     // A refresh whose /api/admin/session answers are held: the load
     // continuation must be aborted by the logout, not cancelled by luck.
     holdSessionReads = true;
-    // Both the shell header and the Workers toolbar refresh; in
+    // Both the shell header and the applications toolbar refresh; in
     // Portuguese both now say "Atualizar".
     await user.click(screen.getAllByRole("button", { name: "Atualizar" })[1]);
     await waitFor(() =>
@@ -226,10 +230,10 @@ describe("root app: no credential renders another credential's cached data", () 
     await user.type(await screen.findByLabelText("Usuário"), "ops-b");
     await user.type(screen.getByLabelText("Senha"), "ops-b!Passw0rd1");
     await user.click(screen.getByRole("button", { name: "Entrar" }));
-    // The Shell restores the last URL (the workers view A visited): B opens
+    // The Shell restores the last URL (the applications view A visited): B opens
     // directly there, which is exactly where its data must come from the
     // network under B's token.
-    await screen.findByRole("heading", { name: "Workers" });
+    await screen.findByRole("heading", { name: "Aplicações" });
     expect(sessionStorage.getItem(SESSION_KEY)).toBe("ses-cred-b");
 
     // B sees its own data…

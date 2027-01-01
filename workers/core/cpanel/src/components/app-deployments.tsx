@@ -227,8 +227,8 @@ export function AppDeployments({
                     api={api}
                     busy={api.busy}
                     data={data}
-                    menuOnly
                     onOpen={onOpenTarget}
+                    testId={`deployment-line-${live}`}
                     versions={versions}
                     worker={liveEntry}
                   />
@@ -259,6 +259,7 @@ export function AppDeployments({
               return (
                 <div
                   className="col-span-3 grid min-h-14 grid-cols-subgrid items-center gap-x-6 px-4 py-2"
+                  data-testid={`deployment-line-${line.version}`}
                   key={line.version}
                 >
                   <div className="min-w-0">
@@ -304,7 +305,6 @@ export function AppDeployments({
                           api={api}
                           busy={api.busy}
                           data={data}
-                          menuOnly
                           onOpen={onOpenTarget}
                           versions={versions}
                           worker={entry}

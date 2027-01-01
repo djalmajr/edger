@@ -132,6 +132,19 @@ export type ByLabels = {
 };
 
 /**
+ * The author as the history draws it: a named key, "another key" for one the
+ * server hid, the person's name, or "a user" for one it hid. Kept out of
+ * `byLine` so the list can say "by {name}" without the channel.
+ */
+export function actorLabel(labels: ByLabels, row: Pick<DeploymentRow, "actor">) {
+  return row.actor.kind === "key"
+    ? row.actor.name
+      ? fill(labels.actorKey, { name: row.actor.name })
+      : labels.actorOtherKey
+    : row.actor.name ?? labels.actorPerson;
+}
+
+/**
  * "by {name}, {way}" of a row, as plain text: names and notes are people's
  * words, never markup. A channel this console does not know shows as it came,
  * as the deploy result does with the answers it does not know.
@@ -148,11 +161,5 @@ export function byLine(
         : row.via === "api"
           ? labels.api
           : row.via;
-  const name =
-    row.actor.kind === "key"
-      ? row.actor.name
-        ? fill(labels.actorKey, { name: row.actor.name })
-        : labels.actorOtherKey
-      : row.actor.name ?? labels.actorPerson;
-  return fill(labels.template, { name, way });
+  return fill(labels.template, { name: actorLabel(labels, row), way });
 }

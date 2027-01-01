@@ -22,7 +22,7 @@ describe("cPanel i18n", () => {
   });
 
   it("translates the authenticated shell", () => {
-    expect(translate("pt-BR", "nav.workers")).toBe("Workers");
+    expect(translate("pt-BR", "nav.workers")).toBe("Aplicações");
     expect(translate("en-US", "account.logout")).toBe("Log out");
     expect(translate("es-ES", "preferences.theme.dark")).toBe("Oscuro");
   });
@@ -228,19 +228,19 @@ describe("cPanel i18n", () => {
     expect(translatePlural("en-US", 2, "deploy.files.one", "deploy.files.other")).toBe("2 files");
     expect(translatePlural("pt-BR", 1, "deploy.files.one", "deploy.files.other")).toBe("1 arquivo");
     expect(translatePlural("pt-BR", 3, "deploy.files.one", "deploy.files.other")).toBe("3 arquivos");
-    expect(translatePlural("es-ES", 1, "workers.badge.disabled.one", "workers.badge.disabled.other")).toBe("1 versión deshabilitada");
-    expect(translatePlural("en-US", 1, "workers.badge.errors.one", "workers.badge.errors.other")).toBe("1 recorded error");
-    expect(translatePlural("en-US", 0, "workers.badge.errors.one", "workers.badge.errors.other")).toBe("0 recorded errors");
+    expect(translatePlural("es-ES", 1, "deploy.files.one", "deploy.files.other")).toBe("1 archivo");
+    expect(translatePlural("es-ES", 2, "deploy.files.one", "deploy.files.other")).toBe("2 archivos");
+    expect(translatePlural("en-US", 0, "deploy.files.one", "deploy.files.other")).toBe("0 files");
   });
 });
 
 describe("numbers inside a plural", () => {
   it("follow the locale", () => {
-    const versions = (locale: "en-US" | "es-ES" | "pt-BR", count: number) =>
-      translatePlural(locale, count, "workers.versions.one", "workers.versions.other");
-    expect(versions("pt-BR", 12345)).toBe("12.345 versões");
-    expect(versions("es-ES", 12345)).toBe("12.345 versiones");
-    expect(versions("en-US", 12345)).toBe("12,345 versions");
-    expect(versions("pt-BR", 1)).toBe("1 versão");
+    const files = (locale: "en-US" | "es-ES" | "pt-BR", count: number) =>
+      translatePlural(locale, count, "deploy.files.one", "deploy.files.other");
+    expect(files("pt-BR", 12345)).toBe("12.345 arquivos");
+    expect(files("es-ES", 12345)).toBe("12.345 archivos");
+    expect(files("en-US", 12345)).toBe("12,345 files");
+    expect(files("pt-BR", 1)).toBe("1 arquivo");
   });
 });

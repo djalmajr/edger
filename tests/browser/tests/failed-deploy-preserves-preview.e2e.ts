@@ -261,7 +261,7 @@ for (const [name, answer] of [
     screen,
   }) => {
     const message =
-      "The answer (200) is not the one of the installation of static-spa-app@1.0.1. The version may have been installed: check Workers in the console before deploying again.";
+      "The answer (200) is not the one of the installation of static-spa-app@1.0.1. The version may have been installed: check Applications in the console before deploying again.";
     const alert = screen.getByRole("alert");
     const focused = () =>
       browser.evaluate(() => document.activeElement?.getAttribute("aria-label") ?? document.activeElement?.textContent ?? "");
@@ -312,7 +312,7 @@ test("failed-deploy-preserves-preview: a deploy without an answer ends after 10 
   edger,
   screen,
 }) => {
-  const message = /^No answer from EdgeR after 10 minutes\. .*check Workers in the console before deploying again\.$/;
+  const message = /^No answer from EdgeR after 10 minutes\. .*check Applications in the console before deploying again\.$/;
   await browser.clock.install();
   await deployHealthyVersion({ app, browser, edger, screen });
   let arrived = false;

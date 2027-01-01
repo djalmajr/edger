@@ -1,7 +1,7 @@
 import { expect } from "e2e";
 
 import { appPackage, install } from "../lib/apps.ts";
-import { appHeader, chooseAction, openApp, section, signIn, submitToken, versionRow } from "../lib/console.ts";
+import { appLink, chooseAction, openActions, openApp, section, signIn, submitToken, versionRow } from "../lib/console.ts";
 import { journey } from "../lib/journey.ts";
 import { newSecret } from "../lib/secrets.ts";
 import { zip } from "../lib/zip.ts";
@@ -46,13 +46,15 @@ test("permissions-by-profile: root, an operator and a key for one app see and do
 
   await test.step("1. Root sees every section and every action", async () => {
     await signIn(app, screen, edger, edger.rootKey);
-    for (const name of ["Overview", "Workers", "API Keys", "Users", "Observability", "Active sessions", "Settings"]) {
+    for (const name of ["Overview", "Applications", "API Keys", "Users", "Observability", "Active sessions", "Settings"]) {
       await expect(section(screen, name)).toBeVisible();
     }
     await openApp(screen, "shop");
+    await section(screen, "Applications").tap();
     await expect(deployButton).toBeVisible();
+    await openApp(screen, "shop");
     await actions("1.0.0").tap();
-    for (const name of ["Observability", "View logs", "Set as default", "Disable version", "Delete version"]) {
+    for (const name of ["Open this version", "Observability", "View logs", "Disable version", "Delete version"]) {
       await expect(menu.getByRole("menuitem", name)).toBeVisible();
     }
     await menu.press("Escape");
@@ -153,7 +155,7 @@ test("permissions-by-profile: root, an operator and a key for one app see and do
     await expect(failed).toContainText(`1 recent error · ${body.summary.broken.latest.code}`);
     await expect(screen.getByText("Routing and recent errors.")).toBeVisible();
     await failed.tap();
-    await expect(screen.getByLabel("Search workers")).toBeVisible();
+    await expect(screen.getByLabel("Search applications")).toBeVisible();
     await section(screen, "Overview").tap();
     expect(await root("POST", "blog/enable?version=1.0.0")).toBe(200);
     await expect(disabled).toHaveCount(0);
@@ -167,23 +169,21 @@ test("permissions-by-profile: root, an operator and a key for one app see and do
     for (const name of ["API Keys", "Users", "Observability", "Active sessions", "Settings"]) {
       await expect(section(screen, name)).toHaveCount(0);
     }
-    await openApp(screen, "shop");
-    await expect(screen.getByRole("table").getByRole("columnheader")).toHaveText([
-      "Version",
-      "Pathname",
-      "Routing",
-      "Actions",
-    ]);
+    await section(screen, "Applications").tap();
     await expect(deployButton).toHaveCount(0);
+    await openApp(screen, "shop");
+    await expect(screen.getByText("Live now")).toBeVisible();
     await actions("1.0.0").tap();
-    await expect(menu.getByRole("menuitem")).toHaveText(["Disable version"]);
+    await expect(menu.getByRole("menuitem")).toHaveText(["Open this version", "Disable version"]);
     await menu.press("Escape");
     await expect(menu).toHaveCount(0);
   });
 
   await test.step("6. The operator disables a version", async () => {
     await chooseAction(screen, "1.0.0", "Disable version");
-    await expect(versionRow(screen, "1.0.0")).toContainText("Disabled");
+    await openActions(screen, "1.0.0");
+    await expect(menu.getByRole("menuitem", "Enable version")).toBeVisible();
+    await menu.press("Escape");
     expect((await edger.call("/shop@1.0.0")).status).toBe(404);
   });
 
@@ -219,9 +219,9 @@ test("permissions-by-profile: root, an operator and a key for one app see and do
   await test.step("8. A key for one app sees that app and no other", async () => {
     await submitToken(screen, key);
     await expect(account).toBeVisible();
-    await section(screen, "Workers").tap();
-    await expect(appHeader(screen, "shop")).toBeVisible();
-    for (const name of ["blog", "cpanel", "webide"]) await expect(appHeader(screen, name)).toHaveCount(0);
+    await section(screen, "Applications").tap();
+    await expect(appLink(screen, "shop")).toBeVisible();
+    for (const name of ["blog", "cpanel", "webide"]) await expect(appLink(screen, name)).toHaveCount(0);
     for (const name of ["API Keys", "Users", "Observability", "Active sessions", "Settings"]) {
       await expect(section(screen, name)).toHaveCount(0);
     }
@@ -230,7 +230,9 @@ test("permissions-by-profile: root, an operator and a key for one app see and do
   await test.step("9. The key enables the version of its app", async () => {
     await openApp(screen, "shop");
     await chooseAction(screen, "1.0.0", "Enable version");
-    await expect(versionRow(screen, "1.0.0")).toContainText("Enabled");
+    await openActions(screen, "1.0.0");
+    await expect(menu.getByRole("menuitem", "Disable version")).toBeVisible();
+    await menu.press("Escape");
     expect((await edger.call("/shop@1.0.0")).body).toEqual({ app: "shop", version: "1.0.0" });
   });
 
@@ -311,7 +313,7 @@ test("permissions-by-profile: without workers:read the console opens, and says w
       "This account does not have the workers:read permission. An administrator can grant it.",
     );
     await expect(missing).toBeVisible();
-    await expect(section(screen, "Workers")).toHaveCount(0);
+    await expect(section(screen, "Applications")).toHaveCount(0);
     await section(screen, "Observability").tap();
     await expect(screen.getByRole("group", "P95 latency")).toBeVisible();
     await expect(missing).toHaveCount(0);
@@ -389,13 +391,13 @@ test("permissions-by-profile: an account that sees no app is told so, and not to
   });
   expect(status).toBe(201);
 
-  await test.step("17. Workers says that the account sees no app", async () => {
+  await test.step("17. Applications says that the account sees no app", async () => {
     await signIn(app, screen, edger, body.rawKey);
-    await section(screen, "Workers").tap();
+    await section(screen, "Applications").tap();
     await expect(
       screen.getByText("This account sees no app: there is none in its namespaces and workers."),
     ).toBeVisible();
-    await expect(screen.getByText("No workers match the current filters.")).toHaveCount(0);
+    await expect(screen.getByText("No application matches the search.")).toHaveCount(0);
   });
 });
 

@@ -334,7 +334,7 @@ describe("Metrics screen", () => {
     }
   });
 
-  it("opens from the app name and from the menu of the version", async () => {
+  it("opens from the app name and from the tabs of the page", async () => {
     await open("/cpanel/workers");
     await pass(500);
     // The name of the app in the list leads to its Deployments screen
@@ -345,14 +345,8 @@ describe("Metrics screen", () => {
     expect(location.pathname).toBe("/cpanel/workers/shop/deployments");
     expect(screen.getByRole("tab", { name: "Deployments" }).getAttribute("aria-selected")).toBe("true");
 
-    // The menu of one version has the same entry.
-    await open("/cpanel/workers");
-    await pass(500);
-    await click(screen.getByRole("button", { name: "shop: show versions" }));
-    await pass(50);
-    await click(screen.getByRole("button", { name: "Worker actions" }));
-    await pass(50);
-    await click(screen.getByRole("menuitem", { name: "Metrics" }));
+    // The tabs of the page carry the screen of one app.
+    await click(screen.getByRole("tab", { name: "Metrics" }));
     expect(location.pathname).toBe("/cpanel/workers/shop/metrics");
   });
 
@@ -360,14 +354,14 @@ describe("Metrics screen", () => {
     await open("/cpanel/workers/shop/metrics");
     await pass(500);
 
-    // The header has the way back and the app, and the menu stays on Workers.
+    // The header has the way back and the app, and the menu stays on Applications.
     const way = screen.getByRole("navigation", { name: "Application page" });
-    expect(way.textContent).toBe("Workers/shop");
+    expect(way.textContent).toBe("Applications/shop");
     expect(within(way).getByRole("link").getAttribute("href")).toBe(
       "/cpanel/workers",
     );
     expect(
-      screen.getByRole("button", { name: "Workers" }).hasAttribute("data-active"),
+      screen.getByRole("button", { name: "Applications" }).hasAttribute("data-active"),
     ).toBe(true);
     expect(accessAsked.some((search) => search.includes("worker=shop"))).toBe(
       true,

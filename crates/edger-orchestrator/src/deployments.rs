@@ -24,7 +24,7 @@ use std::time::Duration;
 use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
 use edger_core::ApiKeyPrincipal;
-use rusqlite::{params, Connection, OpenFlags};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::Serialize;
 
 use crate::state_file::{check_alone, FileId, ReplaceLog};
@@ -157,6 +157,14 @@ pub(crate) struct RecordedDeployment {
 pub(crate) struct RecordedActor {
     pub(crate) kind: String,
     pub(crate) name: Option<String>,
+}
+
+/// The row that put the version of an app that answers now in its place.
+#[derive(Debug, PartialEq, Serialize)]
+pub(crate) struct LiveDeployment {
+    pub(crate) app: String,
+    #[serde(flatten)]
+    pub(crate) row: RecordedDeployment,
 }
 
 /// The store could not be used: the caller answers `DEPLOYMENTS_UNAVAILABLE`
@@ -377,6 +385,37 @@ impl DeploymentStore {
             Ok(rows)
         })
         .await
+    }
+
+    /// For each `(app, version that answers now)`, the newest row that made
+    /// that version the default. An app whose default is from before the
+    /// history has none and is left out. One turn for all the apps.
+    pub(crate) async fn live(
+        self: &Arc<Self>,
+        defaults: Vec<(String, String)>,
+    ) -> Result<Vec<LiveDeployment>, StoreFailure> {
+        let found = self
+            .turn(false, move |conn| {
+                let mut statement = conn
+                    .prepare(
+                        "SELECT id, version, previous_default, default_version, action, \
+                         actor_kind, actor_name, via, note, at_seconds, actor_key_id \
+                         FROM deployments WHERE app = ?1 AND default_version = ?2 \
+                         AND previous_default IS NOT ?2 ORDER BY id DESC LIMIT 1",
+                    )
+                    .map_err(|_| StoreFailure::busy())?;
+                let mut live = Vec::new();
+                for (app, version) in defaults {
+                    let row = statement
+                        .query_row(params![app, version], row_of)
+                        .optional()
+                        .map_err(|_| StoreFailure::busy())?;
+                    live.extend(row.map(|row| LiveDeployment { app, row }));
+                }
+                Ok(live)
+            })
+            .await?;
+        Ok(found.unwrap_or_default())
     }
 
     /// Versions of the app that have ANY row, from the WHOLE file, not from
@@ -681,10 +720,10 @@ pub(crate) fn via_of(session: bool, mcp: bool) -> &'static str {
 /// `name` is not unique in `api_keys` — `api_keys.rs:95`, the UNIQUE is the
 /// hash — and a renamed key keeps its rows), as the vault never shows a
 /// value to a route.
-pub(crate) fn hide_names_from_keys(
+pub(crate) fn hide_names_from_keys<'a>(
     reader: &ApiKeyPrincipal,
     reader_is_session: bool,
-    rows: &mut [RecordedDeployment],
+    rows: impl IntoIterator<Item = &'a mut RecordedDeployment>,
 ) {
     if reader.is_root || reader_is_session || reader.key_prefix == OIDC_KEY_PREFIX {
         return;

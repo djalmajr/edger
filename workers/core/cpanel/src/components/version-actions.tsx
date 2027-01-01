@@ -12,7 +12,6 @@ import {
   FolderOpenIcon,
   HeartPulseIcon,
   KeyRoundIcon,
-  LayoutDashboardIcon,
   MoreVerticalIcon,
   PowerOffIcon,
   RotateCcwIcon,
@@ -20,7 +19,6 @@ import {
   ShieldCheckIcon,
   Trash2Icon,
 } from "@edger/ui/icons/lucide";
-import StarIcon from "~icons/lucide/star";
 import * as React from "react";
 
 import {
@@ -44,10 +42,11 @@ import {
   TooltipTrigger,
 } from "@edger/ui/components/ui/tooltip";
 
-// The actions one version of an app offers, shared by the Workers list and
-// the Deployments screen (EDG-221): the mutations, the dialogs that confirm
-// what cannot be undone, and the row controls. Both screens mount the same
-// component; nothing is copied between them.
+// The actions one version of an app offers, mounted by the Deployments
+// screen (EDG-221): the mutations, the dialogs that confirm what cannot be
+// undone, and the row controls. The list of applications has no version
+// action of its own; everything that changes a version runs here, on the
+// page of the app.
 
 export type PromotedWorker = {
   name: string;
@@ -127,9 +126,8 @@ export function useVersionActions({
     clearNotices,
     /** The promotion notice of the last success, shown by the screen. */
     promoted,
-    /** The list menu promotes at once. */
-    promote: (worker: Worker) => promoteMutation.mutate(worker),
-    /** The go-back dialog runs the same promotion and shows its answer. */
+    /** The promotion of the go-back dialog: the same request, awaited so the
+     * dialog can show the answer. */
     promoteRequest: (worker: Worker) => promoteMutation.mutateAsync(worker),
     refresh,
     requestDelete: (worker: Worker, versions: Worker[]) =>
@@ -358,36 +356,32 @@ function ReasonedMenuItem({
 }
 
 /**
- * The controls of one version: the icon buttons and the "..." menu, with the
- * rules the Workers list has always applied. A refusal of the version rules
- * is there, disabled, with the reason; a permission the credential lacks
- * still takes the item out, as in the list.
+ * The controls of one version: the "..." menu, with the rules the list has
+ * always applied. A refusal of the version rules is there, disabled, with
+ * the reason; a permission the credential lacks still takes the item out,
+ * as it always did. The page of the app sets the default with its own
+ * button, so "Set as default" is not in this menu.
  */
 export function VersionRowActions({
   api,
   busy = false,
   data,
-  menuOnly = false,
   onOpen,
-  onMetrics,
-  worker,
+  testId,
   versions,
+  worker,
 }: {
   api: VersionActionsApi;
   /** Turns every control off while another action runs. */
   busy?: boolean;
   data: RuntimeData;
-  /**
-   * Everything inside the menu, for the page of the app: there the button to
-   * go back sets the default, and a tab has the Metrics.
-   */
-  menuOnly?: boolean;
   /** Opens the screen of one version. */
   onOpen(
     worker: { name: string; version: string },
     view: "files" | "logs" | "observability" | "secrets",
   ): void;
-  onMetrics?(name: string): void;
+  /** Marks the card area of this version, where the screen has no row. */
+  testId?: string;
   versions: Worker[];
   worker: Worker;
 }) {
@@ -396,20 +390,11 @@ export function VersionRowActions({
   const canBrowseFiles = can(principal, "files:read");
   const canReadSecrets = can(principal, "secrets:read");
   const canObserve = can(principal, "observability:read");
-  const canPromote = can(principal, "workers:promote");
   const canDeletePermission = can(principal, "workers:delete");
   const actions = versionActions(worker, versions);
   const showObservability = canObserve;
-  const showSetDefault = canPromote && !menuOnly;
   const showToggle = canChangeApp(principal, "workers:toggle", worker.name);
   const showDelete = canDeletePermission;
-  const showActionsMenu =
-    menuOnly ||
-    showObservability ||
-    canReadSecrets ||
-    showSetDefault ||
-    showToggle ||
-    showDelete;
   const url = workerUrl(worker, data.appsUrl);
   const noUrl =
     worker.name === "cpanel"
@@ -424,137 +409,90 @@ export function VersionRowActions({
   };
   const isCore = worker.origin !== "user";
   const coreReason = isCore ? t("workers.menu.reason.core") : undefined;
-  const setDefaultReason = actions.canSetDefault
-    ? undefined
-    : (coreReason ??
-      (worker.visibility === "internal"
-        ? t("workers.menu.reason.internal")
-        : t("workers.menu.reason.alreadyDefault")));
   return (
-    <div className="flex justify-end">
-      {canBrowseFiles && !menuOnly && (
-        <ActionButton
-          busy={busy}
-          label={t("workers.action.browseFiles")}
-          onClick={() => onOpen(worker, "files")}
+    <div className="flex justify-end" data-testid={testId}>
+      {/* The menu always answers: "Open this version" belongs to every
+          credential, even one that may do nothing else. */}
+      <DropdownMenu>
+        <DropdownMenuTrigger
+          render={
+            <Button
+              aria-label={t("workers.actions.aria")}
+              disabled={busy}
+              size="icon-sm"
+              variant="ghost"
+            />
+          }
         >
-          <FolderOpenIcon />
-        </ActionButton>
-      )}
-      {!menuOnly && (
-        <ActionButton
-          label={t("workers.action.openUrl")}
-          reason={noUrl}
-          onClick={openUrl}
-        >
-          <ExternalLinkIcon />
-        </ActionButton>
-      )}
-      {showActionsMenu && (
-        <DropdownMenu>
-          <DropdownMenuTrigger
-            render={
-              <Button
-                aria-label={t("workers.actions.aria")}
-                disabled={busy}
-                size="icon-sm"
-                variant="ghost"
-              />
-            }
-          >
-            <MoreVerticalIcon />
-          </DropdownMenuTrigger>
-          <DropdownMenuContent align="end" className="min-w-44 whitespace-nowrap">
-            {menuOnly && (
-              <>
-                <ReasonedMenuItem
-                  icon={<ExternalLinkIcon />}
-                  label={t("deployments.menu.open")}
-                  reason={noUrl}
-                  onClick={openUrl}
-                />
-                {canBrowseFiles && (
-                  <DropdownMenuItem onClick={() => onOpen(worker, "files")}>
-                    <FolderOpenIcon />
-                    {t("deployments.menu.files")}
-                  </DropdownMenuItem>
-                )}
-              </>
-            )}
-            {showObservability && (
-              <>
-                <DropdownMenuItem onClick={() => onOpen(worker, "observability")}>
-                  <HeartPulseIcon />
-                  {t("workers.menu.observability")}
-                </DropdownMenuItem>
-                <DropdownMenuItem onClick={() => onOpen(worker, "logs")}>
-                  <ScrollTextIcon />
-                  {t("workers.menu.viewLogs")}
-                </DropdownMenuItem>
-                {onMetrics && (
-                  <DropdownMenuItem onClick={() => onMetrics(worker.name)}>
-                    <LayoutDashboardIcon />
-                    {t("workers.menu.metrics")}
-                  </DropdownMenuItem>
-                )}
-              </>
-            )}
-            {canReadSecrets && (
-              <DropdownMenuItem onClick={() => onOpen(worker, "secrets")}>
-                <KeyRoundIcon />
-                {t("secrets.tab")}
+          <MoreVerticalIcon />
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="end" className="min-w-44 whitespace-nowrap">
+          <ReasonedMenuItem
+            icon={<ExternalLinkIcon />}
+            label={t("deployments.menu.open")}
+            reason={noUrl}
+            onClick={openUrl}
+          />
+          {canBrowseFiles && (
+            <DropdownMenuItem onClick={() => onOpen(worker, "files")}>
+              <FolderOpenIcon />
+              {t("deployments.menu.files")}
+            </DropdownMenuItem>
+          )}
+          {showObservability && (
+            <>
+              <DropdownMenuItem onClick={() => onOpen(worker, "observability")}>
+                <HeartPulseIcon />
+                {t("workers.menu.observability")}
               </DropdownMenuItem>
-            )}
-            {(menuOnly || showObservability || canReadSecrets) &&
-              (showSetDefault || showToggle || showDelete) && (
-                <DropdownMenuSeparator />
-              )}
-            {showSetDefault && (
-              <ReasonedMenuItem
-                icon={<StarIcon />}
-                label={t("workers.menu.setDefault")}
-                reason={setDefaultReason}
-                onClick={() => api.promote(worker)}
-              />
-            )}
-            {showToggle &&
-              (worker.status === "disabled" ? (
-                <DropdownMenuItem onClick={() => api.toggle(worker, true)}>
-                  <RotateCcwIcon />
-                  {t("workers.menu.enableVersion")}
-                </DropdownMenuItem>
-              ) : isCore && actions.stopsAnswering ? (
-                <DropdownMenuItem disabled>
-                  <ShieldCheckIcon />
-                  {t("workers.menu.defaultRequired")}
-                </DropdownMenuItem>
-              ) : (
-                <DropdownMenuItem
-                  onClick={() =>
-                    actions.stopsAnswering
-                      ? api.requestDisable(worker, versions)
-                      : api.toggle(worker, false)
-                  }
-                >
-                  <PowerOffIcon />
-                  {t("workers.menu.disableVersion")}
-                </DropdownMenuItem>
-              ))}
-            {(showSetDefault || showToggle) && showDelete && (
-              <DropdownMenuSeparator />
-            )}
-            {showDelete && (
-              <ReasonedMenuItem
-                destructive
-                icon={<Trash2Icon />}
-                label={t("workers.menu.deleteVersion")}
-                reason={coreReason}
-                onClick={() => api.requestDelete(worker, versions)}
-              />
-            )}
-          </DropdownMenuContent>
-        </DropdownMenu>
-      )}
+              <DropdownMenuItem onClick={() => onOpen(worker, "logs")}>
+                <ScrollTextIcon />
+                {t("workers.menu.viewLogs")}
+              </DropdownMenuItem>
+            </>
+          )}
+          {canReadSecrets && (
+            <DropdownMenuItem onClick={() => onOpen(worker, "secrets")}>
+              <KeyRoundIcon />
+              {t("secrets.tab")}
+            </DropdownMenuItem>
+          )}
+          {(showToggle || showDelete) && <DropdownMenuSeparator />}
+          {showToggle &&
+            (worker.status === "disabled" ? (
+              <DropdownMenuItem onClick={() => api.toggle(worker, true)}>
+                <RotateCcwIcon />
+                {t("workers.menu.enableVersion")}
+              </DropdownMenuItem>
+            ) : isCore && actions.stopsAnswering ? (
+              <DropdownMenuItem disabled>
+                <ShieldCheckIcon />
+                {t("workers.menu.defaultRequired")}
+              </DropdownMenuItem>
+            ) : (
+              <DropdownMenuItem
+                onClick={() =>
+                  actions.stopsAnswering
+                    ? api.requestDisable(worker, versions)
+                    : api.toggle(worker, false)
+                }
+              >
+                <PowerOffIcon />
+                {t("workers.menu.disableVersion")}
+              </DropdownMenuItem>
+            ))}
+          {showToggle && showDelete && <DropdownMenuSeparator />}
+          {showDelete && (
+            <ReasonedMenuItem
+              destructive
+              icon={<Trash2Icon />}
+              label={t("workers.menu.deleteVersion")}
+              reason={coreReason}
+              onClick={() => api.requestDelete(worker, versions)}
+            />
+          )}
+        </DropdownMenuContent>
+      </DropdownMenu>
     </div>
   );
 }
