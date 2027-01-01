@@ -11,6 +11,7 @@ const { QueryClient, QueryClientProvider } = await import("@tanstack/react-query
 const { ThemeProvider } = await import("@edger/ui/lib/theme");
 const { I18nProvider } = await import("../lib/i18n");
 const { PERMISSION_CATALOG, SESSION_KEY } = await import("../lib/api");
+const { permissionLabel } = await import("../lib/permissions");
 const { ChangePasswordDialog, ConsoleUsers } = await import("./console-users");
 const { PasswordChangeScreen } = await import("./password-change");
 
@@ -199,8 +200,8 @@ describe("ConsoleUsers", () => {
     expect(screen.getAllByText("root").length).toBeGreaterThanOrEqual(2);
     // Both users are enabled: one Active badge each.
     expect(screen.getAllByText("Active").length).toBe(2);
-    expect(screen.getByText("workers:read")).toBeTruthy();
-    expect(screen.getByText("files:read")).toBeTruthy();
+    expect(screen.getByText("View applications")).toBeTruthy();
+    expect(screen.getByText("View application files")).toBeTruthy();
     // One row per non-root user, with the four actions.
     expect(action("Edit")).toBeTruthy();
     expect(action("Disable")).toBeTruthy();
@@ -269,7 +270,7 @@ describe("ConsoleUsers", () => {
       ),
     ).toBeTruthy();
     await user.type(within(dialog).getByLabelText("Username"), "analyst-02");
-    await user.click(within(dialog).getByRole("checkbox", { name: "keys:manage" }));
+    await user.click(within(dialog).getByRole("checkbox", { name: "Manage keys" }));
     await user.click(within(dialog).getByRole("button", { name: "New user" }));
     await waitFor(() =>
       expect(fetchMock.mock.calls.some(([, init]) => init?.method === "POST")).toBe(
@@ -748,7 +749,7 @@ describe("ConsoleUsers", () => {
     const dialog = await screen.findByRole("dialog");
     await user.click(within(dialog).getByRole("button", { name: "Save" }));
     expect((await screen.findByRole("alert")).textContent).toBe("unknown worker");
-    await user.click(within(dialog).getByRole("checkbox", { name: "workers:toggle" }));
+    await user.click(within(dialog).getByRole("checkbox", { name: "Enable and disable" }));
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
@@ -766,7 +767,7 @@ describe("ConsoleUsers", () => {
     await user.click(action("Edit"));
     const dialog = await screen.findByRole("dialog");
     expect(within(dialog).queryByLabelText("Password")).toBeNull();
-    await user.click(within(dialog).getByRole("checkbox", { name: "files:read" }));
+    await user.click(within(dialog).getByRole("checkbox", { name: "View files" }));
     await user.click(within(dialog).getByRole("button", { name: "Save" }));
     await waitFor(() =>
       expect(
@@ -1108,15 +1109,17 @@ describe("ConsoleUsers", () => {
     )!;
     // Zero layout width in the DOM test: the whole list collapses into the
     // hidden-permissions badge that keeps the full accessible list.
-    expect(list.getAttribute("aria-label")).toBe(
-      `Permissions: ${permissions.join(", ")}`,
-    );
+    // (EDG-221) The accessible lists name the permissions, not the codes.
+    const names = permissions
+      .map((permission) => permissionLabel("en-US", permission))
+      .join(", ");
+    expect(list.getAttribute("aria-label")).toBe(`Permissions: ${names}`);
     expect(list.textContent).toContain("+15");
     expect(
       list.querySelector('[aria-label^="15 hidden permissions:"]')?.getAttribute(
         "aria-label",
       ),
-    ).toBe(`15 hidden permissions: ${permissions.join(", ")}`);
+    ).toBe(`15 hidden permissions: ${names}`);
   });
 
   it("hides the permissions column by default and restores it from the columns menu", async () => {
@@ -1152,7 +1155,7 @@ describe("ConsoleUsers", () => {
       expect(
         within(table).getByRole("columnheader", { name: "Permissions" }),
       ).toBeTruthy();
-      expect(screen.getByText("workers:read")).toBeTruthy();
+      expect(screen.getByText("View applications")).toBeTruthy();
       expect(table.style.minWidth).toBe("1090px");
       expect(
         JSON.parse(localStorage.getItem("edger.cpanel.columns.users")!),
@@ -1392,11 +1395,11 @@ describe("ConsoleUsers", () => {
     const dialog = await screen.findByRole("dialog");
     // The permission options are limited to the caller's own permissions.
     expect(
-      within(dialog).getByRole("checkbox", { name: "workers:read" }),
+      within(dialog).getByRole("checkbox", { name: "View" }),
     ).toBeTruthy();
-    expect(within(dialog).getByRole("checkbox", { name: "files:read" })).toBeTruthy();
+    expect(within(dialog).getByRole("checkbox", { name: "View files" })).toBeTruthy();
     expect(
-      within(dialog).queryByRole("checkbox", { name: "keys:manage" }),
+      within(dialog).queryByRole("checkbox", { name: "Manage keys" }),
     ).toBeNull();
     // The default scopes sit INSIDE this caller's coverage: no alerts. The
     // submit stays gated only by the (empty) username…

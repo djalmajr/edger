@@ -161,6 +161,7 @@ const { QueryClient, QueryClientProvider } = await import("@tanstack/react-query
 let ApiKeys = null as unknown as typeof import("./api-keys").ApiKeys;
 let PermissionBadges = null as unknown as typeof import("./permission-badges").PermissionBadges;
 const { PERMISSION_CATALOG } = await import("../lib/api");
+const { permissionLabel } = await import("../lib/permissions");
 
 const originalFetch = globalThis.fetch;
 const fetchMock = vi.fn();
@@ -263,18 +264,22 @@ describe("PermissionBadges", () => {
     );
     const box = screen.getByTestId("width-box");
     const list = container.querySelector<HTMLElement>("[data-permission-badges]")!;
+    // (EDG-221) The badges carry the full names, so two fit the measured
+    // 230 px line and thirteen hide behind the count.
     await waitFor(() =>
-      expect(list.querySelector('[aria-label^="12 hidden permissions:"]')).toBeTruthy(),
+      expect(list.querySelector('[aria-label^="13 hidden permissions:"]')).toBeTruthy(),
     );
     const narrowItems = [...list.querySelectorAll<HTMLElement>("[role=listitem]")];
-    expect(narrowItems).toHaveLength(4);
+    expect(narrowItems).toHaveLength(3);
     expect(narrowItems.at(-1)?.getAttribute("aria-label")).toContain(
-      "12 hidden permissions: workers:promote, workers:toggle",
+      "13 hidden permissions: Delete applications, Switch application versions",
     );
     expect(narrowItems.at(-1)?.title).toContain("observability:read, keys:manage");
     expect(new Set(narrowItems.map((item) => item.dataset.line)).size).toBeLessThanOrEqual(2);
     expect(list.getAttribute("aria-label")).toBe(
-      `Permissions: ${permissions.join(", ")}`,
+      `Permissions: ${permissions
+        .map((permission) => permissionLabel("en-US", permission))
+        .join(", ")}`,
     );
 
     await act(async () => {
@@ -357,15 +362,22 @@ describe("ApiKeys permission editing", () => {
     const permissionList = permissionCell.querySelector<HTMLElement>(
       "[data-permission-badges]",
     )!;
+    // (EDG-221) The badges carry the full names in the page language: two
+    // fit the 230 px measured cell and thirteen hide behind the count.
     const hiddenBadge = permissionList.querySelector<HTMLElement>(
-      '[aria-label^="12 permissões ocultas:"]',
+      '[aria-label^="13 permissões ocultas:"]',
     );
-    expect(hiddenBadge?.textContent).toBe("+12");
+    expect(hiddenBadge?.textContent).toBe("+13");
     expect(hiddenBadge?.getAttribute("aria-label")).toBe(
-      `12 permissões ocultas: ${permissions.slice(3).join(", ")}`,
+      `13 permissões ocultas: ${permissions
+        .slice(2)
+        .map((permission) => permissionLabel("pt-BR", permission))
+        .join(", ")}`,
     );
     expect(permissionList.getAttribute("aria-label")).toBe(
-      `Permissões: ${permissions.join(", ")}`,
+      `Permissões: ${permissions
+        .map((permission) => permissionLabel("pt-BR", permission))
+        .join(", ")}`,
     );
     const workerCell = table.querySelector<HTMLElement>(
       "tbody tr td:nth-child(4) code",
@@ -539,14 +551,14 @@ describe("ApiKeys permission editing", () => {
 
     const dialog = screen.getByRole("dialog");
     const fields = within(dialog);
-    expect((fields.getByRole("checkbox", { name: "workers:read" }) as HTMLInputElement).checked).toBe(true);
-    const filesRead = fields.getByRole("checkbox", { name: "files:read" }) as HTMLInputElement;
+    expect((fields.getByRole("checkbox", { name: "View" }) as HTMLInputElement).checked).toBe(true);
+    const filesRead = fields.getByRole("checkbox", { name: "View files" }) as HTMLInputElement;
     expect(filesRead.checked).toBe(true);
     expect(filesRead.disabled).toBe(false);
-    expect((fields.getByRole("checkbox", { name: "workers:install" }) as HTMLInputElement).disabled).toBe(true);
+    expect((fields.getByRole("checkbox", { name: "Publish" }) as HTMLInputElement).disabled).toBe(true);
 
     await user.click(filesRead);
-    await user.click(fields.getByRole("checkbox", { name: "workers:invoke" }));
+    await user.click(fields.getByRole("checkbox", { name: "Invoke" }));
     await user.click(fields.getByRole("button", { name: "Save" }));
 
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
@@ -559,7 +571,7 @@ describe("ApiKeys permission editing", () => {
     await waitFor(() =>
       expect(
         screen.getAllByRole("list").some((list) =>
-          within(list).queryByText("workers:invoke"),
+          within(list).queryByText("Invoke applications"),
         ),
       ).toBe(true),
     );
@@ -568,6 +580,32 @@ describe("ApiKeys permission editing", () => {
     ).toHaveLength(2);
     expect(JSON.stringify(patchCall)).not.toContain("rawKey");
     expect(JSON.stringify(patchCall)).not.toContain("egk_");
+  });
+
+  it("names each box with its group and keeps a code the console does not know", async () => {
+    // (EDG-221) The boxes carry the name of their group, each one says its
+    // code in the title, and a code from an older or newer EdgeR stays
+    // visible and checked, never removable, so an edit never drops it.
+    const key = makeKey({ permissions: ["workers:read", "workers:flightplan"] });
+    fetchMock.mockResolvedValue(jsonResponse({ keys: [key] }));
+    globalThis.fetch = fetchMock;
+    await renderKeys();
+    const user = userEvent.setup();
+    await screen.findByText("studio-key");
+    await user.click(screen.getByRole("button", { name: "Edit studio-key" }));
+    const dialog = within(screen.getByRole("dialog"));
+
+    const apps = dialog.getByRole("group", { name: "Applications" });
+    const view = within(apps).getByRole("checkbox", { name: "View" });
+    expect((view as HTMLInputElement).checked).toBe(true);
+    expect(view.getAttribute("title")).toBe("workers:read");
+    expect(
+      within(apps).getByRole("checkbox", { name: "Publish" }).getAttribute("title"),
+    ).toBe("workers:install");
+
+    const unknown = dialog.getByRole("checkbox", { name: "workers:flightplan" });
+    expect((unknown as HTMLInputElement).checked).toBe(true);
+    expect((unknown as HTMLInputElement).disabled).toBe(true);
   });
 
   it("keeps the edit dialog open on error and displays no secret from the response", async () => {
@@ -960,6 +998,33 @@ describe("ApiKeys search", () => {
     expect(
       screen.queryByText("No API keys match the search."),
     ).toBeNull();
+  });
+
+  it("finds a key by the name or the code of a permission (EDG-221)", async () => {
+    const keys = [
+      makeKey({ id: 1, name: "alpha-key", permissions: ["workers:install"] }),
+      makeKey({ id: 2, name: "beta-key", permissions: ["workers:read"] }),
+    ];
+    fetchMock.mockResolvedValue(jsonResponse({ keys }));
+    globalThis.fetch = fetchMock;
+    await renderKeys();
+    const table = screen.getByRole("table");
+    const search = screen.getByRole("textbox", { name: "Search API keys" });
+    const user = userEvent.setup();
+
+    // The full name of the permission finds the key, even with the
+    // permissions column hidden: the search reads the data, not the screen.
+    await user.type(search, "Publish applications");
+    expect(within(table).getAllByRole("row")).toHaveLength(2);
+    expect(within(table).getByText("alpha-key")).toBeTruthy();
+    expect(within(table).queryByText("beta-key")).toBeNull();
+
+    // The code finds it too.
+    await user.clear(search);
+    await user.type(search, "workers:read");
+    expect(within(table).getAllByRole("row")).toHaveLength(2);
+    expect(within(table).getByText("beta-key")).toBeTruthy();
+    expect(within(table).queryByText("alpha-key")).toBeNull();
   });
 });
 

@@ -172,6 +172,35 @@ pub struct WorkerdApp {
     pub(super) migrations: Vec<Migrations>,
 }
 
+/// (EDG-221) What a version would change in one database when it starts.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct DatabaseChange {
+    /// The name that the app gives to the database.
+    pub database: String,
+    /// The files that are not known to have been applied, in their order.
+    pub files: Vec<String>,
+}
+
+impl WorkerdApp {
+    /// By the note of the app in `state_root`, which may know less than the
+    /// databases, never more: a file said here can already be there, after a copy
+    /// was restored for example. It reads a small file, without the lock.
+    pub fn database_changes(
+        &self,
+        state_root: &Path,
+        namespace: Option<&str>,
+        name: &str,
+    ) -> Vec<DatabaseChange> {
+        let note = super::data::migrations_note(state_root, namespace, name);
+        let applied = super::d1::Applied::parse(&note);
+        let changes = self.migrations.iter().map(|of| DatabaseChange {
+            database: of.binding.clone(),
+            files: applied.missing(of),
+        });
+        changes.filter(|change| !change.files.is_empty()).collect()
+    }
+}
+
 pub(super) fn invalid(message: impl Into<String>) -> IsolationError {
     IsolationError::new(WORKERD_CONFIG_INVALID, message)
 }
@@ -624,6 +653,7 @@ fn resolve(
                 private.extend(files.iter().map(|file| (PRIVATE, file.path.clone())));
                 private.push((PRIVATE, directory));
                 migrations.push(Migrations {
+                    binding: of.binding,
                     database_id: of.database_id,
                     table: of.table,
                     files,

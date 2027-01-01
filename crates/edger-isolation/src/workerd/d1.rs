@@ -65,6 +65,7 @@ const REST: u32 = 20;
 /// The migrations of one database, checked, in the order in which they run.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct Migrations {
+    pub binding: String,
     pub database_id: String,
     pub table: String,
     pub files: Vec<MigrationFile>,
@@ -92,12 +93,18 @@ impl Applied {
 
     /// Whether every file of `all` was applied.
     pub(super) fn has(&self, all: &[Migrations]) -> bool {
-        all.iter().all(|of| {
-            let names = self.0.get(&of.database_id).and_then(|db| db.get(&of.table));
-            of.files
-                .iter()
-                .all(|file| names.is_some_and(|names| names.contains(&file.name)))
-        })
+        all.iter().all(|of| self.missing(of).is_empty())
+    }
+
+    /// The files of `of` that were not applied, in the order in which they run.
+    pub(super) fn missing(&self, of: &Migrations) -> Vec<String> {
+        let names = self.0.get(&of.database_id).and_then(|db| db.get(&of.table));
+        of.files
+            .iter()
+            .map(|file| &file.name)
+            .filter(|name| !names.is_some_and(|names| names.contains(*name)))
+            .cloned()
+            .collect()
     }
 
     fn add(&mut self, of: &Migrations, names: impl IntoIterator<Item = String>) {
@@ -742,6 +749,7 @@ mod tests {
     #[test]
     fn a_note_knows_only_its_database_and_its_table() {
         let of = |id: &str, table: &str, names: &[&str]| Migrations {
+            binding: "DB".into(),
             database_id: id.into(),
             table: table.into(),
             files: names
@@ -763,6 +771,8 @@ mod tests {
         ] {
             assert!(!applied.has(&[missing]));
         }
+        let some = of("a", "t", &["0.sql", "1.sql", "2.sql", "3.sql"]);
+        assert_eq!(applied.missing(&some), ["0.sql", "3.sql"]);
         assert_eq!(Applied::parse(b"{\"a\":"), Applied::default());
     }
 }

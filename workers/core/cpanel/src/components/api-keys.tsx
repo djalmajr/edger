@@ -42,6 +42,7 @@ import { ConfirmDialog } from "./confirm-dialog";
 import { EditKeyDialog } from "./edit-key-dialog";
 import { ActionError, FailedRead, MissingPermission, useForgetRefusal } from "./live-state";
 import { PermissionBadges } from "./permission-badges";
+import { PermissionChoices } from "./permission-choices";
 import { RateLimitFields } from "./rate-limit-fields";
 import { ReasonedButton } from "./reasoned-button";
 import { RotateKeyDialog } from "./rotate-key-dialog";
@@ -57,6 +58,7 @@ import {
   type Principal,
 } from "../lib/api";
 import { useI18n } from "../lib/i18n";
+import { permissionLabel } from "../lib/permissions";
 import { useLiveQuery } from "../lib/live-query";
 import { captureFocus, restoreFocus, type FocusTarget } from "../lib/return-focus";
 import { NO_RATE_LIMIT, readRateLimit } from "../lib/rate-limit";
@@ -489,7 +491,8 @@ export function ApiKeys({
   );
 
   // Local, case-insensitive filter over the visible key fields (name, key
-  // prefix, namespaces, workers, hosts); the secret itself is never searched or
+  // prefix, namespaces, workers, hosts) and over the permissions, which the
+  // search finds by name and by code; the secret itself is never searched or
   // displayed. An empty term (or only whitespace) shows every key.
   const filteredKeys = React.useMemo(() => {
     const term = search.trim().toLowerCase();
@@ -502,9 +505,12 @@ export function ApiKeys({
         key.namespaces.join(", "),
         key.workers.join(", "),
         (key.hosts ?? []).join(", "),
+        key.permissions
+          .flatMap((permission) => [permission, permissionLabel(locale, permission)])
+          .join(", "),
       ].some((field) => field.toLowerCase().includes(term)),
     );
-  }, [keysQuery.data, search]);
+  }, [keysQuery.data, locale, search]);
 
   const { table } = useDataTable<ApiKey>({
     columns,
@@ -724,35 +730,18 @@ function CreateKeyDialog({
             <legend className="text-sm font-medium">
               {t("keys.create.permissions")}
             </legend>
-            <div className="grid grid-cols-2 gap-1.5">
-              {PERMISSION_CATALOG.map((permission) => {
-                const grantable =
+            <PermissionChoices
+              disabledFor={(permission) =>
+                !(
                   !creatorPermissions ||
                   creatorPermissions.includes("*") ||
-                  creatorPermissions.includes(permission);
-                const checked = permissions.includes(permission);
-                return (
-                  <label
-                    className={`flex items-center gap-2 text-sm ${grantable ? "" : "opacity-40"}`}
-                    key={permission}
-                  >
-                    <input
-                      checked={checked}
-                      disabled={!grantable}
-                      onChange={(event) =>
-                        setPermissions((current) =>
-                          event.target.checked
-                            ? [...current, permission]
-                            : current.filter((entry) => entry !== permission),
-                        )
-                      }
-                      type="checkbox"
-                    />
-                    <span>{permission}</span>
-                  </label>
-                );
-              })}
-            </div>
+                  creatorPermissions.includes(permission)
+                )
+              }
+              onChange={setPermissions}
+              options={PERMISSION_CATALOG}
+              value={permissions}
+            />
           </fieldset>
           {/* `items-end` mantém os dois inputs na mesma linha de base mesmo se
               um rótulo quebrar — em tela estreita a largura acima não salva. */}

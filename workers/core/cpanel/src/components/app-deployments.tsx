@@ -30,6 +30,7 @@ import {
 } from "../lib/deployments";
 import { formatFull, formatWhen } from "../lib/format";
 import { fill, useI18n } from "../lib/i18n";
+import { missingPermission } from "../lib/permissions";
 import { dataStaleSince, oldest } from "../lib/live-query";
 import { servingVersion } from "../lib/versions";
 import { ConfirmDialog } from "./confirm-dialog";
@@ -377,9 +378,9 @@ function GoBackButton({
   /** Absent while the list of versions does not have it. */
   worker?: Worker;
 }) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
   const reason = !can(principal, "workers:promote")
-    ? fill(t("access.missing"), { permission: "workers:promote" })
+    ? missingPermission(locale, t, "workers:promote")
     : worker !== undefined && worker.origin !== "user"
       ? t("workers.menu.reason.core")
       : worker?.visibility === "internal"

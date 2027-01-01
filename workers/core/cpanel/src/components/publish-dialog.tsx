@@ -47,6 +47,8 @@ export interface InspectedPackage {
   address?: AppAddress | null;
   base: string | null;
   currentDefault: string | null;
+  /** The D1 migrations the server found (EDG-221); absent when none. */
+  databaseChanges?: { database: string; files: string[] }[];
   entrypoint: string | null;
   expandedBytes: number;
   files: number;
@@ -336,6 +338,12 @@ export function PublishDialog({
     (warning) => warning.code === "REPLACES_DEFAULT",
   );
   const foreign = inspection !== undefined && app !== undefined && inspection.name !== app;
+  // The D1 migrations of the package (EDG-221): only entries that name files
+  // count; without files there is nothing to say.
+  const dbChanges = (inspection?.databaseChanges ?? []).filter(
+    (entry) => entry.files.length > 0,
+  );
+  const dbChangeFiles = dbChanges.reduce((sum, entry) => sum + entry.files.length, 0);
   const canAddSecrets =
     inspection !== undefined &&
     !foreign &&
@@ -673,6 +681,39 @@ export function PublishDialog({
                   : ""}
               </p>
             ))}
+            {dbChangeFiles > 0 && (
+              <div className="rounded-lg border border-yellow-600/40 bg-yellow-500/10 p-3 text-sm">
+                <p>
+                  {plural(
+                    dbChangeFiles,
+                    goesLive
+                      ? "deploy.dbChanges.startsOne"
+                      : "deploy.dbChanges.liveOne",
+                    goesLive
+                      ? "deploy.dbChanges.startsOther"
+                      : "deploy.dbChanges.liveOther",
+                  )}
+                </p>
+                <details className="pt-1">
+                  <summary className="cursor-pointer">
+                    {t("deploy.dbChanges.files")}
+                  </summary>
+                  <ul className="grid gap-1 pt-1">
+                    {dbChanges.map((change) => (
+                      <li key={change.database}>
+                        <span className="font-medium">{change.database}</span>
+                        <ul className="grid gap-0.5 pl-4 font-mono text-xs">
+                          {change.files.map((file) => (
+                            <li key={file}>{file}</li>
+                          ))}
+                        </ul>
+                      </li>
+                    ))}
+                  </ul>
+                </details>
+                <p className="pt-1">{t("deploy.dbChanges.noUndo")}</p>
+              </div>
+            )}
             {missingSecrets.map((name) => (
               <div
                 className="flex items-center justify-between gap-3 rounded-lg border border-yellow-600/40 bg-yellow-500/10 p-3 text-sm"

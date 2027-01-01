@@ -133,6 +133,19 @@ impl JsEngine {
         Some(app.main_place().to_path_buf())
     }
 
+    /// (EDG-221) The migrations that `worker`, whose files are in `worker.dir`,
+    /// would apply to the data that the app has in `state_root`.
+    pub(crate) fn database_changes(
+        self,
+        worker: &WorkerRef,
+        state_root: &Path,
+    ) -> Vec<edger_isolation::workerd::DatabaseChange> {
+        let Ok(Some(app)) = self.read_app(worker) else {
+            return Vec::new();
+        };
+        app.database_changes(state_root, worker.namespace.as_deref(), &worker.name)
+    }
+
     fn read_app(
         self,
         worker: &WorkerRef,

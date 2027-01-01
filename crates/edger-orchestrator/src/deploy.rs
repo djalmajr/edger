@@ -638,6 +638,10 @@ pub struct InspectedPackage {
     pub expanded_bytes: u64,
     pub current_default: Option<String>,
     pub warnings: Vec<InspectionWarning>,
+    /// (EDG-221) The migrations that run when the version gets the data of the
+    /// app, by database; nothing off workerd.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub database_changes: Vec<edger_isolation::workerd::DatabaseChange>,
     #[serde(skip)]
     pub declared_secrets: Vec<String>,
     /// (EDG-66) `secretVersions` of the manifest.
@@ -817,6 +821,7 @@ pub fn inspect_package(
     bytes: &[u8],
     package_name_hint: Option<&str>,
     staged_flag: bool,
+    data_root: Option<&Path>,
 ) -> Result<InspectedPackage, CoreError> {
     let mut staging_dirs = Vec::new();
     inspect_package_inner(
@@ -825,6 +830,7 @@ pub fn inspect_package(
         bytes,
         package_name_hint,
         staged_flag,
+        data_root,
         &mut staging_dirs,
     )
     .map_err(|mut error| {
@@ -839,6 +845,7 @@ fn inspect_package_inner(
     bytes: &[u8],
     package_name_hint: Option<&str>,
     staged_flag: bool,
+    data_root: Option<&Path>,
     staging_dirs: &mut Vec<PathBuf>,
 ) -> Result<InspectedPackage, CoreError> {
     let package_name_hint = package_name_hint.and_then(package_name_from_hint);
@@ -919,6 +926,9 @@ fn inspect_package_inner(
         expanded_bytes: staged.expanded_bytes,
         current_default,
         warnings,
+        database_changes: data_root
+            .map(|root| index.js_engine().database_changes(&staged.worker, root))
+            .unwrap_or_default(),
         declared_secrets: staged.worker.config.secrets.clone(),
         secret_versions: staged.worker.config.secret_versions.clone(),
     })

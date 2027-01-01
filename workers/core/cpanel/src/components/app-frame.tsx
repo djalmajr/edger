@@ -3,6 +3,7 @@ import * as React from "react";
 
 import { can, type Principal } from "../lib/api";
 import { fill, useI18n } from "../lib/i18n";
+import { missingPermission, permissionPhrase } from "../lib/permissions";
 
 // The frame of the screens of one app (EDG-221): the breadcrumb that replaces
 // the title in the header, and the tabs. One component for all of them, so the
@@ -67,12 +68,10 @@ export function AppTabs({
   principal: Principal;
   view: "data" | "deployments" | "metrics" | "settings";
 }) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
   const id = React.useId();
   const missing = (permission: string) =>
-    can(principal, permission)
-      ? undefined
-      : fill(t("access.missing"), { permission });
+    can(principal, permission) ? undefined : missingPermission(locale, t, permission);
   const tabs: {
     label: string;
     /** Why this account cannot open it. */
@@ -97,7 +96,10 @@ export function AppTabs({
       reason:
         can(principal, "files:read") || can(principal, "secrets:read")
           ? undefined
-          : t("data.tab.reason"),
+          : fill(t("data.tab.reason"), {
+              first: permissionPhrase(locale, "files:read"),
+              second: permissionPhrase(locale, "secrets:read"),
+            }),
       view: "data",
     },
     {

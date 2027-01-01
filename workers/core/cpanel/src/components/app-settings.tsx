@@ -34,6 +34,7 @@ import {
 } from "../lib/api";
 import { formatWhen } from "../lib/format";
 import { fill, type Locale, translatePlural, useI18n } from "../lib/i18n";
+import { missingPermission } from "../lib/permissions";
 import {
   limitDurationWords,
   putBackOnAir,
@@ -282,7 +283,7 @@ function TasksCard({
     yesterday: t("format.yesterday"),
   };
   const said = !allowed
-    ? fill(t("access.missing"), { permission: "observability:read" })
+    ? missingPermission(locale, t, "observability:read")
     : query.loading
       ? t("appSettings.tasksLoading")
       : query.data?.enabled === false
@@ -362,7 +363,7 @@ function DangerCard({
   onDelete(): void;
   versions: Worker[];
 }) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
   const [asking, setAsking] = React.useState<"offAir" | "onAir">();
   const principal = data.principal;
   // Any version that is on counts: a draft answers at its own address too.
@@ -385,7 +386,7 @@ function DangerCard({
       ? t("workers.menu.reason.core")
       : canChangeApp(principal, permission, app)
         ? undefined
-        : fill(t("access.missing"), { permission });
+        : missingPermission(locale, t, permission);
   const deleteReason = refused("workers:delete");
   const switchReason =
     refused("workers:toggle") ??

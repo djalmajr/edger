@@ -264,6 +264,17 @@ pub fn has_workerd_data(state_root: &Path, namespace: Option<&str>, name: &str) 
         .is_ok_and(|found| found.is_dir())
 }
 
+/// (EDG-221) What is noted of the migrations of an app, without its lock: the note
+/// changes by a rename. Empty without one, or when it cannot be read.
+pub(super) fn migrations_note(state_root: &Path, namespace: Option<&str>, name: &str) -> Vec<u8> {
+    let folder = state_root.join(STATE_DIR).join(DATA_DIR);
+    let note = folder.join(data_key(namespace, name)).join(NOTE_FILE);
+    match note.symlink_metadata() {
+        Ok(found) if found.is_file() => std::fs::read(note).unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
 /// (EDG-221) The space that the data of one app take; zero without a folder. It
 /// blocks, as [`workerd_data_sizes`] does.
 pub fn workerd_data_bytes(state_root: &Path, namespace: Option<&str>, name: &str) -> u64 {

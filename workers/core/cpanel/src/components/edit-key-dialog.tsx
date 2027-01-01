@@ -17,6 +17,7 @@ import {
   type UpdateKeyRequest,
 } from "../lib/api";
 import { ActionError, useForgetRefusal } from "./live-state";
+import { PermissionChoices } from "./permission-choices";
 import { useI18n } from "../lib/i18n";
 import { rateLimitText, readRateLimit, sameRateLimit } from "../lib/rate-limit";
 import { RateLimitFields } from "./rate-limit-fields";
@@ -79,31 +80,14 @@ export function EditKeyDialog({
         </DialogHeader>
         <fieldset className="space-y-1.5">
           <legend className="text-sm font-medium">{t("keys.permissions")}</legend>
-          <div className="grid grid-cols-2 gap-1.5">
-            {PERMISSION_CATALOG.map((permission) => {
-              const allowed = can(principal, permission);
-              return (
-                <label
-                  className={`flex items-center gap-2 text-sm ${allowed ? "" : "opacity-40"}`}
-                  key={permission}
-                >
-                  <input
-                    checked={permissions.includes(permission)}
-                    disabled={(!allowed && !permissions.includes(permission)) || save.isPending}
-                    onChange={(event) =>
-                      setPermissions((current) =>
-                        event.target.checked
-                          ? [...current, permission]
-                          : current.filter((entry) => entry !== permission),
-                      )
-                    }
-                    type="checkbox"
-                  />
-                  <span className="text-xs">{permission}</span>
-                </label>
-              );
-            })}
-          </div>
+          <PermissionChoices
+            disabledFor={(permission, checked) =>
+              (!can(principal, permission) && !checked) || save.isPending
+            }
+            onChange={setPermissions}
+            options={PERMISSION_CATALOG}
+            value={permissions}
+          />
         </fieldset>
         <RateLimitFields disabled={save.isPending} onChange={setRate} value={rate} />
         <ActionError error={save.error}>{t("keys.edit.error")}</ActionError>

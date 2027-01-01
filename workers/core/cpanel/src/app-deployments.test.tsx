@@ -484,7 +484,7 @@ describe("Deployments screen", () => {
         metrics.getAttribute("aria-disabled") === "true",
     ).toBe(true);
     expect(text()).toContain(
-      "This account does not have the observability:read permission",
+      'This account does not have the "View metrics and logs" (observability:read) permission',
     );
     // It may not change the version: the buttons are there, off, with the
     // reason, and a click opens nothing.
