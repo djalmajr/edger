@@ -22,6 +22,7 @@ import {
 } from "../lib/api";
 import { formatBytes, formatWhen } from "../lib/format";
 import { fill, type TranslationKey, useI18n } from "../lib/i18n";
+import { permissionPhrase } from "../lib/permissions";
 import { servingVersion } from "../lib/versions";
 import { TABLE_CARD_CONTENT } from "./data-table";
 import { ActionError } from "./live-state";
@@ -78,7 +79,7 @@ export function AppData({
   app: string;
   data: RuntimeData;
 }) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
   const principal = data.principal;
   const versions = data.workers.filter((worker) => worker.name === app);
   const target = servingVersion(versions) ?? newestInstalled(versions);
@@ -111,7 +112,9 @@ export function AppData({
         )
       ) : (
         <NeedsCard
-          note={t("data.cardNeedsFiles")}
+          note={fill(t("data.cardNeedsFiles"), {
+            permission: permissionPhrase(locale, "files:read"),
+          })}
           title={t("data.cardVariables")}
         />
       )}
@@ -124,7 +127,12 @@ export function AppData({
           mutable={canChangeApp(principal, "secrets:write", app)}
         />
       ) : (
-        <NeedsCard note={t("data.cardNeedsSecrets")} title={t("secrets.tab")} />
+        <NeedsCard
+          note={fill(t("data.cardNeedsSecrets"), {
+            permission: permissionPhrase(locale, "secrets:read"),
+          })}
+          title={t("secrets.tab")}
+        />
       )}
     </div>
   );

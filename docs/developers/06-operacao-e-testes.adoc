@@ -717,6 +717,14 @@ Permissions atribuíveis:
 | Os quatro endpoints de keys.
 |===
 
+No console (EDG-221) cada caixa dos formulários de key e de usuário tem o
+nome da permission em texto integral, agrupada por área; o código aparece no
+title da caixa, a busca das tabelas acha a linha pelo nome ou pelo código, e
+uma recusa diz as duas coisas (`Esta conta não tem a permissão "Ver métricas
+e logs" (observability:read).`). Um código que o console não conhece (EdgeR
+mais novo) aparece na última caixa do grupo, marcada e sem poder desmarcar:
+uma edição nunca o descarta.
+
 O catálogo é fechado e `"*"` não é permission armazenável: uma key criada
 por essa via fica sempre enumerada, e uma permission fora do catálogo é
 `400 VALIDATION_ERROR`. Keys criadas antes de o catálogo ganhar

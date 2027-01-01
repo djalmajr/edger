@@ -255,6 +255,55 @@ describe("the publish dialog checks the package first", () => {
     expect(screen.getByRole("button", { name: "Publish" }).hasAttribute("disabled")).toBe(false);
   });
 
+  it("says how many database changes come with the package, and that a rollback does not undo them", async () => {
+    // (EDG-221) databaseChanges arrives only when the package has migrations;
+    // without it, or empty, the check says nothing about the database.
+    for (const absent of [undefined, []]) {
+      await openPublish();
+      api[INSPECT] = accepted("plain", [], null, {
+        databaseChanges: absent,
+      });
+      await choose("plain.zip");
+      expect(text()).not.toMatch(/database change/i);
+      expect(text()).not.toContain("does not undo");
+      await closeDialog();
+    }
+
+    // One file, and the version goes live: the singular of "when it starts".
+    await openPublish();
+    api[INSPECT] = accepted("moves", [], "0.9.0", {
+      databaseChanges: [{ database: "DB", files: ["0003_add_index.sql"] }],
+      warnings: [
+        { code: "REPLACES_DEFAULT", message: "", },
+      ],
+    });
+    await choose("moves.zip");
+    expect(screen.getByText("1 database change is applied when this version starts.")).toBeTruthy();
+    expect(text()).not.toContain("goes live,");
+    expect(screen.getByText("Going back to the version before does not undo them.")).toBeTruthy();
+    // The files hide behind a details the keyboard opens like any other.
+    const files = within(dialog()!).getByText("Files");
+    const list = files.closest("details") as HTMLDetailsElement;
+    expect(list.open).toBe(false);
+    list.open = true;
+    expect(screen.getByText("0003_add_index.sql")).toBeTruthy();
+    expect(screen.getByText("DB")).toBeTruthy();
+    await closeDialog();
+
+    // Three files over two databases and the version does not get the
+    // visits: the plural, and the promise of "when it goes live".
+    await openPublish();
+    api[INSPECT] = accepted("moves", [], null, {
+      databaseChanges: [
+        { database: "DB", files: ["0001_a.sql", "0002_b.sql"] },
+        { database: "OTHER", files: ["0001_c.sql"] },
+      ],
+    });
+    await choose("moves.zip");
+    expect(screen.getByText("3 database changes are applied when this version goes live.")).toBeTruthy();
+    expect(text()).not.toMatch(/is applied when this version starts./);
+  });
+
   it("takes a file dropped anywhere on the dialog, also in place of another one", async () => {
     await openPublish();
     api[INSPECT] = accepted("shop");

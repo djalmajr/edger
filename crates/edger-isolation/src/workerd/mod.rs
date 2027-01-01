@@ -45,6 +45,7 @@ use edger_core::{
 };
 
 pub use bindings::WorkerdStore;
+pub use config::DatabaseChange;
 pub use config::{
     check_workerd_app, has_wrangler_file, runs_on_workerd, WorkerdApp, WorkerdFiles,
     WORKERD_CONFIG_INVALID,

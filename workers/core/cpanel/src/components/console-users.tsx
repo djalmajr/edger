@@ -48,6 +48,7 @@ import {
   type Principal,
 } from "../lib/api";
 import { fill, useI18n } from "../lib/i18n";
+import { permissionLabel } from "../lib/permissions";
 import { useLiveQuery } from "../lib/live-query";
 import { captureFocus, restoreFocus, type FocusTarget } from "../lib/return-focus";
 import { csv, scopeProblem } from "../lib/scope";
@@ -66,6 +67,7 @@ import {
 } from "./data-table";
 import { ActionError, FailedRead, useForgetRefusal } from "./live-state";
 import { PermissionBadges } from "./permission-badges";
+import { PermissionChoices } from "./permission-choices";
 import { ReasonedButton } from "./reasoned-button";
 import { ScopeError } from "./scope-error";
 
@@ -143,30 +145,7 @@ function PermissionsField({
       ref={fieldsetRef}
     >
       <legend className="text-sm font-medium">{name}</legend>
-      <div className="grid grid-cols-2 gap-1.5">
-        {options.map((permission) => {
-          const checked = value.includes(permission);
-          return (
-            <label
-              className="flex items-center gap-2 text-sm"
-              key={permission}
-            >
-              <input
-                checked={checked}
-                onChange={(event) =>
-                  onChange(
-                    event.target.checked
-                      ? [...value, permission]
-                      : value.filter((entry) => entry !== permission),
-                  )
-                }
-                type="checkbox"
-              />
-              <span>{permission}</span>
-            </label>
-          );
-        })}
-      </div>
+      <PermissionChoices onChange={onChange} options={options} value={value} />
     </fieldset>
   );
 }
@@ -545,8 +524,9 @@ function UsersPanel({
     [t],
   );
 
-  // Local, case-insensitive filter over username, namespaces and workers.
-  // An empty term (or only whitespace) shows every user.
+  // Local, case-insensitive filter over username, namespaces, workers and the
+  // permissions, which the search finds by name and by code. An empty term
+  // (or only whitespace) shows every user.
   const filteredUsers = React.useMemo(() => {
     const term = search.trim().toLowerCase();
     const users = usersQuery.data ?? [];
@@ -556,9 +536,12 @@ function UsersPanel({
         user.username,
         user.namespaces.join(", "),
         user.workers.join(", "),
+        user.permissions
+          .flatMap((permission) => [permission, permissionLabel(locale, permission)])
+          .join(", "),
       ].some((field) => field.toLowerCase().includes(term)),
     );
-  }, [usersQuery.data, search]);
+  }, [locale, search, usersQuery.data]);
 
   const { table } = useDataTable<AdminUser>({
     columns,

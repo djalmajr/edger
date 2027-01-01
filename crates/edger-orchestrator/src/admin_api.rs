@@ -1623,6 +1623,10 @@ async fn inspect_worker(
             .map(str::to_owned);
         let has_secrets_read = principal_has_permission(&principal, "secrets:read");
         let index = state.index.clone();
+        let data_root = state
+            .server
+            .data_folders()
+            .map(|folders| folders.state_root().to_path_buf());
         let staged = query.staged;
         let principal = principal.clone();
         let mut inspected = tokio::task::spawn_blocking(move || {
@@ -1632,6 +1636,7 @@ async fn inspect_worker(
                 &body,
                 package_name_hint.as_deref(),
                 staged,
+                data_root.as_deref(),
             )
         })
         .await

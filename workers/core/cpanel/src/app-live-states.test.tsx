@@ -8,6 +8,7 @@ vi.useFakeTimers({ now: new Date("2026-12-25T12:00:00Z") });
 
 const { act, fireEvent, screen, within } = await import("@testing-library/react");
 const { SESSION_KEY } = await import("./lib/api");
+const { permissionPhrase } = await import("./lib/permissions");
 
 const originalFetch = globalThis.fetch;
 const SERIES = "/api/admin/observability/series";
@@ -402,7 +403,7 @@ describe("screens that read the API every 5 s", () => {
     expect(headers()).toEqual(["Application", "Status", "Live"]);
     for (const row of screen.getAllByRole("row"))
       expect(row.querySelectorAll("th, td")).toHaveLength(3);
-    expect(text()).not.toMatch(/Unobserved|Visits/i);
+    expect(text()).not.toMatch(/no recent visits|Visits/i);
     await pass(12_000);
 
     expect(alerts()).toEqual([]);
@@ -890,8 +891,10 @@ describe("screens that read the API every 5 s", () => {
   });
 
   const NOWHERE = "An administrator can grant it.";
+  // The sentence a credential missing `permission` reads, with the name and
+  // the code the console shows (EDG-221).
   const missing = (permission: string) =>
-    `This account does not have the ${permission} permission. ${NOWHERE}`;
+    `This account does not have the ${permissionPhrase("en-US", permission)} permission. ${NOWHERE}`;
   const tabs = () => screen.queryAllByRole("tab").map((tab) => tab.textContent);
 
   it.each([
@@ -1003,7 +1006,9 @@ describe("screens that read the API every 5 s", () => {
     expect(
       tab.hasAttribute("disabled") || tab.getAttribute("aria-disabled") === "true",
     ).toBe(true);
-    expect(text()).toContain("Needs files:read or secrets:read.");
+    expect(text()).toContain(
+      `Needs ${permissionPhrase("en-US", "files:read")} or ${permissionPhrase("en-US", "secrets:read")}.`,
+    );
   });
 
   it.each(["files:read", "secrets:read"])("opens the Data tab with %s alone", async (permission) => {

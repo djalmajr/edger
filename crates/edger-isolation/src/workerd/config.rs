@@ -172,6 +172,35 @@ pub struct WorkerdApp {
     pub(super) migrations: Vec<Migrations>,
 }
 
+/// (EDG-221) What a version would change in one database when it starts.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct DatabaseChange {
+    /// The name that the app gives to the database.
+    pub database: String,
+    /// The files that are not known to have been applied, in their order.
+    pub files: Vec<String>,
+}
+
+impl WorkerdApp {
+    /// By the note of the app in `state_root`, which may know less than the
+    /// databases, never more: a file said here can already be there, after a copy
+    /// was restored for example. It reads a small file, without the lock.
+    pub fn database_changes(
+        &self,
+        state_root: &Path,
+        namespace: Option<&str>,
+        name: &str,
+    ) -> Vec<DatabaseChange> {
+        let note = super::data::migrations_note(state_root, namespace, name);
+        let applied = super::d1::Applied::parse(&note);
+        let changes = self.migrations.iter().map(|of| DatabaseChange {
+            database: of.binding.clone(),
+            files: applied.missing(of),
+        });
+        changes.filter(|change| !change.files.is_empty()).collect()
+    }
+}
+
 pub(super) fn invalid(message: impl Into<String>) -> IsolationError {
     IsolationError::new(WORKERD_CONFIG_INVALID, message)
 }
@@ -624,6 +653,7 @@ fn resolve(
                 private.extend(files.iter().map(|file| (PRIVATE, file.path.clone())));
                 private.push((PRIVATE, directory));
                 migrations.push(Migrations {
+                    binding: of.binding,
                     database_id: of.database_id,
                     table: of.table,
                     files,
@@ -1027,5 +1057,71 @@ mod tests {
             r#""vars":{"A":"2","B":{"c":[null,false]}}}"#,
         );
         assert_eq!(written, expected);
+    }
+
+    #[test]
+    fn a_database_is_named_by_its_binding_and_each_app_has_its_own_note() {
+        let version = tempfile::tempdir().unwrap();
+        let root = version.path().canonicalize().unwrap();
+        for (path, text) in [
+            ("worker.js", ""),
+            ("main/0001.sql", "SELECT 1"),
+            ("main/0002.sql", "SELECT 1"),
+            ("log/0001.sql", "SELECT 1"),
+        ] {
+            std::fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+            std::fs::write(root.join(path), text).unwrap();
+        }
+        let config = json!({
+            "main": "worker.js", "compatibility_date": "2026-12-01", "no_bundle": true,
+            "d1_databases": [
+                { "binding": "DB", "database_id": "one", "migrations_dir": "main" },
+                {
+                    "binding": "LOG", "database_id": "two",
+                    "migrations_dir": "log", "migrations_table": "t",
+                },
+            ],
+        });
+        std::fs::write(root.join("wrangler.json"), config.to_string()).unwrap();
+        let manifest: WorkerManifest = serde_json::from_value(json!({ "name": "app" })).unwrap();
+        let worker = create_worker_ref(root.clone(), manifest).unwrap();
+        let app = check_workerd_app(&root, &worker.kind, &worker.config, WorkerdFiles::Present)
+            .unwrap()
+            .unwrap();
+
+        let state = tempfile::tempdir().unwrap();
+        let data = state.path().join(".edger/workerd-data");
+        let changes = |namespace: Option<&str>, name: &str| {
+            let changes = app.database_changes(state.path(), namespace, name);
+            serde_json::to_value(changes).unwrap()
+        };
+        let all = json!([
+            { "database": "DB", "files": ["0001.sql", "0002.sql"] },
+            { "database": "LOG", "files": ["0001.sql"] },
+        ]);
+        assert_eq!(changes(None, "app"), all);
+        assert!(!data.exists(), "a look creates nothing");
+
+        let folder = data.join("app");
+        std::fs::create_dir_all(&folder).unwrap();
+        let note = folder.join(".edger-migrations");
+        // The second database has the file under another table.
+        let applied =
+            json!({ "one": { "d1_migrations": ["0001.sql"] }, "two": { "x": ["0001.sql"] } });
+        std::fs::write(&note, applied.to_string()).unwrap();
+        let rest = json!([
+            { "database": "DB", "files": ["0002.sql"] },
+            { "database": "LOG", "files": ["0001.sql"] },
+        ]);
+        assert_eq!(changes(None, "app"), rest);
+        assert_eq!(changes(None, "other"), all);
+        assert_eq!(changes(Some("@s"), "@s/app"), all);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&folder, data.join("linked")).unwrap();
+            assert_eq!(changes(None, "linked"), all);
+        }
+        std::fs::write(&note, "{").unwrap();
+        assert_eq!(changes(None, "app"), all);
     }
 }

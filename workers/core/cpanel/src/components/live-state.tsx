@@ -5,6 +5,7 @@ import * as React from "react";
 
 import type { RuntimeWorker } from "../lib/api";
 import { useI18n } from "../lib/i18n";
+import { missingPermission } from "../lib/permissions";
 import type { LiveQuery } from "../lib/live-query";
 
 /** The health dot of one running version, as the list and the Deployments
@@ -130,10 +131,10 @@ export function FailedRead({
 
 /** The whole screen of a credential that lacks its permission. */
 export function MissingPermission({ permission }: { permission: string }) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
   return (
     <p className="text-sm text-muted-foreground">
-      {t("access.missing").replace("{permission}", permission)}
+      {missingPermission(locale, t, permission)}
     </p>
   );
 }

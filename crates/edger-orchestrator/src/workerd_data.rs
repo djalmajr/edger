@@ -2,7 +2,7 @@
 //! which apps need a process without any visit, and how much they take.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -235,6 +235,10 @@ impl DataFolders {
             turn: Arc::default(),
             look: Arc::default(),
         }
+    }
+
+    pub(crate) fn state_root(&self) -> &Path {
+        &self.state_root
     }
 
     pub fn has_data(&self, name: &str) -> bool {

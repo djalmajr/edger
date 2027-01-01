@@ -249,8 +249,8 @@ describe("the Data and secrets tab", () => {
   it("closes the cards the credential may not read, each saying which one it needs", async () => {
     serve({});
     show(runtimeFor(operator("workers:read"), []));
-    await screen.findByText("Needs files:read.");
-    expect(screen.getByText("Needs secrets:read.")).toBeTruthy();
+    await screen.findByText('Needs "View application files" (files:read).');
+    expect(screen.getByText('Needs "View secret names" (secrets:read).')).toBeTruthy();
     // Not root: the Data card is simply not there.
     expect(hasCard("Data")).toBe(false);
     // Nothing was read for the closed cards.

@@ -1,6 +1,7 @@
 import { Badge } from "@edger/ui/components/ui/badge";
 import * as React from "react";
 import { useI18n } from "../lib/i18n";
+import { permissionLabel } from "../lib/permissions";
 
 type PermissionLayout = {
   lines: number[];
@@ -54,7 +55,7 @@ export function PermissionBadges({
 }: {
   permissions: string[];
 }) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
   const containerRef = React.useRef<HTMLDivElement>(null);
   const probeRef = React.useRef<HTMLDivElement>(null);
   const [layout, setLayout] = React.useState<PermissionLayout | null>(null);
@@ -82,7 +83,8 @@ export function PermissionBadges({
     const gap =
       Number.parseFloat(getComputedStyle(container).columnGap) || 0;
     setLayout(chooseLayout(permissionWidths, overflowWidths, width, gap));
-  }, [permissions]);
+    // The names have another width in another language.
+  }, [locale, permissions]);
 
   React.useLayoutEffect(() => {
     measure();
@@ -104,8 +106,12 @@ export function PermissionBadges({
   }, [measure]);
 
   const visibleCount = layout?.visibleCount ?? 0;
+  // Outside the forms the badge says the name, which says of what; the code
+  // stays in the title, and a code the console does not know shows as it came.
+  const labels = permissions.map((permission) => permissionLabel(locale, permission));
   const hiddenPermissions = permissions.slice(visibleCount);
-  const accessibleNames = permissions.join(", ");
+  const hiddenLabels = labels.slice(visibleCount);
+  const accessibleNames = labels.join(", ");
   const ariaLabel = t("keys.permissions.aria").replace(
     "{permissions}",
     accessibleNames,
@@ -121,21 +127,22 @@ export function PermissionBadges({
         ref={containerRef}
         style={{ visibility: layout ? "visible" : "hidden" }}
       >
-        {permissions.slice(0, visibleCount).map((permission, index) => (
+        {labels.slice(0, visibleCount).map((label, index) => (
           <Badge
             data-line={layout?.lines[index]}
-            key={permission}
+            key={permissions[index]}
             role="listitem"
+            title={permissions[index]}
             variant="secondary"
           >
-            {permission}
+            {label}
           </Badge>
         ))}
         {hiddenPermissions.length > 0 && (
           <Badge
             aria-label={t("keys.permissions.hidden")
               .replace("{count}", String(hiddenPermissions.length))
-              .replace("{permissions}", hiddenPermissions.join(", "))}
+              .replace("{permissions}", hiddenLabels.join(", "))}
             data-line={layout?.overflowLine}
             role="listitem"
             title={hiddenPermissions.join(", ")}
@@ -153,13 +160,13 @@ export function PermissionBadges({
         className="pointer-events-none invisible absolute -left-[10000px] flex w-max flex-col gap-1"
         ref={probeRef}
       >
-        {permissions.map((permission, index) => (
+        {labels.map((label, index) => (
           <Badge
             data-permission-measure={index}
-            key={permission}
+            key={permissions[index]}
             variant="secondary"
           >
-            {permission}
+            {label}
           </Badge>
         ))}
         {permissions.map((_, index) => (
