@@ -521,7 +521,7 @@ fn install_worker_properties(local: bool) -> Vec<(&'static str, Value)> {
             "note",
             json!({
                 "type": "string",
-                "description": "One line about what was published, for the app's deployment history (EDG-221). At most 200 characters; secrets in it are redacted."
+                "description": "One line about what was published, for the app's deployment history (EDG-221). At most 200 characters; a private value that EdgeR knows is stored as [redacted]."
             }),
         ),
     ]);
