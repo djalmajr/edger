@@ -1372,6 +1372,52 @@ async fn the_data_of_an_app_are_shown_to_root_only() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs workerd"]
+async fn the_data_leave_with_the_app_only_for_root() {
+    let volume = Volume::new();
+    add(&volume, "w", "1.0.0", &stores(), &[LINES]);
+    add(&volume, "x", "1.0.0", &stores(), &[LINES]);
+    let edger = Edger::start(&volume).await;
+    for app in ["w", "x"] {
+        edger.text(&format!("/{app}/put?v=a-0")).await;
+    }
+    edger
+        .admin_ok(edger.admin(Method::POST, "/workers/w/data/backup"))
+        .await;
+    let all = json!({
+        "name": "all", "namespaces": ["*"], "workers": ["*"],
+        "permissions": ["workers:read", "workers:delete", "secrets:write"],
+    });
+    let key = edger
+        .admin_ok(edger.admin(Method::POST, "/keys").json(&all))
+        .await;
+    let missing = async |app: &str| {
+        let request = edger.request(Method::POST, &format!("/{app}/missing"));
+        let response = request.json(&json!(["a-0"])).send().await.unwrap();
+        response.json::<Value>().await.unwrap()
+    };
+    let delete = async |key: &str| {
+        let request = edger.request(Method::DELETE, "/api/admin/workers/w?purge=true");
+        let response = request.bearer_auth(key).send().await.unwrap();
+        let status = response.status().as_u16();
+        (status, response.json::<Value>().await.unwrap())
+    };
+    let (status, body) = delete(key["rawKey"].as_str().unwrap()).await;
+    assert_eq!(status, 403, "{body}");
+    // Refused before anything left: the app answers with its data.
+    assert_eq!(missing("w").await, json!([]));
+
+    let (status, body) = delete(ROOT_KEY).await;
+    assert_eq!((status, &body["data"]), (200, &json!("deleted")), "{body}");
+    assert_eq!(body["versions"], json!(["1.0.0"]));
+    assert_eq!(body["backups"], 1, "{body}");
+    assert!(body.get("failures").is_none(), "{body}");
+    let show = edger.admin(Method::GET, "/workers/w/data");
+    assert_eq!(show.send().await.unwrap().status(), 404);
+    assert_eq!(missing("x").await, json!([]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs workerd"]
 async fn the_data_are_deleted_only_when_nothing_uses_them() {
     let volume = Volume::new();
     add(&volume, "w", "1.0.0", &stores(), &[LINES]);

@@ -209,10 +209,19 @@ pub const COMMANDS: &[Spec] = &[
     Spec {
         group: "workers",
         name: "disable",
-        usage: "workers disable <app> [--version <v>] [--json]",
+        usage: "workers disable <app> [--version <v> | --all-versions] [--json]",
         method: "POST",
         path: "/api/admin/workers/{name}/disable",
-        args: &[APP, VERSION_OPT],
+        args: &[
+            APP,
+            VERSION_OPT,
+            Arg {
+                name: "--all-versions",
+                takes_value: false,
+                required: false,
+                bindings: &[Binding::QueryTrue("all")],
+            },
+        ],
         destructive: false,
         body: BodyKind::None,
         output: OutputKind::Fields,
@@ -261,7 +270,7 @@ pub const COMMANDS: &[Spec] = &[
     Spec {
         group: "workers",
         name: "delete",
-        usage: "workers delete <app> (--version <v> | --all-versions) --yes [--json]",
+        usage: "workers delete <app> (--version <v> | --all-versions [--purge]) --yes [--json]",
         method: "DELETE",
         path: "/api/admin/workers/{name}",
         args: &[
@@ -272,6 +281,12 @@ pub const COMMANDS: &[Spec] = &[
                 takes_value: false,
                 required: false,
                 bindings: &[],
+            },
+            Arg {
+                name: "--purge",
+                takes_value: false,
+                required: false,
+                bindings: &[Binding::QueryTrue("purge")],
             },
             YES,
         ],
@@ -1152,6 +1167,9 @@ fn parse_args(spec: &Spec, tokens: &[String]) -> Result<Parsed, String> {
                 "workers delete needs exactly one of --version <v> or --all-versions".into(),
             );
         }
+        if has_version && parsed.flags.contains("--purge") {
+            return Err("workers delete: --purge needs --all-versions".into());
+        }
     }
     if spec.group == "workers" && spec.name == "install" {
         let force = parsed.flags.contains("--force");
@@ -1606,6 +1624,11 @@ fn describe_destructive(spec: &Spec, parsed: &Parsed) -> String {
         ("workers", "delete") => {
             if let Some(version) = parsed.values.get("--version") {
                 format!("the worker {} version {version}", value(0))
+            } else if parsed.flags.contains("--purge") {
+                format!(
+                    "all versions, the data and the secrets of the worker {}",
+                    value(0)
+                )
             } else if parsed.flags.contains("--all-versions") {
                 format!("all versions of the worker {}", value(0))
             } else {

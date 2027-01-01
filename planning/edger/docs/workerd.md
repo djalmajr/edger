@@ -560,7 +560,11 @@ crons também. O `cron[]` do manifesto não muda.
 - **Exclusão junto com o app.** Apagar o app não apaga os dados: a resposta do delete da
   última versão traz `"data": "kept"`. Os dados ficam com o nome do app: quem instalar esse
   nome depois os encontra, inclusive com outra chave de API, como já ocorre com os
-  segredos. Para apagar, use a rota de exclusão.
+  segredos. Para apagar tudo de uma vez, root usa `DELETE /api/admin/workers/{app}?purge=true`
+  (`edger admin workers delete <app> --all-versions --purge --yes`, ou **Excluir aplicação** no
+  console): saem as versões, os dados e os segredos, e as cópias ficam no servidor. Se os dados
+  ou os segredos não puderem sair depois das versões, a resposta diz em `failures` o que ficou e
+  por quê; o mesmo pedido de novo tenta o resto. A rota de exclusão dos dados continua.
 
 ## Processos, prazo e memória
 
