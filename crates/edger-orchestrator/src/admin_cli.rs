@@ -434,6 +434,24 @@ pub const COMMANDS: &[Spec] = &[
         columns: &[],
         list_key: None,
     },
+    // (EDG-221) O histórico de mudanças do app: quem, por onde, quando.
+    Spec {
+        group: "deployments",
+        name: "list",
+        usage: "deployments list <app> [--limit <n>] [--before <id>] [--json]",
+        method: "GET",
+        path: "/api/admin/workers/{name}/deployments",
+        args: &[
+            APP,
+            query_option!("--limit", "limit"),
+            query_option!("--before", "before"),
+        ],
+        destructive: false,
+        body: BodyKind::None,
+        output: OutputKind::Table,
+        columns: &["id", "version", "action", "at", "via", "note"],
+        list_key: Some("deployments"),
+    },
     Spec {
         group: "secrets",
         name: "list",

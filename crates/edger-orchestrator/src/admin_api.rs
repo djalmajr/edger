@@ -41,6 +41,10 @@ use crate::deploy::{
     run_worker_release_with_events, with_bounded_message, Below, InspectionWarning,
     MAX_DEPLOY_PACKAGE_BYTES,
 };
+use crate::deployments::{
+    actor_of, hide_names_from_keys, via_of, ActorKind, DeployAction, DeploymentRecord, ViaMarker,
+    MAX_NOTE_CHARS,
+};
 use crate::manifest_index_stub::{is_core_app, require_core_root, ManifestOwner};
 use crate::manifest_loader::{
     clear_persisted_routing_policy, holds_identity, is_root_manifest_name, manifest_after_removal,
@@ -148,6 +152,12 @@ pub fn router(state: OrchestratorState) -> Router<OrchestratorState> {
         // (EDG-60) As variáveis de uma versão, com o valor: quem as lê já lê o
         // manifesto dela.
         .route("/api/admin/workers/{name}/env", get(list_app_env))
+        // (EDG-221) Histórico de mudanças do app: quem, por onde, quando.
+        // `no-store`: é a auditoria do estado de agora, não um instantâneo.
+        .route(
+            "/api/admin/workers/{name}/deployments",
+            get(list_worker_deployments).layer(axum::middleware::map_response(sqld_no_store)),
+        )
         .route(
             "/api/admin/workers/{name}/env/{variable}",
             put(write_app_env).delete(remove_app_env),
@@ -1345,6 +1355,11 @@ struct InstallWorkerQuery {
     force: bool,
     #[serde(default)]
     staged: bool,
+    /// (EDG-221) Uma linha sobre o que foi publicado, para o histórico do
+    /// app. Validado antes de qualquer escrita; guardado cifrado de segredo
+    /// (ver [`crate::known_secrets`]).
+    #[serde(default)]
+    note: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1638,12 +1653,16 @@ async fn install_worker(
     State(state): State<OrchestratorState>,
     headers: HeaderMap,
     Query(query): Query<InstallWorkerQuery>,
+    mcp: ViaMarker,
     body: Bytes,
 ) -> Response {
     let result = async {
         let principal = authenticate(&state, &headers).await?;
         require_permission(&principal, "workers:install")?;
         validate_admin_mutation_security("POST", &headers, &principal)?;
+        // (EDG-221) A nota é julgada antes de qualquer escrita: um 400 aqui
+        // não deixa pacote no disco nem linha no histórico.
+        let note = validated_install_note(query.note.as_deref())?;
         let package_name_hint = headers
             .get("x-edger-package-name")
             .and_then(|value| value.to_str().ok());
@@ -1806,6 +1825,36 @@ async fn install_worker(
         );
         installed.retired = retirement.retired;
         installed.retire_error = retirement.error;
+        // (EDG-221) After the commit: an install that was refused or rolled
+        // back leaves no row. The row carries the default that serves after
+        // the commit. `previousDefault` is what the enable plan saw BEFORE —
+        // `null` on a first install, which replaces nothing, never itself.
+        // A staged or inactive install touched no default: its row carries
+        // the default that stands, moved by nothing. A store failure never
+        // undoes the install.
+        let default_now = state
+            .index
+            .resolve_public_worker(&installed.name, None)
+            .ok()
+            .map(|worker| worker.version);
+        let previous_default = if installed.activation == "active" && !installed.staged {
+            previous_default
+        } else {
+            default_now.clone()
+        };
+        record_deployment(
+            &state,
+            &principal,
+            &headers,
+            mcp.0,
+            DeployAction::Published,
+            &installed.name,
+            Some(installed.version.clone()),
+            previous_default,
+            default_now,
+            note,
+        )
+        .await;
         Ok((installed, replaced_existing))
     }
     .await;
@@ -1881,6 +1930,7 @@ async fn delete_worker_route(
     headers: HeaderMap,
     Path(name): Path<String>,
     Query(query): Query<WorkerVersionQuery>,
+    mcp: ViaMarker,
 ) -> Response {
     let result = async {
         let principal = authenticate(&state, &headers).await?;
@@ -1888,6 +1938,12 @@ async fn delete_worker_route(
         validate_admin_mutation_security("DELETE", &headers, &principal)?;
         require_visible_worker(&state, &principal, &name, query.version.as_deref())?;
         let version = query.version.as_deref();
+        // (EDG-221) O default antes da remoção, para a linha de histórico.
+        let default_before = state
+            .index
+            .resolve_public_worker(&name, None)
+            .ok()
+            .map(|worker| worker.version);
         let errors = state.server.worker_errors();
         let mut removed = false;
         let deleted = delete_worker_and(&state.index, &name, version, || {
@@ -1900,6 +1956,29 @@ async fn delete_worker_route(
             false => 0,
         };
         let deleted = deleted?;
+        // (EDG-221) Uma linha por versão que saiu, depois do sucesso: uma
+        // remoção recusada não deixa linha. O default que serve depois é o
+        // que restou (nenhum, quando o app inteiro saiu).
+        let default_after = state
+            .index
+            .resolve_public_worker(&deleted.name, None)
+            .ok()
+            .map(|worker| worker.version);
+        for left in &deleted.versions {
+            record_deployment(
+                &state,
+                &principal,
+                &headers,
+                mcp.0,
+                DeployAction::Removed,
+                &deleted.name,
+                Some(left.clone()),
+                default_before.clone(),
+                default_after.clone(),
+                None,
+            )
+            .await;
+        }
         let mut body = json!({
             "name": deleted.name,
             "versions": deleted.versions,
@@ -1930,6 +2009,7 @@ async fn promote_worker(
     headers: HeaderMap,
     Path(name): Path<String>,
     Query(query): Query<WorkerVersionQuery>,
+    mcp: ViaMarker,
 ) -> Response {
     let result = async {
         let principal = authenticate(&state, &headers).await?;
@@ -1948,6 +2028,24 @@ async fn promote_worker(
         })?;
         let promoted = persist_default_version(&state.index, &name, &version)?;
         let worker = promoted.info;
+        // (EDG-221) Promover para o default corrente não move nada: nenhuma
+        // linha. Mudar o default é registrado sempre, inclusive de volta a
+        // uma versão mais antiga — o que mudou foi o comportamento servido.
+        if promoted.previous_default.as_ref() != Some(&worker.version) {
+            record_deployment(
+                &state,
+                &principal,
+                &headers,
+                mcp.0,
+                DeployAction::Switched,
+                &worker.name,
+                Some(worker.version.clone()),
+                promoted.previous_default.clone(),
+                Some(worker.version.clone()),
+                None,
+            )
+            .await;
+        }
         // (EDG-12) prewarm the promoted version's min-processes floor in the
         // background; the response never waits for it.
         let prewarm = schedule_min_process_prewarm(&state, &worker.name, &worker.version);
@@ -1974,6 +2072,221 @@ async fn promote_worker(
     .await;
     match result {
         Ok(result) => Json(result).into_response(),
+        Err(err) => admin_error(map_error_status(&err), &err, &headers),
+    }
+}
+
+/// (EDG-221) A nota do histórico do install: uma linha de quem publicou. No
+/// máximo `MAX_NOTE_CHARS` depois de aparada, sem caractere de controle —
+/// qualquer outra forma é 400 antes de qualquer escrita. O que se guarda é a
+/// nota depois de `redact_message`: um segredo que o EdgeR entregou a um app
+/// não entra no histórico em claro. Nota vazia não é nota.
+fn validated_install_note(note: Option<&str>) -> Result<Option<String>, CoreError> {
+    let Some(note) = note.map(str::trim) else {
+        return Ok(None);
+    };
+    if note.is_empty() {
+        return Ok(None);
+    }
+    if note.chars().count() > MAX_NOTE_CHARS {
+        return Err(CoreError::new(
+            "VALIDATION_ERROR",
+            format!("note must be at most {MAX_NOTE_CHARS} characters"),
+        ));
+    }
+    if note.chars().any(char::is_control) {
+        return Err(CoreError::new(
+            "VALIDATION_ERROR",
+            "note must not contain control characters",
+        ));
+    }
+    Ok(Some(crate::known_secrets::redact_message(note)))
+}
+
+/// (EDG-221) O único ponto de escrita do histórico: HTTP e MCP chegam ao
+/// MESMO handler (o self-dispatch é um Request de verdade), então um ponto
+/// vale para os dois canais. Quem fez e por onde saem daqui, do principal
+/// autenticado e da credencial do request — o chamador não os passa. Uma
+/// sessão da console é conhecida pelo token (`SESSION_PREFIX`): o principal
+/// sozinho não diz (o root da console tem o principal do root). A falha do
+/// store nunca falha nem desfaz a mudança: um `warn` e a mudança fica.
+#[allow(clippy::too_many_arguments)]
+async fn record_deployment(
+    state: &OrchestratorState,
+    principal: &ApiKeyPrincipal,
+    headers: &HeaderMap,
+    mcp: bool,
+    action: DeployAction,
+    app: &str,
+    version: Option<String>,
+    previous_default: Option<String>,
+    default: Option<String>,
+    note: Option<String>,
+) {
+    let Some(store) = state.server.deployments() else {
+        return;
+    };
+    let session = credential_is_session(headers);
+    let actor_kind = actor_of(principal, session);
+    let record = DeploymentRecord {
+        app: app.to_string(),
+        version,
+        previous_default,
+        default,
+        action,
+        actor_kind,
+        actor_name: principal.name.clone(),
+        actor_key_id: (actor_kind == ActorKind::Key).then_some(principal.id as i64),
+        via: via_of(session, mcp).to_string(),
+        note,
+    };
+    if let Err(failure) = store.record(record).await {
+        tracing::warn!(
+            app = %app,
+            reason = failure.reason,
+            "deployments history: the row was not written"
+        );
+    }
+}
+
+/// Whether the credential of the request is a console session: `authenticate`
+/// only accepts a token starting with [`crate::console_auth::SESSION_PREFIX`]
+/// as a session, so the prefix IS the truth of the channel for the history
+/// (EDG-221) — the root of the console carries the root principal, and the
+/// principal alone cannot tell the two apart.
+fn credential_is_session(headers: &HeaderMap) -> bool {
+    crate::auth::extract_api_key(headers)
+        .is_some_and(|credential| credential.starts_with(crate::console_auth::SESSION_PREFIX))
+}
+
+/// (EDG-221) A consulta da listagem do histórico: `limit` de 1 a 100
+/// (default 20) e `before` com o `next` da página anterior — ids estritamente
+/// mais antigos, nunca a linha repetida nem pulada.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DeploymentsQuery {
+    limit: Option<u32>,
+    before: Option<i64>,
+}
+
+/// (EDG-221) O histórico de mudanças de um app, da mais nova para a mais
+/// antiga: quem (pessoa, key ou root, pelo canal certo), quando e o que.
+/// Sem o arquivo do store: histórico vazio, não erro. O app que saiu da
+/// instalação continua respondendo enquanto houver linha; sem linha nem app
+/// é 404. O nome de quem fez é para as pessoas: uma API key só vê o nome da
+/// própria key (ver [`crate::deployments::hide_names_from_keys`]).
+async fn list_worker_deployments(
+    State(state): State<OrchestratorState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Query(query): Query<DeploymentsQuery>,
+) -> Response {
+    let result = async {
+        let principal = authenticate(&state, &headers).await?;
+        require_permission(&principal, "workers:read")?;
+        validate_secret_route_worker_name(&name)?;
+        require_secret_worker_scope(&principal, &name)?;
+        let limit = query.limit.unwrap_or(20);
+        if !(1..=100).contains(&limit) {
+            return Err(CoreError::new(
+                "VALIDATION_ERROR",
+                "limit must be between 1 and 100",
+            ));
+        }
+        let before = match query.before {
+            None => None,
+            Some(value) if value >= 1 => Some(value),
+            Some(_) => {
+                return Err(CoreError::new(
+                    "VALIDATION_ERROR",
+                    "before must be a deployment id",
+                ))
+            }
+        };
+        let unavailable = || {
+            CoreError::new(
+                "DEPLOYMENTS_UNAVAILABLE",
+                "the deployments store cannot be read right now",
+            )
+        };
+        let store = state.server.deployments().cloned();
+        // A row more than the page: `next` only names a cursor when an older
+        // row really exists, never when the last page is exactly full.
+        let rows = match &store {
+            Some(store) => store
+                .page(&name, limit + 1, before)
+                .await
+                .map_err(|_| unavailable())?,
+            None => None,
+        };
+        let has_history = match &store {
+            Some(store) => store.has_rows(&name).await.map_err(|_| unavailable())?,
+            None => false,
+        };
+        // As versões instaladas agora: o que decide `installed` de cada linha
+        // e o que é `unrecorded`.
+        let indexed: Vec<String> = state
+            .index
+            .admin_workers()
+            .into_iter()
+            .filter(|worker| worker.name == name)
+            .map(|worker| worker.version)
+            .collect();
+        if indexed.is_empty() && !has_history {
+            return Err(CoreError::new(
+                "NOT_FOUND",
+                format!("worker not found: {name}"),
+            ));
+        }
+        let recorded = match &store {
+            Some(store) => store
+                .recorded_versions(&name)
+                .await
+                .map_err(|_| unavailable())?,
+            None => Vec::new(),
+        };
+        let mut deployments = rows.unwrap_or_default();
+        let has_more = deployments.len() > limit as usize;
+        deployments.truncate(limit as usize);
+        hide_names_from_keys(
+            &principal,
+            credential_is_session(&headers),
+            &mut deployments,
+        );
+        for row in &mut deployments {
+            row.installed = row
+                .version
+                .as_deref()
+                .is_some_and(|version| indexed.iter().any(|there| there == version));
+        }
+        // Versões da instalação sem NENHUMA linha: de antes do histórico, ou
+        // postas no disco por outra instalação. Da mais nova para a mais
+        // antiga, como a própria listagem; o que não é semver vale por baixo.
+        let mut unrecorded: Vec<String> = indexed
+            .iter()
+            .filter(|version| !recorded.iter().any(|there| there == *version))
+            .cloned()
+            .collect();
+        unrecorded.sort_by(|left, right| {
+            let key = |version: &String| (semver::Version::parse(version).ok(), version.clone());
+            key(right).cmp(&key(left))
+        });
+        let next = if has_more {
+            deployments.last().map(|row| row.id)
+        } else {
+            None
+        };
+        Ok(json!({
+            "name": name,
+            "defaultVersion": state.index.resolve_default_version(&name),
+            "deployments": deployments,
+            "unrecorded": unrecorded,
+            "next": next,
+        }))
+    }
+    .await;
+    match result {
+        Ok(body) => Json(body).into_response(),
         Err(err) => admin_error(map_error_status(&err), &err, &headers),
     }
 }
@@ -6734,6 +7047,7 @@ pub(crate) fn map_error_status(err: &CoreError) -> StatusCode {
         "CONSOLE_STORE_UNAVAILABLE"
         | "KEYS_STORE_UNAVAILABLE"
         | "SECRETS_UNAVAILABLE"
+        | "DEPLOYMENTS_UNAVAILABLE"
         | "SECRET_PROVIDER_UNAVAILABLE"
         | "SQLD_UNAVAILABLE"
         | "ACCESS_STATS_UNAVAILABLE"
@@ -8862,6 +9176,8 @@ mod version_retention_tests {
             Query(WorkerVersionQuery {
                 version: Some(version.into()),
             }),
+            // Direct call, outside the router: no MCP self-dispatch marker.
+            crate::deployments::ViaMarker(false),
         )
         .await;
         assert_eq!(response.status(), StatusCode::OK);
