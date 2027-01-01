@@ -12,7 +12,7 @@ Mudou a jornada, mude o teste. Como rodar: `tests/browser/README.md`.
 | --- | --- | ---: |
 | `sign-in-and-out` | Entrar com a credencial certa e encerrar a sessão | 10 |
 | `publish-an-app` | Publicar um pacote e abrir o app | 6 |
-| `switch-the-default-version` | Trocar a versão padrão e voltar | 4 |
+| `switch-the-default-version` | Trocar a versão padrão e voltar | 5 |
 | `disable-and-enable-a-version` | Tirar uma versão do ar e colocá-la de volta | 5 |
 | `read-logs-and-metrics` | Achar as visitas de um app nos logs e nas métricas | 12 |
 | `variables-and-secrets` | Mudar o que um app recebe no ambiente, sem publicar de novo | 7 |

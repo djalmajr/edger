@@ -101,7 +101,6 @@ function show(data = runtime()) {
         <AppList
           apiKey="key"
           data={data}
-          onOpen={vi.fn()}
           onOpenApp={opened}
           onRefresh={async () => {}}
         />
@@ -200,7 +199,7 @@ describe("AppList", () => {
     expect(cells("shop")[1]).toBe("—");
     expect(cells("off")[1]).toBe("Off");
     expect(asked).not.toHaveBeenCalledWith("/api/admin/observability/access");
-    expect(screen.queryByRole("button", { name: "Deploy app" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Publish app" })).toBeNull();
   });
 
   it("searches, clears the search and opens an app", async () => {
@@ -219,7 +218,7 @@ describe("AppList", () => {
   it("tells an installation without apps from a scope without any", () => {
     show(runtime({ workers: [] }));
     expect(screen.getByText("No application")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Deploy app" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Publish app" })).toBeTruthy();
     cleanup();
     show(runtime({ principal: { ...reader, workers: ["other"] }, workers: [] }));
     expect(screen.queryByText("No application")).toBeNull();

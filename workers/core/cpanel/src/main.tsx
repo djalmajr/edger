@@ -97,6 +97,7 @@ import {
   CopyIcon,
   CpuIcon,
   DownloadIcon,
+  ExternalLinkIcon,
   FileIcon,
   FolderIcon,
   FolderOpenIcon,
@@ -131,6 +132,8 @@ import { ApiKeys } from "./components/api-keys";
 import { PageTitleHelp } from "./components/page-title-help";
 import { PasswordChangeScreen } from "./components/password-change";
 import { Overview } from "./components/overview";
+import { PublishDialog } from "./components/publish-dialog";
+import { ReasonedButton } from "./components/reasoned-button";
 import { WorkerEnv } from "./components/worker-env";
 import { WorkerSecrets } from "./components/worker-secrets";
 import { RoutingPolicyPanel } from "./components/routing-policy";
@@ -146,6 +149,7 @@ import {
   useI18n,
 } from "./lib/i18n";
 import { dataStaleSince, oldest, useLiveQuery } from "./lib/live-query";
+import { servingVersion } from "./lib/versions";
 import {
   adminSession,
   apiDownload,
@@ -167,6 +171,7 @@ import {
   type Principal,
   type RuntimeData,
   workerBasePath,
+  workerUrl,
 } from "./lib/api";
 import {
   deleteDialogText,
@@ -185,7 +190,10 @@ import {
 } from "./components/live-state";
 import { AppBreadcrumb, AppTabs } from "./components/app-frame";
 import { AppDeployments } from "./components/app-deployments";
-import { ActionButton } from "./components/version-actions";
+import {
+  ActionButton,
+  clearVersionActionNotices,
+} from "./components/version-actions";
 import { MetricCard } from "./components/metric-card";
 import {
   cpanelBasePath,
@@ -284,6 +292,82 @@ const PageActionsContext = React.createContext<HTMLElement | null>(null);
 function PageActions({ children }: { children: React.ReactNode }) {
   const target = React.useContext(PageActionsContext);
   return target ? createPortal(children, target) : null;
+}
+
+// The two actions of the app itself (EDG-221), in the header of every tab:
+// Open, at the address of the version that answers, off with the reason of
+// the version menu when no visit reaches it; and Publish, which accepts only
+// this app's package. The verb is Publish everywhere; system apps follow the
+// root rule through canChangeApp.
+function AppHeaderActions({
+  apiKey,
+  app,
+  data,
+  onDeployed,
+}: {
+  apiKey: string;
+  app: string;
+  data: RuntimeData;
+  onDeployed(): Promise<void>;
+}) {
+  const { t } = useI18n();
+  const [publishOpen, setPublishOpen] = React.useState(false);
+  const versions = data.workers.filter((worker) => worker.name === app);
+  const served = servingVersion(versions);
+  const serving = versions.find((worker) => worker.version === served);
+  const url = serving ? workerUrl(serving, data.appsUrl) : null;
+  const noUrl =
+    app === "cpanel"
+      ? t("workers.action.openUrl.console")
+      : serving?.status === "disabled"
+        ? t("workers.action.openUrl.disabled")
+        : url === null
+          ? t("workers.action.openUrl.none")
+          : undefined;
+  return (
+    <>
+      {url && noUrl === undefined ? (
+        <Button
+          onClick={() => window.open(url, "_blank", "noopener,noreferrer")}
+          variant="outline"
+        >
+          <ExternalLinkIcon />
+          {t("app.open")}
+        </Button>
+      ) : (
+        <ReasonedButton
+          reason={noUrl ?? t("workers.action.openUrl.none")}
+          variant="outline"
+        >
+          <ExternalLinkIcon />
+          {t("app.open")}
+        </ReasonedButton>
+      )}
+      {can(data.principal, "workers:install") &&
+        (canChangeApp(data.principal, "workers:install", app) ? (
+          <Button onClick={() => setPublishOpen(true)}>
+            <UploadIcon />
+            {t("deploy.publish")}
+          </Button>
+        ) : (
+          // A system app publishes only with the root credential.
+          <ReasonedButton reason={t("deploy.publish.core")} variant="outline">
+            <UploadIcon />
+            {t("deploy.publish")}
+          </ReasonedButton>
+        ))}
+      <PublishDialog
+        apiKey={apiKey}
+        app={app}
+        appsUrl={data.appsUrl}
+        onClosed={() => undefined}
+        onDeployed={onDeployed}
+        onOpenChange={setPublishOpen}
+        open={publishOpen}
+        principal={data.principal}
+      />
+    </>
+  );
 }
 
 function Observability({
@@ -1680,6 +1764,17 @@ function Shell({
                     {t("overview.refresh")}
                   </Button>
                 )}
+                {route.app && (
+                  <AppHeaderActions
+                    apiKey={apiKey}
+                    app={route.app}
+                    data={data}
+                    onDeployed={async () => {
+                      clearVersionActionNotices();
+                      await refresh();
+                    }}
+                  />
+                )}
                 <div className="contents" ref={setPageActionsElement} />
               </div>
             </div>
@@ -1720,13 +1815,6 @@ function Shell({
               <AppList
                 apiKey={apiKey}
                 data={data}
-                onOpen={(worker, view) =>
-                  navigate({
-                    path: "",
-                    target: { name: worker.name, version: worker.version },
-                    view,
-                  })
-                }
                 onOpenApp={(name) =>
                   navigate({ app: name, path: "", view: "deployments" })
                 }

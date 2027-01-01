@@ -22,7 +22,7 @@ test("permissions-by-profile: root, an operator and a key for one app see and do
   // the one-time reveal dialog in step 2.
   let temporary = "";
   const account = screen.getByRole("button", "Account");
-  const deployButton = screen.getByRole("button", "Deploy app");
+  const publishButton = screen.getByRole("button", "Publish app");
   const menu = screen.getByRole("menu");
   const actions = (version: string) => versionRow(screen, version).getByRole("button", "Worker actions");
   const signOut = async () => {
@@ -49,10 +49,12 @@ test("permissions-by-profile: root, an operator and a key for one app see and do
     for (const name of ["Overview", "Applications", "API Keys", "Users", "Observability", "Active sessions", "Settings"]) {
       await expect(section(screen, name)).toBeVisible();
     }
-    await openApp(screen, "shop");
     await section(screen, "Applications").tap();
-    await expect(deployButton).toBeVisible();
+    await expect(publishButton).toBeVisible();
+    // EDG-221: the page of the app carries Open and Publish in its header.
     await openApp(screen, "shop");
+    await expect(screen.getByRole("button", "Publish")).toBeVisible();
+    await expect(screen.getByRole("button", "Open")).toBeVisible();
     await actions("1.0.0").tap();
     for (const name of ["Open this version", "Observability", "View logs", "Disable version", "Delete version"]) {
       await expect(menu.getByRole("menuitem", name)).toBeVisible();
@@ -170,7 +172,7 @@ test("permissions-by-profile: root, an operator and a key for one app see and do
       await expect(section(screen, name)).toHaveCount(0);
     }
     await section(screen, "Applications").tap();
-    await expect(deployButton).toHaveCount(0);
+    await expect(publishButton).toHaveCount(0);
     await openApp(screen, "shop");
     await expect(screen.getByText("Live now")).toBeVisible();
     await actions("1.0.0").tap();

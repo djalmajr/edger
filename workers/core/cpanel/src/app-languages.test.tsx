@@ -186,7 +186,7 @@ describe("Workers, Observability and Logs in Portuguese", () => {
     expect(
       screen.getAllByRole("button", { name: "Atualizar" }).length,
     ).toBeGreaterThan(0);
-    expect(screen.getByRole("button", { name: "Implantar app" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Publicar app" })).toBeTruthy();
     expect(screen.getByText("Aplicação")).toBeTruthy();
     // Twenty apps make two pages: the pagination speaks Portuguese,
     // including the buttons' aria-labels.
@@ -232,7 +232,7 @@ describe("Workers, Observability and Logs in Portuguese", () => {
     expect(screen.getByText("Tamanho")).toBeTruthy();
   }, 30000);
 
-  it("shows Observability and the deploy dialog in Portuguese", async () => {
+  it("shows Observability and the publish dialog in Portuguese", async () => {
     const user = userEvent.setup();
     await openWorkers(user, "Aplicações");
     const card = await openShop(user, "No ar agora", "Buscar aplicação");
@@ -252,24 +252,27 @@ describe("Workers, Observability and Logs in Portuguese", () => {
     ).toBeTruthy();
 
     await user.click(screen.getByRole("button", { name: "Aplicações" }));
-    await user.click(screen.getByRole("button", { name: "Implantar app" }));
+    await user.click(screen.getByRole("button", { name: "Publicar app" }));
     const dialog = await screen.findByRole("dialog");
     expect(
-      within(dialog).getByText("Implantar um app"),
+      within(dialog).getByText("Publicar uma versão"),
     ).toBeTruthy();
     expect(
       within(dialog).getByText(
-        "Escolha um pacote zip. O EdgeR valida e ativa sem reiniciar o runtime.",
+        "Ela entra no ar assim que o pacote passa na conferência. A atual continua instalada, para voltar.",
       ),
     ).toBeTruthy();
     expect(
-      within(dialog).getByText("Solte um pacote zip ou clique para escolher"),
+      within(dialog).getByText("Escolher arquivo"),
     ).toBeTruthy();
     expect(
-      within(dialog).getByRole("button", { name: "Implantar" }),
+      within(dialog).getByLabelText("O que mudou (opcional)"),
+    ).toBeTruthy();
+    expect(
+      within(dialog).getByRole("button", { name: "Publicar" }),
     ).toBeTruthy();
     await user.click(within(dialog).getByRole("button", { name: "Cancelar" }));
-    await screen.findByText("Implantar app");
+    await screen.findByText("Publicar app");
   }, 30000);
 
   it("shows Logs in Portuguese, with the date of every event", async () => {
@@ -369,7 +372,7 @@ describe("Workers, Observability and Logs in Portuguese", () => {
     expect(await screen.findByText("Página 2 de 2")).toBeTruthy();
     await user.click(screen.getByLabelText("Primera página"));
     expect(
-      await screen.findByRole("button", { name: "Desplegar app" }),
+      await screen.findByRole("button", { name: "Publicar app" }),
     ).toBeTruthy();
     expect(
       screen.getAllByRole("button", { name: "Actualizar" }).length,
@@ -392,12 +395,12 @@ describe("Workers, Observability and Logs in Portuguese", () => {
     }
     await user.click(screen.getByRole("button", { name: "Aplicaciones" }));
     await user.click(
-      await screen.findByRole("button", { name: "Desplegar app" }),
+      await screen.findByRole("button", { name: "Publicar app" }),
     );
     const dialog = await screen.findByRole("dialog");
-    expect(within(dialog).getByText("Desplegar una app")).toBeTruthy();
+    expect(within(dialog).getByText("Publicar una versión")).toBeTruthy();
     expect(
-      within(dialog).getByRole("button", { name: "Desplegar" }),
+      within(dialog).getByRole("button", { name: "Publicar" }),
     ).toBeTruthy();
   }, 30000);
 });
