@@ -129,6 +129,7 @@ function StepLine({
 }
 
 export function PublishDialog({
+  answering = false,
   apiKey,
   app,
   appsUrl,
@@ -138,6 +139,8 @@ export function PublishDialog({
   open,
   principal,
 }: {
+  /** The app of the page has a version that answers, to go back to. */
+  answering?: boolean;
   apiKey: string;
   /** The app whose page opened the dialog: only its package is accepted. */
   app?: string;
@@ -529,7 +532,7 @@ export function PublishDialog({
       ? inspection.hosts.join(", ")
       : shownAddress(inspectedUrl));
   const description = !inspection
-    ? t(app === undefined ? "deploy.description.first" : "deploy.description")
+    ? t(answering ? "deploy.description" : "deploy.description.first")
     : goesLive
       ? t(
           inspection.currentDefault

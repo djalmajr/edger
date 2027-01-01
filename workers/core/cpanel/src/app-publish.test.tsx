@@ -577,6 +577,17 @@ describe("the publish dialog while the package goes in", () => {
 });
 
 describe("Publish in the header of the app page", () => {
+  it("says that the current version stays only when one answers", async () => {
+    await openPublishOnApp();
+    expect(text()).toContain("The current version stays, to go back to.");
+    await click(inDialog("Cancel"));
+    api["GET /api/admin/workers"] = json({ workers: [worker("1.0.0", "disabled")] });
+    await pass(6000);
+    await openPublishOnApp();
+    expect(text()).toContain("It goes live as soon as the package passes the check.");
+    expect(text()).not.toContain("The current version stays");
+  });
+
   it("is on for the credential that installs and off with the reason on a system app", async () => {
     await signOut();
     api = {

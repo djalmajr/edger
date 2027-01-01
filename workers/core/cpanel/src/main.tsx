@@ -357,6 +357,7 @@ function AppHeaderActions({
           </ReasonedButton>
         ))}
       <PublishDialog
+        answering={serving !== undefined}
         apiKey={apiKey}
         app={app}
         appsUrl={data.appsUrl}
