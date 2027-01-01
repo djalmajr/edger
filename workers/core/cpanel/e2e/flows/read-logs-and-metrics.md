@@ -12,6 +12,8 @@ result: "Logs, Observabilidade e Metrics contam as mesmas visitas, só do app es
 files:
   - workers/core/cpanel/src/main.tsx
   - workers/core/cpanel/src/components/access-metrics.tsx
+  - workers/core/cpanel/src/components/app-deployments.tsx
+  - workers/core/cpanel/src/components/app-frame.tsx
   - workers/core/cpanel/src/components/first-load-error.tsx
   - workers/core/cpanel/src/components/live-state.tsx
   - workers/core/cpanel/src/components/metric-card.tsx
@@ -23,6 +25,7 @@ files:
   - workers/core/cpanel/src/lib/route.ts
 surfaces:
   - "operation:GET /api/admin/workers"
+  - "operation:GET /api/admin/workers/{name}/deployments"
   - "operation:GET /api/admin/observability/events"
   - "operation:GET /api/admin/observability/series"
   - "operation:GET /api/admin/observability/access"
@@ -46,11 +49,11 @@ Achar as visitas de um app, com e sem erro, e entender uma falha.
 10. **encerre o EdgeR com o console aberto** → a sessão continua, e Logs e Overview mostram os últimos dados com o mesmo aviso.
 11. **abra Logs em 390 px de largura** → a busca e o filtro de níveis cabem na tela e funcionam, e a página não rola na horizontal.
 12. **abra Logs de um app enquanto a API recebe o pedido e nunca responde** → a tela mostra que está carregando e, 30 s depois do pedido, o erro `No answer from EdgeR after 30 seconds.`; com os dados já na tela, eles ficam, com o aviso de dado velho. Só as leituras têm esse limite.
-13. **clique no nome do app na lista de Workers** → abre a tela Metrics do app em `/cpanel/workers/<app>/metrics`: os seis cartões (Requests, Unique visitors, Bandwidth, Errors, Time p50, Time p95), o gráfico de pedidos por status, o gráfico do p95 e as listas Pages, Countries, Referrers e Devices. Requests e Errors batem com o que Observabilidade contou para o mesmo app; o número abreviado de um cartão traz o valor exato na dica do mouse e no texto do cartão que o leitor de tela lê.
+13. **clique no nome do app na lista de Workers** → abre a tela Deployments do app em `/cpanel/workers/<app>/deployments`, com a versão que atende às visitas e a linha de quando e por quem ela entrou no ar; **clique na aba Metrics** → abre a tela Metrics do app em `/cpanel/workers/<app>/metrics`: os seis cartões (Requests, Unique visitors, Bandwidth, Errors, Time p50, Time p95), o gráfico de pedidos por status, o gráfico do p95 e as listas Pages, Countries, Referrers e Devices. Requests e Errors batem com o que Observabilidade contou para o mesmo app; o número abreviado de um cartão traz o valor exato na dica do mouse e no texto do cartão que o leitor de tela lê.
 14. **escolha 7 days** → o endereço passa a ter `?range=7d` e os cartões e gráficos mostram o período novo; abrir o endereço com `?range=30d` já abre nas 30 dias, e um valor que não é um dos três abre no padrão de 24 horas. Com 30 days cada ponto do gráfico é um dia completo: o eixo, a dica e a tabela para leitor de tela dizem o dia do calendário em UTC, sem hora; com horas (24 hours, 7 days) a hora é a do navegador, e a descrição do gráfico diz isso.
 15. **abra Metrics pelo menu principal** → a tela dos apps juntos soma todos, e a tabela de apps traz só os que tiveram visitas no período, cada um com as suas; o nome de um app da tabela leva à tela daquele app, e o período escolhido na tela dos apps continua o mesmo no app aberto pela tabela.
 16. **leia as notas da tela** → quando a gravação começou depois do início do período, uma nota diz desde quando há números; outra nota diz que visitantes são uma estimativa, que ninguém é identificado, e que o que o proxy respondeu do próprio cache não está contado.
-17. **abra Metrics do app sem visitas, pelo nome dele em Workers** → a tela mostra que está carregando e depois os cartões em zero e as listas com a mensagem `No visits recorded in this period.`, que não é erro.
+17. **abra Metrics do app sem visitas pelo nome dele em Workers, pela aba Metrics** → a tela mostra que está carregando e depois os cartões em zero e as listas com a mensagem `No visits recorded in this period.`, que não é erro.
 
 ## Expected result
 

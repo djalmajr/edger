@@ -142,7 +142,7 @@ describe("root app: deleting a file updates the rendered listing", () => {
     await screen.findByRole("heading", { name: "Visão geral" });
     await user.click(screen.getByRole("button", { name: "Workers" }));
     const link = await screen.findByRole("link", {
-      name: "Estatísticas de acesso de hello",
+      name: "Implantações de hello",
     });
     const card = link.closest<HTMLElement>('[data-slot="card"]');
     if (!card) throw new Error("no card for hello");

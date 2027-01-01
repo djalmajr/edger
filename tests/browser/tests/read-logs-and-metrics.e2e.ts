@@ -295,10 +295,12 @@ test("read-logs-and-metrics: Metrics counts the visits of each app, for the chos
   const address = () => browser.evaluate(() => location.pathname + location.search);
   const period = (name: string) => screen.getByRole("group", "Period").getByRole("button", name);
 
-  await test.step("13. The name of an app in Workers opens its metrics", async () => {
+  await test.step("13. The name of an app in Workers opens its deployments, and the Metrics tab its metrics", async () => {
     await signIn(app, screen, edger, edger.rootKey);
     await section(screen, "Workers").tap();
-    await screen.getByRole("link", "Access statistics for shop").tap();
+    await screen.getByRole("link", "Deployments for shop").tap();
+    expect(await address()).toBe("/cpanel/workers/shop/deployments");
+    await screen.getByRole("tab", "Metrics").tap();
     await expect(card("Requests", "4")).toBeVisible();
     await expect(card("Errors (5xx)", "1")).toBeVisible();
     expect(await address()).toBe("/cpanel/workers/shop/metrics");
@@ -353,7 +355,8 @@ test("read-logs-and-metrics: Metrics counts the visits of each app, for the chos
 
   await test.step("17. An app without visits has zeros and an explanation, not an error", async () => {
     await section(screen, "Workers").tap();
-    await screen.getByRole("link", "Access statistics for quiet").tap();
+    await screen.getByRole("link", "Deployments for quiet").tap();
+    await screen.getByRole("tab", "Metrics").tap();
     await expect(card("Requests", "0")).toBeVisible();
     await expect(screen.getByText("No visits recorded in this period.")).toHaveCount(4);
     await expect(screen.getByRole("alert")).toHaveCount(0);

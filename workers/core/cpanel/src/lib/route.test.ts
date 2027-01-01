@@ -32,6 +32,7 @@ const routes: Record<string, RouteState> = {
     range: "30d",
     view: "metrics",
   },
+  deployments: { app: "@team/app", path: "", view: "deployments" },
 };
 
 function roundTrip(base: string) {
@@ -227,6 +228,41 @@ describe("metrics addresses", () => {
     expect(
       routePath({ app: "shop", path: "", view: "metrics" }, base),
     ).toBe(`${base}/workers/shop/metrics`);
+  });
+});
+
+describe("deployments addresses", () => {
+  const base = "/cpanel";
+
+  it("parses the screen address of one app", () => {
+    expect(readRoute(`${base}/workers/shop/deployments`, base)).toEqual({
+      app: "shop",
+      path: "",
+      view: "deployments",
+    });
+    expect(readRoute(`${base}/workers/%40team%2Fapp/deployments`, base)).toEqual(
+      { app: "@team/app", path: "", view: "deployments" },
+    );
+    expect(routePath({ app: "shop", path: "", view: "deployments" }, base)).toBe(
+      `${base}/workers/shop/deployments`,
+    );
+  });
+
+  it("keeps no period: the query is not part of the screen", () => {
+    expect(
+      readRoute(`${base}/workers/shop/deployments`, base, "range=7d"),
+    ).toEqual({ app: "shop", path: "", view: "deployments" });
+  });
+
+  it("is per app: a version-shaped or longer path is missing", () => {
+    expect(readRoute(`${base}/workers/shop/1.0.0/deployments`, base)).toEqual({
+      path: "",
+      view: "missing",
+    });
+    expect(readRoute(`${base}/workers/shop/deployments/extra`, base)).toEqual({
+      path: "",
+      view: "missing",
+    });
   });
 });
 
