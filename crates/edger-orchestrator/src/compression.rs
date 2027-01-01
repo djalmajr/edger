@@ -797,7 +797,10 @@ pub(crate) async fn compression_request_scope(
     let res = next.run(req).await;
 
     if unsatisfied {
-        if res.extensions().get::<AppResponse>().is_some() {
+        // The client of an accepted WebSocket asks for no representation.
+        if res.extensions().get::<AppResponse>().is_some()
+            && res.status() != StatusCode::SWITCHING_PROTOCOLS
+        {
             // The tower-http 406 passes the inner response through with the
             // status overwritten and Vary appended when missing; the header
             // removal above made the layer negotiate identity, so the body

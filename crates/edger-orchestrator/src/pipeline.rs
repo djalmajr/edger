@@ -30,6 +30,7 @@ use crate::compression::{
     mark_app_response, mark_worker_without_encoding, weaken_worker_etag,
 };
 use crate::isolated_origin::FileRequest;
+use crate::js_engine::JsEngine;
 use crate::manifest_index_stub::{admitted_on_public_origin, is_core_app, ManifestIndex};
 use crate::metrics::{
     cron_metrics_prometheus, metrics_stats_response, pool_metrics_prometheus,
@@ -53,6 +54,7 @@ use crate::sse_directive::{
     is_sse_header_name, parse_publish, parse_subscribe, strip_sse_headers,
     SSE_SUBSCRIBE_MAX_BODY_BYTES,
 };
+use crate::websocket::{Opening, WEBSOCKET_CAPACITY};
 use crate::wire::{axum_to_serialized_with_limit, serialized_to_axum};
 
 /// Shared orchestrator state for health probes and worker dispatch.
@@ -238,6 +240,9 @@ async fn metrics_handler(
     if let Some(sse) = state.server.sse_metrics_prometheus() {
         body.push_str(&sse);
     }
+    body.push_str(&crate::metrics::websocket_metrics_prometheus(
+        &state.server.web_sockets().counts(),
+    ));
     if let Some(access) = state.server.access_stats() {
         body.push_str(&access.metrics_prometheus());
     }
@@ -1300,6 +1305,13 @@ async fn dispatch_to_worker(
         .and_then(|value| value.to_str().ok())
         .and_then(normalized_forwarded_prefix)
         .unwrap_or_default();
+    // (EDG-216) The other engines get the request as it came.
+    let opening = if state.index.js_engine() == JsEngine::Workerd {
+        let joinable = !control_plane && worker.kind.uses_process_backend();
+        Opening::of(&mut req, state.server.web_sockets(), &worker.name, joinable)?
+    } else {
+        None
+    };
     let max_body_bytes = effective_max_body_size_bytes_usize(&worker.config);
     let mut serialized =
         axum_to_serialized_with_limit(req, request_id.clone(), max_body_bytes).await?;
@@ -1484,12 +1496,16 @@ async fn dispatch_to_worker(
                 edger_core::WorkerResponse::Streamed(response) => {
                     strip_sse_headers(&mut response.headers)
                 }
+                edger_core::WorkerResponse::Upgraded(response) => {
+                    strip_sse_headers(&mut response.headers)
+                }
             }
         }
     }
     let response_status = match &produced {
         Produced::Worker(edger_core::WorkerResponse::Buffered(response)) => response.status,
         Produced::Worker(edger_core::WorkerResponse::Streamed(response)) => response.status,
+        Produced::Worker(edger_core::WorkerResponse::Upgraded(response)) => response.status,
         Produced::Subscribed { .. } => StatusCode::OK.as_u16(),
         Produced::Reply(_) => unreachable!("replies return before this point"),
     };
@@ -1507,6 +1523,7 @@ async fn dispatch_to_worker(
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
             .map(|(_, value)| value.clone()),
+        Produced::Worker(edger_core::WorkerResponse::Upgraded(_)) => None,
         Produced::Subscribed { .. } => Some("text/event-stream".into()),
         Produced::Reply(_) => None,
     };
@@ -1637,6 +1654,18 @@ async fn dispatch_to_worker(
             }
         }
         edger_core::WorkerResponse::Streamed(streamed) => crate::wire::streamed_to_axum(streamed)?,
+        edger_core::WorkerResponse::Upgraded(upgraded) => {
+            let Some(opening) = opening else {
+                return Err(CoreError::new("WORKER_ERROR", "a WebSocket nobody asked for").into());
+            };
+            let mut response = serialized_to_axum(SerializedResponse {
+                status: upgraded.status,
+                headers: upgraded.headers,
+                body: None,
+            })?;
+            opening.accept(&mut response, upgraded.join);
+            response
+        }
     };
     if host_file {
         let status = response.status();
@@ -2095,6 +2124,7 @@ fn map_error_status(err: &CoreError) -> StatusCode {
         "RATE_LIMITED" => StatusCode::TOO_MANY_REQUESTS,
         "SERVICE_WORKER_NOT_MODIFIED" => StatusCode::BAD_GATEWAY,
         "WORKER_QUEUE_TIMEOUT"
+        | WEBSOCKET_CAPACITY
         | "TENANT_IDENTITY_UNAVAILABLE"
         | "LOCK_ERROR"
         | "ROUTING_UNAVAILABLE"
@@ -2277,11 +2307,12 @@ fn error_response(status: StatusCode, err: &CoreError) -> Response<Body> {
 }
 
 /// (EDG-153) How long a visitor waits before another try for data that another
-/// process has. Most often it leaves in much less.
+/// process has. Most often it leaves in much less. The same for a WebSocket that
+/// had no room (EDG-216).
 const DATA_RETRY_AFTER: HeaderValue = HeaderValue::from_static("5");
 
 pub(crate) fn set_retry_after(response: &mut Response<Body>, err: &CoreError) {
-    if err.code == WORKERD_DATA_BUSY {
+    if [WORKERD_DATA_BUSY, WEBSOCKET_CAPACITY].contains(&err.code.as_str()) {
         response
             .headers_mut()
             .insert(header::RETRY_AFTER, DATA_RETRY_AFTER);

@@ -75,6 +75,10 @@
 //! - `EDGER_STREAM_MAX_DURATION_MS` — total response-stream duration limit in
 //!   milliseconds (default `300000`; `0` disables; manifest `streamTimeout`
 //!   overrides this value)
+//! - `EDGER_WEBSOCKET_MAX_CONNECTIONS` — open WebSockets of the apps on workerd
+//!   (default `1024`; `0` accepts none), and
+//!   `EDGER_WEBSOCKET_MAX_CONNECTIONS_PER_APP` — of one app (default `256`)
+//!   (EDG-216)
 //!
 //! Unless noted, invalid values log a warning and fall back to the default.
 
@@ -891,6 +895,8 @@ async fn run(instance: Option<InstanceLink>, setting: SpareSetting) -> anyhow::R
         edger_orchestrator::sse_broker::SseLimits::from_env(),
     );
     server.set_sse_broker(Arc::clone(&sse_broker));
+    // (EDG-216) Read now, so that a value that is not valid is said at the start.
+    server.web_sockets();
     // (EDG-153) Next to the leader lock: when the first root is itself an app,
     // its data are out of its reach.
     let crons = env_flag_default_true("EDGER_CRON_ENABLED");

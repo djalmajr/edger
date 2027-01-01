@@ -2033,6 +2033,7 @@ async fn deno_checks(
             match missing {
                 WorkerResponse::Buffered(r) => assert_eq!(r.status, 404),
                 WorkerResponse::Streamed(s) => assert_eq!(s.status, 404),
+                WorkerResponse::Upgraded(u) => panic!("not a WebSocket: {u:?}"),
             }
         }
         .catch_unwind_wrapper()

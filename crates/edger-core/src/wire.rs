@@ -269,13 +269,51 @@ impl std::fmt::Debug for StreamedResponse {
     }
 }
 
+/// What joins the client of an upgraded connection with the worker: it takes the
+/// bytes of the client and gives the ones of the worker. Dropping what it gives
+/// ends the connection, and so does the worker by ending it.
+pub type JoinConnection = Box<dyn FnOnce(BodyStream) -> BodyStream + Send>;
+
+/// (EDG-216) The worker accepted a WebSocket: from the head on, both sides send
+/// bytes whenever they want, for as long as they want.
+pub struct UpgradedResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub join: JoinConnection,
+}
+
+impl std::fmt::Debug for UpgradedResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpgradedResponse")
+            .field("status", &self.status)
+            .field("headers", &self.headers)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Worker response: buffered (all current backends) or streamed (persistent
 /// process backend). Buffered is the trait default so existing isolates are
-/// untouched.
+/// untouched. Upgraded only answers a request that [`asks_for_websocket`], and
+/// only from `execute_fetch_stream`.
 #[derive(Debug)]
 pub enum WorkerResponse {
     Buffered(SerializedResponse),
     Streamed(StreamedResponse),
+    Upgraded(UpgradedResponse),
+}
+
+/// (EDG-216) Whether the request opens a WebSocket (RFC 6455, 4.1). Whoever sends
+/// one to an isolate has to be able to join the connection, so the `Upgrade` of a
+/// request that cannot be joined is removed before.
+pub fn asks_for_websocket(req: &SerializedRequest) -> bool {
+    let has = |name: &str, token: &str| {
+        req.headers
+            .iter()
+            .filter(|(header, _)| header.eq_ignore_ascii_case(name))
+            .flat_map(|(_, value)| value.split(','))
+            .any(|value| value.trim().eq_ignore_ascii_case(token))
+    };
+    req.method == "GET" && has("connection", "upgrade") && has("upgrade", "websocket")
 }
 
 /// Validate header collection against core limits (pure).

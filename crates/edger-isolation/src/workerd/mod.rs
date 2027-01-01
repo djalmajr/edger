@@ -28,6 +28,7 @@ mod d1;
 mod data;
 mod network;
 mod process;
+mod socket;
 mod still;
 mod visit;
 
@@ -40,9 +41,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use edger_core::{
-    resolve_declared_secret, AppSecretResolver, ExecutionKind, Isolate, IsolationError,
-    SerializedRequest, SerializedResponse, TerminationOutcome, TerminationReport, WorkerConfig,
-    WorkerRef, WorkerResponse,
+    asks_for_websocket, resolve_declared_secret, AppSecretResolver, ExecutionKind, Isolate,
+    IsolationError, SerializedRequest, SerializedResponse, TerminationOutcome, TerminationReport,
+    WorkerConfig, WorkerRef, WorkerResponse,
 };
 
 pub use bindings::WorkerdStore;
@@ -468,6 +469,10 @@ struct SharedProcess {
     members: Mutex<Members>,
     /// Changes with `Members::closed`.
     closing: watch::Sender<bool>,
+    /// (EDG-216) The version was given up, so its WebSockets have to end, which
+    /// nothing else makes them do. Where the process itself is ended, they end
+    /// with it.
+    no_sockets: watch::Sender<bool>,
 }
 
 /// What a slot does when no process runs.
@@ -514,6 +519,7 @@ impl SharedProcess {
         members.retired = true;
         let data = members.data;
         drop(members);
+        self.no_sockets.send_replace(true);
         if data {
             self.close();
         }
@@ -601,6 +607,11 @@ impl SharedProcess {
         true
     }
 
+    /// One more user of the process, next to the slot that asks for it.
+    fn join(&self) {
+        self.members().slots += 1;
+    }
+
     /// This slot leaves. The process comes back when it was the last one.
     fn leave(&self, joined: &mut bool) -> Option<Arc<WorkerdProcess>> {
         if !std::mem::replace(joined, false) {
@@ -613,6 +624,43 @@ impl SharedProcess {
         } else {
             None
         }
+    }
+}
+
+/// Leave the process, which ends when nobody else uses it.
+fn leave(shared: &SharedProcess, joined: &mut bool, grace: Duration) {
+    let Some(process) = shared.leave(joined) else {
+        return;
+    };
+    // Without a runtime the drop of the process kills it.
+    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        runtime.spawn(async move {
+            process.stop(grace).await;
+        });
+    }
+}
+
+/// (EDG-216) The place of a WebSocket in its process, which a slot of the pool
+/// leaves long before the WebSocket ends.
+struct Seat {
+    shared: Arc<SharedProcess>,
+    process: Arc<WorkerdProcess>,
+    joined: bool,
+    grace: Duration,
+}
+
+impl Seat {
+    /// Resolves when the WebSocket has to end.
+    async fn taken_back(&self) {
+        let mut no_sockets = self.shared.no_sockets.subscribe();
+        // An error means that the sender is gone, and `self` holds it.
+        let _ = no_sockets.wait_for(|ends| *ends).await;
+    }
+}
+
+impl Drop for Seat {
+    fn drop(&mut self) {
+        leave(&self.shared, &mut self.joined, self.grace);
     }
 }
 
@@ -1031,9 +1079,18 @@ impl WorkerdIsolate {
         &mut self,
         req: SerializedRequest,
         config: &WorkerConfig,
-    ) -> Result<edger_core::StreamedResponse, IsolationError> {
+    ) -> Result<WorkerResponse, IsolationError> {
         let begun = self.begin_visit(config).await?;
-        visit::run(begun, req, config, &self.runtime.streams).await
+        let seat = asks_for_websocket(&req).then(|| {
+            self.shared.join();
+            Seat {
+                shared: Arc::clone(&self.shared),
+                process: Arc::clone(&begun.process),
+                joined: true,
+                grace: self.grace,
+            }
+        });
+        visit::run(begun, req, config, &self.runtime.streams, seat).await
     }
 
     async fn buffered(
@@ -1041,7 +1098,12 @@ impl WorkerdIsolate {
         req: SerializedRequest,
         config: &WorkerConfig,
     ) -> Result<SerializedResponse, IsolationError> {
-        let mut streamed = self.stream(req, config).await?;
+        // Whoever wants the whole answer cannot have a WebSocket.
+        let begun = self.begin_visit(config).await?;
+        let answer = visit::run(begun, req, config, &self.runtime.streams, None).await?;
+        let WorkerResponse::Streamed(mut streamed) = answer else {
+            return Err(IsolationError::new(WORKERD_IO, "the answer has no body"));
+        };
         let mut body = Vec::new();
         while let Some(chunk) =
             std::future::poll_fn(|cx| streamed.body.as_mut().poll_next(cx)).await
@@ -1063,16 +1125,7 @@ impl Drop for WorkerdIsolate {
     /// A slot dropped without `terminate`: a cancelled request, or one that was
     /// still running when its version was recycled.
     fn drop(&mut self) {
-        let Some(process) = self.shared.leave(&mut self.joined) else {
-            return;
-        };
-        // Without a runtime the drop of the process kills it.
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            let grace = self.grace;
-            runtime.spawn(async move {
-                process.stop(grace).await;
-            });
-        }
+        leave(&self.shared, &mut self.joined, self.grace);
     }
 }
 
@@ -1123,7 +1176,7 @@ impl Isolate for WorkerdIsolate {
         req: SerializedRequest,
         config: &WorkerConfig,
     ) -> Result<WorkerResponse, IsolationError> {
-        self.stream(req, config).await.map(WorkerResponse::Streamed)
+        self.stream(req, config).await
     }
 
     async fn execute_routes_stream(
@@ -1131,7 +1184,7 @@ impl Isolate for WorkerdIsolate {
         req: SerializedRequest,
         config: &WorkerConfig,
     ) -> Result<WorkerResponse, IsolationError> {
-        self.stream(req, config).await.map(WorkerResponse::Streamed)
+        self.stream(req, config).await
     }
 
     fn take_response_truncation(&mut self) -> bool {

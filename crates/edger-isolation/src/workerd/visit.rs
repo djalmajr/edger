@@ -13,20 +13,21 @@ use std::time::Duration;
 use bytes::Bytes;
 use edger_core::wire::StreamProductionState;
 use edger_core::{
-    AbandonedStream, IsolationError, SerializedRequest, StreamCompletion, StreamedResponse,
-    WorkerConfig,
+    asks_for_websocket, AbandonedStream, IsolationError, SerializedRequest, StreamCompletion,
+    StreamedResponse, UpgradedResponse, WorkerConfig, WorkerResponse,
 };
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
-use hyper::header::{HeaderName, HeaderValue, CONTENT_LENGTH, HOST};
-use hyper::{HeaderMap, Method, Request, Response, Uri};
+use hyper::header::{HeaderName, HeaderValue, CONNECTION, CONTENT_LENGTH, HOST, UPGRADE};
+use hyper::{HeaderMap, Method, Request, Response, StatusCode, Uri};
 use hyper_util::rt::TokioIo;
 use tokio::net::UnixStream;
 use tokio::sync::{mpsc, oneshot, watch, Semaphore};
 use tokio::time::Instant;
 
 use super::process::{Visit, WorkerdProcess};
-use super::{WorkerdStreams, TIMEOUT_CODE, WORKERD_IO};
+use super::socket::Socket;
+use super::{Seat, WorkerdStreams, TIMEOUT_CODE, WORKERD_IO};
 use crate::multiproc::{
     reserve_chunk, AbandonDrain, DenoWorkerProcess, DetachPipeline, DrainOrigin, QueueItem,
     ReceiverBody,
@@ -89,9 +90,11 @@ pub(super) async fn run(
     req: SerializedRequest,
     config: &WorkerConfig,
     streams: &WorkerdStreams,
-) -> Result<StreamedResponse, IsolationError> {
+    seat: Option<Seat>,
+) -> Result<WorkerResponse, IsolationError> {
     let timeout = Duration::from_millis(config.timeout_ms.max(1));
-    let request = build_request(req)?;
+    let seat = seat.filter(|_| asks_for_websocket(&req));
+    let request = build_request(req, seat.is_some())?;
     let exchange = exchange(&process, visit, stream, request);
     let (connection, response) = match tokio::time::timeout(timeout, exchange).await {
         Ok(result) => result?,
@@ -102,6 +105,9 @@ pub(super) async fn run(
                 .unwrap_or_else(|| IsolationError::new(TIMEOUT_CODE, "response read timed out")))
         }
     };
+    if response.status() == StatusCode::SWITCHING_PROTOCOLS {
+        return upgrade(&process, connection, response, seat, timeout).await;
+    }
     let started = Instant::now();
     let max_bytes = config
         .env
@@ -155,7 +161,7 @@ pub(super) async fn run(
     tokio::spawn(pump.run());
     tokio::spawn(forward(queued, body_tx, cancel_tx));
 
-    Ok(StreamedResponse {
+    Ok(WorkerResponse::Streamed(StreamedResponse {
         status: parts.status.as_u16(),
         headers,
         body: Box::pin(ReceiverBody(body_rx)),
@@ -165,10 +171,44 @@ pub(super) async fn run(
         production_complete: Some(production),
         max_duration_elapsed_ms,
         frame_timeout_elapsed_ms: Some(frame_timeout_elapsed_ms),
-    })
+    }))
 }
 
-fn build_request(req: SerializedRequest) -> Result<Request<Full<Bytes>>, IsolationError> {
+/// (EDG-216) The app accepted the WebSocket. From here on the connection is of
+/// the client and not of a request: neither the slot nor the process wait for it.
+async fn upgrade(
+    process: &Arc<WorkerdProcess>,
+    mut connection: Connection,
+    response: Response<Incoming>,
+    seat: Option<Seat>,
+    timeout: Duration,
+) -> Result<WorkerResponse, IsolationError> {
+    let failed = |reason: &str| process.failure(&format!("WebSocket failed: {reason}"));
+    let Some(seat) = seat else {
+        return Err(failed("the request did not ask for it"));
+    };
+    let status = response.status().as_u16();
+    let headers = response_headers(response.headers(), u64::MAX);
+    let upgraded = tokio::time::timeout(timeout, hyper::upgrade::on(response))
+        .await
+        .map_err(|_| failed("the connection was not given over"))?
+        .map_err(|err| failed(&err.to_string()))?;
+    connection.finished = true;
+    let socket = Socket {
+        connection: upgraded,
+        seat,
+    };
+    Ok(WorkerResponse::Upgraded(UpgradedResponse {
+        status,
+        headers,
+        join: Box::new(|client| socket.join(client)),
+    }))
+}
+
+fn build_request(
+    req: SerializedRequest,
+    websocket: bool,
+) -> Result<Request<Full<Bytes>>, IsolationError> {
     let refused = |what: &str| IsolationError::new(WORKERD_IO, format!("{what} cannot be sent"));
     let uri: Uri = req.uri.parse().map_err(|_| refused("the address"))?;
     // workerd builds `request.url` from `Host`, always with `http`.
@@ -183,6 +223,10 @@ fn build_request(req: SerializedRequest) -> Result<Request<Full<Bytes>>, Isolati
     *request.uri_mut() = path.parse().map_err(|_| refused("the address"))?;
     let headers = request.headers_mut();
     headers.insert(HOST, host);
+    if websocket {
+        headers.insert(CONNECTION, HeaderValue::from_static("Upgrade"));
+        headers.insert(UPGRADE, HeaderValue::from_static("websocket"));
+    }
     for (name, value) in &req.headers {
         if is_about_the_connection(name) {
             continue;
@@ -238,7 +282,7 @@ async fn exchange(
         process: Arc::clone(process),
         // Its error also comes out of the request or of the body.
         task: tokio::spawn(async move {
-            let _ = connection.await;
+            let _ = connection.with_upgrades().await;
         }),
         finished: false,
         _visit: visit,
