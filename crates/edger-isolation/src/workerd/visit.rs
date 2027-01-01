@@ -26,6 +26,7 @@ use tokio::sync::{mpsc, oneshot, watch, Semaphore};
 use tokio::time::Instant;
 
 use super::process::{Visit, WorkerdProcess};
+use super::scheme::SCHEME_HEADER;
 use super::socket::Socket;
 use super::{Seat, WorkerdStreams, TIMEOUT_CODE, WORKERD_IO};
 use crate::multiproc::{
@@ -43,7 +44,7 @@ const DEFAULT_MAX_BODY_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_RESPONSE_HEADERS: usize = 1024;
 
 /// About the connection, not about the message; or set again here.
-const CONNECTION_HEADERS: [&str; 10] = [
+const CONNECTION_HEADERS: [&str; 11] = [
     "connection",
     "proxy-connection",
     "keep-alive",
@@ -54,6 +55,7 @@ const CONNECTION_HEADERS: [&str; 10] = [
     "expect",
     "host",
     "content-length",
+    SCHEME_HEADER,
 ];
 
 /// The connection of one request. Dropped before the end of the response, it
@@ -94,7 +96,7 @@ pub(super) async fn run(
 ) -> Result<WorkerResponse, IsolationError> {
     let timeout = Duration::from_millis(config.timeout_ms.max(1));
     let seat = seat.filter(|_| asks_for_websocket(&req));
-    let request = build_request(req, seat.is_some())?;
+    let request = build_request(req, seat.is_some(), process.says_scheme())?;
     let exchange = exchange(&process, visit, stream, request);
     let (connection, response) = match tokio::time::timeout(timeout, exchange).await {
         Ok(result) => result?,
@@ -208,10 +210,15 @@ async fn upgrade(
 fn build_request(
     req: SerializedRequest,
     websocket: bool,
+    says_scheme: bool,
 ) -> Result<Request<Full<Bytes>>, IsolationError> {
     let refused = |what: &str| IsolationError::new(WORKERD_IO, format!("{what} cannot be sent"));
     let uri: Uri = req.uri.parse().map_err(|_| refused("the address"))?;
-    // workerd builds `request.url` from `Host`, always with `http`.
+    // workerd builds `request.url` from these two.
+    let scheme = match uri.scheme_str() {
+        Some("https") => "https",
+        _ => "http",
+    };
     let host = uri
         .authority()
         .map_or(PLACEHOLDER_HOST, |host| host.as_str());
@@ -223,6 +230,9 @@ fn build_request(
     *request.uri_mut() = path.parse().map_err(|_| refused("the address"))?;
     let headers = request.headers_mut();
     headers.insert(HOST, host);
+    if says_scheme {
+        headers.insert(SCHEME_HEADER, HeaderValue::from_static(scheme));
+    }
     if websocket {
         headers.insert(CONNECTION, HeaderValue::from_static("Upgrade"));
         headers.insert(UPGRADE, HeaderValue::from_static("websocket"));

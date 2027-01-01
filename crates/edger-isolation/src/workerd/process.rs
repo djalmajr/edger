@@ -17,6 +17,7 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 use super::network::{only_tcp_port, AddressCheck, Gate, Rule};
+use super::scheme::{name_scheme_header, STATE};
 use super::{WORKERD_IO, WORKERD_SPAWN_FAILED};
 use crate::memory_guard::WatchedChild;
 use crate::multiproc::{
@@ -32,6 +33,9 @@ use crate::MemoryGuard;
 const ANSWER_LIMIT: Duration = Duration::from_secs(5);
 /// The same for one try while the process starts, which is repeated.
 const START_TRY_LIMIT: Duration = Duration::from_secs(1);
+/// (EDG-230) To turn the configuration into the format of workerd, which takes
+/// some 20 ms.
+const COMPILE_LIMIT: Duration = Duration::from_secs(5);
 /// Not HTTP: workerd answers 400 by itself, and the app never sees it.
 const MALFORMED_REQUEST: &[u8] = b"X\r\n\r\n";
 /// Added to `shutdownGrace`, which may be zero: an idle workerd takes a few
@@ -191,6 +195,8 @@ pub(super) struct WorkerdProcess {
     hung: OnceLock<ProcessEnd>,
     /// EdgeR closed it, and it was still running.
     closed: AtomicBool,
+    /// (EDG-230) It learns the scheme of a visitor from a header.
+    says_scheme: bool,
     /// (EDG-231) Its calls go out by here.
     _gate: Option<Gate>,
     /// The socket, the configuration and what workerd stores.
@@ -225,8 +231,15 @@ impl WorkerdProcess {
             .tempdir()
             .map_err(|err| spawn_failed(format!("no working directory: {err}")))?;
         let socket = workdir.path().join("w.sock");
-        std::fs::write(workdir.path().join("wrangler.json"), configuration)
+        let mut written = workdir.path().join("wrangler.json");
+        std::fs::write(&written, configuration)
             .map_err(|err| spawn_failed(format!("the configuration was not written: {err}")))?;
+        // Never all the time there is: the process starts without it too.
+        let limit = (deadline.saturating_duration_since(Instant::now()) / 2).min(COMPILE_LIMIT);
+        let compiled = tokio::time::timeout(limit, compile(binary, workdir.path())).await;
+        let compiled = compiled.unwrap_or_else(|_| Err("workerd compile took too long".into()));
+        let says_scheme = compiled.is_ok();
+        let folders = compiled.as_ref().map_or(&[][..], |(_, folders)| folders);
 
         let mut command = Command::new(binary);
         command
@@ -234,11 +247,20 @@ impl WorkerdProcess {
             // workerd reads a wrangler configuration only with this flag.
             .arg("--experimental")
             .arg("-s")
-            .arg(format!("http=unix:{}", socket.display()))
-            // Where it starts: the folder of the app, opened and locked, or
-            // the one below.
-            .args(["--data-dir", "."])
-            .arg(workdir.path().join("wrangler.json"))
+            .arg(format!("http=unix:{}", socket.display()));
+        // What it stores goes to where it starts: the folder of the app, opened
+        // and locked, or the one below.
+        match &compiled {
+            Ok((file, _)) => {
+                command.arg("--binary");
+                written.clone_from(file);
+            }
+            Err(_) => {
+                command.args(["--data-dir", "."]);
+            }
+        }
+        command
+            .arg(&written)
             // Nothing of EdgeR goes to the process: only the secrets of the app.
             .env_clear()
             .envs(secrets)
@@ -259,6 +281,13 @@ impl WorkerdProcess {
             }) => {
                 #[cfg(unix)]
                 places.extend(folder.location().map(|path| (path, "the data")));
+                // As workerd does it with `--data-dir`.
+                #[cfg(unix)]
+                for store in folders {
+                    folder
+                        .create(store)
+                        .map_err(|err| spawn_failed(format!("no folder for a store: {err}")))?;
+                }
                 #[cfg(unix)]
                 folder.give_to(&mut command);
                 Some(held)
@@ -266,6 +295,10 @@ impl WorkerdProcess {
             None => {
                 let empty = workdir.path().join("data");
                 std::fs::create_dir(&empty)
+                    .and_then(|()| {
+                        let mut stores = folders.iter().map(|store| empty.join(store));
+                        stores.try_for_each(std::fs::create_dir_all)
+                    })
                     .map_err(|err| spawn_failed(format!("no working directory: {err}")))?;
                 command.current_dir(empty);
                 None
@@ -346,6 +379,14 @@ impl WorkerdProcess {
                 break "the process ended while it started";
             }
             if answers(&socket, deadline.min(Instant::now() + START_TRY_LIMIT)).await {
+                if let Err(reason) = &compiled {
+                    tracing::warn!(
+                        worker = %worker.worker,
+                        version = %worker.version,
+                        reason,
+                        "request.url of this app begins with http:// for every visitor"
+                    );
+                }
                 return Ok(Self {
                     running,
                     worker,
@@ -357,6 +398,7 @@ impl WorkerdProcess {
                     asked: AtomicBool::new(false),
                     hung: OnceLock::new(),
                     closed: AtomicBool::new(false),
+                    says_scheme,
                     _gate: gate,
                     _workdir: workdir,
                 });
@@ -377,6 +419,10 @@ impl WorkerdProcess {
             said = said.replace(&place, name);
         }
         Err(spawn_failed(format!("{reason}: {said}")))
+    }
+
+    pub(super) fn says_scheme(&self) -> bool {
+        self.says_scheme
     }
 
     pub(super) fn id(&self) -> &str {
@@ -663,6 +709,46 @@ impl WorkerdProcess {
         }
         true
     }
+}
+
+/// (EDG-230) The `wrangler.json` in `workdir` in the format of workerd, with what
+/// [`name_scheme_header`] adds. An error is for the log, and the process starts
+/// without it.
+///
+/// That format takes no `--data-dir`. Instead, [`STATE`] is a link to where the
+/// process starts, so all that the app stores goes to the same place as with one,
+/// into folders that have to be there.
+#[cfg(target_os = "linux")]
+async fn compile(binary: &Path, workdir: &Path) -> Result<(PathBuf, Vec<String>), String> {
+    let state = workdir.join(STATE);
+    std::fs::create_dir_all(state.parent().unwrap_or(workdir))
+        .and_then(|()| std::os::unix::fs::symlink("/proc/self/cwd", state))
+        .map_err(|err| format!("no link to the data: {err}"))?;
+    // Without the secrets, so that no file ever has one.
+    let output = Command::new(binary)
+        .args(["compile", "--config-only"])
+        .arg(workdir.join("wrangler.json"))
+        .env_clear()
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .map_err(|err| format!("workerd compile did not run: {err}"))?;
+    if !output.status.success() {
+        return Err(format!("workerd compile failed: {}", output.status));
+    }
+    let compiled = name_scheme_header(&output.stdout);
+    let compiled = compiled.ok_or("workerd compile wrote something else")?;
+    let file = workdir.join("config.bin");
+    std::fs::write(&file, compiled.message)
+        .map_err(|err| format!("the file was not written: {err}"))?;
+    Ok((file, compiled.folders))
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn compile(_binary: &Path, _workdir: &Path) -> Result<(PathBuf, Vec<String>), String> {
+    Err("only on Linux".into())
 }
 
 /// Whether the process behind `socket` answers before `deadline`.

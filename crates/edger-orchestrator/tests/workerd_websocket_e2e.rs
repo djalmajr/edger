@@ -173,6 +173,7 @@ async fn both_sides_send_what_they_want() {
     let headers = [
         ("host", "app.test"),
         ("x-sent", "by the client"),
+        ("x-forwarded-proto", "https"),
         ("sec-websocket-protocol", "chat, other"),
     ];
     let (mut socket, answer) = try_open(&edger, "/any?a=1", &headers).await.unwrap();
@@ -181,7 +182,7 @@ async fn both_sides_send_what_they_want() {
     assert_eq!(answer.headers()["set-cookie"], "seen=1");
     assert_eq!(
         say(&mut socket, "url").await,
-        "http://app.test/any?a=1 by the client"
+        "https://app.test/any?a=1 by the client"
     );
     assert_eq!(say(&mut socket, "olá").await, "olá");
 

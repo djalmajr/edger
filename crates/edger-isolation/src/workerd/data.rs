@@ -522,6 +522,27 @@ impl LockedFolder {
         path.to_str().map(str::to_owned)
     }
 
+    /// (EDG-230) Make `folder`, and the ones above it, where they are not there
+    /// yet, with the mode that workerd gives them. A link is refused.
+    pub(super) fn create(&self, folder: &str) -> io::Result<()> {
+        use rustix::fs::{mkdirat, openat, Mode, OFlags};
+        use rustix::io::Errno;
+
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+        let mut above = self.dir.try_clone()?;
+        for level in Path::new(folder).components() {
+            let std::path::Component::Normal(level) = level else {
+                return Err(io::Error::other("it is not below the folder of the app"));
+            };
+            match mkdirat(&above, level, Mode::from_raw_mode(0o755)) {
+                Ok(()) | Err(Errno::EXIST) => {}
+                Err(err) => return Err(err.into()),
+            }
+            above = openat(&above, level, flags, Mode::empty())?;
+        }
+        Ok(())
+    }
+
     /// `command` starts in the folder and inherits the lock. The copies of EdgeR
     /// go away with `command`.
     pub(super) fn give_to(self, command: &mut tokio::process::Command) {
@@ -557,6 +578,23 @@ mod tests {
 
     /// Who opened the folder before the exchange gets its lock when the restore
     /// ends, and would write in what the app does not have any more.
+    #[test]
+    fn a_store_gets_its_folder_and_never_through_a_link() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = DataFolder::open(root.path(), "app").unwrap();
+        let locked = folder.try_lock().unwrap().unwrap();
+        let app = root.path().join(".edger/workerd-data/app");
+        for _ in 0..2 {
+            locked.create("kv/blobs").unwrap();
+            assert!(app.join("kv/blobs").is_dir());
+        }
+        symlink(root.path(), app.join("d1")).unwrap();
+        for refused in ["d1", "d1/x", "../x", "/x"] {
+            assert!(locked.create(refused).is_err(), "{refused}");
+        }
+        assert!(!root.path().join("x").exists());
+    }
+
     #[test]
     fn a_folder_opened_before_an_exchange_is_not_the_one_of_the_app() {
         let root = tempfile::tempdir().unwrap();

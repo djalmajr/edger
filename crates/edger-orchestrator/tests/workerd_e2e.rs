@@ -11,6 +11,7 @@ mod workerd_lab;
 
 use std::fs;
 use std::net::{Ipv4Addr, TcpListener};
+use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -23,6 +24,41 @@ use workerd_lab::*;
 
 const WAT: &str = include_str!("../../../workers/examples/wasm-hello/index.wat");
 
+/// (EDG-230) Without its own format, workerd starts from the `wrangler.json`:
+/// the app works, and only the scheme is missing.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs workerd"]
+async fn an_app_starts_when_its_configuration_cannot_be_compiled() {
+    let workerd = std::env::var("EDGER_WORKERD_BIN").expect("EDGER_WORKERD_BIN");
+    for (compile, reason) in [
+        ("exit 3", "workerd compile failed"),
+        ("echo something", "workerd compile wrote something else"),
+        ("exec sleep 60", "workerd compile took too long"),
+    ] {
+        let volume = Volume::with_app("hosts: [app.test]\n");
+        let wrapper = volume.path("workerd");
+        let script = format!(
+            "#!/bin/sh\nPATH=/usr/bin:/bin\n[ \"$1\" = compile ] && {{ {compile}; exit; }}\nexec '{workerd}' \"$@\"\n"
+        );
+        fs::write(&wrapper, script).unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        let binary = ("EDGER_WORKERD_BIN", wrapper.display().to_string());
+        let edger = Edger::start_with(&volume, &[binary]).await;
+        for _ in 0..2 {
+            let url = edger
+                .request(Method::GET, "/url")
+                .header("host", "app.test")
+                .header("x-forwarded-proto", "https");
+            assert_eq!(
+                url.send().await.unwrap().text().await.unwrap(),
+                "http://app.test/url",
+                "{compile}"
+            );
+        }
+        assert_eq!(volume.log().matches(reason).count(), 1, "{}", volume.log());
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs workerd"]
 async fn an_app_answers_as_on_cloudflare() {
@@ -32,6 +68,7 @@ async fn an_app_answers_as_on_cloudflare() {
     volume.app("w", "hosts: [app.test]\n", &config);
     fs::create_dir(volume.path("apps/w/public")).unwrap();
     fs::write(volume.path("apps/w/public/note.txt"), "an asset").unwrap();
+    volume.app("named", "", &wrangler());
     // The other kinds do not depend on the engine.
     let page = volume.path("apps/page");
     fs::create_dir(&page).unwrap();
@@ -51,13 +88,29 @@ async fn an_app_answers_as_on_cloudflare() {
     let hello = on_host("/hello").send().await.unwrap();
     assert_eq!(hello.status(), 200);
     assert_eq!(hello.text().await.unwrap(), "the app answers /hello");
-    let url = on_host("/url?a=1&b=%20")
-        .header("x-forwarded-proto", "https")
-        .send();
-    assert_eq!(
-        url.await.unwrap().text().await.unwrap(),
-        "http://app.test/url?a=1&b=%20"
-    );
+    // The scheme of the visitor, by the rule of EDG-33: the first value, and
+    // only `https` counts. A header that EdgeR uses inside is never of a visitor.
+    for (sent, scheme) in [
+        (vec![("x-forwarded-proto", "https")], "https"),
+        (vec![("x-forwarded-proto", "HTTPS, http")], "https"),
+        (vec![("x-forwarded-proto", "http")], "http"),
+        (vec![("x-edger-scheme", "https")], "http"),
+        (
+            vec![("x-forwarded-proto", "https"), ("x-edger-scheme", "ftp")],
+            "https",
+        ),
+        (vec![], "http"),
+    ] {
+        let mut url = on_host("/url?a=1&b=%20");
+        for (name, value) in &sent {
+            url = url.header(*name, *value);
+        }
+        assert_eq!(
+            url.send().await.unwrap().text().await.unwrap(),
+            format!("{scheme}://app.test/url?a=1&b=%20"),
+            "{sent:?}"
+        );
+    }
     assert_eq!(
         on_host("/note.txt")
             .send()
@@ -97,6 +150,15 @@ async fn an_app_answers_as_on_cloudflare() {
     assert!(edger.text("/page/").await.contains("static"));
     edger.text("/module/").await;
     assert_eq!(edger.workerds().len(), 1);
+
+    // Away from a host of its own, an app gets the address that it always got.
+    let by_name = edger
+        .request(Method::GET, "/named/url")
+        .header("x-forwarded-proto", "https");
+    assert_eq!(
+        by_name.send().await.unwrap().text().await.unwrap(),
+        "http://edger.local/url"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

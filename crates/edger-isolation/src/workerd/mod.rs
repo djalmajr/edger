@@ -28,6 +28,7 @@ mod d1;
 mod data;
 mod network;
 mod process;
+mod scheme;
 mod socket;
 mod still;
 mod visit;
