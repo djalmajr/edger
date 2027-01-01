@@ -30,17 +30,18 @@ test("switch-the-default-version: the address without a version follows each cha
 
   await test.step("2. The second version becomes the default when it is published", async () => {
     await section(screen, "Applications").tap();
-    await screen.getByRole("button", "Deploy app").tap();
-    const dialog = screen.getByRole("dialog", "Deploy an app");
-    await dialog.getByRole("button", /Drop a zip package/).setInputFiles({
+    await screen.getByRole("button", "Publish app").tap();
+    const dialog = screen.getByRole("dialog", "Publish a version");
+    await dialog.getByRole("button", "Choose file").setInputFiles({
       buffer: appPackage("shop", "1.1.0"),
       mimeType: "application/zip",
       name: "shop.zip",
     });
-    await dialog.getByRole("button", "Deploy").tap();
-    const result = screen.getByRole("dialog", "App deployed");
-    await result.getByRole("button", "See deployments").tap();
-    await expect(result).toHaveCount(0);
+    await dialog.getByRole("button", "Publish").tap();
+    const live = screen.getByRole("dialog", "1.1.0 is live");
+    await expect(live.getByText("1.0.0 stays, to go back to")).toBeVisible();
+    await live.getByRole("button", "Close").first().tap();
+    await expect(live).toHaveCount(0);
     expect(await address()).toBe("/cpanel/workers/shop/deployments");
     await expect(screen.getByText("1.1.0")).toBeVisible();
     await expect(versionRow(screen, "1.0.0")).toContainText("Go back to this one");

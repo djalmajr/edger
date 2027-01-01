@@ -96,7 +96,7 @@ export const CHARTERS: Record<string, Charter> = {
   "publish-an-app": {
     goal: [
       `A person must be able to publish an app from a zip, and understand each refusal. The packages are in the folder ${PACKAGES}/publish-an-app: shop-1.0.0.zip, shop-1.1.0.zip, shop-2.0.0.zip and blog-1.0.0.zip are good; no-app.zip, not-a-zip.zip, broken-field.zip and missing-main-file.zip are not.`,
-      "In Applications, open Deploy app and try each bad package: the dialog must say why, and no app may appear.",
+      "In Applications, open Publish app and try each bad package: the dialog must say why, and no app may appear.",
       "Change a bad package for a good one in the same dialog, cancel and open it again, and close it with Escape: nothing of the last try may stay.",
       "Publish shop 1.0.0, then 1.1.0, and see which one answers the visits. Publish shop 1.1.0 again: the console must say that it exists, and what the options do.",
       "Open the app, see its files, and look at the list, at the search and at the details of an app after each step.",

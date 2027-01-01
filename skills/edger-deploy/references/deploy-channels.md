@@ -11,22 +11,22 @@ applies the key's permissions. Plain `curl` passes the CSRF check — it is
 only enforced when the request looks browser-originated (`Origin` or
 `Sec-Fetch-*` present).
 
-## cPanel ("Deploy an app")
+## cPanel ("Publish a version")
 
 The cPanel is served at `$EDGER_URL/cpanel/` (for example
 `https://<host>/apps/cpanel/` behind the `/apps` prefix). Open the
-**Deploy an app** dialog:
+**Publish a version** dialog:
 
-1. Choose the zip (cap: 64 MiB). The dialog previews `name@version` and the
-   entrypoint client-side before deploying.
-2. Deploy: the UI POSTs the raw zip to `POST /api/admin/workers/install` with
+1. Choose the zip (cap: 64 MiB). The server checks it without an install, and
+   the dialog says the version that it replaces, its address and what is missing.
+2. Publish, with a note of what changed if you want: the UI POSTs the raw zip to `POST /api/admin/workers/install` with
    `content-type: application/zip` and `x-edger-package-name` set to the zip
    file name.
 3. The worker is active without a runtime restart.
 
 The deploy and the Refresh action need the `workers:install` permission.
-The workers view also offers **Set as default** (promote a version back to
-default, `workers:promote` — applied immediately) and **Delete version**
+The page of the app also offers **Go back to this one** (promote a version back
+to default, `workers:promote` — applied immediately) and **Delete version**
 (`workers:delete`), the latter behind a confirmation dialog; the Files tab
 lists, uploads and deletes files under `files:read` / `files:write` /
 `files:delete` (file deletions behind a confirmation dialog too), and every

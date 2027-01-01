@@ -61,6 +61,17 @@ type DialogTarget = { versions: Worker[]; worker: Worker };
 
 export type VersionActionsApi = ReturnType<typeof useVersionActions>;
 
+// The screen that is mounted with the version actions registers the way to
+// forget its notice here, so an action taken outside the screen — the
+// publish dialog in the header of the app page — can clear what the last
+// change of default said (EDG-221).
+let clearShownNotices: (() => void) | null = null;
+
+/** Makes the mounted screen forget the notice of its last action. */
+export function clearVersionActionNotices() {
+  clearShownNotices?.();
+}
+
 /**
  * The state of the version actions of one credential: the error, the notice
  * of a promotion, and the requests. `onChanged` runs after every change so
@@ -87,6 +98,15 @@ export function useVersionActions({
     setActionError(null);
     setPromoted(null);
   }
+  // The publish dialog is in the header, outside this screen: this lets it
+  // make the screen forget its notice when a publish changes what answers
+  // (EDG-221). Only one screen with actions is mounted at a time.
+  React.useEffect(() => {
+    clearShownNotices = clearNotices;
+    return () => {
+      if (clearShownNotices === clearNotices) clearShownNotices = null;
+    };
+  }, []);
   async function refresh() {
     await onChanged();
     await queryClient.invalidateQueries({ queryKey: ["cpanel"] });

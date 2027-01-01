@@ -1,7 +1,12 @@
-import { CheckIcon, CircleAlertIcon } from "@edger/ui/icons/lucide";
+import { CircleAlertIcon } from "@edger/ui/icons/lucide";
 
-import { type AppAddress, workerUrl } from "../lib/api";
-import { fill, type TranslationKey, useI18n } from "../lib/i18n";
+import { type AppAddress } from "../lib/api";
+import { fill, useI18n } from "../lib/i18n";
+
+// The parts of an install answer that other screens show. The publish dialog
+// (EDG-221) draws the live state itself; the files screen and the version
+// menu reuse what the server did with the `.env` and with the versions that
+// the default change turned off.
 
 /** What the server did with the `.env` of a package or of an upload. */
 export type ImportedEnv = {
@@ -26,77 +31,6 @@ export type InstalledWorker = {
   staged: boolean;
   version: string;
 };
-
-const ANSWERS: Record<string, TranslationKey> = {
-  active: "deploy.result.active",
-  completed: "deploy.result.completed",
-  inactive: "deploy.result.inactive",
-  not_configured: "deploy.result.notConfigured",
-  passed: "deploy.result.passed",
-  scheduled: "deploy.result.scheduled",
-};
-/** The steps that ran; the others are only named. */
-const DONE = new Set(["active", "completed", "passed", "scheduled"]);
-
-export function DeployResult({
-  appsUrl,
-  installed,
-}: {
-  appsUrl?: string | null;
-  installed: InstalledWorker;
-}) {
-  const { t } = useI18n();
-  const address = workerUrl(installed, appsUrl);
-  const steps: [TranslationKey, string][] = [
-    ["deploy.result.release", installed.release],
-    ["deploy.result.health", installed.health],
-    ["deploy.result.activation", installed.activation],
-    ["deploy.result.prewarm", installed.prewarm],
-  ];
-  const isDefault = installed.defaultVersion === installed.version;
-  return (
-    <div className="grid gap-3 text-sm" role="status">
-      <strong>
-        {installed.name}@{installed.version}
-      </strong>
-      <dl className="grid gap-2">
-        {steps.map(([label, answer]) => (
-          <div className="flex justify-between gap-3 border-b pb-2" key={label}>
-            <dt className="text-muted-foreground">{t(label)}</dt>
-            <dd className="flex items-center gap-1">
-              {DONE.has(answer) && (
-                <CheckIcon aria-hidden className="size-4 text-emerald-700" />
-              )}
-              {/* An answer that this console does not know is shown as it came. */}
-              {ANSWERS[answer] ? t(ANSWERS[answer]) : answer}
-            </dd>
-          </div>
-        ))}
-        <div className="flex justify-between gap-3 border-b pb-2">
-          <dt className="text-muted-foreground">{t("deploy.result.default")}</dt>
-          <dd className="font-mono">{installed.defaultVersion || "—"}</dd>
-        </div>
-        <div className="grid gap-1">
-          <dt className="text-muted-foreground">{t("deploy.result.address")}</dt>
-          <dd className="font-mono text-xs break-all">{address ?? "—"}</dd>
-        </div>
-      </dl>
-      {installed.staged && <p>{t("deploy.result.staged")}</p>}
-      {!isDefault && installed.defaultVersion && (
-        <p>
-          {fill(t("deploy.result.notDefault"), {
-            version: installed.defaultVersion,
-          })}
-        </p>
-      )}
-      <EnvFileResult env={installed.env} />
-      <RetiredVersions
-        retired={installed.retired}
-        retireError={installed.retireError}
-      />
-    </div>
-  );
-}
 
 export function EnvFileResult({ env }: { env?: ImportedEnv }) {
   const { t } = useI18n();
