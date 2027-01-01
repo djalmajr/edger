@@ -10,6 +10,7 @@ mod edger_port;
 use clean_env::CleanEnv;
 use std::fs;
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -120,6 +121,9 @@ impl Volume {
         for dir in ["core", "apps", "tmp"] {
             fs::create_dir(volume.path(dir)).unwrap();
         }
+        // EdgeR starts here, and can write nothing in it, as in the image.
+        fs::create_dir(volume.path("cwd")).unwrap();
+        fs::set_permissions(volume.path("cwd"), fs::Permissions::from_mode(0o555)).unwrap();
         fs::write(volume.path("vault.key"), [7u8; 32]).unwrap();
         volume
     }
@@ -190,7 +194,7 @@ impl Edger {
             .env("EDGER_CORE_WORKER_OVERLAY_DIR", volume.path("overlay"))
             .env("EDGER_API_KEYS_DB", volume.path("keys.db"))
             .envs(env.iter().map(|(name, value)| (*name, value)))
-            .current_dir(volume.0.path())
+            .current_dir(volume.path("cwd"))
             .stdin(Stdio::null());
         let deadline = Instant::now() + PATIENCE;
         let log = volume.path("edger.log");

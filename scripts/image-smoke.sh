@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Starts a container image of EdgeR with each JS engine, in the conditions of the
-# chart (read-only root, no capability, uid 10001), and visits one app on it.
+# chart (read-only root, no capability, uid 10001), and visits one app on it, by
+# its host and as a visitor who uses HTTPS.
 # Usage: scripts/image-smoke.sh <image>
 set -euo pipefail
 image=${1:?usage: scripts/image-smoke.sh <image>}
@@ -13,9 +14,9 @@ cleanup() {
 trap cleanup EXIT
 
 mkdir -p "$work/process/hello" "$work/workerd/hello"
-printf 'name: hello\nversion: 1.0.0\n' | tee "$work/process/hello/manifest.yaml" >"$work/workerd/hello/manifest.yaml"
-printf 'export default { fetch: () => new Response("hello from process") };\n' >"$work/process/hello/index.js"
-printf 'export default { fetch: () => new Response("hello from workerd") };\n' >"$work/workerd/hello/worker.js"
+printf 'name: hello\nversion: 1.0.0\nhosts: [hello.test]\n' | tee "$work/process/hello/manifest.yaml" >"$work/workerd/hello/manifest.yaml"
+printf 'export default { fetch: (request) => new Response("hello from process " + request.url) };\n' >"$work/process/hello/index.js"
+printf 'export default { fetch: (request) => new Response("hello from workerd " + request.url) };\n' >"$work/workerd/hello/worker.js"
 printf '{ "main": "worker.js", "compatibility_date": "2026-12-01", "no_bundle": true }\n' >"$work/workerd/hello/wrangler.json"
 chmod -R a+rX "$work"
 
@@ -30,13 +31,15 @@ for engine in process workerd; do
   # Without a port the container already ended, and the visit below says so.
   port=$(docker port "$name" 3000/tcp 2>/dev/null | head -1 | sed 's/.*://' || true)
   answer=
+  expected="hello from $engine https://hello.test/"
   for _ in $(seq 120); do
-    answer=$(curl --silent --max-time 10 "http://127.0.0.1:${port:-1}/hello/" || true)
-    [ "$answer" = "hello from $engine" ] && break
+    answer=$(curl --silent --max-time 10 --header 'Host: hello.test' --header 'X-Forwarded-Proto: https' \
+      "http://127.0.0.1:${port:-1}/" || true)
+    [ "$answer" = "$expected" ] && break
     [ "$(docker inspect --format '{{.State.Running}}' "$name")" = true ] || break
     sleep 0.5
   done
-  if [ "$answer" != "hello from $engine" ]; then
+  if [ "$answer" != "$expected" ]; then
     echo "FAIL: $engine answered: ${answer:-nothing}" >&2
     docker logs "$name" 2>&1 | tail -40 >&2
     exit 1
