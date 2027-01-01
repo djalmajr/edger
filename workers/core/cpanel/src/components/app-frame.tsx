@@ -53,20 +53,18 @@ export function AppBreadcrumb({
  * The tabs of the page of an app. One that the credential may not open is
  * there, disabled, and its reason is the description that a screen reader
  * says and the title that the pointer shows. The Data tab opens with either
- * of the two reads its cards need. The Settings tab exists only while the
- * installation has one of the two routing features on: with both off there
- * is nothing to configure, so the tab is not drawn at all.
+ * of the two reads its cards need. The Settings tab is there for anyone who
+ * may read the app (EDG-221): its cards say themselves what each one needs
+ * beyond that read, and the routing card inside it comes and goes with the
+ * routing features without moving the tab.
  */
 export function AppTabs({
   onOpen,
   principal,
-  routingEnabled,
   view,
 }: {
   onOpen(view: "data" | "deployments" | "metrics" | "settings"): void;
   principal: Principal;
-  /** Whether the installation has tenant or weighted routing on. */
-  routingEnabled: boolean;
   view: "data" | "deployments" | "metrics" | "settings";
 }) {
   const { t } = useI18n();
@@ -102,15 +100,11 @@ export function AppTabs({
           : t("data.tab.reason"),
       view: "data",
     },
-    ...(routingEnabled
-      ? [
-          {
-            label: t("nav.settings"),
-            reason: missing("workers:read"),
-            view: "settings" as const,
-          },
-        ]
-      : []),
+    {
+      label: t("nav.settings"),
+      reason: missing("workers:read"),
+      view: "settings",
+    },
   ];
   return (
     <>

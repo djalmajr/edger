@@ -136,7 +136,7 @@ import { PublishDialog } from "./components/publish-dialog";
 import { ReasonedButton } from "./components/reasoned-button";
 import { WorkerEnv } from "./components/worker-env";
 import { AppData } from "./components/app-data";
-import { RoutingPolicyPanel } from "./components/routing-policy";
+import { AppSettings } from "./components/app-settings";
 import { ConfirmDialog } from "./components/confirm-dialog";
 import { FirstLoadError } from "./components/first-load-error";
 import { AdminLogin } from "./components/login";
@@ -155,7 +155,6 @@ import {
   apiDownload,
   apiJson,
   can,
-  compareSemver,
   canChangeApp,
   canManageKeys,
   clearSession,
@@ -1381,33 +1380,9 @@ function AccountMenu({
   );
 }
 
-// The Settings screen of one app (EDG-221): the routing policy of its
-// versions. The list used to open the same panel on expansion; the page of
-// the app now has it as its third tab, and the panel itself keeps drawing
-// only what each feature flag allows.
-function AppSettings({
-  apiKey,
-  app,
-  data,
-}: {
-  apiKey: string;
-  app: string;
-  data: RuntimeData;
-}) {
-  const versions = data.workers
-    .filter((worker) => worker.name === app)
-    .sort((left, right) => compareSemver(right.version, left.version));
-  if (versions.length === 0) return null;
-  return (
-    <RoutingPolicyPanel
-      apiKey={apiKey}
-      principal={data.principal}
-      tenantRoutingEnabled={data.tenantRoutingEnabled === true}
-      versions={versions}
-      weightedRoutingEnabled={data.weightedRoutingEnabled === true}
-    />
-  );
-}
+// The Settings screen of one app moved to `components/app-settings.tsx`
+// (EDG-221): the tab is no longer about the routing policy alone, and the
+// policy keeps its card inside that screen while a routing feature is on.
 
 function Shell({
   apiKey,
@@ -1438,18 +1413,13 @@ function Shell({
   const [address, setRoute] = React.useState(() =>
     readRoute(location.pathname, cpanelBase, location.search),
   );
-  const routingPolicyEnabled =
-    data.tenantRoutingEnabled === true ||
-    data.weightedRoutingEnabled === true;
-  // The Settings of an app exist only while a routing feature is on: an
-  // address kept from before opens the page of the app.
+  // (EDG-221) The Settings tab of an app is open with `workers:read` alone:
+  // the address kept from before stays on it whatever the routing flags say.
   const route: RouteState =
-    address.view === "settings" && address.app && !routingPolicyEnabled
-      ? { ...address, view: "deployments" }
-      : // (EDG-221) The Secrets tab of one version left: the old address
-        // opens the app's Data and secrets tab, in place of the extra step.
-        address.view === "secrets" && address.target
-      ? { app: address.target.name, path: "", view: "data" }
+    address.view === "secrets" && address.target
+      ? // The Secrets tab of one version left: the old address opens the
+        // app's Data and secrets tab, in place of the extra step.
+        { app: address.target.name, path: "", view: "data" }
       : address;
   React.useEffect(() => {
     if (address.view === "secrets" && address.target)
@@ -1502,7 +1472,10 @@ function Shell({
     addEventListener("popstate", pop);
     return () => removeEventListener("popstate", pop);
   }, []);
+  /** Said above the list, until the person goes somewhere else. */
+  const [deletedApp, setDeletedApp] = React.useState<string>();
   function navigate(next: RouteState, event?: OperationalEvent) {
+    setDeletedApp(undefined);
     setOpenedEvent(event);
     history.pushState(null, "", routePath(next, cpanelBase));
     setRoute(next);
@@ -1523,10 +1496,6 @@ function Shell({
   };
   const canObserve = can(data.principal, "observability:read");
   const canReadFiles = can(data.principal, "files:read");
-  // The routing policy section only exists while at least one runtime
-  // routing feature is on: with both flags off the Settings tab is not
-  // drawn, the panel is not mounted at all (no policy API call) and no
-  // disabled-policy message is shown.
   const hasTabs = route.target
     ? canReadFiles || canObserve
     : canObserve && ["observability", "logs"].includes(route.view);
@@ -1701,7 +1670,6 @@ function Shell({
                     navigate({ app: route.app, path: "", view })
                   }
                   principal={data.principal}
-                  routingEnabled={routingPolicyEnabled}
                   view={
                     route.view === "settings"
                       ? "settings"
@@ -1816,6 +1784,11 @@ function Shell({
                 staleSince={staleSince}
               />
             )}
+            {route.view === "workers" && deletedApp !== undefined && (
+              <p className="mb-3 text-sm" role="status">
+                {fill(t("appSettings.deleted"), { app: deletedApp })}
+              </p>
+            )}
             {route.view === "workers" && !missingPermission && (
               <AppList
                 apiKey={apiKey}
@@ -1893,6 +1866,15 @@ function Shell({
                   app={route.app}
                   data={data}
                   key={route.app}
+                  onDeleted={() => {
+                    setDeletedApp(route.app);
+                    setRoute({ path: "", view: "workers" });
+                    history.replaceState(
+                      null,
+                      "",
+                      routePath({ path: "", view: "workers" }, cpanelBase),
+                    );
+                  }}
                 />
               ) : (
                 <ConsoleSettings

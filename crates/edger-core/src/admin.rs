@@ -99,7 +99,20 @@ pub struct AdminWorkerInfo {
     /// `default_version`, only the list of workers has it.
     #[serde(default)]
     pub address: Option<AppAddress>,
+    /// (EDG-221) `None` for a site that EdgeR answers by itself: no process, and
+    /// so no limit.
+    #[serde(default)]
+    pub limits: Option<AdminWorkerLimits>,
     pub health_check: Option<AdminWorkerHealthCheckInfo>,
+}
+
+/// What a version may use, with the default where the manifest says nothing.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminWorkerLimits {
+    /// Of each process. `None` for WASM, whose limit is not of the app.
+    pub memory_mb: Option<u32>,
+    pub timeout_ms: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

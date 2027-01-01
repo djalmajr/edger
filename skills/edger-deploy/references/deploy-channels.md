@@ -190,7 +190,10 @@ once.
 - **Delete.** `DELETE /api/admin/workers/<name>?version=X` (one version) or
   `DELETE /api/admin/workers/<name>` (all versions of the name). MCP:
   `edger.delete_worker` with `version`, or with `allVersions: true` — exactly
-  one of the two, never both. Deleting a bundled or overlay version is
+  one of the two, never both. Over HTTP, `?purge=true` (without `version`) also
+  deletes the data of the app on workerd (root only) and its secrets
+  (`secrets:write`); it refuses before anything leaves, and the answer says
+  what stayed. Deleting a bundled or overlay version is
   refused with `409 CORE_WORKER_IMMUTABLE`.
 
 ## Behind a prefix

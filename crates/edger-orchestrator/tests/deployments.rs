@@ -15,6 +15,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use edger_core::Isolate;
 use edger_isolation::DenoIsolate;
+use edger_orchestrator::app_secrets::AppSecretVault;
 use edger_orchestrator::console_auth::ConsoleAuthService;
 use edger_orchestrator::deployments::DeploymentStore;
 use edger_orchestrator::{
@@ -56,6 +57,12 @@ fn fixture() -> Fixture {
     let pool = WorkerPool::with_factory(PoolConfig::default(), Arc::new(StubFactory));
     server.mark_ready(pool.clone());
     server.set_deployments(DeploymentStore::new_at(db.clone()));
+    std::fs::create_dir_all(root.path().join(".edger")).unwrap();
+    let vault = AppSecretVault::open(
+        root.path().join(".edger/app-secrets.db"),
+        zeroize::Zeroizing::new([42; 32]),
+    );
+    server.set_app_secrets(Arc::new(vault.unwrap()));
     let console = Arc::new(ConsoleAuthService::in_memory().unwrap());
     console.seed_root_if_empty(Some(ROOT_PASSWORD)).unwrap();
     let state = OrchestratorState {
@@ -1004,4 +1011,216 @@ async fn a_known_secret_in_the_note_is_redacted() {
         "o segredo não entra em claro: {}",
         rows(&page)[0]
     );
+}
+
+async fn post(app: &Router, bearer: &str, uri: &str) -> (StatusCode, Value, String) {
+    request(app, "POST", uri, Some(bearer), None, Vec::new()).await
+}
+
+/// The versions in the list and whether each one is on.
+async fn listed(app: &Router, name: &str) -> Vec<(String, String)> {
+    let (_, body, _) = get(app, "/api/admin/workers", ROOT_KEY).await;
+    let workers = body["workers"].as_array().unwrap().iter();
+    let text = |value: &Value| value.as_str().unwrap().to_owned();
+    workers
+        .filter(|worker| worker["name"] == name)
+        .map(|worker| (text(&worker["version"]), text(&worker["status"])))
+        .collect()
+}
+
+#[tokio::test]
+async fn an_app_leaves_the_air_in_one_step_and_comes_back() {
+    let fixture = fixture();
+    let app = &fixture.app;
+    for version in ["1.0.0", "1.1.0", "1.2.0"] {
+        install(app, ROOT_KEY, zip_app(version), "").await;
+    }
+    let promoted = post(
+        app,
+        ROOT_KEY,
+        "/api/admin/workers/zip-app/promote?version=1.1.0",
+    )
+    .await;
+    assert_eq!(promoted.0, StatusCode::OK, "{}", promoted.2);
+    let (_, page, _) = history(app, ROOT_KEY, "zip-app").await;
+    let before = rows(&page).len();
+
+    let off = "/api/admin/workers/zip-app/disable?all=true";
+    let both = format!("{off}&version=1.1.0");
+    let (status, body, _) = post(app, ROOT_KEY, &both).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let reader = create_key(app, "reader", &["workers:read"], &["*"]).await;
+    assert_eq!(post(app, &reader, off).await.0, StatusCode::FORBIDDEN);
+    assert!(listed(app, "zip-app")
+        .await
+        .iter()
+        .any(|(_, status)| status == "loaded"));
+
+    let (status, body, text) = post(app, ROOT_KEY, off).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let mut left: Vec<&str> = body["versions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    left.sort_unstable();
+    // The ones that were on: the retention had turned 1.0.0 off already.
+    assert_eq!(left, ["1.1.0", "1.2.0"], "{body}");
+    let now = listed(app, "zip-app").await;
+    assert_eq!(now.len(), 3);
+    assert!(
+        now.iter().all(|(_, status)| status == "disabled"),
+        "{now:?}"
+    );
+
+    // One row, which says what answered: the way back.
+    let (_, page, _) = history(app, ROOT_KEY, "zip-app").await;
+    assert!(page["defaultVersion"].is_null(), "{page}");
+    assert_eq!(rows(&page).len(), before + 1);
+    let newest = rows(&page)[0].clone();
+    assert_eq!(newest["action"], "switched");
+    assert_eq!(newest["version"], "1.1.0");
+    assert_eq!(newest["previousDefault"], "1.1.0");
+    assert!(newest["default"].is_null(), "{newest}");
+
+    // Again: nothing to do, and no other row.
+    assert_eq!(post(app, ROOT_KEY, off).await.0, StatusCode::OK);
+    let (_, page, _) = history(app, ROOT_KEY, "zip-app").await;
+    assert_eq!(rows(&page).len(), before + 1);
+
+    let (status, _, text) = toggle(app, ROOT_KEY, "enable", "zip-app", "1.1.0").await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let (_, page, _) = history(app, ROOT_KEY, "zip-app").await;
+    assert_eq!(page["defaultVersion"], "1.1.0");
+}
+
+#[tokio::test]
+async fn a_core_app_never_leaves_the_air() {
+    let fixture = fixture();
+    let app = &fixture.app;
+    install(app, ROOT_KEY, app_zip("cpanel", "9.0.0"), "").await;
+    let before = listed(app, "cpanel").await;
+    assert!(!before.is_empty());
+    let (status, body, _) = post(app, ROOT_KEY, "/api/admin/workers/cpanel/disable?all=true").await;
+    assert_eq!(body["code"], "CORE_DEFAULT_REQUIRED", "{status} {body}");
+    assert_eq!(listed(app, "cpanel").await, before);
+}
+
+#[tokio::test]
+async fn the_list_says_what_a_version_may_use() {
+    let fixture = fixture();
+    let app = &fixture.app;
+    install(app, ROOT_KEY, zip_app("1.0.0"), "").await;
+    let own = app_zip_with("own", "1.0.0", "memoryMb: 64\ntimeout: 5s\n");
+    install(app, ROOT_KEY, own, "").await;
+    let (_, body, _) = get(app, "/api/admin/workers", ROOT_KEY).await;
+    let limits = |name: &str| {
+        let mut workers = body["workers"].as_array().unwrap().iter();
+        workers.find(|worker| worker["name"] == name).unwrap()["limits"].clone()
+    };
+    assert_eq!(limits("own"), json!({ "memoryMb": 64, "timeoutMs": 5_000 }));
+    let default = limits("zip-app");
+    assert!(default["memoryMb"].as_u64().unwrap() > 64, "{default}");
+    assert!(default["timeoutMs"].as_u64().unwrap() > 0, "{default}");
+}
+
+#[tokio::test]
+async fn an_app_is_deleted_with_its_secrets_only_by_who_may_delete_both() {
+    let fixture = fixture();
+    let app = &fixture.app;
+    for name in ["shop", "other"] {
+        install(app, ROOT_KEY, app_zip(name, "1.0.0"), "").await;
+        for secret in ["FIRST_KEY", "SECOND_KEY"] {
+            let uri = format!("/api/admin/workers/{name}/secrets/{secret}");
+            let value = serde_json::to_vec(&json!({ "value": "a-long-value" })).unwrap();
+            let json = Some("application/json");
+            let written = request(app, "PUT", &uri, Some(ROOT_KEY), json, value).await;
+            assert!(written.0.is_success(), "{}", written.2);
+        }
+    }
+    let secrets = async |name: &str| {
+        let uri = format!("/api/admin/workers/{name}/secrets");
+        get(app, &uri, ROOT_KEY).await.1.as_array().unwrap().len()
+    };
+    let delete = async |bearer: &str, query: &str| {
+        let uri = format!("/api/admin/workers/shop{query}");
+        request(app, "DELETE", &uri, Some(bearer), None, Vec::new()).await
+    };
+
+    let partial = create_key(
+        app,
+        "partial",
+        &["workers:read", "workers:delete"],
+        &["shop"],
+    )
+    .await;
+    let (status, body, _) = delete(&partial, "?purge=true").await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body["message"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("secrets:write"));
+    assert_eq!(listed(app, "shop").await.len(), 1, "nothing left");
+    assert_eq!(secrets("shop").await, 2);
+    let (status, body, _) = delete(ROOT_KEY, "?purge=true&version=1.0.0").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(listed(app, "shop").await.len(), 1);
+
+    // Without `purge` the secrets stay, as before, and the same request with it
+    // finishes the work on an app that has no version any more.
+    let (status, body, _) = delete(&partial, "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.get("secrets").is_none(), "{body}");
+    assert_eq!(secrets("shop").await, 2);
+    let elsewhere = create_key(
+        app,
+        "elsewhere",
+        &["workers:read", "workers:delete", "secrets:write"],
+        &["other"],
+    )
+    .await;
+    assert_eq!(
+        delete(&elsewhere, "?purge=true").await.0,
+        StatusCode::NOT_FOUND
+    );
+    let (status, body, _) = delete(ROOT_KEY, "?purge=true").await;
+    assert_eq!(
+        (status, &body["secrets"]),
+        (StatusCode::OK, &json!("deleted"))
+    );
+    assert_eq!(body["versions"], json!([]));
+    assert_eq!(secrets("shop").await, 0);
+    assert_eq!(
+        delete(ROOT_KEY, "?purge=true").await.0,
+        StatusCode::NOT_FOUND
+    );
+
+    // In one step, and the other app keeps everything.
+    install(app, ROOT_KEY, app_zip("shop", "2.0.0"), "").await;
+    let value = serde_json::to_vec(&json!({ "value": "a-long-value" })).unwrap();
+    let uri = "/api/admin/workers/shop/secrets/FIRST_KEY";
+    request(
+        app,
+        "PUT",
+        uri,
+        Some(ROOT_KEY),
+        Some("application/json"),
+        value,
+    )
+    .await;
+    let both = create_key(
+        app,
+        "both",
+        &["workers:read", "workers:delete", "secrets:write"],
+        &["shop"],
+    )
+    .await;
+    let (status, body, _) = delete(&both, "?purge=true").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["versions"], json!(["2.0.0"]));
+    assert_eq!(body["secrets"], "deleted");
+    assert!(listed(app, "shop").await.is_empty());
+    assert_eq!((secrets("shop").await, secrets("other").await), (0, 2));
+    assert_eq!(listed(app, "other").await.len(), 1);
 }

@@ -106,9 +106,13 @@ user exists, changing the mounted Secret does not replace that user's stored
 password; use the authenticated password-change flow. Keep the API key database
 on persistent storage so users and sessions survive a restart.
 The cPanel **Users** and **Sessions** pages are available to root and to a
-console session whose user row has role admin; Settings and the other
-root-only operations (catalog, routing-policy, state export, release-marked
-worker installs and the internal-call bypass) keep their guards. Console
+console session whose user row has role admin; the console **Settings** page
+and the other root-only operations (catalog, routing-policy, state export,
+release-marked worker installs and the internal-call bypass) keep their
+guards. The app's own **Settings** tab is not one of them (EDG-221): it opens
+with `workers:read` alone; its Scheduled tasks card reads
+`GET /api/admin/cron/jobs` and needs `observability:read` on top, and shows
+what it needs when the credential lacks it. Console
 access control is database state, not a chart value: the `root` user is
 unique and immutable (role admin, `isRoot`), and only root creates, promotes
 or demotes the admin role. A console admin manages only the covered

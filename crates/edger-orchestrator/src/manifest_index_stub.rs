@@ -9,9 +9,9 @@ use std::sync::{Arc, PoisonError, RwLock};
 use edger_core::{
     create_worker_ref, ignored_manifest_values, is_dns_name, normalize_host_alias,
     parse_namespaced_name, principal_can_access_optional_namespace, principal_can_access_worker,
-    principal_can_claim_host, AdminWorkerHealthCheckInfo, AdminWorkerInfo, ApiKeyPrincipal,
-    AppAddress, CoreError, WorkerHealthCheckMode, WorkerManifest, WorkerOrigin, WorkerRef,
-    WorkerVisibility,
+    principal_can_claim_host, AdminWorkerHealthCheckInfo, AdminWorkerInfo, AdminWorkerLimits,
+    ApiKeyPrincipal, AppAddress, CoreError, ExecutionKind, WorkerHealthCheckMode, WorkerManifest,
+    WorkerOrigin, WorkerRef, WorkerVisibility,
 };
 
 use crate::apps_origin::{AppsUrl, HostSurface};
@@ -240,6 +240,15 @@ pub struct WorkerEnabledPlan {
     /// the same write lock that applied it, so a change that comes next never
     /// shows here. `None` in a plan that was not applied yet.
     pub default_after: Option<String>,
+}
+
+/// The versions that an enable or a disable is about.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Toggled<'a> {
+    /// The newest one when the version is not given.
+    One(Option<&'a str>),
+    /// (EDG-221) The whole app, only to turn it off.
+    EveryOff,
 }
 
 /// (EDG-98) One indexed version as seen by the retention rule.
@@ -1635,7 +1644,7 @@ impl ManifestIndex {
         enabled: bool,
     ) -> Result<AdminWorkerInfo, CoreError> {
         let mut state = self.inner.write().map_err(|_| lock_err())?;
-        let plan = self.worker_enabled_plan_locked(&state, name, version, enabled)?;
+        let plan = self.worker_enabled_plan_locked(&state, name, Toggled::One(version), enabled)?;
         Self::apply_plan_locked(&mut state, &plan);
         Ok(plan.info)
     }
@@ -1650,12 +1659,12 @@ impl ManifestIndex {
     pub(crate) fn apply_persisted_worker_enabled(
         &self,
         name: &str,
-        version: Option<&str>,
+        toggled: Toggled<'_>,
         enabled: bool,
         expected: &WorkerEnabledPlan,
     ) -> Result<WorkerEnabledPlan, CoreError> {
         let mut state = self.inner.write().map_err(|_| lock_err())?;
-        let mut fresh = self.worker_enabled_plan_locked(&state, name, version, enabled)?;
+        let mut fresh = self.worker_enabled_plan_locked(&state, name, toggled, enabled)?;
         if !plan_effects_match(expected, &fresh) {
             return Err(CoreError::new(
                 "DEPLOY_IN_PROGRESS",
@@ -1703,8 +1712,17 @@ impl ManifestIndex {
         version: Option<&str>,
         enabled: bool,
     ) -> Result<WorkerEnabledPlan, CoreError> {
+        self.plan_toggle(name, Toggled::One(version), enabled)
+    }
+
+    pub(crate) fn plan_toggle(
+        &self,
+        name: &str,
+        toggled: Toggled<'_>,
+        enabled: bool,
+    ) -> Result<WorkerEnabledPlan, CoreError> {
         let state = self.inner.read().map_err(|_| lock_err())?;
-        self.worker_enabled_plan_locked(&state, name, version, enabled)
+        self.worker_enabled_plan_locked(&state, name, toggled, enabled)
     }
 
     /// Sorted (version, dir) of every indexed version of `name` under the
@@ -1734,16 +1752,21 @@ impl ManifestIndex {
         &self,
         state: &ManifestIndexState,
         name: &str,
-        version: Option<&str>,
+        toggled: Toggled<'_>,
         enabled: bool,
     ) -> Result<WorkerEnabledPlan, CoreError> {
         let bucket = state
             .entries
             .get(name)
             .ok_or_else(|| CoreError::new("NOT_FOUND", format!("worker not found: {name}")))?;
-        let target_version = match version {
-            Some(version) => version.to_string(),
-            None => resolve_semver(
+        let default_before = public_default_locked(state, name).ok();
+        let target_version = match toggled {
+            Toggled::One(Some(version)) => version.to_string(),
+            // The one whose row of the history says that the app left the air.
+            Toggled::EveryOff if default_before.is_some() => {
+                default_before.clone().unwrap_or_default()
+            }
+            _ => resolve_semver(
                 without_unroutable_drafts(bucket.iter().collect())
                     .iter()
                     .map(|entry| entry.worker.version.as_str())
@@ -1767,7 +1790,8 @@ impl ManifestIndex {
         let is_core = bucket
             .iter()
             .any(|entry| entry.origin != WorkerOrigin::User);
-        if is_core && !enabled && target.worker.config.enabled && enabled_count <= 1 {
+        let every = matches!(toggled, Toggled::EveryOff);
+        if is_core && (every || (!enabled && target.worker.config.enabled && enabled_count <= 1)) {
             return Err(CoreError::new(
                 "CORE_DEFAULT_REQUIRED",
                 format!("core worker {name} must keep at least one enabled default version"),
@@ -1785,6 +1809,18 @@ impl ManifestIndex {
                     continue;
                 }
                 if entry.worker.config.enabled {
+                    changes.push(WorkerEnabledChange {
+                        version: entry.worker.version.clone(),
+                        dir: entry.worker.dir.clone(),
+                        enabled: false,
+                        prior: crate::deploy::read_enabled_override(&entry.worker.dir)?,
+                    });
+                }
+            }
+        }
+        if every {
+            for entry in bucket {
+                if entry.worker.config.enabled && entry.worker.version != target_version {
                     changes.push(WorkerEnabledChange {
                         version: entry.worker.version.clone(),
                         dir: entry.worker.dir.clone(),
@@ -1823,7 +1859,7 @@ impl ManifestIndex {
             info: admin_worker_info(&info),
             changes,
             removes_default,
-            default_before: public_default_locked(state, name).ok(),
+            default_before,
             default_after: None,
         })
     }
@@ -2423,6 +2459,7 @@ fn admin_worker_info(entry: &ManifestEntry) -> AdminWorkerInfo {
         // Preenchidos pelo admin_workers(), que enxerga o índice inteiro.
         default_version: None,
         address: None,
+        limits: worker_limits(&entry.worker),
         health_check: entry.worker.config.health_check.as_ref().map(|check| {
             AdminWorkerHealthCheckInfo {
                 path: check.path.clone(),
@@ -2436,6 +2473,22 @@ fn admin_worker_info(entry: &ManifestEntry) -> AdminWorkerInfo {
             }
         }),
     }
+}
+
+fn worker_limits(worker: &WorkerRef) -> Option<AdminWorkerLimits> {
+    let wasm = match &worker.kind {
+        ExecutionKind::StaticSpa { .. } => return None,
+        ExecutionKind::WasmModule { .. } => true,
+        ExecutionKind::Fullstack { adapter } => {
+            adapter == edger_core::execution::WASM_FULLSTACK_ADAPTER
+        }
+        ExecutionKind::FetchHandler | ExecutionKind::RoutesTable => false,
+    };
+    let limits = edger_isolation::ResourceLimits::from_config(&worker.config);
+    Some(AdminWorkerLimits {
+        memory_mb: limits.memory_mb.filter(|_| !wasm),
+        timeout_ms: limits.wall_timeout_ms,
+    })
 }
 
 fn validate_origin_identity(name: &str, origin: WorkerOrigin) -> Result<(), CoreError> {
