@@ -2,8 +2,9 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import ts from "typescript";
 
-// The Observability, Logs and Files screens of main.tsx, and the components
-// of the applications list (EDG-221), must say everything through useI18n.
+// The Observability, Logs and Files screens of main.tsx, and the shared
+// components of the applications list and of the app screens (EDG-221), must
+// say everything through useI18n.
 // This guard parses main.tsx, and the files named below, and fails on fixed
 // screen text, so a new hard-coded string cannot slip in without a key in
 // all three locales. It does not see a text given to a function, nor one in a
@@ -11,6 +12,7 @@ import ts from "typescript";
 const SCOPED = new Set(["Observability", "Logs", "Files"]);
 
 const SHARED = [
+  "app-data",
   "app-deployments",
   "app-frame",
   "app-list",
@@ -20,7 +22,10 @@ const SHARED = [
   "publish-dialog",
   "live-state",
   "metric-card",
+  "value-dialog",
   "version-actions",
+  "worker-env",
+  "worker-secrets",
 ];
 
 // `confirmLabel`, `searchPlaceholder`, `rowsPerPage` and `pageSummary` too.
@@ -30,6 +35,7 @@ const readable = (name: string) =>
 // Fixed values that are not screen text. Each entry needs its reason.
 const EXCEPTIONS: Record<string, string> = {
   "@": "separator between a worker name and its version, not screen text",
+  "-problem": "suffix of a DOM id, never shown",
   "—": "empty placeholder, carries no letters",
   info: "fallback level value used as a key into the level labels, not screen text",
   runtime: "technical fallback for an event with no worker; server data, shown as-is",

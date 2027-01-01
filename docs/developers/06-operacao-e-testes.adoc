@@ -1453,8 +1453,8 @@ Resposta esperada:
 
 As variáveis são de cada versão do app. O valor vem do primeiro lugar que o tiver:
 
-. o que o operador definiu, no console (aba *Variáveis*), na API ou com
-  `edger admin env`;
+. o que o operador definiu, no console (aba *Dados e segredos* do app, card
+   *Variáveis*), na API ou com `edger admin env`;
 . o `env` do manifesto;
 . o `.env` que veio na raiz do pacote ou de um envio de arquivos.
 

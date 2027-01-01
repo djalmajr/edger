@@ -435,6 +435,17 @@ também desliga.
   iniciado por ponto está incompleta: ignore-a. Para trazer de volta, veja "O app não precisa
   estar instalado", abaixo.
 
+**Ver o que um app guarda** (EDG-221). Só o root. Os nomes são os que o código do app usa
+(`kind` é `d1`, `r2`, `kv`, `durable_object` ou `queue`) e vêm da versão que está no ar;
+`bytes` é o que a pasta do app ocupa no disco, de todas as versões; `lastCopyAt` é a hora da
+cópia mais nova, em milissegundos, ou `null`. Pelo Pod: `edger admin data show contador`.
+
+```sh
+curl -H "Authorization: Bearer $ROOT_API_KEY" "$EDGER/api/admin/workers/contador/data"
+# {"version":"1.0.0","stores":[{"kind":"d1","name":"DB"}],"bytes":169533440,
+#  "lastCopyAt":1798378238100}
+```
+
 **Ver o que pode ser restaurado:**
 
 ```sh

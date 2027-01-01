@@ -11,7 +11,7 @@ const { QueryClient, QueryClientProvider } = await import("@tanstack/react-query
 const { TooltipProvider } = await import("@edger/ui/components/ui/tooltip");
 const { I18nProvider } = await import("../lib/i18n");
 const { isEnvName, WorkerEnv } = await import("./worker-env");
-const { isSecretName, WorkerSecrets } = await import("./worker-secrets");
+const { isSecretName, SecretsCard } = await import("./worker-secrets");
 
 const originalFetch = globalThis.fetch;
 /** `METHOD path?query body` of each request, but the reads. */
@@ -56,9 +56,9 @@ function showEnv(props: Partial<React.ComponentProps<typeof WorkerEnv>> = {}) {
 }
 
 function showSecrets(
-  props: Partial<React.ComponentProps<typeof WorkerSecrets>> = {},
+  props: Partial<React.ComponentProps<typeof SecretsCard>> = {},
 ) {
-  show(<WorkerSecrets apiKey="k" app="shop" canRecycle mutable {...props} />);
+  show(<SecretsCard apiKey="k" app="shop" canRecycle mutable {...props} />);
 }
 
 const variable = (
@@ -83,8 +83,12 @@ const button = (name: string | RegExp) => screen.getByRole("button", { name });
 
 /** A disabled action of EDG-227: off, focusable, with the reason in the
  * accessible description. Returns after checking all three. */
-function disabledWithReason(name: string | RegExp, reason: string) {
-  const control = screen.getByRole("button", { name });
+function disabledWithReason(
+  name: string | RegExp,
+  reason: string,
+  scope: { getByRole: typeof screen.getByRole } = screen,
+) {
+  const control = scope.getByRole("button", { name });
   expect(control.getAttribute("aria-disabled")).toBe("true");
   expect(control.hasAttribute("disabled")).toBe(false);
   expect(
@@ -145,13 +149,34 @@ describe("the variables of a version", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
+  // (EDG-221) The card carries the search in its header, and only above ten
+  // rows; the page variant keeps it always, as the version screen did.
+  it("keeps the search off the short cards and on the long one", async () => {
+    serve(list);
+    showEnv({ note: "Of 1.0.0.", variant: "card" });
+    await screen.findByText("MINE");
+    expect(screen.queryByLabelText("Search by name")).toBeNull();
+    cleanup();
+    serve({
+      variables: Array.from({ length: 11 }, (_, i) =>
+        variable(`NINE_${i}`, "v", "manifest"),
+      ).concat(variable("TEN", "v", "manifest")),
+    });
+    showEnv({ note: "Of 1.0.0.", variant: "card" });
+    await screen.findByText("TEN");
+    await userEvent.type(screen.getByLabelText("Search by name"), "TEN");
+    expect(screen.queryByText("NINE_1")).toBeNull();
+    expect(screen.getByText("TEN")).toBeTruthy();
+  });
+
   it("writes a new one, and only with a name that the server takes", async () => {
     serve(list, { variable: "NEW_ONE" });
     showEnv();
     await screen.findByText("MINE");
     await userEvent.click(button("New variable"));
     const name = screen.getByLabelText("Name");
-    const save = button("Save") as HTMLButtonElement;
+    // The button says what it does: this one adds.
+    const save = button("Add") as HTMLButtonElement;
     expect(save.disabled).toBe(true);
     for (const [refused, reason] of [
       ["1A", /do not start with a digit/],
@@ -275,10 +300,24 @@ describe("the secrets of an app", () => {
     const value = screen.getByLabelText("Value") as HTMLTextAreaElement;
     expect(value.value).toBe("");
     expect(value.className).toContain("text-security:disc");
-    expect((button("Save") as HTMLButtonElement).disabled).toBe(true);
+    // The button says what it does: this one changes the secret.
+    expect((button("Change") as HTMLButtonElement).disabled).toBe(true);
     await userEvent.type(value, "line one{enter}two");
-    await userEvent.click(screen.getByLabelText(/^Apply now/));
-    await userEvent.click(button("Save"));
+    // The eye shows what was typed, and hides it again.
+    await userEvent.click(button("Show the value"));
+    expect(
+      (screen.getByLabelText("Value") as HTMLTextAreaElement).className,
+    ).not.toContain("text-security:disc");
+    await userEvent.click(button("Hide the value"));
+    expect(
+      (screen.getByLabelText("Value") as HTMLTextAreaElement).className,
+    ).toContain("text-security:disc");
+    // Apply now starts off and explains what it does.
+    const apply = screen.getByLabelText(/^Apply now/) as HTMLInputElement;
+    expect(apply.checked).toBe(false);
+    expect(screen.getByText(/restart after they finish/)).toBeTruthy();
+    await userEvent.click(apply);
+    await userEvent.click(button("Change"));
     await screen.findByText(
       "API_KEY is at version 4. Versions of the app started again: 1.0.0, 2.0.0.",
     );
@@ -288,21 +327,48 @@ describe("the secrets of an app", () => {
     expect(document.body.textContent).not.toContain("line one");
   });
 
-  it("goes back to an earlier version that the person chooses", async () => {
+  it("shows every version, newest first, and goes back to one the person chooses", async () => {
     serve(list, { secret: "API_KEY", version: 4 });
     showSecrets();
     await screen.findByText("API_KEY");
-    disabledWithReason(
-      /earlier version of TOKEN/,
-      "This secret has only the version in use: there is no earlier version.",
-    );
-    await userEvent.click(button("Go back to an earlier version of API_KEY"));
+    await userEvent.click(button("Versions of API_KEY"));
     const dialog = within(screen.getByRole("dialog"));
-    expect(dialog.getAllByRole("radio")).toHaveLength(2);
-    await userEvent.click(dialog.getByLabelText(/^1/));
-    await userEvent.click(dialog.getByRole("button", { name: "Use this version" }));
+    // The one in use is marked, the others offer going back to them; the
+    // list opens with the newest.
+    const rows = dialog.getAllByRole("listitem");
+    expect(
+      rows.map((row) => row.textContent?.match(/Version \d/)?.[0]),
+    ).toEqual(["Version 3", "Version 2", "Version 1"]);
+    expect(within(rows[0]!).getByText("In use")).toBeTruthy();
+    expect(within(rows[0]!).queryByText("Use this one")).toBeNull();
+    const older = within(rows[2]!);
+    await userEvent.click(older.getByRole("button", { name: "Use this one" }));
     await waitFor(() =>
       expect(writes).toEqual(["POST shop/secrets/API_KEY/restore?version=1"]),
+    );
+  });
+
+  it("opens the versions also for the secret with one version, and for who only reads", async () => {
+    serve(list);
+    showSecrets({ mutable: false });
+    await screen.findByText("API_KEY");
+    // The clock is never off: reading costs nothing.
+    await userEvent.click(button("Versions of TOKEN"));
+    const dialog = within(screen.getByRole("dialog"));
+    expect(dialog.getByText("In use")).toBeTruthy();
+    expect(dialog.queryByText("Use this one")).toBeNull();
+    await userEvent.click(
+      dialog.getAllByRole("button", { name: "Close" })[0]!,
+    );
+    await userEvent.click(button("Versions of API_KEY"));
+    const opened = within(screen.getByRole("dialog"));
+    // Two older versions, both with the button off: one is enough to check.
+    const buttons = opened.getAllByRole("button", { name: "Use this one" });
+    expect(buttons).toHaveLength(2);
+    disabledWithReason(
+      "Use this one",
+      "You can read the secrets, but not change them.",
+      within(buttons[0]!.parentElement!),
     );
   });
 
@@ -319,29 +385,38 @@ describe("the secrets of an app", () => {
     expect(plain.textContent).not.toContain("external vault");
   });
 
-  it("gives every action to who only reads the secrets, disabled, with the reason", async () => {
+  it("keeps the search off the secrets card until the list needs it", async () => {
+    serve(Array.from({ length: 11 }, (_, i) => secret(`KEY_${i}`, 1)));
+    showSecrets();
+    await screen.findByText("KEY_10");
+    await userEvent.type(screen.getByLabelText("Search by name"), "KEY_10");
+    expect(screen.queryByText("KEY_9")).toBeNull();
+    expect(screen.getByText("KEY_10")).toBeTruthy();
+  });
+
+  it("gives every writing action to who only reads, disabled, with the reason", async () => {
     serve(list);
     showSecrets({ mutable: false });
     await screen.findByText("API_KEY");
     disabledWithReason("Change API_KEY", "You can read the secrets, but not change them.");
     disabledWithReason("Remove API_KEY", "You can read the secrets, but not change them.");
-    disabledWithReason(
-      /earlier version of API_KEY/,
-      "You can read the secrets, but not change them.",
-    );
     await userEvent.click(screen.getByRole("button", { name: "Change API_KEY" }));
     expect(screen.queryByRole("dialog")).toBeNull();
     // Creating is not an action of a row: a reader still does not get it.
     expect(screen.queryByRole("button", { name: "New secret" })).toBeNull();
   });
 
-  it("asks before it deletes, and says why a secret in use stays", async () => {
+  it("asks before it deletes, and says what it does to every version", async () => {
     serve(list, 409);
     showSecrets();
     await screen.findByText("TOKEN");
     await userEvent.click(button("Remove TOKEN"));
-    expect(screen.getByText(/cannot be undone/)).toBeTruthy();
-    await userEvent.click(button("Remove"));
+    expect(
+      screen.getByText(
+        "Every version of the value is deleted. The app is without it when its processes restart. This cannot be undone.",
+      ),
+    ).toBeTruthy();
+    await userEvent.click(button("Delete secret"));
     await screen.findByText("refused with 409");
     expect(writes).toEqual(["DELETE shop/secrets/TOKEN"]);
   });

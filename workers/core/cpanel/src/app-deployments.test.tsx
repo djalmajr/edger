@@ -443,6 +443,23 @@ describe("Deployments screen", () => {
     );
   }, 30000);
 
+  // (EDG-221) The menu of a version lost Secrets, which moved to the app,
+  // and gained Environment, which is of the version.
+  it("offers Environment, not Secrets, in the menu of a version", async () => {
+    await openDeployments();
+    await reload();
+    await click(
+      within(cardNamed("Live now")).getByRole("button", {
+        name: "Worker actions",
+      }),
+    );
+    const items = screen
+      .getAllByRole("menuitem")
+      .map((item) => item.textContent ?? "");
+    expect(items.some((item) => item.includes("Environment"))).toBe(true);
+    expect(items.some((item) => item.includes("Secrets"))).toBe(false);
+  }, 30000);
+
   it("is the first screen for a key that only reads the workers", async () => {
     principal = {
       isRoot: false,

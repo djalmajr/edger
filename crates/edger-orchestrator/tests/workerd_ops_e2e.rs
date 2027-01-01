@@ -177,8 +177,9 @@ const LINES: (&str, &str) = ("migrations/0001.sql", "CREATE TABLE lines (what TE
 fn add(volume: &Volume, name: &str, version: &str, config: &Value, files: &[(&str, &str)]) {
     // A rescan reads it.
     fs::create_dir_all(volume.path("overlay")).unwrap();
-    let dir = volume.path("apps").join(format!("{name}@{version}"));
-    write_app(&dir, name, version, "", config);
+    let folder = name.replace('/', "+");
+    let dir = volume.path("apps").join(format!("{folder}@{version}"));
+    write_app(&dir, &format!("{name:?}"), version, "", config);
     fs::write(
         dir.join("dist/worker.js"),
         APP.replace("@VERSION@", version),
@@ -1302,6 +1303,71 @@ async fn an_app_goes_on_during_a_large_copy() {
         slowest(false)
     );
     assert!(slowest(true).2.unwrap() < Duration::from_secs(5));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs workerd"]
+async fn the_data_of_an_app_are_shown_to_root_only() {
+    let volume = Volume::new();
+    add(&volume, "@a/w", "1.0.0", &stores(), &[LINES]);
+    let mut other = wrangler();
+    other["queues"] = json!({ "producers": [{ "binding": "JOBS", "queue": "jobs" }] });
+    add(&volume, "@a/w", "0.9.0", &other, &[]);
+    add(&volume, "plain", "1.0.0", &wrangler(), &[]);
+    let edger = Edger::start(&volume).await;
+    let show = async |app: &str, key: &str| {
+        let path = format!("/api/admin/workers/{app}/data");
+        let request = edger.request(Method::GET, &path).bearer_auth(key);
+        let response = request.send().await.unwrap();
+        assert_eq!(response.headers()["cache-control"], "no-store", "{app}");
+        let status = response.status().as_u16();
+        (status, response.json::<Value>().await.unwrap())
+    };
+    let app = "%40a%2Fw";
+    let (status, body) = show(app, ROOT_KEY).await;
+    let all = json!([
+        { "kind": "d1", "name": "DB" },
+        { "kind": "r2", "name": "FILES" },
+        { "kind": "kv", "name": "KV" },
+        { "kind": "durable_object", "name": "ROOM" },
+    ]);
+    assert_eq!((status, &body["stores"]), (200, &all), "{body}");
+    assert_eq!(body["version"], "1.0.0");
+    assert_eq!(
+        (&body["bytes"], &body["lastCopyAt"]),
+        (&json!(0), &Value::Null)
+    );
+
+    edger.text("/@a/w/put?v=a-0").await;
+    let before = jiff::Timestamp::now().as_millisecond();
+    let copy = format!("/workers/{app}/data/backup");
+    edger.admin_ok(edger.admin(Method::POST, &copy)).await;
+    let (_, body) = show(app, ROOT_KEY).await;
+    assert!(body["bytes"].as_u64().unwrap() > 100_000, "{body}");
+    let at = body["lastCopyAt"].as_i64().unwrap();
+    assert!(
+        (before..=jiff::Timestamp::now().as_millisecond()).contains(&at),
+        "{body}"
+    );
+
+    // What the version that answers declares, and the same folder.
+    let promote = format!("/workers/{app}/promote?version=0.9.0");
+    edger.admin_ok(edger.admin(Method::POST, &promote)).await;
+    let (_, body) = show(app, ROOT_KEY).await;
+    assert_eq!(body["version"], "0.9.0", "{body}");
+    assert_eq!(body["stores"], json!([{ "kind": "queue", "name": "JOBS" }]));
+    assert!(body["bytes"].as_u64().unwrap() > 100_000, "{body}");
+
+    let (status, body) = show("plain", ROOT_KEY).await;
+    assert_eq!((status, &body["stores"]), (200, &json!([])), "{body}");
+    assert_eq!(body["bytes"], 0);
+    assert_eq!(show("nobody", ROOT_KEY).await.0, 404);
+    let all = json!({ "name": "all", "permissions": ["workers:read", "workers:install"], "namespaces": ["*"], "workers": ["*"] });
+    let key = edger
+        .admin_ok(edger.admin(Method::POST, "/keys").json(&all))
+        .await;
+    assert_eq!(show(app, key["rawKey"].as_str().unwrap()).await.0, 403);
+    assert_eq!(show(app, "").await.0, 401);
 }
 
 #[tokio::test(flavor = "multi_thread")]

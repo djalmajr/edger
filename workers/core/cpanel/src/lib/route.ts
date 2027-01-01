@@ -9,6 +9,7 @@ export type View =
   | "logs"
   | "metrics"
   | "deployments"
+  | "data"
   | "files"
   | "env"
   | "secrets"
@@ -79,11 +80,11 @@ export function readRoute(
   }
   if (parts[0] !== "workers") return { path: "", view: "missing" };
   if (parts.length === 1) return { path: "", view: "workers" };
-  // The Metrics, Deployments and Settings screens of one app are per app, not
-  // per version: no version segment between the name and the view.
+  // The Metrics, Deployments, Data and Settings screens of one app are per
+  // app, not per version: no version segment between the name and the view.
   if (
     parts.length === 3 &&
-    ["metrics", "deployments", "settings"].includes(parts[2])
+    ["metrics", "deployments", "data", "settings"].includes(parts[2])
   ) {
     return {
       ...(parts[2] === "metrics" && range ? { range } : {}),
@@ -134,6 +135,8 @@ export function routePath(route: RouteState, basePath: string): string {
     return `${basePath}/workers/${encodeURIComponent(route.app)}/metrics${route.range ? `?range=${route.range}` : ""}`;
   if (route.view === "deployments" && route.app)
     return `${basePath}/workers/${encodeURIComponent(route.app)}/deployments`;
+  if (route.view === "data" && route.app)
+    return `${basePath}/workers/${encodeURIComponent(route.app)}/data`;
   if (route.view === "metrics" && !route.target)
     return `${basePath}/metrics${route.range ? `?range=${route.range}` : ""}`;
   if (!route.target) return `${basePath}/workers`;
