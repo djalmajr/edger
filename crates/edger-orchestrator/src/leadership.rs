@@ -342,6 +342,16 @@ impl LeaderLock {
         &self.path
     }
 
+    /// (EDG-234) The Unix socket, next to the lock, on which the leader
+    /// serves the same router for an instance on standby to forward to.
+    /// Only bound while this process holds the lock.
+    pub fn socket_path(&self) -> PathBuf {
+        self.path.parent().map_or_else(
+            || PathBuf::from("leader.sock"),
+            |parent| parent.join("leader.sock"),
+        )
+    }
+
     /// Try to take the lock, without waiting. An error means that the lock does
     /// not work here (no `flock`, nowhere to create the file), never that another
     /// instance holds it.

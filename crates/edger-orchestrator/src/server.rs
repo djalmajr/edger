@@ -114,6 +114,11 @@ struct ServerStateInner {
     /// (EDG-218) The access statistics of the apps, off when the boot did
     /// not start the module.
     access_stats: std::sync::OnceLock<crate::access_stats::AccessStats>,
+    /// (EDG-234) The leader socket next to the lock, when the engine is
+    /// workerd; a standby forwards over it.
+    leader_socket: std::sync::OnceLock<std::path::PathBuf>,
+    /// (EDG-234) Forward counters, only with workerd.
+    forward_metrics: std::sync::OnceLock<std::sync::Arc<crate::leader_forward::ForwardMetrics>>,
 }
 
 /// Shared application state for health/readiness and future pipeline wiring.
@@ -154,6 +159,8 @@ impl ServerState {
                 service_worker_refusals: crate::service_worker::RefusalLimit::default(),
                 invalid_hosts: crate::request_host::InvalidHostLog::default(),
                 access_stats: std::sync::OnceLock::new(),
+                leader_socket: std::sync::OnceLock::new(),
+                forward_metrics: std::sync::OnceLock::new(),
             }),
         }
     }
@@ -260,6 +267,33 @@ impl ServerState {
     /// As estatísticas de acesso, ou `None` (módulo desligado).
     pub fn access_stats(&self) -> Option<crate::access_stats::AccessStats> {
         self.inner.access_stats.get().cloned()
+    }
+
+    /// (EDG-234) Set once, at boot, only with workerd.
+    pub fn set_leader_socket(&self, path: std::path::PathBuf) {
+        let _ = self.inner.leader_socket.set(path);
+    }
+
+    pub fn leader_socket(&self) -> Option<std::path::PathBuf> {
+        self.inner.leader_socket.get().cloned()
+    }
+
+    /// (EDG-234) Set once, at boot, only with workerd.
+    pub fn set_forward_metrics(
+        &self,
+        metrics: std::sync::Arc<crate::leader_forward::ForwardMetrics>,
+    ) {
+        let _ = self.inner.forward_metrics.set(metrics);
+    }
+
+    pub fn forward_metrics(&self) -> Option<std::sync::Arc<crate::leader_forward::ForwardMetrics>> {
+        self.inner.forward_metrics.get().cloned()
+    }
+
+    pub(crate) fn forward_metrics_prometheus(&self) -> Option<String> {
+        self.forward_metrics()
+            .map(|metrics| metrics.prometheus())
+            .filter(|text| !text.is_empty())
     }
 
     /// As linhas Prometheus `edger_sse_*`, ou `None` sem broker. Os dois
@@ -512,6 +546,9 @@ async fn metrics(State(state): State<ServerState>) -> impl IntoResponse {
     }
     if let Some(sse) = state.sse_metrics_prometheus() {
         body.push_str(&sse);
+    }
+    if let Some(forwarded) = state.forward_metrics_prometheus() {
+        body.push_str(&forwarded);
     }
     body.push_str(&crate::metrics::websocket_metrics_prometheus(
         &state.web_sockets().counts(),

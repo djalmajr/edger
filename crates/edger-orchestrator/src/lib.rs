@@ -52,6 +52,7 @@ mod isolated_origin;
 mod js_engine;
 mod key_rate_limit;
 pub mod known_secrets;
+pub mod leader_forward;
 pub mod leadership;
 pub mod log_writer;
 pub mod managed_database_config;

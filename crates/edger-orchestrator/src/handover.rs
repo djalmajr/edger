@@ -67,8 +67,9 @@ const LOOKS_AGAIN: usize = 3;
 /// What this instance is when it starts.
 #[derive(Debug)]
 pub enum BootRole {
-    /// `None` when the lock does not work here.
-    Leader(Option<HeldLock>),
+    /// `None` when the lock does not work here; the lock it holds, for the
+    /// socket next to it.
+    Leader(Option<(HeldLock, LeaderLock)>),
     Standby(LeaderLock),
     /// (EDG-164) Neither tries the lock nor takes a connection until its guardian
     /// asks for it. `None` without a worker root to keep the lock in.
@@ -97,7 +98,7 @@ impl BootRole {
         match attempt {
             Ok(LockAttempt::Held(held)) => {
                 tracing::info!(lock = ?lock.path(), "this instance is the leader");
-                Self::Leader(Some(held))
+                Self::Leader(Some((held, lock)))
             }
             Ok(LockAttempt::Busy) => {
                 tracing::info!(
@@ -301,11 +302,35 @@ impl OutsideState {
     }
 }
 
-/// What the leader holds, given back in this order: cron, then lock.
-#[derive(Default)]
+/// What the leader holds, given back in this order: socket, cron, then lock.
 struct Duty {
     cron: Option<CronScheduler>,
     lock: Option<HeldLock>,
+    socket: Option<crate::leader_forward::LeaderSocket>,
+}
+
+#[allow(clippy::derivable_impls)] // `LeaderSocket` has no default: it is bound.
+impl Default for Duty {
+    fn default() -> Self {
+        Self {
+            cron: None,
+            lock: None,
+            socket: None,
+        }
+    }
+}
+
+/// (EDG-234) The socket next to the lock, only with workerd. A failure to
+/// listen is one `warn` and everything works as before.
+fn bind_leader_socket(
+    state: &OrchestratorState,
+    lock: &LeaderLock,
+    app: &Router,
+) -> Option<crate::leader_forward::LeaderSocket> {
+    if state.index.js_engine() != crate::js_engine::JsEngine::Workerd {
+        return None;
+    }
+    crate::leader_forward::LeaderSocket::bind_and_serve(lock.socket_path(), app.clone())
 }
 
 /// The task that waits for the lock, and what tells it to stop.
@@ -342,10 +367,26 @@ impl Handover {
             loaded: Arc::new(loaded),
         };
         let held = match role {
-            BootRole::Leader(lock) => Held::Leading(Duty {
-                cron: successor.start_cron().await,
-                lock,
-            }),
+            BootRole::Leader(lock) => {
+                let (lock, socket) = match lock {
+                    Some((held, lock)) => {
+                        // Only after this instance is the leader: a socket
+                        // bound on standby would serve this instance itself.
+                        let socket = if leadership.role() == LeadershipRole::Leader {
+                            bind_leader_socket(&successor.state, &lock, &successor.app)
+                        } else {
+                            None
+                        };
+                        (Some(held), socket)
+                    }
+                    None => (None, None),
+                };
+                Held::Leading(Duty {
+                    cron: successor.start_cron().await,
+                    lock,
+                    socket,
+                })
+            }
             BootRole::Standby(lock) => {
                 let (stop, stopped) = watch::channel(false);
                 let task = tokio::spawn(successor.lead_when_free(lock, stopped, None));
@@ -388,6 +429,12 @@ impl Handover {
             tracing::warn!("changes still in progress at the shutdown deadline");
             clean = false;
         }
+        // (EDG-234) The socket goes first: a standby must not forward to a
+        // leader that is already giving the lock back.
+        let forwarded = match duty.socket.take() {
+            Some(socket) => Some(socket.stop().await),
+            None => None,
+        };
         if let Some(mut cron) = duty.cron.take() {
             clean &= cron.shutdown().await;
         }
@@ -401,6 +448,13 @@ impl Handover {
                 // The kernel releases it when the process ends.
                 std::mem::forget(lock);
                 tracing::warn!("the leader lock stays with this process until it exits");
+            }
+        }
+        // Only now: a client that reads slowly does not keep the next leader
+        // out. In the same drain as the connections of the port.
+        if let Some(forwarded) = forwarded {
+            if !forwarded.wait_until_done(deadline).await {
+                tracing::warn!("forwarded visits still in progress at the shutdown deadline");
             }
         }
     }
@@ -475,7 +529,7 @@ impl Successor {
                 _ = stop.changed() => return Duty::default(),
                 taken = self.take_over(false, &mut unread_since, Some(&takeover)) => match taken {
                     Ok(unread) => {
-                        return self.lead(None, unread, Some(&takeover)).await;
+                        return self.lead(None, unread, None, Some(&takeover)).await;
                     }
                     Err(error) => tracing::warn!(
                         code = %error.code,
@@ -498,6 +552,7 @@ impl Successor {
         &self,
         held: Option<TakeoverLock>,
         unread: Option<CoreError>,
+        socket_lock: Option<&LeaderLock>,
         takeover: Option<&Takeover>,
     ) -> Duty {
         if !self
@@ -506,8 +561,13 @@ impl Successor {
             .leadership()
             .set_role(LeadershipRole::Leader)
         {
+            // Stopping: nothing is bound, so no listener or file is left.
             return Duty::default();
         }
+        // The socket only from here on: bound while the role is still
+        // `Standby`, a visit of this instance could go to its own socket
+        // and again from there, without end.
+        let socket = socket_lock.and_then(|lock| bind_leader_socket(&self.state, lock, &self.app));
         if let Some(takeover) = takeover {
             takeover.open();
         }
@@ -522,6 +582,7 @@ impl Successor {
         let duty = Duty {
             cron: self.start_cron().await,
             lock: held.map(TakeoverLock::lead),
+            socket,
         };
         deploy::prewarm_in_background(
             &self.state.index,
@@ -660,7 +721,13 @@ impl Successor {
                 taken = self.take_over(true, &mut unread_since, takeover.as_ref()) => taken,
             };
             match taken {
-                Ok(unread) => return self.lead(Some(held), unread, takeover.as_ref()).await,
+                Ok(unread) => {
+                    // The lock is held from here on, and `lead` binds the
+                    // socket only after the role becomes `Leader`.
+                    return self
+                        .lead(Some(held), unread, Some(&lock), takeover.as_ref())
+                        .await;
+                }
                 Err(error) => {
                     drop(held);
                     // The try that leads without the outside state is not later
@@ -1207,6 +1274,7 @@ mod tests {
             held: Mutex::new(Some(Held::Leading(Duty {
                 cron: None,
                 lock: Some(held),
+                socket: None,
             }))),
         };
         let _orphan = leadership.begin_change().unwrap();
@@ -1217,6 +1285,56 @@ mod tests {
             .expect("the exit waits forever");
         assert_eq!(started.elapsed().as_secs(), 300);
         assert!(matches!(lock.try_acquire().unwrap(), LockAttempt::Busy));
+    }
+
+    /// (EDG-234) A forwarded visit that is still in progress gets its answer, and
+    /// does not keep the next leader out meanwhile.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_forwarded_visit_in_progress_does_not_hold_the_lock() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let root = tempfile::tempdir().unwrap();
+        let lock = LeaderLock::for_worker_roots(&[root.path().to_path_buf()]).unwrap();
+        let LockAttempt::Held(held) = lock.try_acquire().unwrap() else {
+            panic!("nobody holds it");
+        };
+        let app = Router::new().route(
+            "/slow",
+            axum::routing::get(|| async {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                "whole"
+            }),
+        );
+        let socket = crate::leader_forward::LeaderSocket::bind_and_serve(lock.socket_path(), app);
+        let handover = Handover {
+            leadership: Leadership::default(),
+            held: Mutex::new(Some(Held::Leading(Duty {
+                cron: None,
+                lock: Some(held),
+                socket: Some(socket.expect("it listens")),
+            }))),
+        };
+        let mut visit = tokio::net::UnixStream::connect(lock.socket_path())
+            .await
+            .unwrap();
+        visit
+            .write_all(b"GET /slow HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let started = Instant::now();
+        let leaving = tokio::spawn(async move {
+            handover.step_down(Some(Duration::from_secs(20))).await;
+        });
+        while !matches!(lock.try_acquire().unwrap(), LockAttempt::Held(_)) {
+            assert!(started.elapsed() < Duration::from_secs(1), "the lock waits");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!leaving.is_finished(), "the exit waits for the visit");
+        let mut answer = String::new();
+        visit.read_to_string(&mut answer).await.unwrap();
+        assert!(answer.ends_with("whole"), "{answer}");
+        leaving.await.unwrap();
     }
 
     /// EDG-122 [E4]: what holds a takeover, and for how long.

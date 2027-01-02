@@ -217,6 +217,14 @@ Conditions of `RollingUpdate`:
   connects to the new pod. What an app publishes through the new pod meanwhile
   (some 5 seconds, plus the time to reconnect) does not reach that client:
   events are not shared between instances nor kept.
+- **Apps that keep data on workerd answer through the new pod during the
+  switch** (EDG-234). The new pod, on standby, forwards their visits to the
+  old one over a Unix socket on the shared volume, and a visit waits only
+  for the data to change hands. This needs both pods to run a version with
+  the socket (EDG-234) and a file system that supports Unix sockets;
+  without it, those visits wait and get `503` as before. A visit the old
+  pod may have run but did not answer gets `502` with
+  `WORKERD_LEADER_LOST` and is never sent again.
 
 The upgrade that turns `RollingUpdate` on still cuts some visits for a second or
 two: the pod it stops was created without the `preStop`. To do it together with
