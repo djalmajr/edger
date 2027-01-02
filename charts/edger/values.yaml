@@ -242,7 +242,7 @@ accessStats:
 # Copy the data of each app on workerd by itself (EDGER_WORKERD_BACKUP_EVERY):
 # "" for never, or a time in hours or minutes, "1m" at least, such as "6h". The
 # copies stay on the same volume: count their size in the volume, and take them to
-# another place. `keep` is how many of each app stay (EDGER_WORKERD_BACKUP_KEEP, 1 to
+# another place. With `every`, `keep` is how many of each app stay (EDGER_WORKERD_BACKUP_KEEP, 1 to
 # 1000, 3 when empty). Only with `runtime.jsRuntime: workerd`.
 workerdBackup:
   every: ""
