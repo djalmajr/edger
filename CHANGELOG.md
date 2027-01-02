@@ -4,6 +4,16 @@ All notable changes to EdgeR will be documented here.
 
 ## [Unreleased]
 
+## [0.10.0] - 2027-01-02
+
+Only for an installation with `EDGER_JS_RUNTIME=workerd`. For the others nothing changes. There is nothing to do before the update, and the data of the apps stay as they are.
+
+- With `updateStrategy: RollingUpdate`, an app that keeps data on workerd goes on answering during an update. The new pod gives its visits to the old one while that one still has the data, and a visit waits about a second when they change hands. Before, it waited up to 6 seconds, and part of the visits failed under load (EDG-234).
+- A visit that the old pod may have run and did not answer is a `502` with the new code `WORKERD_LEADER_LOST`. It is never sent again.
+- `/metrics` has `edger_workerd_forwarded_total{outcome}`.
+
+Both versions need this, so the update from 0.9.1 to 0.10.0 still waits as before. A WebSocket closes when the old pod ends, and the client connects again.
+
 ## [0.9.1] - 2027-01-01
 
 Only for an installation with `EDGER_JS_RUNTIME=workerd`. For the others nothing changes. There is nothing to do before the update, and the data of the apps stay as they are.
