@@ -325,8 +325,20 @@ um lote de fila ou um cron em andamento é executado outra vez. Escreva esses
 handlers de modo que repetir não faça mal, como na Cloudflare.
 
 Na troca entre dois EdgeR no mesmo volume, o que está em espera não abre dados, mesmo
-que ninguém os use: as visitas a esses apps esperam e recebem o mesmo 503. O que deixa
-de ser líder solta os dados na hora.
+que ninguém os use. Com o motor `workerd`, a instância que espera encaminha as
+visitas de um app que guarda dados ao que lidera, por um soquete Unix
+(`leader.sock`, modo 0600) ao lado da trava do líder: a visita espera só a troca
+dos dados, e um app sem dados continua respondendo na própria instância. Sem o
+soquete, ou com uma conexão recusada, a visita espera como antes e recebe o
+mesmo 503. Se o líder pode ter executado a visita e não responde, a resposta é
+`502` com o código `WORKERD_LEADER_LOST`, e a visita não é enviada de novo;
+WebSocket não é encaminhado. O soquete só nasce depois que a instância passa
+a liderar, e sai antes da trava, atendendo o que já estava na fila. As visitas
+em curso terminam depois de a trava sair, dentro do mesmo limite de drenagem. O endereço do
+visitante viaja num cabeçalho privado do soquete, nunca por
+`X-Forwarded-For`, e o cabeçalho privado de "não executou" só nasce no
+próprio líder: um app não consegue forjá-lo. O que deixa de ser líder solta
+os dados na hora.
 
 ### Migrações do D1
 

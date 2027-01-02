@@ -698,10 +698,9 @@ async fn a_new_leader_waits_for_the_data_of_the_last_one() {
     for (round, signal) in ["-TERM", "-KILL", "-TERM"].into_iter().enumerate() {
         let next = Edger::start(&volume).await;
         parents.lock().unwrap().push(next.child.id());
-        // On standby it opens nothing, even when nobody has the data.
-        let refused = next.open("/w/lines").await;
-        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert!(refused.text().await.unwrap().contains("WORKERD_DATA_BUSY"));
+        // On standby it opens nothing: the visit is forwarded to the leader
+        // (EDG-234), so it answers with the data and no process of its own.
+        assert_eq!(next.get("/w/lines").await.0, 200);
         assert!(next.workerds().is_empty());
 
         ports.lock().unwrap().push(next.port);
@@ -729,11 +728,13 @@ async fn only_the_leader_opens_data_and_it_gives_them_back_at_once() {
     add_version(&volume, "plain", "1.0.0", "", &wrangler());
     let mut first = Edger::start(&volume).await;
     let next = Edger::start(&volume).await;
-    // Nobody has the data, and the one on standby may know an old default.
-    let (status, body) = next.get("/w/lines").await;
-    assert_eq!(status, 503, "{body}");
-    assert!(body.contains("WORKERD_DATA_BUSY"), "{body}");
-    assert!(owners(&volume, "w").is_empty());
+    // The one on standby forwards to the leader (EDG-234) and opens no
+    // data of its own, even when nobody has opened it yet.
+    assert_eq!(next.get("/w/lines").await.0, 200);
+    assert_eq!(next.workerds(), Vec::<u32>::new());
+    assert!(owners(&volume, "w")
+        .iter()
+        .all(|pid| children_named(first.child.id(), "workerd").contains(pid)));
     // An app without data runs there too.
     assert_eq!(next.text("/plain/version").await, "1.0.0");
     first.text("/w/insert?v=one").await;
