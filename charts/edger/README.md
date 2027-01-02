@@ -499,8 +499,9 @@ minutes (`30m`) or hours (`6h`); empty, the default, never copies by itself.
 
 - **The copies stay on the same volume,** in
   `<first runtime.workerDirs>/.edger/workerd-backups/<app>/scheduled-<date>/`. The last
-  3 of each app are kept, apart from the ones that you ask for: count their size in the
-  volume, and take the newest to another place.
+  3 of each app are kept, or the number of `workerdBackup.keep`
+  (`EDGER_WORKERD_BACKUP_KEEP`, from 1 to 1000), apart from the ones that you ask for:
+  count their size in the volume, and take the newest to another place.
 - `edger_workerd_backup_timestamp_seconds{worker,namespace}` has the time of the newest
   copy of each app, and `0` without any. Alert on its age.
 

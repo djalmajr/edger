@@ -116,7 +116,14 @@ questions:
 
   - variable: workerdBackup.every
     label: Copy the Data of the Apps Every
-    description: For the workerd engine, such as 6h. The copies stay on the same volume, 3 of each app. Empty never copies by itself.
+    description: For the workerd engine, such as 6h. The copies stay on the same volume. Empty never copies by itself.
+    type: string
+    default: ""
+    group: Runtime
+
+  - variable: workerdBackup.keep
+    label: Copies of the Data to Keep
+    description: Only with the time above. How many of these copies of each app stay, from 1 to 1000. Empty keeps 3.
     type: string
     default: ""
     group: Runtime

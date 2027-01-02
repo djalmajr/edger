@@ -85,6 +85,20 @@ for every in 6 0h 1d 30s "6h "; do
     exit 1
   fi
 done
+if grep -F 'EDGER_WORKERD_BACKUP_KEEP' "$tmp/workerd-backup.yaml"; then
+  echo 'FAIL: EDGER_WORKERD_BACKUP_KEEP present without workerdBackup.keep' >&2
+  exit 1
+fi
+for keep in 1 24 1000; do
+  render --set workerdBackup.every=1h --set "workerdBackup.keep=$keep" >"$tmp/workerd-backup-keep.yaml"
+  require "EDGER_WORKERD_BACKUP_KEEP: \"$keep\"" "$tmp/workerd-backup-keep.yaml"
+done
+for keep in 0 1001 -1 2.5 24h; do
+  if render --set workerdBackup.every=1h --set-string "workerdBackup.keep=$keep" >"$tmp/workerd-backup-bad.yaml" 2>&1; then
+    echo "FAIL: workerdBackup.keep=$keep was rendered" >&2
+    exit 1
+  fi
+done
 render --set autoDisableOldVersions=false --set keepVersions=0 >"$tmp/keep-versions.yaml"
 require 'EDGER_KEEP_VERSIONS: "0"' "$tmp/keep-versions.yaml"
 require 'EDGER_AUTO_DISABLE_OLD_VERSIONS: "off"' "$tmp/keep-versions.yaml"

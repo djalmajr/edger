@@ -30,8 +30,8 @@ use rusqlite::{ffi, Connection, OpenFlags, OptionalExtension};
 mod check;
 
 const BACKUPS_DIR: &str = "workerd-backups";
-/// Copies kept for each app.
-const KEEP: usize = 3;
+/// Copies kept for each app, of each kind.
+pub(crate) const KEEP: usize = 3;
 /// Left free besides the size of the data.
 const SPARE_BYTES: u64 = 32 * 1024 * 1024;
 /// A process that gives no answer in 5 s is killed.
@@ -55,7 +55,7 @@ const BEFORE: &str = "before-";
 /// (EDG-211) A copy that EdgeR made by itself.
 const SCHEDULED: &str = "scheduled-";
 
-/// Each kind has its own [`KEEP`], so that the schedule never deletes a copy that
+/// Each kind has its own number of copies, so that the schedule never deletes a copy that
 /// somebody asked for.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum CopyKind {
@@ -181,6 +181,8 @@ impl Drop for Ready {
 /// The copies of one app, next to the folder of its data.
 pub(crate) struct Copies {
     directory: PathBuf,
+    /// (EDG-236) How many of the scheduled ones stay.
+    scheduled: usize,
     /// What the volume of a directory still takes.
     free_bytes: fn(&Path) -> io::Result<u64>,
 }
@@ -534,8 +536,14 @@ impl Copies {
         let edger = state_root.join(".edger");
         Self {
             directory: edger.join(BACKUPS_DIR).join(key),
+            scheduled: KEEP,
             free_bytes,
         }
+    }
+
+    /// The same copies, with another number of scheduled ones.
+    pub(crate) fn keeping_scheduled(self, scheduled: usize) -> Self {
+        Self { scheduled, ..self }
     }
 
     /// Delete what the copies that were cut left, of every app, until `stop`. No
@@ -800,7 +808,12 @@ impl Copies {
         let same_kind = |other: &String| copy_of_name(other).is_some_and(|(of, _)| of == kind);
         let others = self.list().into_iter().filter(same_kind);
         let others = others.filter(|other| *other != name);
-        for old in others.rev().skip(KEEP - 1) {
+        let kept = match kind {
+            CopyKind::Asked => KEEP,
+            CopyKind::Scheduled => self.scheduled,
+        };
+        // The new one counts, and it is complete before an old one leaves.
+        for old in others.rev().skip(kept.saturating_sub(1)) {
             fs::remove_dir_all(self.directory.join(old))?;
         }
         Ok(Some(DataCopy { name, bytes, still }))
@@ -959,8 +972,12 @@ mod tests {
     }
 
     fn make(app: &App, kind: CopyKind) -> String {
+        make_in(app, app.copies(), kind)
+    }
+
+    fn make_in(app: &App, copies: Copies, kind: CopyKind) -> String {
         let still = || Ok(Some(()));
-        let made = app.copies().make(kind, &app.data(), still, &|| false);
+        let made = copies.make(kind, &app.data(), still, &|| false);
         made.unwrap().unwrap().name
     }
 
@@ -1092,6 +1109,27 @@ mod tests {
         let now = app.copies().list();
         assert_eq!(now.len(), KEEP + 1 + KEEP);
         assert_eq!(now[KEEP..], left[1..]);
+    }
+
+    #[test]
+    fn the_number_of_copies_to_keep_is_only_for_the_scheduled_ones() {
+        let (app, _database) = App::new();
+        let scheduled = |kept: usize| {
+            let copies = app.copies().keeping_scheduled(kept);
+            make_in(&app, copies, CopyKind::Scheduled)
+        };
+        let names: Vec<_> = (0..KEEP + 3).map(|_| scheduled(KEEP + 2)).collect();
+        assert_eq!(app.copies().list(), names[1..]);
+        for _ in 0..KEEP + 1 {
+            let copies = app.copies().keeping_scheduled(KEEP + 2);
+            make_in(&app, copies, CopyKind::Asked);
+        }
+        assert_eq!(app.copies().list().len(), KEEP + KEEP + 2);
+        // A smaller number takes the ones in excess with the next copy.
+        let newest = scheduled(1);
+        let left = app.copies().list();
+        assert_eq!(left.len(), KEEP + 1);
+        assert_eq!(left.last(), Some(&newest));
     }
 
     #[test]
