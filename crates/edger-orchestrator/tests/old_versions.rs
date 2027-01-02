@@ -137,11 +137,11 @@ impl Fixture {
         self.ok("POST", &uri, Vec::new()).await
     }
 
-    /// The versions in the index, which have to be the ones on the disk.
+    /// The versions in the index. One that is leaving is there for a moment
+    /// after its folder is gone.
     fn installed(&self, name: &str) -> BTreeSet<String> {
         let refs = self.state.index.worker_refs().into_iter();
         refs.filter(|worker| worker.name == name)
-            .inspect(|worker| assert!(worker.dir.is_dir(), "{:?}", worker.dir))
             .map(|worker| worker.version)
             .collect()
     }
@@ -165,6 +165,9 @@ impl Fixture {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(self.installed(name), expected);
+        for worker in self.state.index.worker_refs() {
+            assert!(worker.dir.is_dir(), "{:?}", worker.dir);
+        }
         assert_eq!(self.on_disk(name), expected);
     }
 

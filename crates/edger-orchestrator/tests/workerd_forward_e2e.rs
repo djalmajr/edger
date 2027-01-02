@@ -389,6 +389,10 @@ async fn writers_survive_sigterm_three_rounds_with_no_failure() {
     for signal in ["-TERM", "-TERM", "-TERM"] {
         let next = Edger::start(&volume).await;
         ports.lock().unwrap().push(next.port);
+        // As in a cluster, where the signal comes only after the visits stopped
+        // going to the one that leaves: what its own port gets from then on is
+        // refused, with or without the socket.
+        tokio::time::sleep(Duration::from_millis(500)).await;
         leader.signal(signal);
         let deadline = Instant::now() + PATIENCE;
         while next.get("/w/lines").await.0 != 200 {
