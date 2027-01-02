@@ -436,9 +436,11 @@ também desliga.
   nem repete uma cópia. Só a instância que lidera copia, um app por vez. O app que foi
   excluído também é copiado enquanto os dados dele existirem.
 - **Onde.** Ao lado das outras, com o nome `scheduled-<data>`. As 3 últimas de cada app
-  ficam, à parte das 3 que alguém pediu: uma nunca apaga a outra. Uma pasta com outro nome,
-  posta ali por uma pessoa, nunca é apagada. Conte com até 7 vezes o tamanho dos dados no
-  volume, e mais as pastas `before-`.
+  ficam, ou o número de `EDGER_WORKERD_BACKUP_KEEP` (`workerdBackup.keep` no chart, de 1 a
+  1000; EDG-236), à parte das 3 que alguém pediu: uma nunca apaga a outra. Com
+  `every: 1h` e `keep: 24`, por exemplo, há um dia de cópias de hora em hora. Uma pasta com outro nome,
+  posta ali por uma pessoa, nunca é apagada. Com o padrão, conte com até 7 vezes o tamanho
+  dos dados no volume, e mais as pastas `before-`.
 - **Uma falha** gera um `warn` e o evento `workerd.data_backup` com `outcome: failed`, e o
   EdgeR tenta de novo em 5 min, ou no intervalo, se ele for menor. Os outros apps são copiados normalmente.
 - **O alerta.** `edger_workerd_backup_timestamp_seconds{worker,namespace}` é a hora da cópia

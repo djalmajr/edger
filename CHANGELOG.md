@@ -4,6 +4,8 @@ All notable changes to EdgeR will be documented here.
 
 ## [Unreleased]
 
+- With `EDGER_JS_RUNTIME=workerd`, `EDGER_WORKERD_BACKUP_KEEP` (chart `workerdBackup.keep`) says how many of the copies that EdgeR makes by itself stay for each app, from 1 to 1000. Without it, 3, as before (EDG-236).
+
 ## [0.10.0] - 2027-01-02
 
 Only for an installation with `EDGER_JS_RUNTIME=workerd`. For the others nothing changes. There is nothing to do before the update, and the data of the apps stay as they are.

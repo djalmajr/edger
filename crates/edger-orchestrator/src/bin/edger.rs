@@ -120,7 +120,8 @@ use edger_orchestrator::old_versions;
 use edger_orchestrator::spare::{self, SpareSetting};
 use edger_orchestrator::tenant_identity::TenantIdentityClient;
 use edger_orchestrator::workerd_data::{
-    copy_every_from_env, give_data_back, DataFolders, DefaultVersionOwner, Keeper,
+    copies_kept_from_env, copy_every_from_env, give_data_back, DataFolders, DefaultVersionOwner,
+    Keeper,
 };
 use edger_orchestrator::{
     absolute_program, assemble_wasm_isolate, bind_ip_from_env, build_pipeline,
@@ -1144,7 +1145,8 @@ async fn run(instance: Option<InstanceLink>, setting: SpareSetting) -> anyhow::R
     // Not before: a start that fails gives the lock back without waiting for a change.
     if let Some(folders) = data_folders {
         if let (Some(every), Some(runtime)) = (copy_every_from_env(), &isolate_factory.workerd) {
-            tokio::spawn(folders.clone().copy_every(
+            let folders = folders.clone().keeping_scheduled(copies_kept_from_env());
+            tokio::spawn(folders.copy_every(
                 every,
                 Arc::clone(runtime),
                 server.leadership(),
