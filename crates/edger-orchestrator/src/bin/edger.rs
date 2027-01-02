@@ -682,6 +682,16 @@ async fn run(instance: Option<InstanceLink>, setting: SpareSetting) -> anyhow::R
         Some(link) => BootRole::spare(&worker_dirs, &server.leadership(), link.takeover().clone()),
         None => BootRole::take(&worker_dirs, &server.leadership()),
     };
+    // (EDG-234) A standby forwards the visits of apps that keep data on
+    // workerd to the leader over the socket next to the lock.
+    if js_engine == JsEngine::Workerd {
+        if let Some(lock) =
+            edger_orchestrator::leadership::LeaderLock::for_worker_roots(&worker_dirs)
+        {
+            server.set_leader_socket(lock.socket_path());
+        }
+        server.set_forward_metrics(edger_orchestrator::leader_forward::ForwardMetrics::new());
+    }
     // (EDG-187) Only the leader leaves what an interrupted swap left, and
     // before the index reads it: a previous version restored here is served.
     if !role.is_standby() {

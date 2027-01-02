@@ -31,6 +31,7 @@ use crate::compression::{
 };
 use crate::isolated_origin::FileRequest;
 use crate::js_engine::JsEngine;
+use crate::leadership::LeadershipRole;
 use crate::manifest_index_stub::{admitted_on_public_origin, is_core_app, ManifestIndex};
 use crate::metrics::{
     cron_metrics_prometheus, metrics_stats_response, pool_metrics_prometheus,
@@ -240,6 +241,9 @@ async fn metrics_handler(
     if let Some(sse) = state.server.sse_metrics_prometheus() {
         body.push_str(&sse);
     }
+    if let Some(forwarded) = state.server.forward_metrics_prometheus() {
+        body.push_str(&forwarded);
+    }
     body.push_str(&crate::metrics::websocket_metrics_prometheus(
         &state.server.web_sockets().counts(),
     ));
@@ -370,6 +374,8 @@ struct PendingRequest {
     transport_retried: bool,
     /// (EDG-153) The last version that could not open the data of its app.
     refused_version: Option<String>,
+    /// (EDG-234) This request already went to the leader once.
+    forwarded: bool,
 }
 
 impl PendingRequest {
@@ -383,6 +389,7 @@ impl PendingRequest {
             rate_counted: None,
             transport_retried: false,
             refused_version: None,
+            forwarded: false,
         };
         (pending, body)
     }
@@ -1038,10 +1045,96 @@ pub(crate) async fn invoke_worker(
 /// trusted internal (cron) never count.
 async fn dispatch_worker(
     state: &OrchestratorState,
-    req: Request<Body>,
+    mut req: Request<Body>,
     params: DispatchParams,
     pending: &mut PendingRequest,
 ) -> Result<Response<Body>, DispatchError> {
+    // (EDG-234) On standby, a visit to an app that keeps data on workerd
+    // goes to the leader first, before the access statistics count it:
+    // the leader counts it. The leader said it did not run it, and this
+    // instance leads now: serve it here, once.
+    let via_socket = req
+        .extensions()
+        .get::<crate::leader_forward::ViaLeaderSocket>()
+        .is_some();
+    if let Some(socket) = state.server.leader_socket() {
+        let decision = crate::leader_forward::ForwardDecision {
+            role_standby: state.server.leadership().role() == LeadershipRole::Standby,
+            engine_workerd: state.index.js_engine() == JsEngine::Workerd,
+            keeps_data: crate::leader_forward::keeps_data(&params.worker),
+            is_core: is_core_app(&params.worker.name),
+            is_invoke: params.principal.is_some(),
+            is_internal: params.allow_internal,
+            is_websocket: crate::leader_forward::asks_for_websocket(req.headers()),
+            already_forwarded: pending.forwarded,
+            has_socket: true,
+            via_socket,
+        };
+        if crate::leader_forward::should_forward(decision) {
+            let peer = req
+                .extensions()
+                .get::<axum::extract::ConnectInfo<SocketAddr>>()
+                .map(|ci| ci.0);
+            let metrics = state.server.forward_metrics();
+            if let Some(metrics) = &metrics {
+                if metrics.first_forward(&params.worker.name, &params.worker.version) {
+                    tracing::info!(
+                        worker = %params.worker.name,
+                        version = %params.worker.version,
+                        "forwarding visits of an app that keeps data to the leader"
+                    );
+                }
+            }
+            let outcome = crate::leader_forward::forward_to_leader(
+                &socket,
+                req,
+                &params.request_id,
+                peer,
+                effective_max_body_size_bytes_usize(&params.worker.config),
+                crate::leader_forward::head_timeout(&params.worker),
+            )
+            .await;
+            match outcome {
+                crate::leader_forward::ForwardOutcome::Response(response) => {
+                    record_forward(&metrics, crate::leader_forward::ForwardKind::Ok);
+                    return Ok(response);
+                }
+                crate::leader_forward::ForwardOutcome::NotRun(returned) => {
+                    record_forward(&metrics, crate::leader_forward::ForwardKind::Returned);
+                    pending.forwarded = true;
+                    req = returned;
+                }
+                crate::leader_forward::ForwardOutcome::NoLeader(returned) => {
+                    req = returned;
+                }
+                crate::leader_forward::ForwardOutcome::Lost => {
+                    record_forward(&metrics, crate::leader_forward::ForwardKind::Failed);
+                    return Ok(error_response(
+                        StatusCode::BAD_GATEWAY,
+                        &CoreError::new(
+                            crate::leader_forward::LEADER_LOST,
+                            "the leader did not answer; the request was not sent again",
+                        ),
+                    ));
+                }
+                crate::leader_forward::ForwardOutcome::HeadTimeout => {
+                    record_forward(&metrics, crate::leader_forward::ForwardKind::Failed);
+                    return Ok(error_response(
+                        StatusCode::GATEWAY_TIMEOUT,
+                        &CoreError::new(
+                            crate::leader_forward::LEADER_LOST,
+                            "the leader did not answer in time; the request was not sent again",
+                        ),
+                    ));
+                }
+                crate::leader_forward::ForwardOutcome::OverLimit => {
+                    return Err(
+                        CoreError::new("PAYLOAD_TOO_LARGE", "request body exceeds limit").into(),
+                    );
+                }
+            }
+        }
+    }
     let visit = begin_access_visit(&req, &params);
     let outcome = dispatch_worker_inner(state, req, params, pending).await;
     match outcome {
@@ -1059,8 +1152,58 @@ async fn dispatch_worker(
                     DispatchError::Recycled(_) => visit.discard(),
                 }
             }
+            // (EDG-234) On the socket, an answer no process ran is marked so
+            // the standby serves the visit once it leads. Never on the port.
+            if let DispatchError::Core(core) = &err {
+                let mut response = error_response(map_error_status(core), core);
+                if mark_not_run(
+                    &mut response,
+                    core.code.as_str(),
+                    via_socket,
+                    state.server.leadership().role(),
+                ) {
+                    return Ok(response);
+                }
+            }
             Err(err)
         }
+    }
+}
+
+/// (EDG-234) An error no process ran: always `WORKERD_DATA_BUSY`, and the
+/// data errors after the role left `Leader`.
+fn leader_did_not_run(code: &str, role: LeadershipRole) -> bool {
+    code == WORKERD_DATA_BUSY
+        || (role != LeadershipRole::Leader
+            && matches!(code, WORKERD_DATA_OTHER_VERSION | WORKERD_MIGRATION_FAILED))
+}
+
+/// Mark an answer on the leader socket as `not run`, so the standby serves
+/// the visit once it leads. Only on the socket, and only for an error no
+/// process ran. Returns whether the mark went on.
+fn mark_not_run(
+    response: &mut Response<Body>,
+    code: &str,
+    via_socket: bool,
+    role: LeadershipRole,
+) -> bool {
+    if !via_socket || !leader_did_not_run(code, role) {
+        return false;
+    }
+    // Carried as an extension: only the socket service turns it into the
+    // header, so a header an app forged never crosses the socket.
+    response
+        .extensions_mut()
+        .insert(crate::leader_forward::NotRunMark);
+    true
+}
+
+fn record_forward(
+    metrics: &Option<std::sync::Arc<crate::leader_forward::ForwardMetrics>>,
+    kind: crate::leader_forward::ForwardKind,
+) {
+    if let Some(metrics) = metrics {
+        metrics.record(kind);
     }
 }
 
@@ -2122,7 +2265,9 @@ fn map_error_status(err: &CoreError) -> StatusCode {
         "HEADER_INVALID" => StatusCode::BAD_REQUEST,
         "WORKER_QUEUE_FULL" => StatusCode::TOO_MANY_REQUESTS,
         "RATE_LIMITED" => StatusCode::TOO_MANY_REQUESTS,
-        "SERVICE_WORKER_NOT_MODIFIED" => StatusCode::BAD_GATEWAY,
+        "SERVICE_WORKER_NOT_MODIFIED" | crate::leader_forward::LEADER_LOST => {
+            StatusCode::BAD_GATEWAY
+        }
         "WORKER_QUEUE_TIMEOUT"
         | WEBSOCKET_CAPACITY
         | "TENANT_IDENTITY_UNAVAILABLE"
@@ -2337,6 +2482,63 @@ mod tests {
         assert!(!text.contains(canary), "{text}");
         assert!(text.contains("[redacted]"), "{text}");
         assert!(text.contains("boom") && text.contains("marker"), "{text}");
+    }
+
+    /// (EDG-234) The `not run` mark goes on only on the socket, and only
+    /// for an error no process ran.
+    #[test]
+    fn the_not_run_mark_is_only_for_the_socket() {
+        let mut response = Response::builder().status(503).body(Body::empty()).unwrap();
+        assert!(mark_not_run(
+            &mut response,
+            WORKERD_DATA_BUSY,
+            true,
+            LeadershipRole::Leader
+        ));
+        // The mark is an extension: only the socket service makes it a
+        // header, so an app's own copy of the header never survives.
+        assert!(response
+            .extensions()
+            .get::<crate::leader_forward::NotRunMark>()
+            .is_some());
+        assert!(!response
+            .headers()
+            .contains_key(crate::leader_forward::NOT_RUN_HEADER));
+        // On the port, never.
+        let mut response = Response::builder().status(503).body(Body::empty()).unwrap();
+        assert!(!mark_not_run(
+            &mut response,
+            WORKERD_DATA_BUSY,
+            false,
+            LeadershipRole::Leader
+        ));
+        assert!(response
+            .extensions()
+            .get::<crate::leader_forward::NotRunMark>()
+            .is_none());
+        // A data error while still the leader is not `not run` unless it
+        // is `WORKERD_DATA_BUSY`.
+        let mut response = Response::builder().status(409).body(Body::empty()).unwrap();
+        assert!(!mark_not_run(
+            &mut response,
+            WORKERD_DATA_OTHER_VERSION,
+            true,
+            LeadershipRole::Leader
+        ));
+        assert!(mark_not_run(
+            &mut response,
+            WORKERD_DATA_OTHER_VERSION,
+            true,
+            LeadershipRole::Stopping
+        ));
+        // An error a process may have run is never marked.
+        let mut response = Response::builder().status(500).body(Body::empty()).unwrap();
+        assert!(!mark_not_run(
+            &mut response,
+            "WORKERD_IO",
+            true,
+            LeadershipRole::Stopping
+        ));
     }
 
     #[test]
