@@ -1146,14 +1146,9 @@ async fn dispatch_worker(
             Ok(response)
         }
         Err(err) => {
-            if let Some(visit) = visit {
-                match &err {
-                    DispatchError::Core(core) => visit.fail(map_error_status(core)),
-                    DispatchError::Recycled(_) => visit.discard(),
-                }
-            }
             // (EDG-234) On the socket, an answer no process ran is marked so
             // the standby serves the visit once it leads. Never on the port.
+            // That instance counts the visit, so it does not count here.
             if let DispatchError::Core(core) = &err {
                 let mut response = error_response(map_error_status(core), core);
                 if mark_not_run(
@@ -1162,7 +1157,16 @@ async fn dispatch_worker(
                     via_socket,
                     state.server.leadership().role(),
                 ) {
+                    if let Some(visit) = visit {
+                        visit.discard();
+                    }
                     return Ok(response);
+                }
+            }
+            if let Some(visit) = visit {
+                match &err {
+                    DispatchError::Core(core) => visit.fail(map_error_status(core)),
+                    DispatchError::Recycled(_) => visit.discard(),
                 }
             }
             Err(err)

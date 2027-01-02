@@ -1,6 +1,6 @@
 //! EDG-234: an instance on standby forwards the visits of apps that keep
 //! data on workerd to the instance that leads, through the real `edger`
-//! binaries and a real workerd (`EDG..._WORKERD_BIN`).
+//! binaries and a real workerd (`EDGER_WORKERD_BIN`).
 #![cfg(target_os = "linux")]
 
 #[path = "workerd_lab/mod.rs"]
@@ -433,7 +433,7 @@ async fn writers_survive_kill_minus_9_only_with_leader_lost() {
     let written = writers.stop().await;
     for (status, body) in &written.refused {
         assert_eq!(*status, 502, "{body}");
-        assert!(body.contains("WORKERD_LEADER_LOST"), "{body}");
+        is_leader_lost(body);
     }
     assert!(written.confirmed.len() > 20, "{}", written.confirmed.len());
     nothing_was_lost(&lines(&leader).await, &written);
@@ -496,6 +496,46 @@ async fn the_state_export_and_a_backup_work_with_the_socket_there() {
     let body = backup.text().await.unwrap();
     assert_eq!(status, 200, "{body}");
     assert!(is_socket(&socket_path(&volume)));
+}
+
+/// In the shape of every other error of EdgeR.
+fn is_leader_lost(body: &str) {
+    let error: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(error["code"], "WORKERD_LEADER_LOST", "{body}");
+    assert!(error["message"].is_string(), "{body}");
+}
+
+/// A visit that the leader gives back is counted by the instance that serves
+/// it, and not by the leader too.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs workerd"]
+async fn a_visit_that_the_leader_gives_back_is_not_counted_there() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let volume = Volume::new();
+    add_version(&volume, "");
+    let mut first = Edger::start(&volume).await;
+    first.text("/w/lines").await;
+    // Connected while it leads, and asking when it does not any more.
+    let mut late = tokio::net::UnixStream::connect(socket_path(&volume))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    first.signal("-TERM");
+    eventually("the socket leaves", || !socket_path(&volume).exists()).await;
+    late.write_all(b"GET /w/lines HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut answer = String::new();
+    late.read_to_string(&mut answer).await.unwrap();
+    assert!(answer.contains("x-edger-leader-not-run: 1"), "{answer}");
+    first.child.wait().unwrap();
+
+    let second = Edger::start(&volume).await;
+    let report = second
+        .admin_ok(second.admin(Method::GET, "/observability/access?range=24h"))
+        .await;
+    assert_eq!(report["totals"]["requests"], 1, "{report}");
 }
 
 /// A fake socket in the place of the leader's: it answers with the
@@ -564,7 +604,7 @@ async fn a_fake_socket_not_run_retries_locally_and_a_lost_one_never_runs() {
     });
     let (status, body) = second.get("/w/lines").await;
     assert_eq!(status, 502, "{body}");
-    assert!(body.contains("WORKERD_LEADER_LOST"), "{body}");
+    is_leader_lost(&body);
     fake.await.unwrap();
     assert!(second.workerds().is_empty());
 }
