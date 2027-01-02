@@ -24,7 +24,7 @@ use crate::manifest_index_stub::{Installation, ManifestIndex};
 use crate::observability::{
     OperationalEventInput, OperationalEventLevel, OperationalEventSource, OperationalStore,
 };
-use crate::workerd_backup::{Copies, CopyError, CopyKind, DataCopy, Kept};
+use crate::workerd_backup::{Copies, CopyError, CopyKind, DataCopy, Kept, KEEP};
 
 /// How often the apps that need a process are looked at: how late one starts
 /// again after it died, and how late a new default version starts by itself.
@@ -54,6 +54,8 @@ const COPY_LOOK: Duration = Duration::from_secs(5);
 const COPY_RETRY: Duration = Duration::from_secs(5 * 60);
 const COPY_EVERY_VAR: &str = "EDGER_WORKERD_BACKUP_EVERY";
 const COPY_EVERY_MIN: Duration = Duration::from_secs(60);
+const COPIES_KEPT_VAR: &str = "EDGER_WORKERD_BACKUP_KEEP";
+const COPIES_KEPT_MAX: usize = 1000;
 /// How long this EdgeR waits for its processes to leave the data when it ends:
 /// the 10 s of the visits, the 1 s of the process, and a margin.
 const GIVE_BACK_LIMIT: Duration = Duration::from_secs(12);
@@ -200,6 +202,26 @@ fn copy_every(value: &str) -> Option<Duration> {
     every
 }
 
+/// (EDG-236) How many scheduled copies of each app stay.
+pub fn copies_kept_from_env() -> usize {
+    copies_kept(&std::env::var(COPIES_KEPT_VAR).unwrap_or_default())
+}
+
+fn copies_kept(value: &str) -> usize {
+    let value = value.trim();
+    if value.is_empty() {
+        return KEEP;
+    }
+    let kept = value.parse().ok();
+    kept.filter(|kept| (1..=COPIES_KEPT_MAX).contains(kept))
+        .unwrap_or_else(|| {
+            tracing::warn!(
+                "{COPIES_KEPT_VAR} must be a number from 1 to {COPIES_KEPT_MAX}; the last {KEEP} scheduled copies of each app are kept"
+            );
+            KEEP
+        })
+}
+
 /// What is known of the data of one app.
 #[derive(Clone, Debug)]
 pub struct DataMeasure {
@@ -220,6 +242,7 @@ pub(crate) struct DataSummary {
 #[derive(Clone, Debug)]
 pub struct DataFolders {
     state_root: PathBuf,
+    scheduled: usize,
     measures: Arc<Mutex<Vec<DataMeasure>>>,
     /// (EDG-163) One copy, restore or deletion at a time.
     turn: Arc<tokio::sync::Mutex<()>>,
@@ -231,10 +254,16 @@ impl DataFolders {
     pub fn new(state_root: PathBuf) -> Self {
         Self {
             state_root,
+            scheduled: KEEP,
             measures: Arc::default(),
             turn: Arc::default(),
             look: Arc::default(),
         }
+    }
+
+    /// (EDG-236) With another number of scheduled copies of each app.
+    pub fn keeping_scheduled(self, scheduled: usize) -> Self {
+        Self { scheduled, ..self }
     }
 
     pub(crate) fn state_root(&self) -> &Path {
@@ -316,6 +345,7 @@ impl DataFolders {
     ) {
         tracing::info!(
             ?every,
+            kept = self.scheduled,
             "the data of each app on workerd are copied by themselves"
         );
         // By the name of the folder.
@@ -475,7 +505,8 @@ impl DataFolders {
         let data = runtime
             .data_path(namespace.as_deref(), name)
             .ok_or_else(no_data)?;
-        let copies = Copies::of(&self.state_root, data.file_name().ok_or_else(no_data)?);
+        let key = data.file_name().ok_or_else(no_data)?;
+        let copies = Copies::of(&self.state_root, key).keeping_scheduled(self.scheduled);
         let app = name.to_owned();
         let handle = tokio::runtime::Handle::current();
         let copied = tokio::task::spawn_blocking(move || {
@@ -968,6 +999,16 @@ mod tests {
         }
         for value in ["", " ", "0", "59s", "1d", "-1h", "0h", "daily"] {
             assert_eq!(copy_every(value), None, "{value}");
+        }
+    }
+
+    #[test]
+    fn a_number_of_copies_that_is_not_understood_keeps_the_default() {
+        for (value, kept) in [("1", 1), (" 24 ", 24), ("1000", 1000)] {
+            assert_eq!(copies_kept(value), kept);
+        }
+        for value in ["", " ", "0", "-1", "1001", "2.5", "all", "24h"] {
+            assert_eq!(copies_kept(value), KEEP, "{value}");
         }
     }
 

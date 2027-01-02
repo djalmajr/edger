@@ -241,10 +241,12 @@ accessStats:
 
 # Copy the data of each app on workerd by itself (EDGER_WORKERD_BACKUP_EVERY):
 # "" for never, or a time in hours or minutes, "1m" at least, such as "6h". The
-# copies stay on the same volume, 3 of each app: count their size in the volume,
-# and take them to another place. Only with `runtime.jsRuntime: workerd`.
+# copies stay on the same volume: count their size in the volume, and take them to
+# another place. With `every`, `keep` is how many of each app stay (EDGER_WORKERD_BACKUP_KEEP, 1 to
+# 1000, 3 when empty). Only with `runtime.jsRuntime: workerd`.
 workerdBackup:
   every: ""
+  keep: ""
 
 # Hosts no app may declare in `hosts:` (EDGER_RESERVED_HOSTS). Reserve the
 # console host here, so that no app can claim it. Exact host names; a
